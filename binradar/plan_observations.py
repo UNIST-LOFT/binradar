@@ -137,7 +137,10 @@ def _environment(scratch: Path, perturb: int) -> dict[str, str]:
     return {
         "PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C",
         "HOME": str(scratch), "TMPDIR": str(scratch),
-        "MALLOC_PERTURB_": f"{perturb:03d}",
+        # Decimal, never zero-padded: glibc parses MALLOC_PERTURB_ with
+        # strtol(..., 0), so "085" is invalid octal and silently disables
+        # perturbation instead of producing the 85 seed.
+        "MALLOC_PERTURB_": str(perturb),
         "BINRADAR_OBS_ANALYSIS": "1",
         "BINRADAR_FORKSERVER_ENABLE": "0", "BINRADAR_REPLAY_SERVER": "0",
         "BINRADAR_MEMCHECK_ENABLE": "1", "BINRADAR_MEMCHECK_POLICY": verifier.MEMCHECK_POLICY,

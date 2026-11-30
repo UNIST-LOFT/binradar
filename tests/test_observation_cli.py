@@ -191,3 +191,10 @@ def test_cli_rejects_conflicting_evidence_sources(tmp_path):
     assert result.returncode == 2
     assert "not both" in result.stderr
     assert not (tmp_path / "plan").exists()
+
+
+def test_perturb_seed_is_valid_glibc_decimal():
+    from binradar.plan_observations import _environment
+    from pathlib import Path
+    assert _environment(Path('/tmp'), 85)['MALLOC_PERTURB_'] == '85'
+    assert _environment(Path('/tmp'), 170)['MALLOC_PERTURB_'] == '170'

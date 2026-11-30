@@ -97,7 +97,7 @@ def run_capture(tmp_path, fixture, args=(), *, enabled=True, input_bytes=b"", ca
     env = {"PATH": os.environ["PATH"], "BINRADAR_FORKSERVER_ENABLE": "0",
            "BINRADAR_OSPREY_ENABLE": "0", "BINRADAR_TRACE_FILE": "none",
            "BINRADAR_TRACER_LOG_FILE": str(tmp_path / "tracer.log"),
-           "PLT_INFO_FILE": str(table), "MALLOC_PERTURB_": "085",
+           "PLT_INFO_FILE": str(table), "MALLOC_PERTURB_": "85",
            "BINRADAR_OBS_PATCH_LOC": hex(symbols["patch_site"]),
            "BINRADAR_OBS_TRACE_FILE": str(target)}
     if enabled:

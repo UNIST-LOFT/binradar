@@ -190,7 +190,7 @@ def test_stack_pointer_root_and_allocator_last_resort():
         regs[4] = 0x800000
         return _patch([stack, leaf], regs=regs), [_load(addr_regs=[])]
     scalar, = _scalars(_plan(_corpus(stack_builder)))
-    assert scalar["root"] == {"kind": "stack", "rsp_offset": 24}
+    assert scalar["root"] == {"kind": "stack", "offset": 24}
 
     def alloc_builder(crash, perturb):
         return _patch([_region(fields=[(8, 4, 0 if crash else 7)])], regs=[0] * 16), [_load(addr_regs=[])]
@@ -488,3 +488,25 @@ def test_invalid_trace_scalar_types_and_ranges_are_rejected():
     runs = _corpus()
     runs[0]["records"][2]["addr"] = (1 << 64) - 1
     assert _plan(runs)["analysis_status"] == "malformed_trace"
+
+
+def test_analyzer_stack_root_is_accepted_by_runtime_plan():
+    import json, tempfile
+    from pathlib import Path
+    from binradar.observation_plan import load_observation_binding
+
+    def stack_builder(crash, perturb):
+        stack = _region(0x800000, fields=[(24, 8, BASE)], kind="stack", pointer_offsets=[24])
+        leaf = _region(fields=[(8, 4, 0 if crash else 7)])
+        regs = [0] * 16
+        regs[4] = 0x800000
+        return _patch([stack, leaf], regs=regs), [_load(addr_regs=[])]
+
+    plan = _plan(_corpus(stack_builder))
+    stack = [slot for slot in plan["slots"] if slot.get("root", {}).get("kind") == "stack"]
+    assert stack, plan["analysis_status"]
+    directory = Path(tempfile.mkdtemp())
+    (directory / "prog.orig").write_bytes(b"")
+    plan["artifact_orig_sha256"] = __import__("hashlib").sha256(b"").hexdigest()
+    (directory / "observation-plan.json").write_text(json.dumps(plan))
+    assert load_observation_binding(directory)["count"] == len(plan["slots"])

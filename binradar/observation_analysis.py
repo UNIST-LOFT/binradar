@@ -491,7 +491,7 @@ def _paths(visit, target, width, signed, *, metadata=False):
                 offset = cell_region.base + off - visit.regs[4]
                 if not 0 <= offset < 4096:
                     continue
-                root = {"kind": "stack", "rsp_offset": offset}
+                root = {"kind": "stack", "offset": offset}
             roots.append((root, value))
     sites = defaultdict(list)
     for obj in visit.regions:
@@ -546,7 +546,7 @@ def _root_pointer(visit, root):
     if kind == "global":
         addr = visit.bias + int(root["rva"], 16)
     elif kind == "stack":
-        addr = visit.regs[4] + root["rsp_offset"]
+        addr = visit.regs[4] + root["offset"]
     else:
         objects = [r for r in visit.regions if r.kind == "heap" and
                    r.site == int(root["site_pc"], 16)]
