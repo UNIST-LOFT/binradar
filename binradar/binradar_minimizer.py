@@ -35,9 +35,11 @@ class TestcaseInfo:
     patch_func_hit_cnt: int
     stacktrace: List[Tuple[int, str]]
     fault_addr: Optional[Tuple[int, str]]
-    def __init__(self, data: bytes, filename: str):
+    def __init__(self, data: bytes, filename: str, *,
+                 representative: bool = False):
         self.data = data
         self.filename = filename
+        self.representative = representative
         self.discovery_sequence = 0
         self.hash = self.compute_hash(data)
         self.is_crash = False
@@ -55,7 +57,10 @@ class TestcaseInfo:
         return self.hash == other.hash
 
     def __lt__(self, other):
-        return (self.filename, self.discovery_sequence) < (other.filename, other.discovery_sequence)
+        # The identity-bound representative is observed before producer
+        # inputs so a deadline cannot defer the one snapshot selection needs.
+        return ((not self.representative, self.filename, self.discovery_sequence)
+                < (not other.representative, other.filename, other.discovery_sequence))
     
     def compute_hash(self, data: bytes) -> str:
         hasher = hashlib.sha256()
@@ -131,6 +136,17 @@ class BinRadarMinimizer:
         self.min_file_age = min_file_age
         self.config = config
         self.probe_result = probe_result
+        self.representative: Optional[TestcaseInfo] = None
+        if self.baseline is binradar_config.ConcreteBaseline.ORIGINAL:
+            # Selection requires the representative's exact bytes, but producer
+            # queues are mutable (AFL trims in place). Snapshot it now and
+            # enqueue it independently of discovery, which cannot see input/poc.
+            poc = Path(work_dir) / config["POC_INPUT"]
+            if poc.is_symlink() or not poc.is_file():
+                raise RuntimeError(
+                    f"original-only identity requires a regular file: {poc}")
+            self.representative = TestcaseInfo(
+                poc.read_bytes(), str(poc), representative=True)
         self.start_time = time.time()
         self.log_file = os.path.join(run_dir, "minimizer.sbsv")
         with open(self.log_file, "a+", encoding="utf-8") as f:
@@ -240,6 +256,15 @@ class BinRadarMinimizer:
         runner = binradar_verifier.BinRadarQemuRunner.from_env(self.work_dir, self.config)
         if self.baseline is binradar_config.ConcreteBaseline.ORIGINAL:
             self._record_original_identity(runner)
+            if (self.representative is not None
+                    and self.representative.hash
+                    != self._original_execution_identity["poc"]["sha256"]):
+                raise RuntimeError(
+                    "original-only representative bytes changed before observation")
+        if self.representative is not None:
+            self.testcases.add(self.representative)
+            self.representative.discovery_sequence = 0
+            heapq.heappush(self.pending, self.representative)
         deadline = (time.monotonic() + timeout
                     if timeout is not None and timeout > 0 else None)
         id = 0

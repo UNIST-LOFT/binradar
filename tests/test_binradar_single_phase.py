@@ -225,7 +225,7 @@ def test_original_single_minimizer_reuses_probe_and_prior_corpus(
     executor.run_single_phase("run", run_id, binradar.BinRadarPhase.MINIMIZER)
 
     assert (rundir / "probe-results.sbsv").read_bytes() == probe_bytes
-    assert {p.read_bytes() for p in (rundir / "minimized").iterdir()} == {b"aaa", b"bbb"}
+    assert {p.read_bytes() for p in (rundir / "minimized").iterdir()} == {b"aaa", b"bbb", b"poc"}
     assert (rundir / "fuzzolic-tests" / "tc_0.dat").read_bytes() == b"aaa"
     assert (rundir / "fuzzolic-tests" / "tc_1.dat").read_bytes() == b"bbb"
     rows = (rundir / "minimizer.sbsv").read_text()

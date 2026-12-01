@@ -148,6 +148,7 @@ def test_original_minimizer_retains_unique_reached_bytes_and_real_observations(
         _publish(inputs / name, data)
     (inputs / "ignored.binradar-part").write_bytes(b"partial")
     observations = {
+        b"authenticated poc": _probe(),
         payloads["a-normal"]: _probe(),
         payloads["c-other-crash"]: _probe("crash", 0x5678),
         payloads["d-no-hit"]: _probe(),
@@ -187,9 +188,10 @@ def test_original_minimizer_retains_unique_reached_bytes_and_real_observations(
         baseline=binradar_config.ConcreteBaseline.ORIGINAL)
     assert not minimizer.run_testcases()
     retained = {p.name: p.read_bytes() for p in (run_dir / "minimized").iterdir()}
-    assert retained == {"0_a-normal": payloads["a-normal"],
-                        "1_c-other-crash": payloads["c-other-crash"]}
-    assert executed == [payloads[name] for name in
+    assert retained == {"0_poc": b"authenticated poc",
+                        "1_a-normal": payloads["a-normal"],
+                        "2_c-other-crash": payloads["c-other-crash"]}
+    assert executed == [b"authenticated poc"] + [payloads[name] for name in
                         ("a-normal", "c-other-crash", "d-no-hit", "e-unusable")]
     text = (run_dir / "minimizer.sbsv").read_text()
     assert text.splitlines()[0] == "[minimizer] [baseline] [version 1] [baseline original]"
@@ -200,9 +202,9 @@ def test_original_minimizer_retains_unique_reached_bytes_and_real_observations(
         + " [time: int]")
     rows = [row for line in text.splitlines()
             if (row := parser.parse_line_detached(line)) is not None]
-    assert len(rows) == 2
-    for row, name in zip(rows, ("a-normal", "c-other-crash")):
-        data = payloads[name]
+    assert len(rows) == 3
+    for row, name in zip(rows, ("poc", "a-normal", "c-other-crash")):
+        data = b"authenticated poc" if name == "poc" else payloads[name]
         assert retained[row["file"]] == data
         assert row["input-sha256"] == hashlib.sha256(data).hexdigest()
         assert row["exit"] == observations[data].exit_info
@@ -243,9 +245,9 @@ def test_original_stream_drains_final_atomic_publication(tmp_path, monkeypatch):
     assert not minimizer.run_testcases(
         producer_threads=[SimpleNamespace(is_alive=lambda: alive[0])],
         scan_interval=0, poll_interval=0)
-    assert observed == [b"first", b"second"]
+    assert observed == [b"authenticated poc", b"first", b"second"]
     assert {p.read_bytes() for p in (tmp_path / "run" / "minimized").iterdir()} == {
-        b"first", b"second"}
+        b"authenticated poc", b"first", b"second"}
     assert "[minimizer] [done]" in (tmp_path / "run" / "minimizer.sbsv").read_text()
 
 
@@ -270,9 +272,9 @@ def test_original_minimizer_deadline_preserves_only_completed_evidence(tmp_path,
     minimizer = _make_minimizer(
         tmp_path, [str(inputs)], baseline=binradar_config.ConcreteBaseline.ORIGINAL)
     assert minimizer.run_testcases(timeout=1)
-    assert calls == [b"first", b"second"]
+    assert calls == [b"authenticated poc", b"first"]
     assert {p.name: p.read_bytes() for p in (tmp_path / "run" / "minimized").iterdir()} == {
-        "0_a": b"first"}
+        "0_poc": b"authenticated poc"}
     text = (tmp_path / "run" / "minimizer.sbsv").read_text()
     assert text.count("[original-result]") == 1
     assert "[minimizer] [stopped] [reason wall-time-reached]" in text
@@ -319,6 +321,25 @@ def test_original_producer_checks_identity_even_when_no_cases_execute(
     with pytest.raises(RuntimeError, match="identity changed"):
         minimizer.run_testcases()
     assert "[minimizer] [done]" not in (tmp_path / "run/minimizer.sbsv").read_text()
+
+
+def test_original_representative_is_observed_without_producer_inputs(tmp_path, monkeypatch):
+    """The configured PoC is a corpus member even when no producer published."""
+    observed = []
+
+    def original(testcase, verbose=False):
+        observed.append(Path(testcase).read_bytes())
+        return _probe("crash", 0x1234)
+
+    runner = _original_runner(tmp_path, original)
+    monkeypatch.setattr(binradar_verifier.BinRadarQemuRunner, "from_env",
+                        staticmethod(lambda workdir, env: runner))
+    minimizer = _make_minimizer(tmp_path, [], baseline=binradar_config.ConcreteBaseline.ORIGINAL)
+    assert not minimizer.run_testcases()
+    assert observed == [b"authenticated poc"]
+    assert (tmp_path / "run/minimized/0_poc").read_bytes() == b"authenticated poc"
+    text = (tmp_path / "run/minimizer.sbsv").read_text()
+    assert "[original-result]" in text and "[minimizer] [done]" in text
 
 
 @pytest.mark.parametrize("damage", ["original", "poc", "manifest"])
