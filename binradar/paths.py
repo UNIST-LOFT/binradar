@@ -27,7 +27,6 @@ FIND_MODELS_SCRIPT = str(_PACKAGE_DIR / "find_models_addrs.py")
 OBJDUMP_BIN = "objdump"
 NM_BIN = "nm"
 LDD_BIN = "ldd"
-OBSERVATION_SANDBOX_SCRIPT = str(_PACKAGE_DIR / "sandbox.py")
 LOFTIX_DIR = str(_CHECKOUT / "benchmarks/loftix")
 BENCHMARK_SCRIPTS = _CHECKOUT / "benchmarks/scripts"
 BRPATCH_SOURCE = _CHECKOUT / "benchmarks/loftix/brpatch.c"

@@ -145,17 +145,17 @@ def test_no_modeled_plt_is_successful_empty_table(tmp_path, native_tools):
     assert table.read_text() == ""
 
 
-def test_metadata_generation_inside_observation_sandbox(tmp_path, native_tools, images):
-    from binradar.plan_observations import _sandbox
+def test_metadata_generation_inside_observation_worker(tmp_path, native_tools, images):
+    from binradar.plan_observations import _run_worker
 
     guest, expected, _, _ = images
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     shutil.copyfile(guest, scratch / "subject.orig")
     command = paths.find_models_command("subject.orig", "models.txt", isolated=True)
-    status = _sandbox(command, scratch,
-                      {"PATH": "", "HOME": str(scratch), "TMPDIR": str(scratch)},
-                      10, tmp_path / "models", (Path(paths.FIND_MODELS_SCRIPT),))
+    status = _run_worker(command, scratch,
+                         {"PATH": "", "HOME": str(scratch), "TMPDIR": str(scratch)},
+                         10, tmp_path / "models")
     assert status == 0, (tmp_path / "models.stderr").read_text()
     rows = _rows((scratch / "models.txt").read_text())
     assert {name: rows[("subject.orig", name)] for name in expected} == expected

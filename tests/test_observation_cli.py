@@ -1,4 +1,4 @@
-"""Real isolated CLI fixtures, plus producer-evidence rejection boundaries."""
+"""Real direct-execution CLI fixtures and producer-evidence rejection boundaries."""
 import json
 import os
 from pathlib import Path
@@ -96,7 +96,7 @@ def _command(tmp_path, guest, symbols):
 
 
 @pytest.mark.parametrize("post_read", [False, True])
-def test_real_isolated_observation_command(tmp_path, observation_guests, post_read):
+def test_real_observation_command(tmp_path, observation_guests, post_read):
     guest, symbols = observation_guests[post_read]
     command = _command(tmp_path, guest, symbols)
     environment = dict(os.environ, BINRADAR_REPLAY_SERVER="1", BINRADAR_FORKSERVER_ENABLE="1",
@@ -131,6 +131,28 @@ def test_wrong_target_fault_never_admits_slots(tmp_path, observation_guests):
     assert plan["analysis_status"] == "execution_error"
     assert plan["slots"] == []
     assert "fault reference mismatch" in plan["diagnostics"][0]["detail"]
+
+
+@pytest.mark.parametrize('status', [0, 125])
+def test_worker_inherits_limits_and_preserves_command_status(tmp_path, status):
+    import resource
+    from binradar.plan_observations import _run_worker
+
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    external = tmp_path / 'synthetic-input'
+    external.write_text('worker input')
+    limits = ('RLIMIT_CPU', 'RLIMIT_FSIZE', 'RLIMIT_NOFILE', 'RLIMIT_CORE')
+    expected = {name: list(resource.getrlimit(getattr(resource, name))) for name in limits}
+    command = [sys.executable, '-I', '-S', '-c',
+               "import json, pathlib, resource, sys; "
+               "assert pathlib.Path(sys.argv[1]).read_text() == 'worker input'; "
+               "print(json.dumps({name: resource.getrlimit(getattr(resource, name)) "
+               "for name in sys.argv[3:]})); sys.exit(int(sys.argv[2]))",
+               str(external), str(status), *limits]
+    result = _run_worker(command, scratch, {'PATH': os.defpath}, 5, tmp_path / 'worker')
+    assert result == status
+    assert json.loads((tmp_path / 'worker.stdout').read_text()) == expected
 
 
 def test_incomplete_trace_cannot_be_normal(tmp_path):

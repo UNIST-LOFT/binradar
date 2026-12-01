@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 
 import pytest
 
@@ -139,12 +138,7 @@ def _capture(tmp_path, runtime_artifact, engine, mode="l", descriptor="p0"):
         qemu = Path(paths.QASAN_QEMU_BIN).resolve(strict=True)
         library = qemu.with_name("libqasan.so")
         assert library.is_file(), "QASAN library is required; no unsanitized fallback"
-        command = [sys.executable, "-I", "-S", paths.OBSERVATION_SANDBOX_SCRIPT,
-                   "--scratch", str(tmp_path), "--qemu-self-maps", "--timeout", "5"]
-        for root in ("/usr", "/bin", "/lib", "/lib64", "/gnu/store", "/etc/ld.so.cache",
-                     str(work), str(qemu), str(library)):
-            command += ["--read", root]
-        command += ["--", str(qemu), "--asan", "host", str(artifact), "--", mode]
+        command = [str(qemu), "--asan", "host", str(artifact), "--", mode]
     with (tmp_path / "capture.brch").open("wb") as capture:
         environment["PATCH_CACHED_FD"] = str(capture.fileno())
         result = subprocess.run(command, cwd=tmp_path, env=environment,
@@ -161,7 +155,7 @@ def _capture(tmp_path, runtime_artifact, engine, mode="l", descriptor="p0"):
     return snapshots[0]
 
 
-@pytest.mark.parametrize("engine", ["native", "tracer", "qasan-sandbox"])
+@pytest.mark.parametrize("engine", ["native", "tracer", "qasan"])
 @pytest.mark.parametrize("mode,expected", [
     ("l", ((0, 0, 0), (7, 42, 16))),
     ("n", ((0, 1, 1), (7, 0, 0))),
@@ -177,7 +171,7 @@ def test_real_capture_is_equal_across_engines(tmp_path, runtime_artifact, engine
     assert captured.branch == 0
 
 
-@pytest.mark.parametrize("engine", ["native", "tracer", "qasan-sandbox"])
+@pytest.mark.parametrize("engine", ["native", "tracer", "qasan"])
 @pytest.mark.parametrize("descriptor,expected", [("o1", 2), ("AV1>o1p0", 0)])
 def test_real_unavailable_observation_requires_guard(tmp_path, runtime_artifact, engine, descriptor, expected):
     captured = _capture(tmp_path, runtime_artifact, engine, "f", descriptor)

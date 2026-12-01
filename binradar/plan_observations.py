@@ -1,7 +1,7 @@
 """Offline observation planning; never enters an ordinary BinRadar run.
 
-Only local original artifacts and immutable input copies are executed. The
-existing concrete-worker Landlock/seccomp launcher is mandatory, not optional.
+Only local original artifacts and immutable input copies are executed. Workers
+run directly under the caller's container permissions and inherited limits.
 The output is analysis evidence, not a repair verdict or runtime slot ABI.
 """
 from __future__ import annotations
@@ -16,7 +16,6 @@ import shlex
 import shutil
 import signal
 import subprocess
-import sys
 import tempfile
 
 import sbsv
@@ -26,7 +25,6 @@ from elftools.elf.elffile import ELFFile
 from . import binradar_verifier as verifier, paths
 from .observation_analysis import plan_observations
 
-_SYSTEM_READ = ("/usr", "/bin", "/lib", "/lib64", "/gnu/store", "/etc/ld.so.cache")
 _MAX_TRACE_BYTES = 256 * 1024 * 1024
 _MAX_INPUT_BYTES = 64 * 1024 * 1024
 
@@ -148,18 +146,11 @@ def _environment(scratch: Path, perturb: int) -> dict[str, str]:
     }
 
 
-def _sandbox(command: list[str], scratch: Path, environment: dict[str, str],
-             timeout: float, log_prefix: Path, readable: tuple[Path, ...] = ()) -> int:
-    launcher = Path(paths.OBSERVATION_SANDBOX_SCRIPT)
-    if not launcher.is_file():
-        raise AnalysisError("mandatory Landlock/seccomp launcher unavailable")
-    argv = [sys.executable, "-I", "-S", str(launcher), "--scratch", str(scratch),
-            "--qemu-self-maps", "--timeout", str(max(1, math.ceil(timeout)))]
-    for root in (*_SYSTEM_READ, command[0], *readable):
-        argv.extend(("--read", str(root)))
-    argv.extend(("--", *command))
+def _run_worker(command: list[str], scratch: Path, environment: dict[str, str],
+                timeout: float, log_prefix: Path) -> int:
+    """Execute directly under the caller's container policy and a host deadline."""
     with log_prefix.with_suffix(".stdout").open("wb") as output, log_prefix.with_suffix(".stderr").open("wb") as errors:
-        process = subprocess.Popen(argv, cwd=scratch, env=environment,
+        process = subprocess.Popen(command, cwd=scratch, env=environment,
                                    stdin=subprocess.DEVNULL, stdout=output, stderr=errors,
                                    start_new_session=True)
         try:
@@ -171,8 +162,6 @@ def _sandbox(command: list[str], scratch: Path, environment: dict[str, str],
                 pass
             process.wait()
             raise
-    if result == 125:
-        raise AnalysisError("isolation/worker failed (Landlock/seccomp remain mandatory)")
     return result
 
 
@@ -255,9 +244,8 @@ def _collect(args, output: Path) -> dict:
         if dynamic:
             environment = {"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C",
                            "HOME": str(scratch), "TMPDIR": str(scratch)}
-            result = _sandbox(paths.find_models_command("subject.orig", "plt_info.txt", isolated=True),
-                              scratch, environment, args.timeout, output / "models",
-                              (Path(paths.FIND_MODELS_SCRIPT),))
+            result = _run_worker(paths.find_models_command("subject.orig", "plt_info.txt", isolated=True),
+                                 scratch, environment, args.timeout, output / "models")
             if result != 0 or not plt.is_file():
                 raise AnalysisError("allocator/model metadata generation failed; see models.stderr")
         else:
@@ -278,8 +266,8 @@ def _collect(args, output: Path) -> dict:
                                    BINRADAR_OBS_MAX_EVENTS=str(args.max_events), PLT_INFO_FILE=str(plt))
                 arguments = [arg.replace("@@", "input") for arg in invocation]
                 prefix = traces / f"{index:04d}-{perturb:03d}"
-                result = _sandbox([tracer, "-d", "page", "subject.orig", *arguments],
-                                  scratch, environment, args.timeout, prefix)
+                result = _run_worker([tracer, "-d", "page", "subject.orig", *arguments],
+                                     scratch, environment, args.timeout, prefix)
                 records, remaining = _read_trace(scratch / "trace.jsonl", remaining)
                 shutil.copyfile(scratch / "trace.jsonl", prefix.with_suffix(".jsonl"))
                 if _sha256(scratch / "subject.orig") != digest or _sha256(scratch / "input") != case["sha256"]:

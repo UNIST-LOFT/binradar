@@ -55,8 +55,7 @@ def _labels(binary, objdump):
                 raise subprocess.CalledProcessError(status, command)
         finally:
             # libc needs only the first label. Close the pipe so the producer
-            # gets SIGPIPE, then let Popen reap it; explicit kill is forbidden
-            # in the observation sandbox.
+            # gets SIGPIPE, then let Popen reap it without a separate signal.
             process.stdout.close()
 
 
