@@ -78,9 +78,9 @@ For batch execution, you can run these commands in `benchmarks/loftix` directory
 cd benchmarks/loftix
 just build-all
 just list exp.list # You can edit exp.list to select benchmarks to run.
-just run taosc exp.list 1       # taosc consumes multiple CPU cores
-just run setup exp.list 20      # setup includes the POC behavioral filter
-just run binradar-fo exp.list 20    # docker runner; use `just run br-fo exp.list 20` to run without docker
+just run taosc workdir exp.list 1       # taosc consumes multiple CPU cores
+just run setup workdir exp.list 20      # setup includes the POC behavioral filter
+just run binradar-fo workdir exp.list 20    # docker runner; use `just run br-fo workdir exp.list 20` to run without docker
 uv run ../../binradar-collect-results.py binradar --run-prefix br-fo --format tsv
 # Check the collected results in the `benchmarks/loftix/logs` directory.
 ```
