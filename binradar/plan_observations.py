@@ -64,6 +64,16 @@ def _address(text: str) -> int:
     return value
 
 
+def _concrete_source(run: Path) -> dict[str, str]:
+    result = {}
+    for field, name in (("identity_sha256", "original-identity.json"), ("minimizer_sha256", "minimizer.sbsv")):
+        path = run / name
+        if path.is_symlink() or not path.is_file():
+            raise AnalysisError(f"missing regular concrete producer file: {name}")
+        result[field] = _sha256(path)
+    return result
+
+
 def _corpus(run: Path, digest: str, location: int) -> tuple[list[dict], list[str]]:
     """Read the existing original-only producer contract, not a new corpus ABI."""
     identity_path = run / "original-identity.json"
@@ -78,6 +88,9 @@ def _corpus(run: Path, digest: str, location: int) -> tuple[list[dict], list[str
             or not isinstance(invocation, list)
             or any(not isinstance(arg, str) for arg in invocation)):
         raise AnalysisError("concrete producer artifact/site/invocation identity mismatch")
+    poc = identity.get("poc")
+    if not isinstance(poc, dict) or not isinstance(poc.get("sha256"), str):
+        raise AnalysisError("concrete producer lacks representative PoC identity")
     manifest = run / "minimizer.sbsv"
     if manifest.is_symlink():
         raise AnalysisError("symlinked concrete manifest")
@@ -113,10 +126,12 @@ def _corpus(run: Path, digest: str, location: int) -> tuple[list[dict], list[str
                 source = run / "minimized" / filename
                 if source.is_symlink() or not source.is_file() or _sha256(source) != data.get("input-sha256"):
                     raise AnalysisError("concrete input identity changed")
+                fault = None
                 if data.get("exit") == "crash":
-                    if verifier.concrete_fault_addr_from_row(data) is None:
+                    fault = verifier.concrete_fault_addr_from_row(data)
+                    if not fault:
                         raise AnalysisError("concrete crash lacks current QASAN fault identity")
-                    outcome = "target_crash"
+                    outcome = "crash"
                 elif (data.get("exit") == "ok" and data.get("concrete-fault-valid") is False
                       and data.get("fault-addr") == 0):
                     outcome = "normal"
@@ -124,9 +139,17 @@ def _corpus(run: Path, digest: str, location: int) -> tuple[list[dict], list[str
                     raise AnalysisError("unknown concrete outcome")
                 seen.add(case_id)
                 cases.append({"case_id": f"corpus:{case_id}", "path": source,
-                              "sha256": data["input-sha256"], "outcome": outcome})
+                              "sha256": data["input-sha256"], "outcome": outcome, "fault": fault,
+                              "representative": data["input-sha256"] == poc["sha256"]})
     if not terminal:
         raise AnalysisError("concrete corpus lacks completed minimizer marker")
+    faults = {case["fault"] for case in cases if case["representative"]}
+    if len(faults) != 1 or None in faults:
+        raise AnalysisError("representative PoC lacks a consistent concrete target crash")
+    target = faults.pop()
+    for case in cases:
+        if case["outcome"] == "crash":
+            case["outcome"] = "target_crash" if case["fault"] == target else "other_crash"
     return cases, invocation
 
 
@@ -202,7 +225,9 @@ def _collect(args, output: Path) -> dict:
                    for pc in (args.patch_location, args.fault_reference)):
             raise AnalysisError("patch/fault reference must belong to original main executable text")
     if args.concrete_run:
-        cases, invocation = _corpus(args.concrete_run.absolute(), digest, args.patch_location)
+        run = args.concrete_run.absolute()
+        source_identity = _concrete_source(run)
+        cases, invocation = _corpus(run, digest, args.patch_location)
         if args.test_cmd is not None and shlex.split(args.test_cmd) != invocation:
             raise AnalysisError("command disagrees with concrete producer invocation")
     else:
@@ -213,7 +238,8 @@ def _collect(args, output: Path) -> dict:
     # Limit by outcome before replay; never silently sample by directory order.
     selected: list[dict] = []
     for outcome in ("target_crash", "normal"):
-        group = sorted((case for case in cases if case["outcome"] == outcome), key=lambda case: case["case_id"])
+        group = sorted((case for case in cases if case["outcome"] == outcome),
+                       key=lambda case: (not case.get("representative"), int(case["case_id"].split(":")[1])))
         if not group:
             raise AnalysisError(f"no {outcome} input in contrastive corpus")
         selected.extend(group[:32])
@@ -289,6 +315,10 @@ def _collect(args, output: Path) -> dict:
     plan["inputs"] = [{"case_id": case["case_id"], "outcome": case["outcome"],
                        "sha256": case["sha256"], "path": str(case["path"].relative_to(output))}
                       for case in selected]
+    if args.concrete_run:
+        if _concrete_source(run) != source_identity:
+            raise AnalysisError("concrete producer changed during observation planning")
+        plan["concrete_source"] = source_identity
     plan["invocation"] = invocation
     plan["corpus_counts"] = {"available": len(cases), "selected": len(selected)}
     return plan

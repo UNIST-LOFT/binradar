@@ -20,7 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from binradar import binradar_config
+from binradar import binradar_config, observation_plan
 from binradar import paths
 
 
@@ -130,9 +130,10 @@ def _verifier_result(run_dir: Path):
 
 
 
+@pytest.mark.parametrize("preload", [False, True], ids=["scan-in-run", "scan-before-run"])
 @pytest.mark.parametrize("total_patches", [0, 3])
 def test_original_minimizer_retains_unique_reached_bytes_and_real_observations(
-        tmp_path, monkeypatch, total_patches):
+        tmp_path, monkeypatch, total_patches, preload):
     import hashlib
 
     inputs = tmp_path / "inputs"
@@ -143,6 +144,7 @@ def test_original_minimizer_retains_unique_reached_bytes_and_real_observations(
         "c-other-crash": b"other-crash",
         "d-no-hit": b"no-hit",
         "e-unusable": b"unusable",
+        "f-poc-copy": b"authenticated poc",
     }
     for name, data in payloads.items():
         _publish(inputs / name, data)
@@ -186,6 +188,8 @@ def test_original_minimizer_retains_unique_reached_bytes_and_real_observations(
          "BINARY": "claimed", "TEST_CMD": "--claimed @@", "PATCH_LOC": "0x9999",
          "original_sha256": "f" * 64},
         baseline=binradar_config.ConcreteBaseline.ORIGINAL)
+    if preload:
+        minimizer.load_testcases()
     assert not minimizer.run_testcases()
     retained = {p.name: p.read_bytes() for p in (run_dir / "minimized").iterdir()}
     assert retained == {"0_poc": b"authenticated poc",
@@ -410,7 +414,7 @@ def test_original_qasan_environment_does_not_inherit_patched_controls(
         "PATCH_FD", "PATCH_CACHED_FD", "TAOSC_PRED", "BRCACHE_STACK_SIZE",
         "__AFL_SHM_ID",
     )
-    for key in inherited:
+    for key in (*inherited, *observation_plan.RUNTIME_ENVIRONMENT_KEYS):
         monkeypatch.setenv(key, "inherited")
     monkeypatch.setenv("UNRELATED_SETTING", "preserved")
     runner = binradar_verifier.BinRadarQemuRunner(
@@ -418,7 +422,15 @@ def test_original_qasan_environment_does_not_inherit_patched_controls(
         e9_metadata={"brpatched": ("0x2000-0x3000", []),
                      "brcached": ("0x4000-0x5000", [])})
     binary = getattr(runner, f"{artifact}_binary")()
+    original = Path(runner.original_binary())
+    original.write_bytes(b"original")
+    if artifact != "original":
+        selected = Path(binary)
+        selected.write_bytes(artifact.encode())
+        observation_plan.publish_artifact_observations(selected, original)
     env = runner.get_env_for_exec("0", binary=binary)
+    assert {key: env[key] for key in observation_plan.RUNTIME_ENVIRONMENT_KEYS} == (
+        observation_plan.cleared_observation_environment())
     assert env["AFL_USE_QASAN"] == "1"
     assert env["UNRELATED_SETTING"] == "preserved"
     if artifact == "original":

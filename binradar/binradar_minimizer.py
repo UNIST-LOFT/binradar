@@ -147,6 +147,7 @@ class BinRadarMinimizer:
                     f"original-only identity requires a regular file: {poc}")
             self.representative = TestcaseInfo(
                 poc.read_bytes(), str(poc), representative=True)
+            self._enqueue(self.representative)
         self.start_time = time.time()
         self.log_file = os.path.join(run_dir, "minimizer.sbsv")
         with open(self.log_file, "a+", encoding="utf-8") as f:
@@ -207,12 +208,13 @@ class BinRadarMinimizer:
                 # If an atomic producer replacement won the race with open(),
                 # the next scan sees the new path version and consumes it too.
                 self.files[testcase_file] = opened_version
-                testcase_info = TestcaseInfo(data, testcase_file)
-                if testcase_info in self.testcases:
-                    continue
-                testcase_info.discovery_sequence = len(self.testcases)
-                self.testcases.add(testcase_info)
-                heapq.heappush(self.pending, testcase_info)
+                self._enqueue(TestcaseInfo(data, testcase_file))
+
+    def _enqueue(self, testcase: TestcaseInfo) -> None:
+        if testcase not in self.testcases:
+            testcase.discovery_sequence = len(self.testcases)
+            self.testcases.add(testcase)
+            heapq.heappush(self.pending, testcase)
 
     @staticmethod
     def _file_version(stat: os.stat_result) -> Tuple[int, int, int, int]:
@@ -261,10 +263,6 @@ class BinRadarMinimizer:
                     != self._original_execution_identity["poc"]["sha256"]):
                 raise RuntimeError(
                     "original-only representative bytes changed before observation")
-        if self.representative is not None:
-            self.testcases.add(self.representative)
-            self.representative.discovery_sequence = 0
-            heapq.heappush(self.pending, self.representative)
         deadline = (time.monotonic() + timeout
                     if timeout is not None and timeout > 0 else None)
         id = 0

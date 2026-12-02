@@ -260,7 +260,8 @@ def test_crash_only_freed_object_availability_is_kept():
                        object_id=2, site=0x403100)
         return _patch([first, leaf]), [_load(size=8)]
     plan = _plan(_corpus(builder))
-    assert any(slot["availability_discriminating"] for slot in plan["slots"])
+    live = [slot for slot in plan["slots"] if slot.get("meta_op") == "is_live"]
+    assert live and all(slot["availability_discriminating"] for slot in live)
 
 
 def test_post_patch_input_only_is_explicitly_unobservable():
@@ -488,6 +489,29 @@ def test_invalid_trace_scalar_types_and_ranges_are_rejected():
     runs = _corpus()
     runs[0]["records"][2]["addr"] = (1 << 64) - 1
     assert _plan(runs)["analysis_status"] == "malformed_trace"
+
+
+@pytest.mark.parametrize('group', [[0, 1], [0, False], [0, 0], 'o0'])
+def test_plan_groups_cannot_introduce_unbound_synthesis_operands(tmp_path, group):
+    from binradar.observation_plan import load_observation_plan
+    plan = _plan()
+    plan['slots'] = plan['slots'][:1]
+    plan['cooccurrence_groups'] = [group]
+    path = tmp_path / 'observation-plan.json'
+    path.write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match='slot ID group'):
+        load_observation_plan(path)
+
+
+@pytest.mark.parametrize('field,value', [('slice_role', []), ('semantic_kind', {}), ('label', 7), ('nullable_observed', 'no')])
+def test_plan_refuses_ill_typed_synthesis_metadata(tmp_path, field, value):
+    from binradar.observation_plan import load_observation_plan
+    plan = _plan()
+    plan['slots'][0][field] = value
+    path = tmp_path / 'observation-plan.json'
+    path.write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match='slot annotation|nullable flag'):
+        load_observation_plan(path)
 
 
 def test_analyzer_stack_root_is_accepted_by_runtime_plan():

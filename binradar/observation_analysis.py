@@ -591,10 +591,10 @@ def _evaluate(visit, slot):
                 if region is None or region.kind != "heap":
                     return "UNMAPPED", None, None
                 identity = visit.identity(region, 0, 8) + (slot["meta_op"],)
-                if slot["meta_op"] == "is_live":
-                    return "OK", int(region.state == "live"), identity
                 if region.state == "freed":
                     return "FREED", None, None
+                if slot["meta_op"] == "is_live":
+                    return "OK", 1, identity
                 value = region.size if slot["meta_op"] == "obj_size" else region.base + region.size - pointer
                 return "OK", value, identity
             addr = pointer + slot["offsets"][-1]

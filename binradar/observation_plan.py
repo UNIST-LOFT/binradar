@@ -98,7 +98,7 @@ def _validate_plan(plan: dict) -> list[dict]:
     if not isinstance(slots, list) or len(slots) > _MAX_SLOTS:
         raise ValueError("invalid observation slot count")
     if plan.get("analysis_status") not in ("ok", "no_additional_separating_slot"):
-        raise ValueError("observation plan is incomplete or diagnostic-only")
+        raise ValueError(f"observation plan is incomplete or diagnostic-only: {plan.get('analysis_status')!r}")
     if slots and plan.get("analysis_status") != "ok":
         raise ValueError("non-successful observation plan contains slots")
     _hash(plan.get("artifact_orig_sha256"))
@@ -141,6 +141,20 @@ def _validate_plan(plan: dict) -> list[dict]:
             raise ValueError("dereference slot requires a leaf offset")
         if kind == "heap_meta" and (slot.get("meta_op") not in _META or slot["width"] != 8 or slot["signed"]):
             raise ValueError("invalid heap metadata operation/type")
+    groups = plan.get("cooccurrence_groups", [])
+    if not isinstance(groups, list):
+        raise ValueError("invalid observation cooccurrence groups")
+    for group in groups:
+        if (not isinstance(group, list) or not 2 <= len(group) <= len(slots)
+                or any(type(i) is not int or not 0 <= i < len(slots) for i in group)
+                or len(set(group)) != len(group)):
+            raise ValueError("invalid observation slot ID group")
+    for slot in slots:
+        if any(key in slot and not isinstance(slot[key], str)
+               for key in ("label", "semantic_kind", "slice_role")):
+            raise ValueError("invalid observation slot annotation")
+        if "nullable_observed" in slot and type(slot["nullable_observed"]) is not bool:
+            raise ValueError("invalid observation nullable flag")
     hooks = plan.get("alloc_hooks", [])
     if not isinstance(hooks, list) or len(hooks) > 4096:
         raise ValueError("invalid observation allocator sites")
@@ -151,20 +165,29 @@ def _validate_plan(plan: dict) -> list[dict]:
     return slots
 
 
+def load_observation_plan(path: Path, *, original_sha256: str | None = None,
+                          patch_location: int | None = None) -> tuple[dict, dict]:
+    """Return the admitted plan and its runtime binding from the same read."""
+    plan = _read_json(path)
+    slots = _validate_plan(plan)
+    if ((original_sha256 is not None and plan["artifact_orig_sha256"] != original_sha256)
+            or (patch_location is not None and _address(plan["patch_location"]) != patch_location)):
+        raise ValueError("observation plan original/patch-site binding mismatch")
+    if not slots:
+        return plan, zero_observation_binding()
+    import zlib
+    encoded = _canonical(plan)
+    return plan, {"schema_version": 1, "count": len(slots),
+                  "plan_sha256": hashlib.sha256(encoded).hexdigest(),
+                  "plan_crc32": zlib.crc32(encoded) & 0xffffffff}
+
+
 def load_observation_binding(workdir: Path) -> dict:
     """Return the canonical plan identity; no plan means explicit zero slots."""
     path = Path(workdir) / "observation-plan.json"
     if not path.exists() and not path.is_symlink():
         return zero_observation_binding()
-    plan = _read_json(path)
-    slots = _validate_plan(plan)
-    if not slots:
-        return zero_observation_binding()
-    import zlib
-    encoded = _canonical(plan)
-    return {"schema_version": 1, "count": len(slots),
-            "plan_sha256": hashlib.sha256(encoded).hexdigest(),
-            "plan_crc32": zlib.crc32(encoded) & 0xffffffff}
+    return load_observation_plan(path)[1]
 
 
 def _elf_regions(original: Path) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
@@ -212,16 +235,16 @@ def prepare_observation_plan(workdir: Path, original: Path, patch_location: int,
     """Write the mandatory generated table and shared guest runtime header."""
     workdir, original = Path(workdir), Path(original)
     target = workdir / "observation-plan.json"
-    if configdir is not None and not target.exists():
+    if configdir is not None and not (target.exists() or target.is_symlink()):
         source = Path(configdir) / target.name
-        if source.exists() and source.absolute() != target.absolute():
+        if (source.exists() or source.is_symlink()) and source.absolute() != target.absolute():
             _read_json(source)
             shutil.copyfile(source, target)
-    binding = load_observation_binding(workdir)
-    plan = _read_json(target) if target.exists() else None
-    if plan is not None and (plan["artifact_orig_sha256"] != _sha256(original)
-                             or _address(plan["patch_location"]) != patch_location):
-        raise ValueError("observation plan original/patch-site binding mismatch")
+    if target.exists() or target.is_symlink():
+        plan, binding = load_observation_plan(target, original_sha256=_sha256(original),
+                                              patch_location=patch_location)
+    else:
+        plan, binding = None, zero_observation_binding()
     slots = plan["slots"] if plan is not None else []
     stack_path = workdir / "stack-size"
     stack_size = int(stack_path.read_text().strip(), 0) if stack_path.exists() else 0

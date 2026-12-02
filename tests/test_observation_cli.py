@@ -181,15 +181,15 @@ def test_current_concrete_corpus_preserves_outcomes_and_input_identity(tmp_path)
     minimized.mkdir()
     identity = {"schema_version": 1, "kind": "original-only-minimizer",
                 "original_sha256": "a" * 64, "patch_location": "0x401000",
-                "invocation": ["-x", "@@"]}
+                "invocation": ["-x", "@@"], "poc": {"sha256": hashlib.sha256(b"\0").hexdigest()}}
     (tmp_path / "original-identity.json").write_text(json.dumps(identity))
     rows = ["[minimizer] [baseline] [version 1] [baseline original]\n"]
-    for index, crash in enumerate((True, False)):
+    for index, crash in enumerate((True, False, True)):
         data = bytes([index])
         (minimized / str(index)).write_bytes(data)
         observation = verifier.BinRadarProbeResult(
             0x401000, 0x401000, [], "crash" if crash else "ok", 1, 1,
-            0x401010 if crash else 0, [], concrete_oracle=verifier.CONCRETE_ORACLE,
+            0x401010 + index if crash else 0, [], concrete_oracle=verifier.CONCRETE_ORACLE,
             concrete_fault_valid=crash, concrete_fault_source="native" if crash else "unavailable")
         rows.append(f"[testcase] [original-result] [id {index}] [file {index}] "
                     f"[input-sha256 {hashlib.sha256(data).hexdigest()}] "
@@ -198,7 +198,11 @@ def test_current_concrete_corpus_preserves_outcomes_and_input_identity(tmp_path)
     (tmp_path / "minimizer.sbsv").write_text("".join(rows))
     cases, invocation = _corpus(tmp_path, "a" * 64, 0x401000)
     assert invocation == ["-x", "@@"]
-    assert [case["outcome"] for case in cases] == ["target_crash", "normal"]
+    assert [case["outcome"] for case in cases] == ["target_crash", "normal", "other_crash"]
+    identity["poc"]["sha256"] = hashlib.sha256(b"\1").hexdigest()
+    (tmp_path / "original-identity.json").write_text(json.dumps(identity))
+    with pytest.raises(AnalysisError, match="representative PoC lacks"):
+        _corpus(tmp_path, "a" * 64, 0x401000)
     (minimized / "0").write_bytes(b"changed")
     with pytest.raises(AnalysisError, match="input identity changed"):
         _corpus(tmp_path, "a" * 64, 0x401000)
