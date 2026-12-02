@@ -25,9 +25,10 @@ taosc-prebuilt workdir="workdir":
 selected_patch_workdir := "workdir-0.3.0-alpha.1-init-patch"
 
 # Plan once after Single-first selection; never alter the selected artifacts.
-binradar-plan-observations workdir=selected_patch_workdir output=(workdir + "/out/observations"):
+binradar-plan-observations workdir=selected_patch_workdir output=(workdir + "/out/observations") observation_timeout=env("TAOSC_LLM_OBSERVATION_TIMEOUT", "900"):
     uv run --project {{quote(FUZZOLIC_ROOT + "/utils/taosc-llm")}} taosc-llm-run \
-        --workdir {{quote(workdir)}} --stop-after observations --output {{quote(output)}}
+        --workdir {{quote(workdir)}} --stop-after observations --output {{quote(output)}} \
+        --observation-timeout {{quote(observation_timeout)}}
 
 taosc-llm workdir="workdir" observation_plan="": (_run-synthesis "provider" workdir observation_plan)
 

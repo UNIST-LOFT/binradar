@@ -17,6 +17,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 
 import sbsv
 from elftools.common.exceptions import ELFError
@@ -31,6 +32,36 @@ _MAX_INPUT_BYTES = 64 * 1024 * 1024
 
 class AnalysisError(ValueError):
     """No slot may be admitted from this execution/evidence."""
+
+
+class PlanningTimeout(Exception):
+    """The invocation exhausted its shared wall-time budget."""
+
+
+class _Budget:
+    def __init__(self, seconds: float):
+        self.seconds = seconds
+        self.expires = time.monotonic() + seconds
+        self.phase = "preparation"
+
+    def _expire(self, *_):
+        raise PlanningTimeout(f"planning exceeded {self.seconds:g} seconds during {self.phase}")
+
+    def remaining(self) -> float:
+        remaining = self.expires - time.monotonic()
+        if remaining <= 0:
+            self._expire()
+        return remaining
+
+    def __enter__(self):
+        remaining = self.remaining()
+        self.handler = signal.signal(signal.SIGALRM, self._expire)
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        return self
+
+    def __exit__(self, *_):
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, self.handler)
 
 
 def _sha256(path: Path) -> str:
@@ -178,13 +209,13 @@ def _run_worker(command: list[str], scratch: Path, environment: dict[str, str],
                                    start_new_session=True)
         try:
             result = process.wait(timeout=timeout)
-        except BaseException:
+        finally:
+            # A successful leader may still have children using the private cwd.
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             process.wait()
-            raise
     return result
 
 
@@ -209,10 +240,11 @@ def _read_trace(path: Path, remaining: int) -> tuple[list[dict], int]:
     return records, remaining - size
 
 
-def _collect(args, output: Path) -> dict:
+def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
     original = args.binary.absolute()
     frozen = output / "artifact.orig"
     digest = _copy_frozen(original, frozen)
+    plan["artifact_orig_sha256"] = digest
     with frozen.open("rb") as stream:
         elf = ELFFile(stream)
         if elf.elfclass != 64 or elf.get_machine_arch() != "x64" or not elf.little_endian:
@@ -227,6 +259,7 @@ def _collect(args, output: Path) -> dict:
     if args.concrete_run:
         run = args.concrete_run.absolute()
         source_identity = _concrete_source(run)
+        plan["concrete_source"] = source_identity
         cases, invocation = _corpus(run, digest, args.patch_location)
         if args.test_cmd is not None and shlex.split(args.test_cmd) != invocation:
             raise AnalysisError("command disagrees with concrete producer invocation")
@@ -235,18 +268,28 @@ def _collect(args, output: Path) -> dict:
         cases: list[dict] = [{"case_id": f"{outcome}:{index}", "path": path.absolute(), "outcome": outcome}
                  for outcome, inputs in (("target_crash", args.crash_input), ("normal", args.normal_input))
                  for index, path in enumerate(inputs)]
-    # Limit by outcome before replay; never silently sample by directory order.
-    selected: list[dict] = []
-    for outcome in ("target_crash", "normal"):
-        group = sorted((case for case in cases if case["outcome"] == outcome),
-                       key=lambda case: (not case.get("representative"), int(case["case_id"].split(":")[1])))
-        if not group:
-            raise AnalysisError(f"no {outcome} input in contrastive corpus")
-        selected.extend(group[:32])
+    plan["invocation"] = invocation
+    # Alternate outcomes so a slow target tail cannot starve every normal case.
+    groups = [sorted((case for case in cases if case["outcome"] == outcome),
+                     key=lambda case: (not case.get("representative"), int(case["case_id"].split(":")[1])))[:32]
+              for outcome in ("target_crash", "normal")]
+    selected = [group[index] for index in range(max(map(len, groups)))
+                for group in groups if index < len(group)]
+    counts = plan["corpus_counts"] = {"available": len(cases), "selected": len(selected), "completed": 0}
+    states = plan["collection"]["cases"] = [
+        {"case_id": case["case_id"], "outcome": case["outcome"], "status": "pending", "attempts": []}
+        for case in selected]
+    if not all(groups):
+        plan["analysis_status"] = "no_contrastive_pairs"
+        plan["diagnostics"].append({"code": "missing_outcome",
+                                    "outcomes": [outcome for outcome, group in zip(("target_crash", "normal"), groups)
+                                                 if not group]})
+        return
     inputs = output / "inputs"
     traces = output / "traces"
     inputs.mkdir()
     traces.mkdir()
+    plan["inputs"] = []
     for index, case in enumerate(selected):
         source = case["path"]
         if source.stat().st_size > _MAX_INPUT_BYTES:
@@ -256,8 +299,11 @@ def _collect(args, output: Path) -> dict:
         if case.get("sha256", copied) != copied:
             raise AnalysisError("corpus input changed during snapshot")
         case.update(path=destination, sha256=copied)
+        plan["inputs"].append({"case_id": case["case_id"], "outcome": case["outcome"],
+                               "sha256": copied, "path": str(destination.relative_to(output))})
     tracer = str(Path(paths.TRACER_BIN).resolve(strict=True))
     runs, remaining = [], _MAX_TRACE_BYTES
+    unsupported = None
     with tempfile.TemporaryDirectory(prefix="binradar-observations-") as temporary:
         root = Path(temporary)
         # A stable guest path/argv/environment length keeps full-GPR collisions
@@ -268,17 +314,22 @@ def _collect(args, output: Path) -> dict:
         os.chmod(scratch / "subject.orig", 0o700)
         plt = scratch / "plt_info.txt"
         if dynamic:
+            budget.phase = "models"
             environment = {"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C",
                            "HOME": str(scratch), "TMPDIR": str(scratch)}
             result = _run_worker(paths.find_models_command("subject.orig", "plt_info.txt", isolated=True),
-                                 scratch, environment, args.timeout, output / "models")
+                                 scratch, environment, budget.remaining(), output / "models")
             if result != 0 or not plt.is_file():
                 raise AnalysisError("allocator/model metadata generation failed; see models.stderr")
         else:
             plt.write_text("")
         plt_bytes = plt.read_bytes()
         (output / "plt_info.txt").write_bytes(plt_bytes)
-        for index, case in enumerate(selected):
+        budget.phase = "collection"
+        for index, (case, state) in enumerate(zip(selected, states)):
+            budget.remaining()
+            case_runs = []
+            state["status"] = "running"
             for perturb in (85, 170):
                 shutil.rmtree(scratch)
                 scratch.mkdir(mode=0o700)
@@ -292,36 +343,80 @@ def _collect(args, output: Path) -> dict:
                                    BINRADAR_OBS_MAX_EVENTS=str(args.max_events), PLT_INFO_FILE=str(plt))
                 arguments = [arg.replace("@@", "input") for arg in invocation]
                 prefix = traces / f"{index:04d}-{perturb:03d}"
-                result = _run_worker([tracer, "-d", "page", "subject.orig", *arguments],
-                                     scratch, environment, args.timeout, prefix)
-                records, remaining = _read_trace(scratch / "trace.jsonl", remaining)
-                shutil.copyfile(scratch / "trace.jsonl", prefix.with_suffix(".jsonl"))
+                attempt = {"perturb": perturb, "status": "running"}
+                state["attempts"].append(attempt)
+                result = None
+                try:
+                    result = _run_worker([tracer, "-d", "page", "subject.orig", *arguments],
+                                         scratch, environment, budget.remaining(), prefix)
+                    attempt["returncode"] = result
+                except (subprocess.TimeoutExpired, PlanningTimeout) as error:
+                    attempt.update(status="timeout", detail=str(error))
+                    state["status"] = "excluded"
+                    if isinstance(error, PlanningTimeout):
+                        raise
+                finally:
+                    trace = scratch / "trace.jsonl"
+                    if trace.is_file() and not trace.is_symlink():
+                        size = trace.stat().st_size
+                        if size > remaining:
+                            raise AnalysisError("analysis trace byte budget exceeded")
+                        shutil.copyfile(trace, prefix.with_suffix(".jsonl"))
+                        remaining -= size
+                budget.remaining()
                 if _sha256(scratch / "subject.orig") != digest or _sha256(scratch / "input") != case["sha256"]:
                     raise AnalysisError("guest modified original/input during analysis")
-                faults = [record for record in records if record.get("kind") == "fault"]
-                if records[-1].get("status") == "ok":
-                    if case["outcome"] == "normal":
-                        if faults or result < 0:
-                            raise AnalysisError("normal input did not replay normally")
-                    elif not faults or faults[-1].get("pc") != args.fault_reference:
-                        raise AnalysisError("target input fault reference mismatch")
-                runs.append({"case_id": case["case_id"], "outcome": case["outcome"],
-                             "perturb": perturb, "records": records})
+                if result is None:
+                    break
+                try:
+                    records, _ = _read_trace(prefix.with_suffix(".jsonl"), _MAX_TRACE_BYTES)
+                    status = records[-1].get("status")
+                    if status != "ok":
+                        # Unsupported semantics remain a plan-wide veto, even if
+                        # another perturbation of this case later fails.
+                        unsupported = unsupported or str(status or "incomplete_capture")
+                    else:
+                        faults = [record for record in records if record.get("kind") == "fault"]
+                        if case["outcome"] == "normal":
+                            if faults or result != 0:
+                                raise AnalysisError(f"normal input did not replay normally (exit {result})")
+                        elif not faults or faults[-1].get("pc") != args.fault_reference:
+                            actual = [hex(record["pc"]) if type(record.get("pc")) is int else record.get("pc")
+                                      for record in faults]
+                            raise AnalysisError(f"target input fault reference mismatch: expected "
+                                                f"{hex(args.fault_reference)}, observed {actual}")
+                except ValueError as error:
+                    attempt.update(status="unavailable", detail=str(error))
+                    state["status"] = "excluded"
+                    plan["diagnostics"].append({"code": "case_unavailable", "case_id": case["case_id"],
+                                                "perturb": perturb, "detail": str(error)})
+                    break
+                attempt["status"] = "complete"
+                case_runs.append({"case_id": case["case_id"], "outcome": case["outcome"],
+                                  "perturb": perturb, "records": records})
+            if len(case_runs) == 2:
+                runs.extend(case_runs)
+                state["status"] = "complete"
+                counts["completed"] += 1
+    budget.phase = "identity"
     if _sha256(original) != digest:
         raise AnalysisError("original artifact changed during analysis")
-    plan = plan_observations(runs, artifact_orig_sha256=digest,
-                             patch_location=args.patch_location, fault_reference=args.fault_reference,
-                             max_slots=args.max_slots)
-    plan["inputs"] = [{"case_id": case["case_id"], "outcome": case["outcome"],
-                       "sha256": case["sha256"], "path": str(case["path"].relative_to(output))}
-                      for case in selected]
-    if args.concrete_run:
-        if _concrete_source(run) != source_identity:
-            raise AnalysisError("concrete producer changed during observation planning")
-        plan["concrete_source"] = source_identity
-    plan["invocation"] = invocation
-    plan["corpus_counts"] = {"available": len(cases), "selected": len(selected)}
-    return plan
+    if args.concrete_run and _concrete_source(run) != source_identity:
+        raise AnalysisError("concrete producer changed during observation planning")
+    budget.phase = "analysis"
+    if unsupported:
+        plan["analysis_status"] = unsupported
+        plan["diagnostics"].append({"code": unsupported})
+    elif {run["outcome"] for run in runs} != {"target_crash", "normal"}:
+        plan["analysis_status"] = "no_contrastive_pairs"
+        plan["diagnostics"].append({"code": "insufficient_complete_cases"})
+    else:
+        analysis = plan_observations(runs, artifact_orig_sha256=digest,
+                                     patch_location=args.patch_location, fault_reference=args.fault_reference,
+                                     max_slots=args.max_slots)
+        analysis["diagnostics"] = plan["diagnostics"] + analysis["diagnostics"]
+        plan.update(analysis)
+    budget.remaining()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -334,7 +429,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--normal-input", type=Path, action="append", default=[])
     parser.add_argument("--test-cmd", help="shell-quoted argv, not a shell command; @@ substitutes the input")
     parser.add_argument("--output-dir", type=Path, default=Path("observation-analysis"), help="new private output directory")
-    parser.add_argument("--timeout", type=float, default=30, help="seconds per local worker")
+    parser.add_argument("--timeout", type=float, default=900,
+                        help="total planning wall-time budget in seconds (default: 900; maximum: 3600)")
     parser.add_argument("--max-events", type=int, default=2000000)
     parser.add_argument("--max-slots", type=int, default=64)
     args = parser.parse_args(argv)
@@ -351,16 +447,32 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as error:
         parser.error(f"output directory must be new: {error}")
     failed = False
-    plan: dict
+    plan = {"schema_version": 1, "artifact_orig_sha256": None,
+            "patch_location": hex(args.patch_location), "fault_reference": hex(args.fault_reference),
+            "analysis_status": "execution_error", "unobservable_reason": None,
+            "diagnostics": [], "rejected_candidates": [],
+            "alloc_hooks": [], "slots": [], "cooccurrence_groups": [],
+            "collection": {"timeout_seconds": args.timeout, "cases": []}}
+    budget = _Budget(args.timeout)
     try:
-        plan = _collect(args, output)
+        with budget:
+            _collect(args, output, plan, budget)
+    except (PlanningTimeout, subprocess.TimeoutExpired) as error:
+        plan.update(analysis_status="timeout", unobservable_reason=None,
+                    alloc_hooks=[], slots=[], cooccurrence_groups=[])
+        plan["diagnostics"].append({"code": "planning_timeout", "phase": budget.phase, "detail": str(error)})
     except (OSError, ValueError, TypeError, KeyError, ELFError, subprocess.SubprocessError) as error:
         failed = True
-        plan = {"schema_version": 1, "artifact_orig_sha256": None,
-                "patch_location": hex(args.patch_location), "fault_reference": hex(args.fault_reference),
-                "analysis_status": "execution_error", "unobservable_reason": None,
-                "diagnostics": [{"reason": type(error).__name__, "detail": str(error)}],
-                "alloc_hooks": [], "slots": [], "cooccurrence_groups": []}
+        plan.update(analysis_status="execution_error", unobservable_reason=None,
+                    alloc_hooks=[], slots=[], cooccurrence_groups=[])
+        plan["diagnostics"].append({"reason": type(error).__name__, "detail": str(error)})
+    for state in plan["collection"]["cases"]:
+        if state["status"] == "running":
+            state["status"] = "excluded"
+            for attempt in state["attempts"]:
+                if attempt["status"] == "running":
+                    attempt["status"] = "interrupted"
+    plan["collection"]["elapsed_seconds"] = time.monotonic() - (budget.expires - budget.seconds)
     temporary = output / "observation-plan.json.part"
     temporary.write_text(json.dumps(plan, sort_keys=True, indent=2) + "\n")
     temporary.replace(output / "observation-plan.json")
