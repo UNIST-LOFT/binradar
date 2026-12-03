@@ -80,7 +80,26 @@ def process_plt_libc(binary, outfile=None, *, objdump, nm):
             print(f"{os.path.basename(binary)},{name},0x{address:x}", file=outfile)
 
 
-def process_plt(binary, outfile=None, *, objdump):
+def _startup_slots(binary, objdump):
+    command = [objdump, "-R", "--", binary]
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, encoding="utf-8", errors="replace",
+                            env={**os.environ, "LC_ALL": "C"})
+    if result.returncode:
+        if "not a dynamic object" in result.stderr:
+            return
+        raise subprocess.CalledProcessError(result.returncode, command,
+                                            result.stdout, result.stderr)
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if (len(fields) < 3 or fields[1] not in
+                ("R_X86_64_GLOB_DAT", "R_X86_64_JUMP_SLOT") or
+                fields[2].split("@", 1)[0] != "__libc_start_main"):
+            continue
+        yield int(fields[0], 16)
+
+
+def process_plt(binary, outfile=None, *, objdump, startup=True):
     base_address = None
     with closing(_labels(binary, objdump)) as labels:
         for address, label in labels:
@@ -94,6 +113,12 @@ def process_plt(binary, outfile=None, *, objdump):
                       file=outfile)
     if base_address is None:
         raise ValueError(f"No disassembly base found: {binary}")
+    if startup:
+        for slot in _startup_slots(binary, objdump):
+            if slot < base_address:
+                raise ValueError(f"Startup relocation precedes executable base: {binary}")
+            print(f"{os.path.basename(binary)},__libc_start_main_got,0x{slot - base_address:x}",
+                  file=outfile)
 
 
 def _libraries(binary, ldd):
@@ -138,7 +163,7 @@ def main():
                 if "libc.so" in os.path.basename(image):
                     process_plt_libc(image, outfile, objdump=args.objdump, nm=args.nm)
                 else:
-                    process_plt(image, outfile, objdump=args.objdump)
+                    process_plt(image, outfile, objdump=args.objdump, startup=image == binary)
 
         if args.output:
             # Publish only the complete table. A failing tool must neither

@@ -103,9 +103,31 @@ def _validate_plan(plan: dict) -> list[dict]:
         raise ValueError("non-successful observation plan contains slots")
     _hash(plan.get("artifact_orig_sha256"))
     _address(plan.get("patch_location"))
+    # Trusted manual plans retain their existing contract. Analyzer annotations,
+    # when present, must never turn unresolved evidence into a zero-slot success.
+    annotated = ("analysis_completeness" in plan or "unresolved_origins" in plan
+                 or any(isinstance(slot, dict) and "evidence_complete" in slot for slot in slots))
+    if annotated:
+        completeness = plan.get("analysis_completeness")
+        unresolved = plan.get("unresolved_origins")
+        if (completeness not in ("complete", "partial") or not isinstance(unresolved, list)
+                or len(unresolved) > 1024 or (completeness == "partial") != bool(unresolved)):
+            raise ValueError("invalid observation analysis completeness")
+        if completeness == "partial" and not slots:
+            raise ValueError("partial observation evidence cannot activate an empty plan")
+        for origin in unresolved:
+            if (not isinstance(origin, dict)
+                    or any(not isinstance(origin.get(key), str) or not 1 <= len(origin[key]) <= 256
+                           for key in ("case_id", "origin", "reason"))
+                    or type(origin.get("perturb")) is not int or origin["perturb"] not in (85, 170)):
+                raise ValueError("invalid unresolved observation origin")
+            _integer(origin.get("hit_id"))
+            _integer(origin.get("pc"))
     for index, slot in enumerate(slots):
         if not isinstance(slot, dict) or slot.get("id") != index or type(slot.get("id")) is not int:
             raise ValueError("observation slot IDs must be consecutive from zero")
+        if annotated and slot.get("evidence_complete") is not True:
+            raise ValueError("observation slot lacks complete origin evidence")
         kind = slot.get("kind")
         if kind not in _KIND or slot.get("width") not in (1, 2, 4, 8) or type(slot.get("width")) is not int:
             raise ValueError("unsupported observation slot kind/width")

@@ -81,8 +81,7 @@ __asm__(
                     str(source), "-o", str(guest)],
                    check=True, capture_output=True, timeout=20)
     table = work / "models.plt"
-    subprocess.run([os.sys.executable, "tracer/tests/provenance/gen_plt.py",
-                    "-o", str(table), str(guest)],
+    subprocess.run(paths.find_models_command(str(guest), str(table)),
                    check=True, capture_output=True, timeout=20)
     output = subprocess.run(["nm", "-n", str(guest)], check=True,
                             capture_output=True, text=True, timeout=5).stdout
@@ -91,14 +90,15 @@ __asm__(
     return guest, table, symbols
 
 
-def run_capture(tmp_path, fixture, args=(), *, enabled=True, input_bytes=b"", cap=None):
+def run_capture(tmp_path, fixture, args=(), *, enabled=True, input_bytes=b"", cap=None,
+                patch_symbol="patch_site"):
     guest, table, symbols = fixture
     target = tmp_path / "observation.jsonl"
     env = {"PATH": os.environ["PATH"], "BINRADAR_FORKSERVER_ENABLE": "0",
            "BINRADAR_OSPREY_ENABLE": "0", "BINRADAR_TRACE_FILE": "none",
            "BINRADAR_TRACER_LOG_FILE": str(tmp_path / "tracer.log"),
            "PLT_INFO_FILE": str(table), "MALLOC_PERTURB_": "85",
-           "BINRADAR_OBS_PATCH_LOC": hex(symbols["patch_site"]),
+           "BINRADAR_OBS_PATCH_LOC": hex(symbols[patch_symbol]),
            "BINRADAR_OBS_TRACE_FILE": str(target)}
     if enabled:
         env["BINRADAR_OBS_ANALYSIS"] = "1"
@@ -115,7 +115,7 @@ def run_capture(tmp_path, fixture, args=(), *, enabled=True, input_bytes=b"", ca
 def test_real_heap_two_hop_global_and_initialization(tmp_path, observation_guest, normal):
     result, records, _ = run_capture(tmp_path, observation_guest, ("normal",) if normal else ())
     assert bool(result.returncode == 0) == normal, (result.stdout, result.stderr)
-    assert records[0] == {"kind": "header", "schema_version": 1}
+    assert records[0] == {"kind": "header", "schema_version": 2}
     assert records[-1] == {"kind": "end", "status": "ok"}, records[-5:]
     patch = next(r for r in records if r["kind"] == "patch")
     heaps = {r["base"]: r for r in patch["regions"] if r["kind"] == "heap" and r["state"] == "live"}
@@ -133,6 +133,11 @@ def test_real_heap_two_hop_global_and_initialization(tmp_path, observation_guest
     assert any(r["state"] == "freed" for r in patch["regions"] if r["kind"] == "heap")
     assert leaf_init & 0xF00 == 0xF00
     assert leaf_init & 0xF000 == 0
+    global_addr = observation_guest[2]["global_value"]
+    glob = next(r for r in patch["regions"] if r["kind"] == "global"
+                and r["base"] <= global_addr < r["base"] + r["size"])
+    global_init = int.from_bytes(bytes.fromhex(glob["init"]), "little")
+    assert (global_init >> (global_addr - glob["base"])) & 15 == 15
     loads = [r for r in records if r["kind"] == "load"]
     assert any(r["addr"] == root["base"] and r["size"] == 8 for r in loads)
     assert any(r["addr"] == leaf_base + 8 and r["size"] == 4 for r in loads)
@@ -195,3 +200,191 @@ def test_real_prior_snapshots_preserve_uninitialized_visit(tmp_path, observation
         init.append(int.from_bytes(bytes.fromhex(root["init"]), "little"))
     assert init[0] & 0xFF00 == 0
     assert init[1] & 0xFF00 == 0xFF00
+
+
+@pytest.fixture(scope="module")
+def observation_edges(tmp_path_factory):
+    if not Path(paths.TRACER_BIN).is_file():
+        pytest.skip("built tracer required")
+    work = tmp_path_factory.mktemp("observation-native-edges")
+    # Every function exits directly, so a signal is the guest's real fault,
+    # never a C assertion or an intentionally raised substitute signal.
+    cases = {
+        "dead": ("", "rdtsc; mov $42,%eax; xor %edx,%edx; xor %ecx,%ecx; fault_dead: div %ecx"),
+        "consumed": ("", "rdtsc; and $4095,%eax; fault_consumed: mov (%rax),%ecx"),
+        "multiply": ("mov $11,%eax", "op_multiply: mul %rax; cmp $121,%rax; jne edge_bad; test %rdx,%rdx; jne edge_bad"),
+        "stack": ("mov %rdi,%rsp; movq $42,(%rsp)", ""),
+        "lifetime": ("", ""),
+        "scalarcopy": ("mov (%rdi),%rax; mov %rax,8(%rdi)", ""),
+        "returnstore": ("mov $39,%eax; syscall; mov %rax,(%rdi)", ""),
+        "timestampstore": ("rdtsc; mov %rax,(%rdi)", ""),
+        "partialbyte": ("mov (%rdi),%rax; test %rdi,%rdi; setz %al; mov %rax,8(%rdi)", ""),
+        "partialextend": ("mov (%rdi),%rax; test %rdi,%rdi; setz %al; movzbl %al,%eax; mov %rax,8(%rdi)", ""),
+    }
+    for width, suffix in ((8, "b"), (16, "w"), (32, "l"), (64, "q")):
+        divisor = {8: "%cl", 16: "%cx", 32: "%ecx", 64: "%rcx"}[width]
+        for signed in (False, True):
+            name = f"{'i' if signed else 'u'}overflow{width}"
+            if width == 8:
+                pre = f"mov ${0x80 if signed else 0x100},%eax; mov $1,%ecx"
+            elif signed:
+                pre = f"movabs ${1 << (width - 1)},%rax; xor %edx,%edx; mov $1,%ecx"
+            else:
+                pre = "xor %eax,%eax; mov $1,%edx; mov $1,%ecx"
+            cases[name] = (pre, f"fault_{name}: {'i' if signed else ''}div{suffix} {divisor}")
+        name = f"success{width}"
+        low = 100 if width == 64 else 0x1122334400000064
+        high = 0 if width == 64 else 0x5566778800000000
+        expected_low = {8: 0x112233440000020E, 16: 0x112233440000000E, 32: 14, 64: 14}[width]
+        expected_high = {8: high, 16: high + 2, 32: 2, 64: 2}[width]
+        pre = f"movabs ${low},%rax; movabs ${high},%rdx; mov $7,%ecx"
+        code = (f"op_{name}: div{suffix} {divisor}; movabs ${expected_low},%r8; "
+                f"cmp %r8,%rax; jne edge_bad; movabs ${expected_high},%r8; "
+                "cmp %r8,%rdx; jne edge_bad")
+        cases[name] = (pre, code)
+    assembly = []
+    for name, (pre, body) in cases.items():
+        exported = [f"edge_{name}", f"patch_{name}"]
+        exported += [label for label in (f"fault_{name}", f"op_{name}") if f"{label}:" in body]
+        assembly.append(f".globl {', '.join(exported)}\n"
+                        f"edge_{name}: {pre or 'nop'}\npatch_{name}: nop\n{body or 'nop'}\n"
+                        "xor %edi,%edi; mov $60,%eax; syscall\n")
+    assembly.append("edge_bad: mov $77,%edi; mov $60,%eax; syscall\n")
+    declarations = "\n".join(f"extern void edge_{name}(void *);" for name in cases)
+    dispatch = "\n".join(f'if (!strcmp(argv[1], "{name}")) edge_{name}(stack);' for name in cases)
+    source = work / "edges.c"
+    source.write_text("#include <string.h>\n#include <stdlib.h>\n#include <sys/mman.h>\n" + declarations +
+                      "\nunsigned edge_global;\nint main(int argc,char **argv) {\n"
+                      "if (argc != 2) return 2; void *stack=0;\n"
+                      'if (!strcmp(argv[1], "stack")) { stack=mmap(0,4096,3,0x22,-1,0); if(stack==MAP_FAILED)return 2; }\n'
+                      'if (!strcmp(argv[1], "lifetime")) { void *mapping=mmap(0,4096,3,0x22,-1,0); '
+                      'if(mapping==MAP_FAILED)return 2; stack=malloc(32); if(!stack)return 2; *(unsigned long *)stack=42; '
+                      'long nr=10; __asm__ volatile("syscall":"+a"(nr):"D"(mapping),"S"(4096L),"d"(3L):"rcx","r11","memory"); '
+                      'edge_global=42; }\n'
+                      'if (!strcmp(argv[1], "scalarcopy") || !strcmp(argv[1], "returnstore") || '
+                      '!strcmp(argv[1], "timestampstore") || !strcmp(argv[1], "partialbyte") || '
+                      '!strcmp(argv[1], "partialextend")) { stack=malloc(32); if(!stack)return 2; }\n' +
+                      dispatch + "\nreturn 3; }\n" +
+                      "__asm__(" + json.dumps(".text\n" + "".join(assembly)) + ");\n",
+                      encoding="ascii")
+    guest = work / "edges"
+    subprocess.run(["cc", "-O0", "-fno-pie", "-no-pie", "-fno-builtin", str(source), "-o", str(guest)],
+                   check=True, capture_output=True, timeout=20)
+    table = work / "models.plt"
+    subprocess.run(paths.find_models_command(str(guest), str(table)),
+                   check=True, capture_output=True, timeout=20)
+    output = subprocess.run(["nm", "-n", str(guest)], check=True,
+                            capture_output=True, text=True, timeout=5).stdout
+    symbols = {row.split()[2]: int(row.split()[0], 16)
+               for row in output.splitlines() if len(row.split()) == 3}
+    return guest, table, symbols
+
+
+@pytest.mark.parametrize("case", ["dead", "consumed"])
+def test_real_unsupported_effect_continues_to_actual_fault(tmp_path, observation_edges, case):
+    result, records, _ = run_capture(tmp_path, observation_edges, (case,), patch_symbol=f"patch_{case}")
+    assert result.returncode != 0
+    assert records[-1] == {"kind": "end", "status": "ok"}, records[-5:]
+    unknown = next(r for r in records if r["kind"] == "unknown" and r.get("helper") == "rdtsc")
+    assert set(unknown["regs"]) == {0, 2}
+    assert unknown["mem"] == []
+    assert not any(unknown[k] for k in ("all_regs", "all_mem", "lifetime"))
+    fault = next(r for r in records if r["kind"] == "fault")
+    assert fault["pc"] == observation_edges[2][f"fault_{case}"]
+    assert records.index(unknown) < records.index(fault)
+    assert all(len(unknown[k]) <= 96 for k in ("reason", "opcode", "helper"))
+
+
+@pytest.mark.parametrize("width", [8, 16, 32, 64])
+@pytest.mark.parametrize("signed", [False, True])
+def test_real_division_overflow_seeds_implicit_dividends(tmp_path, observation_edges, width, signed):
+    case = f"{'i' if signed else 'u'}overflow{width}"
+    result, records, _ = run_capture(tmp_path, observation_edges, (case,), patch_symbol=f"patch_{case}")
+    assert result.returncode != 0
+    assert records[-1] == {"kind": "end", "status": "ok"}, records[-5:]
+    fault = next(r for r in records if r["kind"] == "fault")
+    assert fault["pc"] == observation_edges[2][f"fault_{case}"]
+    assert 0 in fault["regs"]
+    assert (2 in fault["regs"]) == (width != 8)
+    assert fault["mem"] == []
+
+
+@pytest.mark.parametrize("width", [8, 16, 32, 64])
+def test_real_division_parallel_outputs_preserve_architecture(tmp_path, observation_edges, width):
+    case = f"success{width}"
+    result, records, _ = run_capture(tmp_path, observation_edges, (case,), patch_symbol=f"patch_{case}")
+    assert result.returncode == 0, (result.stderr, records[-5:])
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    outputs = next(r for r in records if r["kind"] == "parallel_def"
+                   and r["pc"] == observation_edges[2][f"op_{case}"])
+    assert outputs["dst"] == ([0] if width == 8 else [0, 2])
+    assert 0 in outputs["src"]  # Includes the old upper half for byte/word operations.
+    assert (2 in outputs["src"]) == (width != 8)
+
+
+def test_real_multiply_models_simultaneous_aliasing_outputs(tmp_path, observation_edges):
+    result, records, _ = run_capture(tmp_path, observation_edges, ("multiply",), patch_symbol="patch_multiply")
+    assert result.returncode == 0, (result.stderr, records[-5:])
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    parallel = [r for r in records if r["kind"] == "parallel_def"
+                and r["pc"] == observation_edges[2]["op_multiply"]]
+    assert any(len(r["dst"]) == 2 and set(r["dst"]) & set(r["src"]) for r in parallel)
+
+
+def test_real_readable_fresh_stack_is_not_initialized(tmp_path, observation_edges):
+    result, records, _ = run_capture(tmp_path, observation_edges, ("stack",), patch_symbol="patch_stack")
+    assert result.returncode == 0, result.stderr
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    patch = next(r for r in records if r["kind"] == "patch")
+    stack = next(r for r in patch["regions"] if r["kind"] == "stack")
+    assert stack["base"] == patch["regs"][4]
+    assert bytes.fromhex(stack["data"])[:16] == bytes([42]) + bytes(15)
+    init = int.from_bytes(bytes.fromhex(stack["init"]), "little")
+    assert init & 0xFFFF == 0xFF
+
+
+def test_real_prepatch_unknown_lifetime_is_not_forgotten(tmp_path, observation_edges):
+    result, records, _ = run_capture(tmp_path, observation_edges, ("lifetime",), patch_symbol="patch_lifetime")
+    assert result.returncode == 0, (result.stderr, records[-5:])
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    patch = next(r for r in records if r["kind"] == "patch")
+    obj = next(r for r in patch["regions"] if r["kind"] == "heap" and r["base"] == patch["regs"][7])
+    assert obj["lifetime_known"] is False
+    assert int.from_bytes(bytes.fromhex(obj["init"]), "little") == 0
+    global_addr = observation_edges[2]["edge_global"]
+    glob = next(r for r in patch["regions"] if r["kind"] == "global" and r["base"] <= global_addr < r["base"] + r["size"])
+    offset = global_addr - glob["base"]
+    assert bytes.fromhex(glob["data"])[offset:offset + 4] == (42).to_bytes(4, "little")
+    assert (int.from_bytes(bytes.fromhex(glob["init"]), "little") >> offset) & 15 == 15
+
+
+def test_real_scalar_copy_preserves_uninitialized_bytes(tmp_path, observation_edges):
+    result, records, _ = run_capture(tmp_path, observation_edges, ("scalarcopy",), patch_symbol="patch_scalarcopy")
+    assert result.returncode == 0, (result.stderr, records[-5:])
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    patch = next(r for r in records if r["kind"] == "patch")
+    obj = next(r for r in patch["regions"] if r["kind"] == "heap" and r["base"] == patch["regs"][7])
+    assert obj["size"] == 32
+    assert bytes.fromhex(obj["data"])[:8] == bytes.fromhex(obj["data"])[8:16]
+    assert int.from_bytes(bytes.fromhex(obj["init"]), "little") == 0
+
+
+@pytest.mark.parametrize("case", ["returnstore", "timestampstore"])
+def test_real_audited_unknown_scalar_results_are_initialized(tmp_path, observation_edges, case):
+    result, records, _ = run_capture(tmp_path, observation_edges, (case,), patch_symbol=f"patch_{case}")
+    assert result.returncode == 0, (result.stderr, records[-5:])
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    patch = next(r for r in records if r["kind"] == "patch")
+    obj = next(r for r in patch["regions"] if r["kind"] == "heap" and r["base"] == patch["regs"][7])
+    assert int.from_bytes(bytes.fromhex(obj["init"]), "little") == 0xFF
+
+
+@pytest.mark.parametrize("case,mask", [("partialbyte", 1 << 8), ("partialextend", 0xFF << 8)])
+def test_real_partial_register_initialization_preserves_only_defined_bits(tmp_path, observation_edges, case, mask):
+    result, records, _ = run_capture(tmp_path, observation_edges, (case,), patch_symbol=f"patch_{case}")
+    assert result.returncode == 0, (result.stderr, records[-5:])
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    patch = next(r for r in records if r["kind"] == "patch")
+    obj = next(r for r in patch["regions"] if r["kind"] == "heap" and r["base"] == patch["regs"][7])
+    assert bytes.fromhex(obj["data"])[8] == 0
+    assert int.from_bytes(bytes.fromhex(obj["init"]), "little") == mask

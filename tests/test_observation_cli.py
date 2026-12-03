@@ -162,10 +162,10 @@ def test_worker_inherits_limits_and_preserves_command_status(tmp_path, status):
 
 def test_incomplete_trace_cannot_be_normal(tmp_path):
     trace = tmp_path / "trace.jsonl"
-    trace.write_text('{"kind":"header","schema_version":1}\n')
+    trace.write_text('{"kind":"header","schema_version":2}\n')
     with pytest.raises(AnalysisError, match="incomplete"):
         _read_trace(trace, 1000)
-    trace.write_text('{"kind":"header","schema_version":1}\n{"kind":"end","status":"ok"}\n')
+    trace.write_text('{"kind":"header","schema_version":2}\n{"kind":"end","status":"ok"}\n')
     with pytest.raises(AnalysisError, match="budget"):
         _read_trace(trace, 1)
 
@@ -257,7 +257,7 @@ def test_failed_case_does_not_discard_other_complete_cases(tmp_path, observation
             trace.unlink()
             return 125
         if failure == "incomplete":
-            trace.write_text('{"kind":"header","schema_version":1}\n')
+            trace.write_text('{"kind":"header","schema_version":2}\n')
         if failure == "mismatch":
             records = [json.loads(line) for line in trace.read_text().splitlines()]
             for record in records:
@@ -280,32 +280,35 @@ def test_failed_case_does_not_discard_other_complete_cases(tmp_path, observation
     assert len(list((tmp_path / "plan/traces").glob("*.jsonl"))) == (5 if failure == "exit" else 6)
 
 
-def test_unsupported_evidence_survives_excluding_its_case(tmp_path, observation_guests, monkeypatch):
+@pytest.mark.parametrize("good_pair", [False, True])
+def test_incomplete_capture_never_contributes_partial_case(tmp_path, observation_guests, monkeypatch, good_pair):
     from binradar import plan_observations as planner
 
     guest, symbols = observation_guests[False]
     command = _command(tmp_path, guest, symbols)[3:]
     bad = tmp_path / "bad"
     bad.write_bytes(b"\0bad")
-    command += ["--crash-input", str(bad)]
+    if good_pair:
+        command += ["--crash-input", str(bad)]
+    else:
+        command[command.index("--crash-input") + 1] = str(bad)
     execute = planner._run_worker
 
     def worker(command, scratch, environment, timeout, prefix):
         if (scratch / "input").read_bytes() != bad.read_bytes():
             return execute(command, scratch, environment, timeout, prefix)
-        if environment["MALLOC_PERTURB_"] == "170":
-            return 125
         (scratch / "trace.jsonl").write_text(
-            '{"kind":"header","schema_version":1}\n'
-            '{"kind":"end","status":"unsupported-tcg-semantics"}\n')
+            '{"kind":"header","schema_version":2}\n'
+            '{"kind":"end","status":"window_overflow"}\n')
         return 0
 
     monkeypatch.setattr(planner, "_run_worker", worker)
     assert planner.main(command) == 0
     plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
-    assert plan["analysis_status"] == "unsupported-tcg-semantics"
-    assert plan["slots"] == []
-    assert plan["corpus_counts"]["completed"] == 2
+    assert plan["analysis_status"] == ("ok" if good_pair else "window_overflow")
+    assert bool(plan["slots"]) == good_pair
+    assert plan["corpus_counts"]["completed"] == (2 if good_pair else 1)
+    assert any("window_overflow" in row.get("detail", "") for row in plan["diagnostics"])
 
 
 def test_total_deadline_is_not_restarted_for_each_worker(tmp_path, observation_guests, monkeypatch):
@@ -314,13 +317,14 @@ def test_total_deadline_is_not_restarted_for_each_worker(tmp_path, observation_g
 
     guest, symbols = observation_guests[False]
     command = _command(tmp_path, guest, symbols)[3:]
-    command[-1] = "0.4"
+    command[-1] = "0.8"
     execute = planner._run_worker
     budgets = []
 
     def worker(command, scratch, environment, timeout, prefix):
         budgets.append(timeout)
-        return execute([sys.executable, "-c", "import time; time.sleep(.25)"],
+        delay = .1 if len(budgets) == 1 else 10
+        return execute([sys.executable, "-c", f"import time; time.sleep({delay})"],
                        scratch, environment, timeout, prefix)
 
     monkeypatch.setattr(planner, "_run_worker", worker)
@@ -328,12 +332,109 @@ def test_total_deadline_is_not_restarted_for_each_worker(tmp_path, observation_g
     assert planner.main(command) == 0
     elapsed = time.monotonic() - started
     plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
-    assert plan["analysis_status"] == "timeout", plan
+    assert plan["analysis_status"] == "no_contrastive_pairs", plan
     assert plan["slots"] == []
-    assert len(budgets) == 2 and budgets[1] < budgets[0] < .4
-    assert .35 <= elapsed < 2
-    assert plan["diagnostics"][-1]["phase"] == "collection"
+    assert len(budgets) == 2 and budgets[1] < budgets[0] < .6
+    assert .55 <= elapsed < 2
+    assert plan["collection"]["status"] == "budget_exhausted"
+    assert plan["collection"]["analysis_reserve_seconds"] == pytest.approx(.2)
+    assert any(row["code"] == "collection_budget_exhausted" for row in plan["diagnostics"])
     assert plan["inputs"] and len(plan["artifact_orig_sha256"]) == 64
+
+
+def test_collection_timeout_keeps_complete_contrast_pair(tmp_path, observation_guests, monkeypatch):
+    from binradar import plan_observations as planner
+    from binradar.observation_plan import load_observation_plan
+
+    guest, symbols = observation_guests[False]
+    command = _command(tmp_path, guest, symbols)[3:]
+    command[-1] = "2"
+    slow_input = tmp_path / "slow"
+    slow_input.write_bytes(b"\0slow")
+    command += ["--crash-input", str(slow_input)]
+    execute = planner._run_worker
+
+    def worker(command, scratch, environment, timeout, prefix):
+        if (scratch / "input").read_bytes() == slow_input.read_bytes():
+            command = [sys.executable, "-c", "import time; time.sleep(10)"]
+        return execute(command, scratch, environment, timeout, prefix)
+
+    monkeypatch.setattr(planner, "_run_worker", worker)
+    assert planner.main(command) == 0
+    path = tmp_path / "plan/observation-plan.json"
+    plan, binding = load_observation_plan(path)
+    assert plan["analysis_status"] == "ok", plan
+    assert binding["count"] >= 1
+    assert plan["collection"]["status"] == "budget_exhausted"
+    assert plan["collection"]["analysis_reserve_seconds"] == pytest.approx(.5)
+    assert plan["corpus_counts"]["completed"] == 2
+    assert [case["status"] for case in plan["collection"]["cases"]] == ["complete", "complete", "excluded"]
+    assert plan["collection"]["elapsed_seconds"] < 2
+    assert any(row["code"] == "worker_timeout" for row in plan["diagnostics"])
+
+
+def test_native_partial_plan_admits_independent_divisor(tmp_path, observation_guests):
+    from binradar.observation_plan import load_observation_plan
+
+    original, _ = observation_guests[False]
+    source = tmp_path / "partial.S"
+    # The dividend depends on an unmodeled syscall return; the divisor remains
+    # a fully explained global. Masking keeps every normal division in range.
+    source.write_text(original.with_suffix(".S").read_text().replace(
+        "    mov $42, %eax\n",
+        "    mov $39, %eax\n    syscall\n    and $1, %eax\n    movzbl value(%rip), %ecx\n"))
+    guest = tmp_path / "partial"
+    subprocess.run(["cc", "-nostdlib", "-static", "-no-pie", "-o", str(guest), str(source)],
+                   check=True, capture_output=True, timeout=10)
+    symbols = {parts[2]: int(parts[0], 16)
+               for line in subprocess.check_output(["nm", "-n", str(guest)], text=True).splitlines()
+               if len(parts := line.split()) == 3}
+    result = subprocess.run(_command(tmp_path, guest, symbols), cwd=ROOT,
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    plan, binding = load_observation_plan(tmp_path / "plan/observation-plan.json")
+    assert plan["analysis_status"] == "ok", plan
+    assert plan["analysis_completeness"] == "partial"
+    assert plan["unresolved_origins"] and binding["count"] >= 1
+    assert all(slot["evidence_complete"] is True for slot in plan["slots"])
+    assert any(slot["kind"] == "global" for slot in plan["slots"])
+
+
+@pytest.mark.parametrize("consumed", [False, True])
+def test_complete_unknown_effect_trace_reaches_admission(tmp_path, observation_guests, monkeypatch, consumed):
+    from binradar import plan_observations as planner
+    from binradar.observation_plan import load_observation_plan
+
+    guest, symbols = observation_guests[False]
+    command = _command(tmp_path, guest, symbols)[3:]
+    execute = planner._run_worker
+
+    def worker(command, scratch, environment, timeout, prefix):
+        result = execute(command, scratch, environment, timeout, prefix)
+        trace = scratch / "trace.jsonl"
+        records = [json.loads(line) for line in trace.read_text().splitlines()]
+        faults = [record for record in records if record["kind"] == "fault"]
+        if faults:
+            record = {"kind": "unknown", "pc": symbols["fault_site"], "reason": "test-unknown-result",
+                      "regs": faults[0]["regs"] if consumed else [15], "mem": [],
+                      "all_regs": False, "all_mem": False, "lifetime": False}
+            records.insert(-2, record)
+            trace.write_text("".join(json.dumps(record) + "\n" for record in records))
+        return result
+
+    monkeypatch.setattr(planner, "_run_worker", worker)
+    assert planner.main(command) == 0
+    path = tmp_path / "plan/observation-plan.json"
+    plan = json.loads(path.read_text())
+    assert plan["corpus_counts"]["completed"] == 2
+    if consumed:
+        assert plan["analysis_status"] == "incomplete_dependencies", plan
+        assert not plan["slots"] and plan["unresolved_origins"]
+        with pytest.raises(ValueError, match="diagnostic-only"):
+            load_observation_plan(path)
+    else:
+        assert plan["analysis_status"] == "ok", plan
+        assert load_observation_plan(path)[1]["count"] >= 1
 
 
 @pytest.mark.parametrize("phase", ["preparation", "models", "analysis"])
@@ -349,7 +450,8 @@ def test_total_deadline_also_bounds_host_work(tmp_path, observation_guests, monk
             entry = ELFFile(stream).header["e_entry"]
         symbols = {"patch_site": entry, "fault_site": entry}
     command = _command(tmp_path, guest, symbols)[3:]
-    command[-1] = "0.5"
+    deadline = 2 if phase == "analysis" else .5
+    command[-1] = str(deadline)
 
     def slow(*args, **kwargs):
         time.sleep(10)
@@ -362,7 +464,7 @@ def test_total_deadline_also_bounds_host_work(tmp_path, observation_guests, monk
     assert plan["analysis_status"] == "timeout", plan
     assert plan["slots"] == []
     assert plan["diagnostics"][-1]["phase"] == phase
-    assert plan["collection"]["elapsed_seconds"] < 2
+    assert plan["collection"]["elapsed_seconds"] < deadline + .5
 
 
 def test_missing_normal_corpus_is_diagnostic_without_execution(tmp_path, observation_guests, monkeypatch):

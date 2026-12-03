@@ -1,7 +1,7 @@
-"""Offline, bounded observation planning from version-1 semantic traces.
+"""Bounded observation planning from schema-2 semantic traces.
 
-This module reads only supplied records. It neither executes a guest nor reads
-process memory; an incomplete capture can never produce an accepted slot.
+Incomplete captures fail closed; explicit unknown effects invalidate only the
+origins they reach. Every emitted slot retains fully explained evidence.
 """
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ _MAX_WORK = 65536
 _MAX_CANDIDATES = 8192
 _MAX_SEARCH = 8192
 _MAX_POINTER_CELLS = 256
+_MAX_UNRESOLVED = 1024
 _ROLE = {"direct_fault": 0, "control_dep": 1, "addr_dep": 2}
 _U64 = (1 << 64) - 1
 
@@ -68,6 +69,7 @@ class _Region:
     object_id: int
     generation: int
     pointers: tuple
+    lifetime_known: bool = True
     ordinal: int = 0
 
     def initialized(self, offset, width):
@@ -118,6 +120,8 @@ class _Visit:
         region = self.region(addr)
         if region is None:
             return "UNMAPPED", None, None
+        if not region.lifetime_known:
+            return "UNKNOWN_LIFETIME", None, None
         if region.state == "freed":
             return "FREED", None, None
         off = addr - region.base
@@ -190,10 +194,13 @@ def _parse_regions(records):
         site = record.get("alloc_pc")
         if site is not None:
             _integer(site)
+        lifetime_known = record.get("lifetime_known", True)
+        if type(lifetime_known) is not bool:
+            raise _Reject("malformed_trace")
         regions.append(_Region(kind, base, size, data, init, state, site,
                                _integer(record.get("object_id", 0)),
                                _integer(record.get("generation", 0)),
-                               tuple(sorted(set(pointers)))))
+                               tuple(sorted(set(pointers))), lifetime_known))
     # Overlap is legitimate only for allocator reuse with distinct generations.
     ordered = sorted(regions, key=lambda r: (r.base, r.size))
     active = []
@@ -215,17 +222,45 @@ def _parse_regions(records):
     return regions
 
 
+def _spans(value):
+    if not isinstance(value, list) or len(value) > 256:
+        raise _Reject("malformed_trace")
+    for span in value:
+        _interval(span)
+    return value
+
+
 def _event(record):
     kind = record["kind"]
     _integer(record["pc"])
     if record.get("status", "ok") != "ok":
         raise _Reject(str(record["status"]))
-    if kind == "def":
+    if kind in ("def", "summary"):
         _integer(record["dst"], maximum=65535)
         _ids(record["src"])
-        width = _integer(record.get("width", 8), 1, 8)
-        if width not in _WIDTHS:
-            raise _Reject("unsupported_width")
+        if kind == "summary":
+            _spans(record["mem"])
+        else:
+            width = _integer(record.get("width", 8), 1, 8)
+            if width not in _WIDTHS:
+                raise _Reject("unsupported_width")
+    elif kind == "parallel_def":
+        destinations = _ids(record["dst"])
+        if not destinations or len(set(destinations)) != len(destinations):
+            raise _Reject("malformed_trace")
+        _ids(record["src"])
+    elif kind == "unknown":
+        reason = record["reason"]
+        if not isinstance(reason, str) or not reason or len(reason) > 256:
+            raise _Reject("malformed_trace")
+        _ids(record["regs"])
+        _spans(record["mem"])
+        for key in ("all_regs", "all_mem", "lifetime"):
+            if type(record[key]) is not bool:
+                raise _Reject("malformed_trace")
+        for key in ("opcode", "helper"):
+            if key in record and (not isinstance(record[key], str) or len(record[key]) > 256):
+                raise _Reject("malformed_trace")
     elif kind == "load":
         _interval(record)
         if record["size"] not in _WIDTHS:
@@ -255,32 +290,43 @@ def _event(record):
             _interval(record)
             if "dst" in record:
                 _integer(record["dst"], maximum=65535)
+            if ("old_addr" in record) != ("preserved_size" in record):
+                raise _Reject("malformed_trace")
+            if "old_addr" in record:
+                old = _integer(record["old_addr"])
+                preserved = _integer(record["preserved_size"], maximum=record["size"])
+                if old + preserved > _U64 + 1:
+                    raise _Reject("malformed_trace")
     elif kind == "fault":
         _ids(record["regs"])
-        if not isinstance(record["fault_kind"], str):
+        if not isinstance(record["fault_kind"], str) or not record["fault_kind"]:
             raise _Reject("malformed_trace")
-        if not isinstance(record["mem"], list) or len(record["mem"]) > 256:
+        _spans(record["mem"])
+        if ("object_id" in record) != ("generation" in record):
             raise _Reject("malformed_trace")
-        for memory in record["mem"]:
-            _interval(memory)
         for key in ("object_id", "generation"):
             if key in record:
                 _integer(record[key])
     else:
         raise _Reject("unsupported_event")
+    for key in ("addr_regs", "size_regs"):
+        if key in record:
+            _ids(record[key])
     if "signed" in record and type(record["signed"]) is not bool:
         raise _Reject("malformed_trace")
 
 
 def _parse_run(run, patch_location, fault_reference):
     if (not isinstance(run["case_id"], str) or not run["case_id"] or
-            run["outcome"] not in ("target_crash", "normal") or
+            len(run["case_id"]) > 256 or run["outcome"] not in ("target_crash", "normal") or
             type(run["perturb"]) is not int or run["perturb"] not in (85, 170)):
         raise _Reject("malformed_run")
     records = run["records"]
     if not isinstance(records, list) or len(records) > _MAX_EVENTS + 1026:
         raise _Reject("window_overflow")
-    if not records or records[0] != {"kind": "header", "schema_version": 1}:
+    if (not records or not isinstance(records[0], dict) or
+            records[0] != {"kind": "header", "schema_version": 2} or
+            type(records[0]["schema_version"]) is not int):
         raise _Reject("unsupported_trace_schema")
     if records[-1].get("kind") != "end":
         raise _Reject("incomplete_capture")
@@ -289,6 +335,7 @@ def _parse_run(run, patch_location, fault_reference):
     visits = []
     fault_count = 0
     events = 0
+    snapshot_bytes = 0
     for record in records[1:-1]:
         if not isinstance(record, dict):
             raise _Reject("malformed_trace")
@@ -309,9 +356,12 @@ def _parse_run(run, patch_location, fault_reference):
                 raise _Reject("malformed_trace")
             for reg in regs:
                 _integer(reg)
+            regions = _parse_regions(record["regions"])
+            snapshot_bytes += sum(len(region.data) for region in regions)
+            if snapshot_bytes > _MAX_BYTES:
+                raise _Reject("snapshot_capacity")
             visits.append(_Visit(hit, tuple(regs), _integer(record["load_bias"]),
-                                 _parse_regions(record["regions"]), [],
-                                 run["outcome"], run["case_id"], run["perturb"]))
+                                 regions, [], run["outcome"], run["case_id"], run["perturb"]))
         else:
             if not visits or fault_count:
                 raise _Reject("malformed_event_order")
@@ -331,25 +381,38 @@ def _parse_run(run, patch_location, fault_reference):
     return visits
 
 
-# Dependency labels retain the consumer's role and expression cooccurrence.
-# Memory spans are half-open and are split, not rounded, at overlapping writes.
+# Labels keep expression cooccurrence (group) separate from completeness
+# (origin). Each fault input is independent; a branch's operands stay together.
+# Memory spans are half-open and split exactly at overlapping writes.
 def _slice(visit, normals):
     events = visit.events
     fault = events[-1]
-    labels = lambda role, group, width=8, signed=False: (role, group, width, signed)
     registers = defaultdict(set)
     memory = []
-    terminals = []
     postread = set()
-    groups = {"fault"}
-    fault_label = labels("direct_fault", "fault")
+    unresolved = set()
+    metadata = []
+    lifetime_barrier = False
+    lifetime_hazards = {}
+
+    def label(role, group, origin, width=8, signed=False):
+        return role, group, width, signed, origin
+
     for reg in fault["regs"]:
-        registers[reg].add(fault_label)
-    for span in fault["mem"]:
+        registers[reg].add(label("direct_fault", "fault", "fault:reg:%d" % reg))
+    for index, span in enumerate(fault["mem"]):
         start, end = _interval(span)
-        memory.append((start, end, fault_label))
+        memory.append((start, end, label("direct_fault", "fault", "fault:mem:%d" % index)))
+    object_label = label("direct_fault", "fault", "fault:object")
+    object_pending = "object_id" in fault
     branches = [(i, event) for i, event in enumerate(events) if event["kind"] == "branch"]
     selected = {i for i, _ in branches[-16:]}
+    branch_counts = defaultdict(int)
+    branch_origins = {}
+    for index, event in branches:
+        occurrence = branch_counts[event["pc"]]
+        branch_counts[event["pc"]] += 1
+        branch_origins[index] = "%x:%d" % (event["pc"], occurrence)
     divergences = set()
     for normal in normals:
         other = [event for event in normal.events if event["kind"] == "branch"]
@@ -359,80 +422,153 @@ def _slice(visit, normals):
                 selected.add(i)
                 divergences.add(i)
                 break
-    metadata = []
 
     def add_regs(ids, deps, role=None):
         for reg in ids:
-            for label in deps:
-                registers[reg].add((role or label[0], *label[1:]))
+            for dep in deps:
+                registers[reg].add((role or dep[0], *dep[1:]))
+
+    def unknown(deps, reason, pc):
+        for dep in deps:
+            unresolved.add((dep[4], reason, pc))
 
     for index in range(len(events) - 2, -1, -1):
         event = events[index]
         kind = event["kind"]
         if kind == "branch" and index in selected:
-            group = ("divergence:%d" if index in divergences else "branch:%d") % index
-            groups.add(group)
-            add_regs(event["src"], {labels("control_dep", group)})
-        elif kind == "def":
-            deps = registers.pop(event["dst"], set())
-            deps = {(role, group, event.get("width", width), event.get("signed", signed))
-                    for role, group, width, signed in deps}
+            origin = "branch:" + branch_origins[index]
+            group = ("divergence:" if index in divergences else "branch:") + branch_origins[index]
+            add_regs(event["src"], {label("control_dep", group, origin)})
+        elif kind == "unknown":
+            affected = set()
+            ids = list(registers) if event["all_regs"] else event["regs"]
+            for reg in ids:
+                affected.update(registers.pop(reg, ()))
+            remaining = []
+            spans = [_interval(span) for span in event["mem"]]
+            for lo, hi, dep in memory:
+                if event["all_mem"] or any(lo < end and start < hi for start, end in spans):
+                    affected.add(dep)
+                else:
+                    remaining.append((lo, hi, dep))
+            memory = remaining
+            if event["lifetime"]:
+                lifetime_barrier = True
+                for deps in registers.values():
+                    for dep in deps:
+                        if dep[4] not in lifetime_hazards:
+                            lifetime_hazards[dep[4]] = ((event["reason"], event["pc"]),)
+                for _, _, dep in memory:
+                    if dep[4] not in lifetime_hazards:
+                        lifetime_hazards[dep[4]] = ((event["reason"], event["pc"]),)
+                if object_pending:
+                    affected.add(object_label)
+                # Object-backed bytes cannot be traced across an unbounded
+                # lifetime transition, even when no explicit write is known.
+                for lo, hi, dep in memory:
+                    if any(r.kind == "heap" and lo < r.base + r.size and r.base < hi
+                           for r in visit.regions):
+                        affected.add(dep)
+            unknown(affected, event["reason"], event["pc"])
+        elif kind in ("def", "summary", "parallel_def"):
+            destinations = event["dst"] if kind == "parallel_def" else [event["dst"]]
+            # Remove every output before introducing inputs: aliases refer to
+            # the pre-operation value, never another output's new definition.
+            deps = set()
+            for destination in destinations:
+                deps.update(registers.pop(destination, ()))
+            if kind == "def":
+                deps = {(role, group, event.get("width", width), event.get("signed", signed), origin)
+                        for role, group, width, signed, origin in deps}
             add_regs(event["src"], deps)
+            if kind == "summary":
+                for span in event["mem"]:
+                    lo, hi = _interval(span)
+                    memory.extend((lo, hi, dep) for dep in deps)
         elif kind == "load":
             deps = registers.pop(event["dst"], set())
-            for role, group, _, _ in deps:
+            for role, group, _, _, origin in deps:
                 memory.append((event["addr"], event["addr"] + event["size"],
-                               labels(role, group, event["size"], event.get("signed", False))))
+                               label(role, group, origin, event["size"], event.get("signed", False))))
             add_regs(event["addr_regs"], deps, "addr_dep")
         elif kind in ("store", "overwrite", "copy", "sys_read", "alloc"):
             start = event["dst_addr"] if kind == "copy" else event["addr"]
             end = start + event["size"]
-            remaining, transferred = [], []
-            for lo, hi, label in memory:
+            remaining, transferred, preserved = [], set(), []
+            for lo, hi, dep in memory:
                 a, b = max(lo, start), min(hi, end)
                 if a >= b:
-                    remaining.append((lo, hi, label))
+                    remaining.append((lo, hi, dep))
                     continue
                 if lo < a:
-                    remaining.append((lo, a, label))
+                    remaining.append((lo, a, dep))
                 if b < hi:
-                    remaining.append((b, hi, label))
-                transferred.append(label)
+                    remaining.append((b, hi, dep))
                 if kind == "copy":
-                    # Append after the scan: memmove's overlapping input is a
-                    # pre-event dependency, never another write in this event.
                     offset = event["src_addr"] - start
-                    terminals.append((a + offset, b + offset, label))
+                    preserved.append((a + offset, b + offset, dep))
+                    transferred.add(dep)
+                elif kind == "alloc" and "old_addr" in event:
+                    prefix_end = min(b, start + event["preserved_size"])
+                    if a < prefix_end:
+                        offset = event["old_addr"] - start
+                        preserved.append((a + offset, prefix_end + offset, dep))
+                    if prefix_end < b:
+                        transferred.add(dep)
                 elif kind == "sys_read":
-                    postread.add(label[:2])
-            memory = remaining
-            if kind == "copy":
-                memory.extend(terminals)
-                terminals.clear()
-            elif kind in ("store", "overwrite"):
+                    postread.add(dep[:2])
+                else:
+                    transferred.add(dep)
+            memory = remaining + preserved
+            if kind in ("store", "overwrite"):
                 add_regs(event["src"], transferred)
-                add_regs(event.get("addr_regs", []), transferred, "addr_dep")
-            elif kind == "alloc":
+            add_regs(event.get("addr_regs", []), transferred, "addr_dep")
+            add_regs(event.get("size_regs", []), transferred)
+            if kind == "alloc":
                 deps = registers.pop(event.get("dst", -1), set())
-                if (event["object_id"] == fault.get("object_id") and
-                        event["generation"] == fault.get("generation")):
-                    deps.add(fault_label)
+                if object_pending and (event["object_id"], event["generation"]) == (
+                        fault["object_id"], fault["generation"]):
+                    deps.add(object_label)
+                    object_pending = False
                 deps.update(transferred)
+                for dep in deps:
+                    for reason, pc in lifetime_hazards.get(dep[4], ()):
+                        unknown((dep,), reason, pc)
                 add_regs(event["src"], deps)
-        elif kind == "free" and (event["object_id"], event["generation"]) == (
-                fault.get("object_id"), fault.get("generation")):
-            add_regs(event["src"], {fault_label}, "addr_dep")
-        if len(memory) + sum(map(len, registers.values())) > _MAX_WORK:
+        elif kind == "free" and object_pending and (event["object_id"], event["generation"]) == (
+                fault["object_id"], fault["generation"]):
+            add_regs(event["src"], {object_label}, "addr_dep")
+        if len(memory) + sum(map(len, registers.values())) + len(unresolved) > _MAX_WORK:
             raise _Reject("slice_capacity")
-    for reg in registers:
-        if reg >= 16 and registers[reg]:
-            raise _Reject("undefined_scratch_dependency")
-    # A fault object that existed at PATCH_LOC has observable allocator facts.
-    for region in visit.regions:
-        if region.kind == "heap" and (region.object_id, region.generation) == (
-                fault.get("object_id"), fault.get("generation")):
-            metadata.append((region.base, fault_label))
-    return registers, memory, metadata, postread, groups
+    for reg in list(registers):
+        if reg >= 16:
+            unknown(registers.pop(reg), "undefined_scratch_dependency", fault["pc"])
+        elif visit.region(visit.regs[reg]) is not None:
+            for dep in registers[reg]:
+                for reason, pc in lifetime_hazards.get(dep[4], ()):
+                    unknown((dep,), reason, pc)
+    for lo, hi, dep in memory:
+        if dep[4] in lifetime_hazards and visit.pointer_leaf(lo, hi - lo):
+            for reason, pc in lifetime_hazards.get(dep[4], ()):
+                unknown((dep,), reason, pc)
+    if object_pending:
+        for region in visit.regions:
+            if region.kind == "heap" and (region.object_id, region.generation) == (
+                    fault["object_id"], fault["generation"]):
+                metadata.append((region.base, object_label))
+    for reg, deps in registers.items():
+        region = visit.region(visit.regs[reg])
+        if region is not None and not region.lifetime_known:
+            unknown(deps, "unknown_object_lifetime", fault["pc"])
+    for lo, hi, dep in memory:
+        if any(not region.lifetime_known and lo < region.base + region.size and region.base < hi
+               for region in visit.regions):
+            unknown((dep,), "unknown_object_lifetime", fault["pc"])
+    for target, dep in metadata:
+        region = visit.region(target)
+        if region is not None and not region.lifetime_known:
+            unknown((dep,), "unknown_object_lifetime", fault["pc"])
+    return registers, memory, metadata, postread, unresolved, lifetime_barrier
 
 
 def _pointer_cells(visit, region):
@@ -581,11 +717,17 @@ def _evaluate(visit, slot):
             for offset in steps:
                 if pointer == 0:
                     return "NULL", None, None
+                pointed = visit.region(pointer)
+                if pointed is not None and not pointed.lifetime_known:
+                    return "UNKNOWN_LIFETIME", None, None
                 status, pointer, _ = visit.read(pointer + offset, 8)
                 if status != "OK":
                     return status, None, None
             if pointer == 0:
                 return "NULL", None, None
+            pointed = visit.region(pointer)
+            if pointed is not None and not pointed.lifetime_known:
+                return "UNKNOWN_LIFETIME", None, None
             if kind == "heap_meta":
                 region = visit.region(pointer)
                 if region is None or region.kind != "heap":
@@ -611,7 +753,7 @@ def _evaluate(visit, slot):
 def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                       patch_location: int, fault_reference: int,
                       max_slots: int = 64) -> dict:
-    """Return a schema-1 plan or explicit diagnostics without partial acceptance.
+    """Return a schema-1 plan with complete evidence for every admitted slot.
 
     Cases require both perturbations. Exact-GPR, same-hit, same-perturbation
     opposite-outcome visits form the contrastive pairs; *all* captured visits
@@ -626,13 +768,34 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
     plan = {"schema_version": 1, "artifact_orig_sha256": artifact_orig_sha256.lower(),
             "patch_location": hex(patch_location), "fault_reference": hex(fault_reference),
             "analysis_status": "no_additional_separating_slot", "unobservable_reason": None,
+            "analysis_completeness": "complete", "unresolved_origins": [],
             "alloc_hooks": [], "slots": [], "cooccurrence_groups": [],
             "diagnostics": [], "rejected_candidates": []}
+
+    def order_unresolved():
+        plan["unresolved_origins"].sort(key=lambda item: (
+            item["case_id"], item["perturb"], item["hit_id"], item["origin"], item["reason"], item["pc"]))
 
     def fail(code, **context):
         plan["analysis_status"] = code
         plan["diagnostics"].append({"code": code, **context})
+        order_unresolved()
         return plan
+
+    unresolved_seen = set()
+
+    def record_unresolved(visit, origin, reason, pc):
+        identity = (visit.case, visit.perturb, visit.hit, origin, reason, pc)
+        if identity in unresolved_seen:
+            return True
+        plan["analysis_completeness"] = "partial"
+        if len(plan["unresolved_origins"]) >= _MAX_UNRESOLVED:
+            return False
+        unresolved_seen.add(identity)
+        plan["unresolved_origins"].append({"case_id": visit.case, "perturb": visit.perturb,
+                                           "hit_id": visit.hit, "origin": origin,
+                                           "reason": reason, "pc": pc})
+        return True
 
     visits = []
     by_case = defaultdict(dict)
@@ -693,25 +856,42 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
             raise _Reject("candidate_capacity")
 
     try:
+        slices = []
+        incomplete = set()
         for index, visit in enumerate(visits):
-            # Only the final fault window supplies slice seeds. Earlier visits
-            # are still evaluated below, including those without matching GPRs.
+            # Earlier windows still participate in every admission gate below.
             if visit.outcome != "target_crash" or not visit.events or visit.events[-1]["kind"] != "fault":
                 continue
-            registers, memory, metadata, origins, _ = _slice(visit, paired_normals[index])
+            sliced = _slice(visit, paired_normals[index])
+            slices.append((index, sliced))
+            for origin, reason, pc in sorted(sliced[4]):
+                incomplete.add((visit.case, visit.hit, origin))
+                if not record_unresolved(visit, origin, reason, pc):
+                    raise _Reject("unresolved_origin_capacity")
+        if incomplete:
+            plan["analysis_completeness"] = "partial"
+        for index, sliced in slices:
+            visit = visits[index]
+            registers, memory, metadata, origins, _, lifetime_barrier = sliced
+            complete = lambda dep: (visit.case, visit.hit, dep[4]) not in incomplete
+            metadata = [(target, dep) for target, dep in metadata if complete(dep) and not lifetime_barrier]
             postread |= any(role != "addr_dep" for role, _ in origins)
             main_livein |= bool(metadata)
             for reg, labels in sorted(registers.items()):
-                for label in labels:
+                for label in sorted(labels):
+                    if not complete(label):
+                        continue
                     slot = {"kind": "reg", "root": {"kind": "reg", "reg": _REGS[reg]},
                             "offsets": [], "width": label[2], "signed": label[3]}
                     admit(slot, label, (visit.case, label[1]))
                     if label[0] != "addr_dep" and visit.region(visit.regs[reg]) is None:
                         main_livein = True
                     region = visit.region(visit.regs[reg])
-                    if region is not None and region.kind == "heap":
+                    if region is not None and region.kind == "heap" and not lifetime_barrier:
                         metadata.append((visit.regs[reg], label))
             for start, end, label in sorted(set(memory)):
+                if not complete(label):
+                    continue
                 targets += 1
                 if label[0] != "addr_dep":
                     main_livein = True
@@ -726,7 +906,7 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                                         (visit.pointer_leaf(start, width) or
                                          any(_evaluate(normal, slot)[0] == "POINTER_VALUE"
                                              for normal in paired_normals[index])))
-                        if pointer_cell:
+                        if pointer_cell and not lifetime_barrier:
                             root = ({"kind": "global", "rva": slot["rva"]}
                                     if slot["kind"] == "global" else slot["root"])
                             offsets = [] if slot["kind"] == "global" else slot["offsets"]
@@ -738,7 +918,7 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                     reachable_targets += reachable
                     unreachable_targets += not reachable
                     region = visit.region(start)
-                    if region is not None and region.kind == "heap":
+                    if region is not None and region.kind == "heap" and not lifetime_barrier:
                         metadata.append((start, label))
                     start += width
             for target, label in metadata:
@@ -752,7 +932,7 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                                     "max_depth": 4, "max_pointer_cells": _MAX_POINTER_CELLS})
     if postread:
         plan["diagnostics"].append({"code": "ORIGIN_POST_PATCH_SYSCALL"})
-    if postread and not main_livein:
+    if postread and not main_livein and not plan["unresolved_origins"]:
         plan["analysis_status"] = "post_patch_input_read"
         plan["unobservable_reason"] = "post-patch-input-read"
         # Address-only facts do not make newly read input observable upstream.
@@ -765,7 +945,14 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
         values = [_evaluate(visit, slot) for visit in visits]
         statuses = {value[0] for value in values}
         reason = None
-        if "UNINIT_OBSERVED" in statuses:
+        if "UNKNOWN_LIFETIME" in statuses:
+            reason = "unknown_object_lifetime"
+            for visit, value in zip(visits, values):
+                if value[0] == "UNKNOWN_LIFETIME":
+                    for label in sorted(entry["labels"]):
+                        if not record_unresolved(visit, label[4], reason, fault_reference):
+                            return fail("unresolved_origin_capacity")
+        elif "UNINIT_OBSERVED" in statuses:
             reason = "uninitialized_byte_or_pointer"
         elif "POINTER_VALUE" in statuses:
             reason = "pointer_value_not_scalar"
@@ -820,7 +1007,7 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
         if len(selected) >= max_slots:
             plan["rejected_candidates"].append({"candidate": entry["slot"], "reason": "slot_cap"})
             continue
-        slot = dict(entry["slot"], id=len(selected), slice_role=entry["role"],
+        slot = dict(entry["slot"], id=len(selected), slice_role=entry["role"], evidence_complete=True,
                     semantic_kind="size_or_index" if entry["slot"]["kind"] == "heap_meta" else "scalar",
                     nullable_observed=any(v[0] == "NULL" for v in entry["values"]),
                     availability_discriminating=entry["availability"],
@@ -844,6 +1031,9 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                            for i, site in enumerate(sites)]
     if selected:
         plan["analysis_status"] = "ok"
+    elif plan["unresolved_origins"]:
+        return fail("incomplete_dependencies")
     elif targets and not reachable_targets:
         plan["analysis_status"] = "unreachable_from_patch_roots"
+    order_unresolved()
     return plan

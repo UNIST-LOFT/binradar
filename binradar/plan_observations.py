@@ -42,6 +42,9 @@ class _Budget:
     def __init__(self, seconds: float):
         self.seconds = seconds
         self.expires = time.monotonic() + seconds
+        # One shared budget: keep a bounded final portion for analyzing completed
+        # pairs rather than letting the last guest consume the entire allowance.
+        self.analysis_reserve = min(60.0, seconds / 4)
         self.phase = "preparation"
 
     def _expire(self, *_):
@@ -52,6 +55,9 @@ class _Budget:
         if remaining <= 0:
             self._expire()
         return remaining
+
+    def collection_remaining(self) -> float:
+        return max(0.0, self.remaining() - self.analysis_reserve)
 
     def __enter__(self):
         remaining = self.remaining()
@@ -234,7 +240,7 @@ def _read_trace(path: Path, remaining: int) -> tuple[list[dict], int]:
             if not isinstance(record, dict):
                 raise AnalysisError("invalid trace record")
             records.append(record)
-    if (not records or records[0] != {"kind": "header", "schema_version": 1}
+    if (not records or records[0] != {"kind": "header", "schema_version": 2}
             or records[-1].get("kind") != "end"):
         raise AnalysisError("incomplete/unsupported native analysis trace")
     return records, remaining - size
@@ -303,7 +309,9 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                                "sha256": copied, "path": str(destination.relative_to(output))})
     tracer = str(Path(paths.TRACER_BIN).resolve(strict=True))
     runs, remaining = [], _MAX_TRACE_BYTES
-    unsupported = None
+    capture_failures = []
+    collection = plan["collection"]
+    collection["status"] = "collecting"
     with tempfile.TemporaryDirectory(prefix="binradar-observations-") as temporary:
         root = Path(temporary)
         # A stable guest path/argv/environment length keeps full-GPR collisions
@@ -327,10 +335,16 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
         (output / "plt_info.txt").write_bytes(plt_bytes)
         budget.phase = "collection"
         for index, (case, state) in enumerate(zip(selected, states)):
-            budget.remaining()
+            if budget.collection_remaining() <= 0:
+                collection["status"] = "budget_exhausted"
+                break
             case_runs = []
             state["status"] = "running"
             for perturb in (85, 170):
+                if budget.collection_remaining() <= 0:
+                    collection["status"] = "budget_exhausted"
+                    state["status"] = "excluded"
+                    break
                 shutil.rmtree(scratch)
                 scratch.mkdir(mode=0o700)
                 shutil.copyfile(frozen, scratch / "subject.orig")
@@ -347,12 +361,20 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                 state["attempts"].append(attempt)
                 result = None
                 try:
+                    allowance = budget.collection_remaining()
+                    if allowance <= 0:
+                        collection["status"] = "budget_exhausted"
+                        attempt["status"] = "not_started"
+                        state["status"] = "excluded"
+                        break
                     result = _run_worker([tracer, "-d", "page", "subject.orig", *arguments],
-                                         scratch, environment, budget.remaining(), prefix)
+                                         scratch, environment, allowance, prefix)
                     attempt["returncode"] = result
                 except (subprocess.TimeoutExpired, PlanningTimeout) as error:
                     attempt.update(status="timeout", detail=str(error))
                     state["status"] = "excluded"
+                    plan["diagnostics"].append({"code": "worker_timeout", "case_id": case["case_id"],
+                                                "perturb": perturb, "detail": str(error)})
                     if isinstance(error, PlanningTimeout):
                         raise
                 finally:
@@ -372,19 +394,19 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                     records, _ = _read_trace(prefix.with_suffix(".jsonl"), _MAX_TRACE_BYTES)
                     status = records[-1].get("status")
                     if status != "ok":
-                        # Unsupported semantics remain a plan-wide veto, even if
-                        # another perturbation of this case later fails.
-                        unsupported = unsupported or str(status or "incomplete_capture")
-                    else:
-                        faults = [record for record in records if record.get("kind") == "fault"]
-                        if case["outcome"] == "normal":
-                            if faults or result != 0:
-                                raise AnalysisError(f"normal input did not replay normally (exit {result})")
-                        elif not faults or faults[-1].get("pc") != args.fault_reference:
-                            actual = [hex(record["pc"]) if type(record.get("pc")) is int else record.get("pc")
-                                      for record in faults]
-                            raise AnalysisError(f"target input fault reference mismatch: expected "
-                                                f"{hex(args.fault_reference)}, observed {actual}")
+                        # Lost/corrupt capture never contributes a half case.
+                        # Complete schema-2 unknown events are handled by slicing.
+                        capture_failures.append(str(status or "incomplete_capture"))
+                        raise AnalysisError(f"native capture is incomplete: {capture_failures[-1]}")
+                    faults = [record for record in records if record.get("kind") == "fault"]
+                    if case["outcome"] == "normal":
+                        if faults or result != 0:
+                            raise AnalysisError(f"normal input did not replay normally (exit {result})")
+                    elif not faults or faults[-1].get("pc") != args.fault_reference:
+                        actual = [hex(record["pc"]) if type(record.get("pc")) is int else record.get("pc")
+                                  for record in faults]
+                        raise AnalysisError(f"target input fault reference mismatch: expected "
+                                            f"{hex(args.fault_reference)}, observed {actual}")
                 except ValueError as error:
                     attempt.update(status="unavailable", detail=str(error))
                     state["status"] = "excluded"
@@ -398,17 +420,22 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                 runs.extend(case_runs)
                 state["status"] = "complete"
                 counts["completed"] += 1
+            if budget.collection_remaining() <= 0:
+                collection["status"] = "budget_exhausted"
+                break
+        else:
+            collection["status"] = "complete"
+    if collection["status"] == "budget_exhausted":
+        plan["diagnostics"].append({"code": "collection_budget_exhausted", "phase": "collection",
+                                    "completed_cases": counts["completed"]})
     budget.phase = "identity"
     if _sha256(original) != digest:
         raise AnalysisError("original artifact changed during analysis")
     if args.concrete_run and _concrete_source(run) != source_identity:
         raise AnalysisError("concrete producer changed during observation planning")
     budget.phase = "analysis"
-    if unsupported:
-        plan["analysis_status"] = unsupported
-        plan["diagnostics"].append({"code": unsupported})
-    elif {run["outcome"] for run in runs} != {"target_crash", "normal"}:
-        plan["analysis_status"] = "no_contrastive_pairs"
+    if {run["outcome"] for run in runs} != {"target_crash", "normal"}:
+        plan["analysis_status"] = capture_failures[0] if capture_failures else "no_contrastive_pairs"
         plan["diagnostics"].append({"code": "insufficient_complete_cases"})
     else:
         analysis = plan_observations(runs, artifact_orig_sha256=digest,
@@ -430,7 +457,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--test-cmd", help="shell-quoted argv, not a shell command; @@ substitutes the input")
     parser.add_argument("--output-dir", type=Path, default=Path("observation-analysis"), help="new private output directory")
     parser.add_argument("--timeout", type=float, default=900,
-                        help="total planning wall-time budget in seconds (default: 900; maximum: 3600)")
+                        help="total planning wall-time budget in seconds (default: 900; maximum: 3600); "
+                             "collection reserves min(60, timeout/4) seconds for analysis")
     parser.add_argument("--max-events", type=int, default=2000000)
     parser.add_argument("--max-slots", type=int, default=64)
     args = parser.parse_args(argv)
@@ -454,15 +482,19 @@ def main(argv: list[str] | None = None) -> int:
             "alloc_hooks": [], "slots": [], "cooccurrence_groups": [],
             "collection": {"timeout_seconds": args.timeout, "cases": []}}
     budget = _Budget(args.timeout)
+    plan["collection"].update(status="not_started", analysis_reserve_seconds=budget.analysis_reserve,
+                              budget_seconds=args.timeout - budget.analysis_reserve)
     try:
         with budget:
             _collect(args, output, plan, budget)
     except (PlanningTimeout, subprocess.TimeoutExpired) as error:
+        plan["collection"]["status"] = "total_budget_exhausted"
         plan.update(analysis_status="timeout", unobservable_reason=None,
                     alloc_hooks=[], slots=[], cooccurrence_groups=[])
         plan["diagnostics"].append({"code": "planning_timeout", "phase": budget.phase, "detail": str(error)})
     except (OSError, ValueError, TypeError, KeyError, ELFError, subprocess.SubprocessError) as error:
         failed = True
+        plan["collection"]["status"] = "failed"
         plan.update(analysis_status="execution_error", unobservable_reason=None,
                     alloc_hooks=[], slots=[], cooccurrence_groups=[])
         plan["diagnostics"].append({"reason": type(error).__name__, "detail": str(error)})

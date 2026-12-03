@@ -19,6 +19,17 @@ def native_tools(monkeypatch):
         monkeypatch.setattr(paths, name.upper() + "_BIN", executable)
 
 
+def _startup_relocations(elf):
+    for section in elf.iter_sections():
+        if section["sh_type"] not in ("SHT_REL", "SHT_RELA"):
+            continue
+        symbols = elf.get_section(section["sh_link"])
+        for relocation in section.iter_relocations():
+            if (relocation["r_info_type"] in (6, 7) and
+                    symbols.get_symbol(relocation["r_info_sym"]).name == "__libc_start_main"):
+                yield relocation
+
+
 @pytest.fixture(scope="module")
 def images(tmp_path_factory):
     root = tmp_path_factory.mktemp("model-images")
@@ -50,6 +61,8 @@ int main(int argc, char **argv) {
             for index, relocation in enumerate(
                 elf.get_section_by_name(".rela.plt").iter_relocations())
         }
+        startup, = _startup_relocations(elf)
+        expected["__libc_start_main_got"] = startup["r_offset"] - base
 
     source = root / "libc.c"
     source.write_text("""
@@ -97,6 +110,39 @@ def test_cli_without_path_preserves_plt_and_libc_models(
     assert {name: rows[(target.name, name)] for name in expected} == expected
     assert any(image.startswith("libc.so") and name == "malloc" for image, name in rows)
     assert not (tmp_path / "injected").exists()
+
+
+@pytest.mark.parametrize("pie", [False, True], ids=["exec", "pie"])
+@pytest.mark.parametrize("indirect", [False, True], ids=["jump-slot", "glob-dat"])
+def test_startup_got_metadata_matches_actual_relocation(tmp_path, native_tools, pie, indirect):
+    source = tmp_path / "startup.S"
+    call = "call *__libc_start_main@GOTPCREL(%rip)" if indirect else "call __libc_start_main@PLT"
+    source.write_text(
+        '.global _start, main\n.text\n_start:\n'
+        'lea main(%rip),%rdi\n'
+        'mov (%rsp),%rsi\n'
+        'lea 8(%rsp),%rdx\n' + call + '\nud2\n'
+        'main: xor %eax,%eax\nret\n'
+        '.section .note.GNU-stack,"",@progbits\n')
+    guest = tmp_path / "startup"
+    subprocess.run(["cc", "-nostartfiles", "-pie" if pie else "-no-pie",
+                    str(source), "-o", str(guest)],
+                   check=True, capture_output=True, timeout=10)
+    with guest.open("rb") as stream:
+        elf = ELFFile(stream)
+        base = min(segment["p_vaddr"] for segment in elf.iter_segments()
+                   if segment["p_type"] == "PT_LOAD" and segment["p_flags"] & 1)
+        relocation, = _startup_relocations(elf)
+        assert relocation["r_info_type"] == (6 if indirect else 7)
+        expected = relocation["r_offset"] - base
+    table = tmp_path / "models.txt"
+    result = subprocess.run(paths.find_models_command(str(guest), str(table), isolated=True),
+                            env={**os.environ, "PATH": ""}, capture_output=True,
+                            text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    rows = _rows(table.read_text())
+    assert rows[(guest.name, "__libc_start_main_got")] == expected
+    assert (guest.name, "__libc_start_main") not in rows
 
 
 def test_versioned_weak_symbols_but_not_ifunc_resolvers(tmp_path, native_tools, images):

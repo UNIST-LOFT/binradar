@@ -227,6 +227,51 @@ def test_plain_original_runs_with_cleared_observation_authority(tmp_path, runtim
     assert result.returncode == 0, (result.stdout, result.stderr)
 
 
+@pytest.mark.parametrize("defect", [None, "missing-proof", "false-proof", "integer-proof", "empty",
+                                    "missing-origin", "missing-completeness", "false-complete",
+                                    "wrong-seed", "wrong-pc", "too-many-origins"])
+def test_partial_plan_requires_certified_slots_and_typed_origins(tmp_path, defect):
+    from binradar.observation_plan import load_observation_plan
+
+    origin = {"case_id": "target:0", "perturb": 85, "hit_id": 0,
+              "origin": "fault:reg:16", "reason": "unknown-helper", "pc": 0x401020}
+    slot = {"id": 0, "kind": "reg", "root": {"kind": "reg", "reg": "rax"},
+            "width": 4, "signed": False, "evidence_complete": True}
+    plan = {"schema_version": 1, "analysis_status": "ok", "analysis_completeness": "partial",
+            "artifact_orig_sha256": "a" * 64, "patch_location": "0x401000",
+            "slots": [slot], "unresolved_origins": [origin]}
+    if defect == "missing-proof":
+        del slot["evidence_complete"]
+    elif defect == "false-proof":
+        slot["evidence_complete"] = False
+    elif defect == "integer-proof":
+        slot["evidence_complete"] = 1
+    elif defect == "empty":
+        plan.update(slots=[], analysis_status="no_additional_separating_slot")
+    elif defect == "missing-origin":
+        plan["unresolved_origins"] = []
+    elif defect == "missing-completeness":
+        del plan["analysis_completeness"]
+    elif defect == "false-complete":
+        plan["analysis_completeness"] = "complete"
+    elif defect == "wrong-seed":
+        origin["perturb"] = True
+    elif defect == "wrong-pc":
+        origin["pc"] = "0x401020"
+    elif defect == "too-many-origins":
+        plan["unresolved_origins"] *= 1025
+    path = tmp_path / "observation-plan.json"
+    path.write_text(json.dumps(plan))
+    if defect:
+        with pytest.raises(ValueError):
+            load_observation_plan(path)
+    else:
+        admitted, binding = load_observation_plan(path, original_sha256="a" * 64, patch_location=0x401000)
+        assert binding["count"] == 1
+        assert admitted["analysis_completeness"] == "partial"
+        assert admitted["slots"][0]["evidence_complete"] is True
+
+
 def test_legacy_artifact_without_bound_sidecar_is_rejected(tmp_path):
     artifact = tmp_path / "old.brcached"
     artifact.write_bytes(b"old cache")
