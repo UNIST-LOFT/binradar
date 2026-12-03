@@ -110,7 +110,7 @@ def test_real_observation_command(tmp_path, observation_guests, post_read):
     plan = json.loads(path.read_text())
     assert result.returncode == 0, (plan, result.stdout, result.stderr)
     if post_read:
-        assert plan["analysis_status"] == "post_patch_input_read", plan
+        assert plan["analysis_status"] == "no_additional_separating_slot", plan
         assert plan["unobservable_reason"] == "post-patch-input-read"
         assert plan["slots"] == []
     else:
@@ -439,7 +439,7 @@ def test_total_deadline_is_not_restarted_for_each_worker(tmp_path, observation_g
     assert planner.main(command) == 0
     elapsed = time.monotonic() - started
     plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
-    assert plan["analysis_status"] == "no_contrastive_pairs", plan
+    assert plan["analysis_status"] == "missing_target_crash", plan
     assert plan["slots"] == []
     assert len(budgets) == 3 and all(0 < value < .6 for value in budgets)
     assert all(value < budgets[0] for value in budgets[1:])
@@ -536,10 +536,9 @@ def test_complete_unknown_effect_trace_reaches_admission(tmp_path, observation_g
     plan = json.loads(path.read_text())
     assert plan["corpus_counts"]["completed"] == 2
     if consumed:
-        assert plan["analysis_status"] == "incomplete_dependencies", plan
+        assert plan["analysis_status"] == "no_additional_separating_slot", plan
         assert not plan["slots"] and plan["unresolved_origins"]
-        with pytest.raises(ValueError, match="diagnostic-only"):
-            load_observation_plan(path)
+        assert load_observation_plan(path)[1]["count"] == 0
     else:
         assert plan["analysis_status"] == "ok", plan
         assert load_observation_plan(path)[1]["count"] >= 1
@@ -575,7 +574,7 @@ def test_total_deadline_also_bounds_host_work(tmp_path, observation_guests, monk
     assert plan["collection"]["elapsed_seconds"] < deadline + .5
 
 
-def test_missing_normal_corpus_is_diagnostic_without_execution(tmp_path, observation_guests, monkeypatch):
+def test_target_only_corpus_still_discovers_fault_values(tmp_path, observation_guests):
     import hashlib
     from binradar import binradar_verifier as verifier, plan_observations as planner
 
@@ -595,14 +594,15 @@ def test_missing_normal_corpus_is_diagnostic_without_execution(tmp_path, observa
         "[minimizer] [baseline] [version 1] [baseline original]\n"
         f"[testcase] [original-result] [id 0] [file 0] [input-sha256 {digest}] {observation.serialize()} [time 0]\n"
         "[minimizer] [done]\n")
-    monkeypatch.setattr(planner, "_run_worker", lambda *a: pytest.fail("no contrast outcome; do not execute"))
     assert planner.main(["--binary", str(guest), "--patch-location", hex(symbols["patch_site"]),
                          "--fault-reference", hex(symbols["fault_site"]), "--concrete-run", str(corpus),
                          "--output-dir", str(tmp_path / "plan")]) == 0
     plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
-    assert plan["analysis_status"] == "no_contrastive_pairs"
-    assert plan["slots"] == []
-    assert plan["diagnostics"] == [{"code": "missing_outcome", "outcomes": ["normal"]}]
+    assert plan["analysis_status"] == "ok", plan
+    assert any(slot["kind"] == "global" and int(slot["rva"], 16) == symbols["value"]
+               for slot in plan["slots"]), plan
+    assert {"code": "missing_outcome", "outcomes": ["normal"]} in plan["diagnostics"]
+    assert plan["corpus_counts"]["completed"] == 1
     assert plan["collection"]["timeout_seconds"] == 900
 
 

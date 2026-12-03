@@ -46,6 +46,7 @@ def runtime_artifact(tmp_path_factory, request):
 #include <stdlib.h>
 #include <stdint.h>
 #include <sys/mman.h>
+#include <string.h>
 struct item { struct item *next; uint32_t value; };
 unsigned char guarded_page[8192] __attribute__((aligned(4096)));
 extern void observe(struct item *);
@@ -61,6 +62,19 @@ int main(int argc, char **argv) {
     if (mode == 'n') root = 0;
     if (mode == 'u') root = (struct item *)0x12345000;
     if (mode == 'p' && mprotect(guarded_page, 4096, PROT_NONE)) return 4;
+    struct item local = {leaf, 9};
+    if (mode == 's') root = &local;
+    if (mode == 'i') {
+        void *(*volatile allocate)(size_t) = malloc;
+        root = allocate(sizeof(*root));
+        if (!root) return 3;
+        *root = local;
+    }
+    if (mode == 'd') {
+        root = (struct item *)strdup("abcdefghijklmnop");
+        if (!root) return 3;
+        *root = local;
+    }
     observe(root);
     return 0;
 }
@@ -163,6 +177,9 @@ def _capture(tmp_path, runtime_artifact, engine, mode="l", descriptor="p0"):
     ("f", ((0, 3, 0), (7, 0, 16))),
     ("o", ((0, 4, 0), (7, 0, 16))),
     ("p", ((2, 0, 0), (0, 42, 16))),
+    ("s", ((0, 0, 2), (7, 42, 0))),
+    ("i", ((0, 0, 2), (7, 42, 0))),
+    ("d", ((0, 0, 2), (7, 42, 0))),
 ])
 def test_real_capture_is_equal_across_engines(tmp_path, runtime_artifact, engine, mode, expected):
     captured = _capture(tmp_path, runtime_artifact, engine, mode)
@@ -228,8 +245,9 @@ def test_plain_original_runs_with_cleared_observation_authority(tmp_path, runtim
 
 
 @pytest.mark.parametrize("defect", [None, "missing-proof", "false-proof", "integer-proof", "empty",
-                                    "missing-origin", "missing-completeness", "false-complete",
-                                    "wrong-seed", "wrong-pc", "too-many-origins"])
+                                    "bounded-empty", "bad-discovery", "missing-origin",
+                                    "missing-completeness", "false-complete", "wrong-seed", "wrong-pc",
+                                    "too-many-origins"])
 def test_partial_plan_requires_certified_slots_and_typed_origins(tmp_path, defect):
     from binradar.observation_plan import load_observation_plan
 
@@ -248,6 +266,11 @@ def test_partial_plan_requires_certified_slots_and_typed_origins(tmp_path, defec
         slot["evidence_complete"] = 1
     elif defect == "empty":
         plan.update(slots=[], analysis_status="no_additional_separating_slot")
+    elif defect == "bounded-empty":
+        plan.update(slots=[], analysis_status="no_additional_separating_slot",
+                    discovery_complete=False, unresolved_origins=[])
+    elif defect == "bad-discovery":
+        plan["discovery_complete"] = 0
     elif defect == "missing-origin":
         plan["unresolved_origins"] = []
     elif defect == "missing-completeness":
@@ -262,14 +285,99 @@ def test_partial_plan_requires_certified_slots_and_typed_origins(tmp_path, defec
         plan["unresolved_origins"] *= 1025
     path = tmp_path / "observation-plan.json"
     path.write_text(json.dumps(plan))
-    if defect:
+    if defect not in (None, "empty", "bounded-empty"):
         with pytest.raises(ValueError):
             load_observation_plan(path)
     else:
         admitted, binding = load_observation_plan(path, original_sha256="a" * 64, patch_location=0x401000)
-        assert binding["count"] == 1
+        assert binding["count"] == len(plan["slots"])
         assert admitted["analysis_completeness"] == "partial"
-        assert admitted["slots"][0]["evidence_complete"] is True
+        assert admitted["unresolved_origins"] == plan["unresolved_origins"]
+        assert admitted.get("discovery_complete", True) == (defect != "bounded-empty")
+        if admitted["slots"]:
+            assert admitted["slots"][0]["evidence_complete"] is True
+
+
+@pytest.mark.parametrize("allocation_root", [False, True], ids=["register-root", "return-pc-root"])
+def test_analyzed_heap_plan_builds_and_captures(tmp_path, allocation_root):
+    from binradar import plan_observations as planner
+    from binradar.observation_plan import _allocator_calls
+
+    source = tmp_path / "heap.c"
+    source.write_text(r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+extern void observe(uint32_t *);
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    FILE *input = fopen(argv[1], "rb");
+    uint32_t *value = malloc(16);
+    if (!input || !value) return 3;
+    *value = (unsigned char)fgetc(input);
+    fclose(input);
+    observe(value);
+    return 1;
+}
+__asm__(".text\n.globl observe,patch_site,fault_site\nobserve:\npatch_site:\n"
+        "mov $42,%eax\nmov (%rdi),%ecx\nxor %edx,%edx\nfault_site:\ndiv %ecx\nret\n");
+''')
+    original = tmp_path / "fixture.orig"
+    subprocess.run(["cc", "-O0", "-fno-pie", "-no-pie", "-fno-builtin", str(source),
+                    "-o", str(original)], check=True, capture_output=True, timeout=10)
+    symbols = {fields[2]: int(fields[0], 16)
+               for line in subprocess.check_output(["nm", "-n", str(original)], text=True).splitlines()
+               if len(fields := line.split()) == 3}
+    crash, normal = tmp_path / "crash", tmp_path / "normal"
+    crash.write_bytes(b"\0")
+    normal.write_bytes(b"\1")
+    output = tmp_path / "analysis"
+    assert planner.main(["--binary", str(original), "--patch-location", hex(symbols["patch_site"]),
+                         "--fault-reference", hex(symbols["fault_site"]), "--crash-input", str(crash),
+                         "--normal-input", str(normal), "--output-dir", str(output),
+                         "--timeout", "8"]) == 0
+    plan = json.loads((output / "observation-plan.json").read_text())
+    assert plan["analysis_status"] == "ok", plan
+    payloads = [slot["id"] for slot in plan["slots"] if slot["kind"] == "deref_chain"
+                and slot["root"]["kind"] == "reg" and slot["offsets"] == [0]]
+    metadata = [slot["id"] for slot in plan["slots"] if slot["kind"] == "heap_meta"
+                and slot["meta_op"] == "obj_size" and not slot["offsets"]]
+    assert payloads and metadata, plan
+    if allocation_root:
+        # Exercise the trace's return-PC identity through real E9 hooks, not a
+        # presumed five-byte call address or a source-only table assertion.
+        ret = next(ret for _, ret, kind in _allocator_calls(original) if kind == 0)
+        selected_root = plan["slots"][payloads[0]]["root"]
+        for slot in plan["slots"]:
+            if slot.get("root") == selected_root:
+                slot["root"] = {"kind": "alloc_site", "site_pc": hex(ret), "selection": "last"}
+        plan["alloc_hooks"] = [{"site_id": 0, "kind": "tracked_allocator", "ret_pc": hex(ret)}]
+    (tmp_path / "observation-plan.json").write_text(json.dumps(plan))
+    (tmp_path / "stack-size").write_text("0\n")
+    (tmp_path / "patch-destination").write_text("0\n")
+    shutil.copyfile(paths.BRPATCH_SOURCE, tmp_path / "brpatch.c")
+    settings = {"BINARY": "fixture", "PATCH_LOC": hex(symbols["patch_site"]), "TEST_CMD": "@@"}
+    binradar_setup.build_cached_binary(tmp_path, tmp_path, settings,
+                                      predicates.PredicateFamily.GENERIC_ERM, None, persist_metadata=False)
+    artifact = tmp_path / "fixture.brcached"
+    binding = load_observation_binding(tmp_path)
+    environment = {"PATCH_ID": "0", "TAOSC_PRED": "p0", "PATCH_FD": "2", "BRCACHE_STACK_SIZE": "0",
+                   **artifact_observation_environment(artifact)}
+    with (tmp_path / "heap.brch").open("wb") as stream:
+        environment["PATCH_CACHED_FD"] = str(stream.fileno())
+        result = subprocess.run([str(artifact), str(normal)], env=environment, pass_fds=(stream.fileno(),),
+                                capture_output=True, timeout=5)
+    assert result.returncode == 1, result.stderr
+    captures, error = predicates.parse_cached_snapshots(
+        (tmp_path / "heap.brch").read_bytes(), expected_observation_count=binding["count"],
+        expected_observation_plan_crc32=binding["plan_crc32"])
+    assert error is None and len(captures) == 1
+    capture = captures[0]
+    for slot in payloads:
+        assert capture.observation_status[slot] == 0 and capture.observation_values[slot] == 1
+    for slot in metadata:
+        assert capture.observation_status[slot] == 0 and capture.observation_values[slot] == 16
+    assert capture.stack == b""
 
 
 def test_legacy_artifact_without_bound_sidecar_is_rejected(tmp_path):
@@ -294,4 +402,14 @@ def test_plan_codegen_rejects_foreign_original_and_out_of_bounds_root(tmp_path, 
     plan["slots"][0]["rva"] = "0x1"
     plan_path.write_text(json.dumps(plan))
     with pytest.raises(ValueError, match="outside writable"):
+        prepare_observation_plan(work, work / "fixture.orig", int(settings["PATCH_LOC"], 0))
+    plan["slots"] = [{"id": 0, "kind": "deref_chain", "root": {"kind": "stack", "offset": 512},
+                      "offsets": [0], "width": 4, "signed": False}]
+    plan_path.write_text(json.dumps(plan))
+    binding = prepare_observation_plan(work, work / "fixture.orig", int(settings["PATCH_LOC"], 0))
+    assert binding["count"] == 1
+    assert (work / "stack-size").read_text() == "128\n"
+    plan["slots"][0]["root"]["offset"] = 4096
+    plan_path.write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match="observation stack extent"):
         prepare_observation_plan(work, work / "fixture.orig", int(settings["PATCH_LOC"], 0))

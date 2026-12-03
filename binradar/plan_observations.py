@@ -409,11 +409,12 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
         {"case_id": case["case_id"], "outcome": case["outcome"], "status": "pending", "attempts": []}
         for case in selected]
     if not all(groups):
-        plan["analysis_status"] = "no_contrastive_pairs"
         plan["diagnostics"].append({"code": "missing_outcome",
                                     "outcomes": [outcome for outcome, group in zip(("target_crash", "normal"), groups)
                                                  if not group]})
-        return
+        if not groups[0]:
+            plan["analysis_status"] = "missing_target_crash"
+            return
     inputs = output / "inputs"
     traces = output / "traces"
     inputs.mkdir()
@@ -617,13 +618,16 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
     if args.concrete_run and _concrete_source(run) != source_identity:
         raise AnalysisError("concrete producer changed during observation planning")
     budget.phase = "analysis"
-    if {run["outcome"] for run in runs} != {"target_crash", "normal"}:
-        plan["analysis_status"] = capture_failures[0] if capture_failures else "no_contrastive_pairs"
+    if not any(run["outcome"] == "target_crash" for run in runs):
+        plan["analysis_status"] = capture_failures[0] if capture_failures else "missing_target_crash"
         plan["diagnostics"].append({"code": "insufficient_complete_cases"})
     else:
+        from .observation_plan import _allocator_calls
+
+        allocator_returns = {ret for _, ret, kind in _allocator_calls(frozen) if kind != 3}
         analysis = plan_observations(runs, artifact_orig_sha256=digest,
                                      patch_location=args.patch_location, fault_reference=reference,
-                                     max_slots=args.max_slots)
+                                     max_slots=args.max_slots, allocator_returns=allocator_returns)
         analysis["diagnostics"] = plan["diagnostics"] + analysis["diagnostics"]
         plan.update(analysis)
     budget.remaining()
@@ -654,8 +658,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.concrete_run and (args.crash_input or args.normal_input):
         parser.error("use a concrete run or explicit inputs, not both")
-    if not args.concrete_run and not (args.crash_input and args.normal_input):
-        parser.error("both crash and normal inputs are required")
+    if not args.concrete_run and not args.crash_input:
+        parser.error("at least one crash input is required")
     if (not math.isfinite(args.timeout) or args.timeout <= 0 or args.timeout > 3600
             or (args.case_timeout is not None and
                 (not math.isfinite(args.case_timeout) or args.case_timeout <= 0))

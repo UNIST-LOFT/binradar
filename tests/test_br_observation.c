@@ -183,7 +183,7 @@ static int check_unmatched_return(void)
 	brobs_alloc_leave(0, (uintptr_t)object, (uintptr_t)&frame);
 	*object = 19;
 	uint64_t value = 0;
-	CHECK(brobs_hop(0, (uintptr_t)object, 0, 8, &value) == BR_OBS_OK && value == 19);
+	CHECK(brobs_hop(&(const struct STATE){0}, 0, (uintptr_t)object, 0, 8, 1, &value) == BR_OBS_OK && value == 19);
 	tracked_free(object);
 	return 0;
 }
@@ -214,9 +214,224 @@ static int check_capacity(void)
 			if (!objects[i]) exit(1);
 		}
 		uint64_t value;
-		int status = brobs_hop(0, (uintptr_t)objects[0], 0, 8, &value);
+		int status = brobs_hop(&(const struct STATE){0}, 0, (uintptr_t)objects[0], 0, 8, 1, &value);
 		exit(brobs_tracker_failed && status == BR_OBS_UNMAPPED ? 0 : 2);
 	}
+	int status;
+	CHECK(waitpid(child, &status, 0) == child && status == 0);
+	return 0;
+}
+
+/* Deterministic allocator notifications supplement the real libc cases: no
+ * dependency on whether a particular libc realloc moves or shrinks in place. */
+static void allocator_event(unsigned kind, uint64_t first, uint64_t second, uint64_t result)
+{
+	char frame;
+	brobs_alloc_enter(kind, kind, first, second, (uintptr_t)&frame);
+	brobs_alloc_leave(kind, result, (uintptr_t)&frame);
+}
+
+static int check_stack_reads(uint64_t tracked)
+{
+	uint8_t *page = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
+	                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(page != MAP_FAILED);
+	uint64_t begin = (uintptr_t)(page + 16), value = 0;
+	*(uint64_t *)(page + 16) = (uintptr_t)(page + 64);
+	*(uint64_t *)(page + 64) = 73;
+	*(uint64_t *)(page + 128) = (uintptr_t)(page + 64);
+	struct STATE state = {.rsp = begin, .rbp = (uintptr_t)(page + 128),
+	                      .rdi = (uintptr_t)(page + 64)};
+	struct brobs_slot slot = {.kind = BROBS_DEREF_CHAIN, .root_kind = BROBS_ROOT_REG,
+	                         .width = 8, .depth = 1, .root_index = 5};
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 73);
+	slot.root_index = 6; /* rsp pointer cell, then stack-local payload. */
+	slot.depth = 2;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 73);
+	slot.root_index = 7; /* rbp pointer cell follows the same bounded path. */
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 73);
+	slot.root_kind = BROBS_ROOT_STACK;
+	slot.depth = 1;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 73);
+	/* The observation window is independent of the eight-byte BRCH prefix. */
+	*(uint64_t *)(page + 16 + 512) = (uintptr_t)(page + 64);
+	slot.root_rva = 512;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 73);
+	*(uint64_t *)(page + 16 + BROBS_STACK_SIZE - 8) = (uintptr_t)(page + 64);
+	slot.root_rva = BROBS_STACK_SIZE - 8;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 73);
+	slot.root_rva++;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OOB);
+	slot.root_kind = BROBS_ROOT_REG;
+	slot.root_index = 5;
+	slot.offsets[0] = -49; /* Readable mapping, but before the source stack window. */
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OOB);
+	slot.offsets[0] = BROBS_STACK_SIZE - 48;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OOB);
+	slot.offsets[0] = 0;
+	state.rdi = begin + BROBS_STACK_SIZE - 4;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OOB);
+	state.rdi = begin + BROBS_STACK_SIZE - 8;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK
+	      && value == (uintptr_t)(page + 64));
+	/* Stack storage is not a heap object, but may contain a tracked pointer. */
+	slot.kind = BROBS_HEAP_META;
+	slot.depth = 0;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_UNMAPPED);
+	*(uint64_t *)(page + 128) = tracked;
+	slot.root_index = 7;
+	slot.depth = 1;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 16);
+	/* Stack-window overflow cannot wrap into another mapped region. */
+	state.rsp = UINT64_MAX - 8;
+	CHECK(!brobs_stack_range(&state, UINT64_MAX - 8, 1));
+	CHECK(munmap(page, 8192) == 0);
+	return 0;
+}
+
+static int check_untracked_payload(void)
+{
+	uint8_t *page = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
+	                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(page != MAP_FAILED);
+	*(uint64_t *)page = 73;
+	struct STATE state = {.rdi = (uintptr_t)page};
+	struct brobs_slot slot = {.kind = BROBS_DEREF_CHAIN, .root_kind = BROBS_ROOT_REG,
+	                         .root_index = 5, .width = 8, .depth = 1};
+	uint64_t value = 0;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 73);
+	slot.kind = BROBS_HEAP_META;
+	slot.depth = 0;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_UNMAPPED);
+	slot.depth = 1;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_UNMAPPED);
+	slot.kind = BROBS_DEREF_CHAIN;
+	slot.depth = 2;
+	*(uint64_t *)page = (uintptr_t)(page + 8);
+	*(uint64_t *)(page + 8) = 91;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 91);
+	slot.depth = 1;
+	/* Retained lifetime evidence wins over a readable mapping and over an
+	 * unusable channel/tracker. A probe here would return UNMAPPED instead. */
+	allocator_event(0, 16, 0, (uintptr_t)(page + 64));
+	allocator_event(0, 8, 0, (uintptr_t)(page + 96));
+	allocator_event(3, (uintptr_t)(page + 64), 0, 0);
+	int channel_live = brobs_channel_live;
+	brobs_channel_live = 0;
+	brobs_tracker_failed = 1;
+	state.rdi = (uintptr_t)(page + 64);
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_FREED);
+	state.rdi = (uintptr_t)(page + 96);
+	slot.offsets[0] = 8;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OOB);
+	/* An untracked source cannot offset into a known retired destination. */
+	state.rdi = (uintptr_t)(page + 32);
+	slot.offsets[0] = 32;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_FREED);
+	brobs_tracker_failed = 0;
+	brobs_channel_live = channel_live;
+	/* A live split/reused allocation supersedes an overlapping tombstone. */
+	allocator_event(0, 8, 0, (uintptr_t)(page + 72));
+	*(uint64_t *)(page + 72) = 119;
+	state.rdi = (uintptr_t)(page + 72);
+	slot.offsets[0] = 0;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 119);
+	allocator_event(3, (uintptr_t)(page + 72), 0, 0);
+	allocator_event(3, (uintptr_t)(page + 96), 0, 0);
+	state.rdi = (uintptr_t)page;
+	CHECK(mprotect(page + 4096, 4096, PROT_NONE) == 0);
+	state.rdi = (uintptr_t)(page + 4092);
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_UNMAPPED);
+	state.rdi = (uintptr_t)(page + 4096);
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_UNMAPPED);
+	CHECK(munmap(page, 8192) == 0);
+	state.rdi = (uintptr_t)page;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_UNMAPPED);
+	return 0;
+}
+
+static int check_realloc_notifications(void)
+{
+	uint64_t old = 0x3000000000ULL, moved = old + 4096, value = 0;
+	struct STATE state = {.rdi = old};
+	struct brobs_slot slot = {.kind = BROBS_HEAP_META, .root_kind = BROBS_ROOT_REG,
+	                         .root_index = 5, .width = 8, .meta_op = BROBS_OBJ_SIZE};
+	allocator_event(0, 64, 0, old);
+	allocator_event(0, 64, 0, moved);
+	allocator_event(3, moved, 0, 0);
+	uint64_t last = brobs_last[2];
+	allocator_event(2, old, 128, 0);
+	CHECK(brobs_last[2] == last);
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 64);
+	allocator_event(2, old, 16, old);
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 16);
+	state.rdi = old + 40;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OOB);
+	allocator_event(2, old, 32, moved); /* Destination reuses an exact tombstone. */
+	state.rdi = old;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_FREED);
+	state.rdi = moved;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 32);
+	allocator_event(2, moved, 0, 0);
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_FREED);
+	allocator_event(2, 0, 8, moved); /* realloc(NULL,n) creates a live object. */
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 8);
+	allocator_event(2, moved, 0, moved); /* Non-NULL zero-size result has no readable byte. */
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OOB);
+	allocator_event(3, moved, 0, 0);
+	return 0;
+}
+
+static int check_churn_child(void)
+{
+	uint64_t *live = tracked_malloc(8);
+	CHECK(live != NULL);
+	*live = 173;
+	/* Collision chain: retiring/removing its non-head entry must not hide
+	 * the live allocation sharing the same bucket. */
+	uint64_t retired = 0x2000000000ULL, collision = retired + 0x100010;
+	CHECK(brobs_bucket(retired) == brobs_bucket(collision));
+	allocator_event(0, 8, 0, retired);
+	allocator_event(0, 8, 0, collision);
+	allocator_event(3, retired, 0, 0);
+	struct STATE state = {.rdi = collision};
+	struct brobs_slot slot = {.kind = BROBS_HEAP_META, .root_kind = BROBS_ROOT_REG,
+	                         .root_index = 5, .width = 8};
+	uint64_t value = 0, recent = 0;
+	for (unsigned i = 0; i < 2 * BROBS_OBJECT_CAPACITY + 4097; ++i) {
+		recent = 0x4000000000ULL + (uint64_t)i * 16;
+		allocator_event(0, 8, 0, recent);
+		allocator_event(3, recent, 0, 0);
+		if (!(i % 4096)) {
+			CHECK(!brobs_tracker_failed);
+			CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 8);
+			CHECK(brobs_hop(&state, 0, (uintptr_t)live, 0, 8, 1, &value) == BR_OBS_OK
+			      && value == 173);
+		}
+	}
+	/* Revive both tail and head tombstones, then churn again; queue links
+	 * must survive exact-base reuse as well as recycled hash entries. */
+	allocator_event(0, 16, 0, recent);
+	allocator_event(3, recent, 0, 0);
+	uint64_t oldest = brobs_objects[brobs_retired_head - 1].begin;
+	allocator_event(0, 32, 0, oldest);
+	allocator_event(3, oldest, 0, 0);
+	allocator_event(0, 8, 0, 0x5000000000ULL);
+	CHECK(!brobs_tracker_failed);
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 8);
+	/* Retire through the preserved collision lookup, not a linear fallback. */
+	allocator_event(3, collision, 0, 0);
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_FREED);
+	CHECK(brobs_hop(&state, 0, (uintptr_t)live, 0, 8, 1, &value) == BR_OBS_OK && value == 173);
+	tracked_free(live);
+	return 0;
+}
+
+static int check_churn(void)
+{
+	pid_t child = fork();
+	CHECK(child >= 0);
+	if (!child) exit(check_churn_child() ? 1 : 0);
 	int status;
 	CHECK(waitpid(child, &status, 0) == child && status == 0);
 	return 0;
@@ -254,10 +469,11 @@ int main(void)
 		CHECK(capture.status[i] == BR_OBS_OK);
 		CHECK(capture.values[i] == expected[i]);
 	}
+	CHECK(check_stack_reads((uintptr_t)root) == 0);
 	CHECK(check_channel_faults((uintptr_t)globals) == 0);
 	uint64_t value;
-	CHECK(brobs_hop((uintptr_t)globals, (uintptr_t)root, -1, 1, &value) == BR_OBS_OOB);
-	CHECK(brobs_hop((uintptr_t)globals, (uintptr_t)root, 16, 1, &value) == BR_OBS_OOB);
+	CHECK(brobs_hop(&state, (uintptr_t)globals, (uintptr_t)root, -1, 1, 1, &value) == BR_OBS_OOB);
+	CHECK(brobs_hop(&state, (uintptr_t)globals, (uintptr_t)root, 16, 1, 1, &value) == BR_OBS_OOB);
 
 #ifdef BRPATCH_CWE805
 	memset(buffers, 0, sizeof(buffers));
@@ -319,23 +535,23 @@ int main(void)
 	volatile size_t huge = SIZE_MAX;
 	CHECK(tracked_calloc(huge, 2) == NULL && !brobs_tracker_failed);
 	CHECK(tracked_realloc(root, huge) == NULL);
-	CHECK(brobs_hop((uintptr_t)globals, (uintptr_t)root, 8, 4, &value) == BR_OBS_OK && value == 99);
+	CHECK(brobs_hop(&state, (uintptr_t)globals, (uintptr_t)root, 8, 4, 1, &value) == BR_OBS_OK && value == 99);
 	uintptr_t old_root = (uintptr_t)root;
 	struct fixture_node *moved = tracked_realloc(root, 4096);
 	CHECK(moved && moved->value == 99);
 	if ((uintptr_t)moved != old_root)
-		CHECK(brobs_hop((uintptr_t)globals, old_root, 0, 1, &value) == BR_OBS_FREED);
+		CHECK(brobs_hop(&state, (uintptr_t)globals, old_root, 0, 1, 1, &value) == BR_OBS_FREED);
 	root = moved;
 	void *shrunk = tracked_realloc(root, 8);
 	CHECK(shrunk);
-	CHECK(brobs_hop((uintptr_t)globals, (uintptr_t)shrunk, 8, 1, &value) == BR_OBS_OOB);
+	CHECK(brobs_hop(&state, (uintptr_t)globals, (uintptr_t)shrunk, 8, 1, 1, &value) == BR_OBS_OOB);
 	uintptr_t old_shrunk = (uintptr_t)shrunk;
 	void *zero = tracked_realloc(shrunk, 0);
 	if (zero) {
-		CHECK(brobs_hop((uintptr_t)globals, (uintptr_t)zero, 0, 1, &value) == BR_OBS_OOB);
+		CHECK(brobs_hop(&state, (uintptr_t)globals, (uintptr_t)zero, 0, 1, 1, &value) == BR_OBS_OOB);
 		tracked_free(zero);
 	} else {
-		CHECK(brobs_hop((uintptr_t)globals, old_shrunk, 0, 1, &value) == BR_OBS_FREED);
+		CHECK(brobs_hop(&state, (uintptr_t)globals, old_shrunk, 0, 1, 1, &value) == BR_OBS_FREED);
 	}
 	tracked_free(NULL);
 	state.rdi = leaf_address;
@@ -344,8 +560,11 @@ int main(void)
 	CHECK(munmap(globals, 4096) == 0);
 	brobs_capture(&state, &capture);
 	CHECK(capture.status[1] == BR_OBS_UNMAPPED);
+	CHECK(check_untracked_payload() == 0);
+	CHECK(check_realloc_notifications() == 0);
 	CHECK(check_unmatched_return() == 0);
 	CHECK(check_nesting() == 0);
+	CHECK(check_churn() == 0);
 	CHECK(check_capacity() == 0);
 	return 0;
 }

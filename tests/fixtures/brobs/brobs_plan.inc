@@ -5,7 +5,7 @@
 #define BROBS_PATCH_LOCATION 0x1000ull
 #define BROBS_GLOBAL_BEGIN 0ull
 #define BROBS_GLOBAL_END 128ull
-#define BROBS_STACK_SIZE 8ull
+#define BROBS_STACK_SIZE 4096ull
 #define BROBS_ALLOC_SITE_COUNT 4
 static const uint64_t brobs_alloc_sites[4] = {0x1010, 0x1020, 0x1030, 0x1040};
 static const struct brobs_slot brobs_slots[BROBS_COUNT] = {

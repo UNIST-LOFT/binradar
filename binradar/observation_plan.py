@@ -103,18 +103,19 @@ def _validate_plan(plan: dict) -> list[dict]:
         raise ValueError("non-successful observation plan contains slots")
     _hash(plan.get("artifact_orig_sha256"))
     _address(plan.get("patch_location"))
-    # Trusted manual plans retain their existing contract. Analyzer annotations,
-    # when present, must never turn unresolved evidence into a zero-slot success.
+    # Completeness describes discovery coverage, not runtime read authority.
+    # An unresolved slice can still hand off K=0 with its diagnostics intact.
     annotated = ("analysis_completeness" in plan or "unresolved_origins" in plan
+                 or "discovery_complete" in plan
                  or any(isinstance(slot, dict) and "evidence_complete" in slot for slot in slots))
     if annotated:
         completeness = plan.get("analysis_completeness")
         unresolved = plan.get("unresolved_origins")
+        discovery_complete = plan.get("discovery_complete", True)
         if (completeness not in ("complete", "partial") or not isinstance(unresolved, list)
-                or len(unresolved) > 1024 or (completeness == "partial") != bool(unresolved)):
+                or type(discovery_complete) is not bool or len(unresolved) > 1024
+                or (completeness == "partial") != (bool(unresolved) or not discovery_complete)):
             raise ValueError("invalid observation analysis completeness")
-        if completeness == "partial" and not slots:
-            raise ValueError("partial observation evidence cannot activate an empty plan")
         for origin in unresolved:
             if (not isinstance(origin, dict)
                     or any(not isinstance(origin.get(key), str) or not 1 <= len(origin[key]) <= 256
@@ -183,7 +184,7 @@ def _validate_plan(plan: dict) -> list[dict]:
     for hook in hooks:
         if not isinstance(hook, dict):
             raise ValueError("invalid observation allocator hook")
-        _address(hook.get("call_pc"))
+        _address(hook.get("ret_pc"))
     return slots
 
 
@@ -271,16 +272,18 @@ def prepare_observation_plan(workdir: Path, original: Path, patch_location: int,
     stack_path = workdir / "stack-size"
     stack_size = int(stack_path.read_text().strip(), 0) if stack_path.exists() else 0
     _integer(stack_size, 0, _MAX_STACK)
+    # Observation reads probe live guest memory, not the BRCH stack payload.
+    # Match the collector's 4-KiB stack window without expanding captures.
+    stack_size = max(stack_size, 4096)
     executable, globals_ = _elf_regions(original) if slots else ([], [])
     if slots and not any(lo <= patch_location < hi for lo, hi in executable):
         raise ValueError("observation patch site is outside main executable text")
     needs_allocator = any(slot["kind"] in ("deref_chain", "heap_meta") for slot in slots)
     calls = _allocator_calls(original) if needs_allocator else []
-    sites = {pc: index for index, (pc, _, _) in enumerate(calls)}
-    if plan is not None and needs_allocator:
-        for hook in plan.get("alloc_hooks", []):
-            if _address(hook["call_pc"]) not in sites:
-                raise ValueError("observation allocator site lacks a proved direct allocator call")
+    # Tracer alloc_pc/site_pc names the return boundary, not the CALL.
+    # Only alloc_site roots need a proved site; other paths can safely probe
+    # objects allocated through wrappers, indirect calls or shared libraries.
+    sites = {ret: index for index, (_, ret, _) in enumerate(calls)}
     rows = []
     for slot in slots:
         kind = slot["kind"]
@@ -297,7 +300,7 @@ def prepare_observation_plan(workdir: Path, original: Path, patch_location: int,
         elif root_kind == "stack":
             root_rva = root["offset"]
             if root_rva + 8 > stack_size:
-                raise ValueError("observation stack root exceeds captured stack extent")
+                raise ValueError("observation stack root exceeds observation stack extent")
         else:
             site = _address(root["site_pc"])
             if site not in sites:

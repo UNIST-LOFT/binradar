@@ -96,8 +96,8 @@ def test_schema_and_scalar_consumer_path_are_deterministic():
     assert scalar["width"] == 4
     assert scalar["slice_role"] == "direct_fault"
     assert scalar["separated_pair_count"] == 2
-    assert "pointer_value_not_scalar" in _reasons(plan)
     assert "canonical_duplicate" in _reasons(plan)
+    assert plan["alloc_hooks"] == []
     assert _plan(list(reversed(runs))) == plan
     assert runs == before
     assert str(BASE) not in json.dumps(plan["slots"])
@@ -197,21 +197,22 @@ def test_stack_pointer_root_and_allocator_last_resort():
     plan = _plan(_corpus(alloc_builder))
     scalar, = _scalars(plan)
     assert scalar["root"] == {"kind": "alloc_site", "site_pc": "0x403000", "selection": "last"}
-    assert plan["alloc_hooks"] == [{"site_id": 0, "kind": "tracked_allocator", "call_pc": "0x403000"}]
+    assert plan["alloc_hooks"] == [{"site_id": 0, "kind": "tracked_allocator", "ret_pc": "0x403000"}]
 
 
-def test_initialized_bytes_required_for_every_scalar_byte():
+def test_missing_scalar_initialization_shadow_warns_without_veto():
     runs = _corpus()
     region = runs[0]["records"][1]["regions"][0]
     bitmap = bytearray.fromhex(region["init"])
     bitmap[1] &= ~(1 << 2)
     region["init"] = bitmap.hex()
     plan = _plan(runs)
-    assert plan["slots"] == []
-    assert "uninitialized_byte_or_pointer" in _reasons(plan)
+    scalar, = _scalars(plan)
+    assert scalar["offsets"] == [8]
+    assert any(row["code"] == "initialization_shadow_incomplete" for row in plan["diagnostics"])
 
 
-def test_uninitialized_intermediate_pointer_rejected_without_dereference():
+def test_stable_intermediate_pointer_with_shadow_gap_remains_candidate():
     def builder(crash, perturb):
         first = _region(fields=[(0, 8, BASE + 0x100)], pointer_offsets=[0])
         if not crash:
@@ -223,8 +224,9 @@ def test_uninitialized_intermediate_pointer_rejected_without_dereference():
         return _patch([first, leaf]), [_load(BASE, size=8, dst=18),
                                         _load(BASE + 0x108, addr_regs=[18])]
     plan = _plan(_corpus(builder))
-    assert _scalars(plan) == []
-    assert "uninitialized_byte_or_pointer" in _reasons(plan)
+    scalar, = _scalars(plan)
+    assert scalar["offsets"] == [0, 8]
+    assert any(row["code"] == "initialization_shadow_incomplete" for row in plan["diagnostics"])
 
 
 def test_pointer_addresses_are_not_scalar_discriminators():
@@ -234,8 +236,9 @@ def test_pointer_addresses_are_not_scalar_discriminators():
         second = _region(pointed, size=64, object_id=2, site=0x403100)
         return _patch([first, second]), [_load(size=8)]
     plan = _plan(_corpus(builder))
-    assert plan["slots"] == []
+    assert _scalars(plan) == []
     assert "pointer_value_not_scalar" in _reasons(plan)
+    assert all(slot["ranking_tier"] == 3 for slot in plan["slots"])
 
 
 @pytest.mark.parametrize("pointer_offsets", [[8], []])
@@ -261,7 +264,7 @@ def test_crash_only_freed_object_availability_is_kept():
         return _patch([first, leaf]), [_load(size=8)]
     plan = _plan(_corpus(builder))
     live = [slot for slot in plan["slots"] if slot.get("meta_op") == "is_live"]
-    assert live and all(slot["availability_discriminating"] for slot in live)
+    assert any(slot["availability_discriminating"] for slot in live)
 
 
 def test_post_patch_input_only_is_explicitly_unobservable():
@@ -270,7 +273,8 @@ def test_post_patch_input_only_is_explicitly_unobservable():
         run["records"].insert(2, {"kind": "sys_read", "pc": PATCH + 2,
                                   "addr": BASE + 8, "size": 4, "src": []})
     plan = _plan(runs)
-    assert plan["analysis_status"] == "post_patch_input_read"
+    assert plan["analysis_status"] == "no_additional_separating_slot"
+    assert {"code": "post_patch_input_read"} in plan["diagnostics"]
     assert plan["unobservable_reason"] == "post-patch-input-read"
     assert plan["slots"] == []
     assert {"code": "ORIGIN_POST_PATCH_SYSCALL"} in plan["diagnostics"]
@@ -338,22 +342,22 @@ def test_address_dependency_is_sliced_at_the_correct_event_time():
     for run in runs:
         if run["outcome"] == "target_crash":
             run["records"][-2]["regs"] = [19]
-    scalar, = _scalars(_plan(runs))
-    assert scalar["offsets"] == [8]
+    scalar = next(slot for slot in _scalars(_plan(runs)) if slot["offsets"] == [8])
     assert scalar["slice_role"] == "addr_dep"
 
 
-def test_exact_full_gpr_and_hit_id_pairs_required():
+@pytest.mark.parametrize("scratch,hit", [(1, 0), (0, 27), (1, 27)])
+def test_scratch_register_and_hit_differences_do_not_gate_discovery(scratch, hit):
     runs = _corpus()
     for run in runs:
         if run["outcome"] == "normal":
-            run["records"][1]["regs"][15] = 1
-    assert _plan(runs)["analysis_status"] == "no_contrastive_pairs"
-    runs = _corpus()
-    for run in runs:
-        if run["outcome"] == "normal":
-            run["records"][1]["hit_id"] = 1
-    assert _plan(runs)["analysis_status"] == "no_contrastive_pairs"
+            run["records"][1]["regs"][15] = scratch
+            run["records"][1]["hit_id"] = hit
+    plan = _plan(runs)
+    scalar, = _scalars(plan)
+    assert scalar["offsets"] == [8]
+    assert scalar["separated_pair_count"] == (0 if scratch else 2)
+    assert plan["analysis_status"] == "ok"
 
 
 def test_all_visits_are_checked_even_if_only_last_window_reaches_fault():
@@ -362,13 +366,14 @@ def test_all_visits_are_checked_even_if_only_last_window_reaches_fault():
         last = run["records"][1]
         first = deepcopy(last)
         first["regions"][0]["init"] = "00" * 8
-        # Earlier visits do not form exact-GPR pairs, but are still checked.
+        # Prior visits still contribute shadow warnings and perturbation checks.
         first["regs"][0] = 1 if run["outcome"] == "normal" else 2
         last["hit_id"] = 1
         run["records"].insert(1, first)
     plan = _plan(runs)
-    assert plan["slots"] == []
-    assert "uninitialized_byte_or_pointer" in _reasons(plan)
+    scalar, = _scalars(plan)
+    assert scalar["offsets"] == [8]
+    assert any(row["code"] == "initialization_shadow_incomplete" for row in plan["diagnostics"])
 
 
 def test_last_retained_hit_need_not_start_at_zero():
@@ -385,8 +390,10 @@ def test_perturbation_rejects_initialized_but_inconsistent_values():
     data[8:12] = (33).to_bytes(4, "little")
     region["data"] = data.hex()
     plan = _plan(runs)
-    assert plan["slots"] == []
+    assert _scalars(plan) == []
     assert "malloc_perturbation_inconsistent" in _reasons(plan)
+    assert all(slot["kind"] == "heap_meta" and slot["ranking_tier"] == 3
+               for slot in plan["slots"])
 
 
 @pytest.mark.parametrize("mutation,reason", [
@@ -489,8 +496,9 @@ def test_slots_cap_and_expression_cooccurrence_are_deterministic():
         if run["outcome"] == "target_crash":
             run["records"][-2]["regs"] = [16, 18]
     plan = _plan(runs)
-    assert len(plan["slots"]) == 2
-    assert plan["cooccurrence_groups"] == [[0, 1]]
+    scalar_ids = {slot["id"] for slot in _scalars(plan)}
+    assert len(scalar_ids) == 2
+    assert any(scalar_ids <= set(group) for group in plan["cooccurrence_groups"])
     capped = _plan(runs, max_slots=1)
     assert len(capped["slots"]) == 1
     assert capped["cooccurrence_groups"] == []
@@ -498,20 +506,24 @@ def test_slots_cap_and_expression_cooccurrence_are_deterministic():
     assert capped == _plan(list(reversed(runs)), max_slots=1)
 
 
-def test_no_separating_slot_does_not_invent_observations():
+def test_direct_fault_fallback_survives_nonseparating_populations():
     runs = _corpus(lambda crash, perturb: (_patch([_region(fields=[(8, 4, 5)])]), [_load()]))
     plan = _plan(runs)
-    assert plan["analysis_status"] == "no_additional_separating_slot"
-    assert plan["slots"] == []
-    assert "non_separating_exact_gpr_pairs" in _reasons(plan)
+    scalar, = _scalars(plan)
+    assert scalar["offsets"] == [8]
+    assert plan["analysis_status"] == "ok"
+    assert all(slot["ranking_tier"] == 3 and slot["population_score"] == 0
+               and slot["separated_pair_count"] == 0 for slot in plan["slots"])
+    assert all(slot["slice_role"] == "direct_fault" for slot in plan["slots"])
 
 
 def test_no_pointer_root_or_allocator_site_reports_unreachable():
     def builder(crash, perturb):
         return _patch([_region(fields=[(8, 4, 0 if crash else 7)], site=None)], regs=[0] * 16), [_load(addr_regs=[])]
     plan = _plan(_corpus(builder))
-    assert plan["analysis_status"] == "unreachable_from_patch_roots"
+    assert plan["analysis_status"] == "no_additional_separating_slot"
     assert plan["slots"] == []
+    assert any(row["code"] == "unreachable_from_patch_roots" for row in plan["diagnostics"])
 
 
 def test_allocator_reuse_generation_is_not_a_scalar_identity():
@@ -654,14 +666,14 @@ def test_consumed_unknown_rejects_only_affected_origin(scope):
     if scope == "control":
         _fault_inputs(runs, regs=[])
     plan = _plan(runs)
-    assert plan["analysis_status"] == "incomplete_dependencies"
+    assert plan["analysis_status"] == "no_additional_separating_slot"
     assert plan["slots"] == []
     assert plan["analysis_completeness"] == "partial"
     assert {entry["reason"] for entry in plan["unresolved_origins"]} == {"unsupported-helper"}
     assert _plan(list(reversed(runs))) == plan
 
 
-@pytest.mark.parametrize("size,expected", [(2, "incomplete_dependencies"), (4, "ok")])
+@pytest.mark.parametrize("size,expected", [(2, "no_additional_separating_slot"), (4, "ok")])
 def test_unknown_partial_overlap_requires_complete_later_overwrite(size, expected):
     def builder(crash, perturb):
         patch = _patch([_region(fields=[(16, 4, 0 if crash else 9)])])
@@ -691,7 +703,6 @@ def test_independent_fault_origin_survives_unknown_without_splitting_cooccurrenc
     assert plan["analysis_status"] == "ok"
     assert plan["analysis_completeness"] == "partial"
     assert {entry["origin"] for entry in plan["unresolved_origins"]} == {"fault:reg:18"}
-    assert plan["cooccurrence_groups"] == []
     assert _plan(list(reversed(runs))) == plan
 
 
@@ -701,7 +712,8 @@ def test_partial_plan_retains_semantic_cooccurrence_between_known_fault_inputs()
         return patch, [_load(), _load(BASE + 16, dst=18), _unknown(regs=[20])]
     plan = _plan(_fault_inputs(_corpus(builder), regs=[16, 18, 20]))
     assert {tuple(slot["offsets"]) for slot in _scalars(plan)} == {(8,), (16,)}
-    assert plan["cooccurrence_groups"] == [[0, 1]]
+    scalar_ids = {slot["id"] for slot in _scalars(plan)}
+    assert any(scalar_ids <= set(group) for group in plan["cooccurrence_groups"])
     assert plan["analysis_completeness"] == "partial"
 
 
@@ -714,7 +726,7 @@ def test_unknown_intermediate_pointer_write_cannot_keep_known_leaf_data():
             _unknown(mem=[{"addr": BASE + 3, "size": 1}]),
             _load(BASE, size=8, dst=18), _load(BASE + 0x108, addr_regs=[18])]
     plan = _plan(_corpus(builder))
-    assert plan["analysis_status"] == "incomplete_dependencies"
+    assert plan["analysis_status"] == "no_additional_separating_slot"
     assert plan["slots"] == []
 
 
@@ -733,7 +745,7 @@ def test_one_uncertain_seed_cannot_borrow_other_seed_origin_evidence():
     runs = _corpus()
     runs[0]["records"].insert(-2, _unknown(regs=[16]))
     plan = _plan(runs)
-    assert plan["analysis_status"] == "incomplete_dependencies"
+    assert plan["analysis_status"] == "no_additional_separating_slot"
     assert plan["slots"] == []
     assert plan["unresolved_origins"] == [{"case_id": "crash", "perturb": 85,
                                            "hit_id": 0, "origin": "fault:reg:16",
@@ -749,7 +761,7 @@ def test_undefined_scratch_is_unresolved_not_a_register_index_or_global_abort():
     assert plan["analysis_completeness"] == "partial"
     assert {entry["reason"] for entry in plan["unresolved_origins"]} == {"undefined_scratch_dependency"}
     only_undefined = _plan(_fault_inputs(_corpus(), regs=[65000]))
-    assert only_undefined["analysis_status"] == "incomplete_dependencies"
+    assert only_undefined["analysis_status"] == "no_additional_separating_slot"
     assert only_undefined["slots"] == []
 
 
@@ -772,7 +784,7 @@ def test_broad_memory_and_lifetime_barriers_do_not_invent_object_evidence(scope)
         patch = _patch([_region(fields=[(8, 4, 0 if crash else 7)])])
         return patch, [_unknown(**{scope: True}), _load()]
     plan = _plan(_corpus(builder))
-    assert plan["analysis_status"] == "incomplete_dependencies"
+    assert plan["analysis_status"] == "no_additional_separating_slot"
     assert plan["slots"] == []
 
 
@@ -784,7 +796,7 @@ def test_lifetime_barrier_cannot_keep_allocation_bound_operand_as_complete():
                  "src": [16], "dst": 18}
         return patch, [_load(), alloc, _unknown(lifetime=True)]
     plan = _plan(_fault_inputs(_corpus(builder), regs=[18], object_id=3, generation=1))
-    assert plan["analysis_status"] == "incomplete_dependencies"
+    assert plan["analysis_status"] == "no_additional_separating_slot"
     assert plan["slots"] == []
 
 
@@ -825,7 +837,8 @@ def test_summary_tracks_saved_args_and_observed_memory_spans():
         return patch, [_load(BASE + 16, dst=18), summary]
     plan = _plan(_fault_inputs(_corpus(builder), regs=[20]))
     assert {(tuple(slot["offsets"]), slot["width"]) for slot in _scalars(plan)} == {((8,), 4), ((16,), 4)}
-    assert plan["cooccurrence_groups"] == [[0, 1]]
+    scalar_ids = {slot["id"] for slot in _scalars(plan)}
+    assert any(scalar_ids <= set(group) for group in plan["cooccurrence_groups"])
     assert plan["analysis_completeness"] == "complete"
 
 
@@ -854,8 +867,7 @@ def test_copy_and_fill_include_length_and_address_operands(kind, operand, role):
         else:
             effect.update(addr=BASE + 32, src=[])
         return patch, [_load(dst=18), effect, _load(BASE + 32)]
-    scalar, = _scalars(_plan(_corpus(builder)))
-    assert scalar["offsets"] == [8]
+    scalar = next(slot for slot in _scalars(_plan(_corpus(builder))) if slot["offsets"] == [8])
     assert scalar["slice_role"] == role
 
 
@@ -925,7 +937,7 @@ def test_prepatch_unknown_object_lifetime_is_unresolved_not_availability():
     for run in runs:
         run["records"][1]["regions"][0]["lifetime_known"] = False
     plan = _plan(runs)
-    assert plan["analysis_status"] == "incomplete_dependencies"
+    assert plan["analysis_status"] == "no_additional_separating_slot"
     assert plan["slots"] == []
     assert plan["analysis_completeness"] == "partial"
     assert {entry["origin"] for entry in plan["unresolved_origins"]} == {"fault:object"}
@@ -942,8 +954,8 @@ def test_uncertain_pointer_target_never_becomes_availability_separator(state):
             leaf["lifetime_known"] = False
         return _patch([first, leaf]), [_load(size=8)]
     plan = _plan(_corpus(builder))
-    assert plan["analysis_status"] == "incomplete_dependencies"
-    assert plan["slots"] == []
+    assert not any(slot["availability_discriminating"] for slot in plan["slots"])
+    assert not any(slot.get("offsets") == [8] for slot in plan["slots"])
     assert "unknown_object_lifetime" in _reasons(plan)
 
 
@@ -1010,14 +1022,15 @@ def test_lifetime_knowledge_requires_boolean(value):
     assert plan["slots"] == []
 
 
-def test_unresolved_and_cumulative_snapshot_capacity_fail_closed(monkeypatch):
+def test_unresolved_capacity_is_local_but_incomplete_snapshots_stay_excluded(monkeypatch):
     from binradar import observation_analysis as analysis
     runs = _fault_inputs(_corpus(), regs=[65000])
     monkeypatch.setattr(analysis, "_MAX_UNRESOLVED", 1)
     plan = _plan(runs)
-    assert plan["analysis_status"] == "unresolved_origin_capacity"
+    assert plan["analysis_status"] == "no_additional_separating_slot"
     assert plan["slots"] == []
     assert plan["analysis_completeness"] == "partial"
+    assert {"code": "unresolved_origin_capacity"} in plan["diagnostics"]
     monkeypatch.setattr(analysis, "_MAX_BYTES", 64)
     runs = _corpus()
     for run in runs:
@@ -1027,3 +1040,252 @@ def test_unresolved_and_cumulative_snapshot_capacity_fail_closed(monkeypatch):
     plan = _plan(runs)
     assert plan["analysis_status"] == "snapshot_capacity"
     assert plan["slots"] == []
+
+
+def test_pointer_layout_differences_still_form_scalar_gpr_collisions():
+    def builder(crash, perturb):
+        base = BASE + (0x1000 if crash else 0x2000) + perturb * 0x100
+        regs = [0] * 16
+        regs[7] = base
+        region = _region(base, fields=[(8, 4, 0 if crash else 7)], site=0xDEAD)
+        return _patch([region], regs=regs), [_load(base + 8)]
+    plan = _plan(_corpus(builder), allocator_returns=set())
+    scalar, = _scalars(plan)
+    assert scalar["root"] == {"kind": "reg", "reg": "rdi"}
+    assert scalar["offsets"] == [8]
+    assert scalar["separated_pair_count"] == 2
+    assert plan["alloc_hooks"] == []
+
+
+def test_root_relative_fields_need_not_name_one_canonical_object_across_cases():
+    def builder(crash, perturb):
+        regions = [_region(fields=[(8, 4, 0)]),
+                   _region(BASE + 0x100, fields=[(8, 4, 9)], object_id=2)]
+        pointer = BASE if crash else BASE + 0x100
+        regs = [0] * 16
+        regs[7] = pointer
+        return _patch(regions, regs=regs), [_load(pointer + 8)]
+    plan = _plan(_corpus(builder))
+    scalar, = _scalars(plan)
+    assert scalar["root"] == {"kind": "reg", "reg": "rdi"}
+    assert scalar["offsets"] == [8]
+    assert plan["alloc_hooks"] == []
+
+
+def test_target_only_fault_memory_and_metadata_remain_candidates():
+    runs = [run for run in _corpus() if run["outcome"] == "target_crash"]
+    plan = _plan(runs)
+    scalar, = _scalars(plan)
+    assert scalar["offsets"] == [8]
+    assert scalar["slice_role"] == "direct_fault"
+    assert scalar["separated_pair_count"] == 0
+    assert any(slot["kind"] == "heap_meta" for slot in plan["slots"])
+    assert plan["analysis_status"] == "ok"
+    partial = _plan(_fault_inputs(deepcopy(runs), regs=[16, 65000]))
+    assert partial["analysis_status"] == "ok"
+    assert partial["analysis_completeness"] == "partial"
+    assert _scalars(partial)
+
+    # An immediate pointer fault has metadata ingredients even without loads.
+    for run in runs:
+        run["records"] = [*run["records"][:2], _fault(regs=[7]), run["records"][-1]]
+    metadata = _plan(runs)
+    assert metadata["slots"]
+    assert all(slot["kind"] == "heap_meta" and slot["offsets"] == []
+               for slot in metadata["slots"])
+
+
+def test_scalar_gpr_only_fault_needs_no_duplicate_observation_slots():
+    def builder(crash, perturb):
+        regs = [0] * 16
+        regs[0] = 0 if crash else 9
+        return _patch([], regs=regs), []
+    plan = _plan(_fault_inputs(_corpus(builder), regs=[0]))
+    assert plan["analysis_status"] == "no_additional_separating_slot"
+    assert plan["analysis_completeness"] == "complete"
+    assert plan["slots"] == []
+    assert plan["alloc_hooks"] == []
+
+
+def test_partial_empty_plan_retains_unresolved_origin_diagnostics():
+    plan = _plan(_fault_inputs(_corpus(), regs=[65000]))
+    assert plan["analysis_status"] == "no_additional_separating_slot"
+    assert plan["analysis_completeness"] == "partial"
+    assert plan["slots"] == []
+    assert {row["origin"] for row in plan["unresolved_origins"]} == {"fault:reg:65000"}
+    assert {"code": "incomplete_dependencies"} in plan["diagnostics"]
+
+
+@pytest.mark.parametrize("normal_values,expected", [([0, 1], False), ([2, 3], True)])
+def test_population_separation_uses_case_values_not_differing_cross_pairs(normal_values, expected):
+    runs = []
+    for crash in (True, False):
+        # Repeating a target state's hit cannot outweigh the normal case.
+        values = [0, 0, 1] if crash else normal_values
+        for perturb in (85, 170):
+            records = [{"kind": "header", "schema_version": 2}]
+            for hit, value in enumerate(values):
+                regs = [0] * 16
+                regs[7] = BASE
+                regs[15] = 10 if crash else 20
+                records.append(_patch([_region(fields=[(8, 4, value)])], regs=regs, hit=hit))
+            if crash:
+                records.extend([_load(), _fault()])
+            records.append({"kind": "end", "status": "ok"})
+            runs.append({"case_id": "crash" if crash else "normal",
+                         "outcome": "target_crash" if crash else "normal",
+                         "perturb": perturb, "records": records})
+    plan = _plan(runs)
+    scalar, = _scalars(plan)
+    assert plan["analysis_status"] == "ok"
+    assert scalar["offsets"] == [8]
+    assert scalar["separated_pair_count"] == 0
+    assert scalar["ranking_tier"] == (2 if expected else 3)
+    assert bool(scalar["population_score"]) is expected
+
+
+@pytest.mark.parametrize("root_kind", ["global", "heap"])
+@pytest.mark.parametrize("tagged", [False, True])
+def test_pointer_edges_beyond_two_kib_are_discovered(root_kind, tagged):
+    def builder(crash, perturb):
+        base = 0x2000 if root_kind == "global" else BASE
+        leaf_base = BASE + 0x10000
+        first = _region(base, size=4096, kind=root_kind, site=None,
+                        fields=[(3072, 8, leaf_base)], pointer_offsets=[3072] if tagged else [])
+        leaf = _region(leaf_base, fields=[(8, 4, 0 if crash else 7)], site=None, object_id=2)
+        regs = [0] * 16
+        if root_kind == "heap":
+            regs[7] = base
+        return _patch([first, leaf], regs=regs), [
+            _load(base + 3072, size=8, dst=18, addr_regs=[]),
+            _load(leaf_base + 8, addr_regs=[18])]
+    plan = _plan(_corpus(builder), allocator_returns=set())
+    scalar, = _scalars(plan)
+    if root_kind == "global":
+        assert scalar["root"] == {"kind": "global", "rva": "0x2c00"}
+        assert scalar["offsets"] == [8]
+    else:
+        assert scalar["root"] == {"kind": "reg", "reg": "rdi"}
+        assert scalar["offsets"] == [3072, 8]
+    assert plan["alloc_hooks"] == []
+
+
+def test_perturbation_instability_excludes_only_affected_slot():
+    def builder(crash, perturb):
+        unstable = 33 if crash and perturb == 170 else 0 if crash else 7
+        patch = _patch([_region(fields=[(8, 4, unstable), (16, 4, 1 if crash else 9)],
+                               initialized=False)])
+        return patch, [_load(), _load(BASE + 16, dst=18)]
+    plan = _plan(_fault_inputs(_corpus(builder), regs=[16, 18]))
+    scalar, = _scalars(plan)
+    assert scalar["offsets"] == [16]
+    assert plan["analysis_status"] == "ok"
+    assert "malloc_perturbation_inconsistent" in _reasons(plan)
+    assert any(row["code"] == "initialization_shadow_incomplete" for row in plan["diagnostics"])
+
+
+@pytest.mark.parametrize("root_kind", ["reg", "global", "stack"])
+def test_non_allocator_roots_require_no_allocator_site_hooks(root_kind):
+    def builder(crash, perturb):
+        leaf = _region(fields=[(8, 4, 0 if crash else 9)], site=0xDEAD)
+        if root_kind == "reg":
+            return _patch([leaf]), [_load()]
+        regs = [0] * 16
+        regs[4] = 0x800000
+        base = 0x2000 if root_kind == "global" else regs[4]
+        region = _region(base, kind=root_kind, fields=[(24, 8, BASE)], pointer_offsets=[24])
+        return _patch([region, leaf], regs=regs), [_load(addr_regs=[])]
+    plan = _plan(_corpus(builder), allocator_returns=set())
+    scalar, = _scalars(plan)
+    assert scalar["root"]["kind"] == root_kind
+    assert plan["alloc_hooks"] == []
+
+
+def test_allocator_roots_are_filtered_by_proved_return_pc_only():
+    def builder(crash, perturb):
+        return _patch([_region(fields=[(8, 4, 0 if crash else 7)])], regs=[0] * 16), [_load(addr_regs=[])]
+    runs = _corpus(builder)
+    unavailable = _plan(runs, allocator_returns={0x403000 - 5})
+    assert unavailable["analysis_status"] == "no_additional_separating_slot"
+    assert unavailable["slots"] == []
+    assert unavailable["alloc_hooks"] == []
+    available = _plan(runs, allocator_returns={0x403000})
+    scalar, = _scalars(available)
+    assert scalar["root"]["site_pc"] == "0x403000"
+    assert available["alloc_hooks"] == [{"site_id": 0, "kind": "tracked_allocator", "ret_pc": "0x403000"}]
+
+
+@pytest.mark.parametrize("limit", ["_MAX_CANDIDATES", "_MAX_SEARCH", "_MAX_UNRESOLVED"])
+def test_bounded_discovery_keeps_useful_partial_candidates(monkeypatch, limit):
+    from binradar import observation_analysis as analysis
+    monkeypatch.setattr(analysis, limit, 1)
+    regs = [16, 65000, 65001] if limit == "_MAX_UNRESOLVED" else [16]
+    runs = _fault_inputs(_corpus(), regs=regs)
+    plan = _plan(runs)
+    scalar, = _scalars(plan)
+    assert scalar["offsets"] == [8]
+    assert plan["analysis_status"] == "ok"
+    assert plan["analysis_completeness"] == "partial"
+    assert plan["discovery_complete"] is False
+    if limit != "_MAX_UNRESOLVED":
+        assert plan["unresolved_origins"] == []
+    code = {"_MAX_CANDIDATES": "candidate_capacity", "_MAX_SEARCH": "search_capacity",
+            "_MAX_UNRESOLVED": "unresolved_origin_capacity"}[limit]
+    assert any(row["code"] == code for row in plan["diagnostics"])
+
+
+@pytest.mark.parametrize("offset,reachable", [(4088, True), (4089, False)])
+def test_stack_pointer_root_requires_full_eight_bytes_inside_capture(offset, reachable):
+    def builder(crash, perturb):
+        regs = [0] * 16
+        regs[4] = 0x800000
+        stack = _region(regs[4] + offset, size=8, kind="stack",
+                        fields=[(0, 8, BASE)], pointer_offsets=[0])
+        leaf = _region(fields=[(8, 4, 0 if crash else 7)], site=None)
+        return _patch([stack, leaf], regs=regs), [_load(addr_regs=[])]
+    plan = _plan(_corpus(builder), allocator_returns=set())
+    if reachable:
+        scalar, = _scalars(plan)
+        assert scalar["root"] == {"kind": "stack", "offset": offset}
+    else:
+        assert plan["analysis_status"] == "no_additional_separating_slot"
+        assert plan["slots"] == []
+
+
+def test_completed_normal_only_corpus_cannot_admit_empty_analysis():
+    runs = [run for run in _corpus() if run["outcome"] == "normal"]
+    plan = _plan(runs)
+    assert plan["analysis_status"] == "missing_target_crash"
+    assert plan["slots"] == []
+    assert {"code": "missing_target_crash"} in plan["diagnostics"]
+
+
+def test_perturbation_sensitive_direct_fault_global_has_empty_plan():
+    def builder(crash, perturb):
+        value = perturb if crash else 9
+        global_ = _region(0x2000, kind="global", fields=[(8, 4, value)])
+        return _patch([global_], regs=[0] * 16), [_load(0x2008, addr_regs=[])]
+    plan = _plan(_corpus(builder))
+    assert plan["analysis_status"] == "no_additional_separating_slot"
+    assert plan["slots"] == []
+    assert "malloc_perturbation_inconsistent" in _reasons(plan)
+
+
+def test_nonseparating_control_only_fields_do_not_fill_fallback_slots():
+    def builder(crash, perturb):
+        branch = {"kind": "branch", "pc": PATCH + 12, "src": [16], "taken": crash}
+        return _patch([_region(fields=[(8, 4, 5)])]), [_load(), branch]
+    plan = _plan(_fault_inputs(_corpus(builder), regs=[]))
+    assert plan["analysis_status"] == "no_additional_separating_slot"
+    assert plan["slots"] == []
+    assert "non_separating_populations" in _reasons(plan)
+
+
+def test_separating_payload_precedes_same_size_direct_fault_metadata():
+    plan = _plan()
+    scalar, = _scalars(plan)
+    metadata = [slot for slot in plan["slots"] if slot.get("meta_op") == "obj_size"]
+    assert metadata
+    assert scalar["ranking_tier"] == 1
+    assert all(slot["ranking_tier"] == 3 and slot["population_score"] == 0
+               and scalar["id"] < slot["id"] for slot in metadata)

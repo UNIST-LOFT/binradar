@@ -572,7 +572,9 @@ def test_stdio_real_refill_keeps_postpatch_syscall_origin(tmp_path, stdio_guest,
     # consumed byte must still retain its kernel origin, with no usable
     # pre-patch byte slot or unresolved dependency masquerading as evidence.
     assert {"code": "ORIGIN_POST_PATCH_SYSCALL"} in plan["diagnostics"], plan
-    assert plan["slots"] == [], plan
+    assert all(slot["kind"] == "heap_meta" and slot["ranking_tier"] == 3
+               and slot["population_score"] == 0 and not slot["availability_discriminating"]
+               for slot in plan["slots"]), plan
     assert plan["analysis_completeness"] == "complete", plan
     assert plan["unresolved_origins"] == [], plan
 
