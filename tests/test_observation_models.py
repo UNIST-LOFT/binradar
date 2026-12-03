@@ -54,6 +54,7 @@ void *memmove(void *dst, const void *src, size_t n) {
     source.write_text(r'''
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 extern void capture(unsigned char *, unsigned char *, unsigned char *, int, size_t);
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
@@ -71,7 +72,20 @@ int main(int argc, char **argv) {
         if (!a) return 2;
         memset(a, 'a', (1u << 20) + 1);
     }
-    if (op == 16) a[0] += '0';
+    if (op == 16 || (op >= 24 && op <= 30)) a[0] += '0';
+    if (op == 31) {
+        printf("warmup%n", (int *)b);
+        a[0] = '0' + atoi(normal ? "1" : "0");
+    }
+    if (op == 32) {
+        a = calloc(1, (1u << 20) + 2);
+        if (!a) return 2;
+        memset(a, '0', (1u << 20) + 1);
+    }
+    if (op == 33) { a[0] = '1'; a[1] = 'x'; }
+    if (op == 34) { a[0] = '0'; a[1] = 'x'; a[2] = '1'; a[3] = 'q'; }
+    if (op == 35) a[0] = '1';
+    if (op == 36) { a[0] = ' '; a[1] = '+'; a[2] = '1'; a[3] = 'q'; }
     if (op == 18) b[8] = normal ? 4 : 1;
     /* Resolve both real interposer targets before capture: their nested
      * calls use PLT stubs belonging to a different ELF image. */
@@ -118,6 +132,19 @@ __asm__(
 "cmp $21,%ebx; je 32f\n"
 "cmp $22,%ebx; je 33f\n"
 "cmp $23,%ebx; je 34f\n"
+"cmp $24,%ebx; je 41f\n"
+"cmp $25,%ebx; je 42f\n"
+"cmp $26,%ebx; je 43f\n"
+"cmp $27,%ebx; je 44f\n"
+"cmp $28,%ebx; je 45f\n"
+"cmp $29,%ebx; je 46f\n"
+"cmp $30,%ebx; je 47f\n"
+"cmp $31,%ebx; je 48f\n"
+"cmp $32,%ebx; je 41f\n"
+"cmp $33,%ebx; je 26f\n"
+"cmp $34,%ebx; je 49f\n"
+"cmp $35,%ebx; je 50f\n"
+"cmp $36,%ebx; je 26f\n"
 "ud2\n"
 "10: call strlen@PLT; jmp 30f\n"
 "11: mov %r15,%rsi; call strnlen@PLT; jmp 30f\n"
@@ -148,6 +175,20 @@ __asm__(
 "32: mov $1,%edi; mov $2,%esi; xor %edx,%edx; call memcmp@PLT; jmp 30b\n"
 "33: mov $1,%edi; xor %esi,%esi; xor %edx,%edx; call memchr@PLT; jmp 30b\n"
 "34: mov %r14,%rdi; mov $1,%esi; xor %edx,%edx; call strncpy@PLT; jmp 29b\n"
+"41: call atoi@PLT; jmp 30b\n"
+"42: call atol@PLT; jmp 30b\n"
+"43: call atoll@PLT; jmp 30b\n"
+"44: mov %r13,%rsi; mov $10,%edx; call strtoll@PLT; jmp 30b\n"
+"45: mov %r13,%rsi; mov $10,%edx; call strtoul@PLT; jmp 30b\n"
+"46: mov %r13,%rsi; mov $10,%edx; call strtoull@PLT; jmp 30b\n"
+"47: mov %r12,%rsi; mov $10,%edx; call strtol@PLT; jmp 30b\n"
+"48: lea output_format(%rip),%rdi; lea 4(%r13),%rsi; xor %eax,%eax\n"
+"call printf@PLT; mov %r12,%rdi; call atoi@PLT; jmp 30b\n"
+"49: mov %r13,%rsi; xor %edx,%edx; call strtol@PLT; jmp 30b\n"
+"50: mov %r13,%rsi; mov $1,%edx; call strtol@PLT; jmp 30b\n"
+".section .rodata\n"
+"output_format: .asciz \"abc%n\"\n"
+".text\n"
 );
 ''', encoding="ascii")
     guest = work / "models"
@@ -155,6 +196,93 @@ __asm__(
                     str(source), "-L", str(work), "-lnested", "-Wl,-rpath,$ORIGIN",
                     "-o", str(guest)], check=True, capture_output=True, timeout=20)
     table = work / "models.plt"
+    subprocess.run(paths.find_models_command(str(guest), str(table)),
+                   check=True, capture_output=True, timeout=20)
+    output = subprocess.run(["nm", "-n", str(guest)], check=True,
+                            capture_output=True, text=True, timeout=5).stdout
+    symbols = {row.split()[2]: int(row.split()[0], 16)
+               for row in output.splitlines() if len(row.split()) == 3}
+    return guest, table, symbols
+
+
+@pytest.fixture(scope="module")
+def stdio_guest(tmp_path_factory):
+    if not Path(paths.TRACER_BIN).is_file():
+        pytest.skip("built tracer required")
+    work = tmp_path_factory.mktemp("observation-stdio")
+    source = work / "stdio.c"
+    source.write_text(r'''
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+extern void capture(FILE *, unsigned char *, unsigned char *, int);
+int main(int argc, char **argv) {
+    int op = atoi(argv[1]), normal = argc > 2;
+    FILE *f = tmpfile();
+    unsigned char *dst = malloc(64), *buffer = malloc(64);
+    if (!f || !dst || !buffer) return 2;
+    for (int i = 0; i < 64; ++i) dst[i] = buffer[i] = 0;
+    int buffered = op < 10 && !(op & 1);
+    if (op < 11) {
+        if (buffered) fputc('x', f);
+        fputc(normal ? '1' : '0', f);
+        fputc('\n', f);
+    }
+    fflush(f);
+    rewind(f);
+    if (op == 8 || op == 9) {
+        if (dup2(fileno(f), STDIN_FILENO) < 0) return 2;
+        f = stdin;
+    }
+    if (setvbuf(f, (char *)buffer, _IOFBF, 64)) return 2;
+    if (buffered && fgetc(f) != 'x') return 2;
+    if (op == 12) close(fileno(f));
+    dst[32] = normal ? '1' : '0';
+    capture(f, dst, buffer, op);
+    return 3;
+}
+__asm__(
+".text\n"
+".globl capture, patch_site, fault_site\n"
+"capture: mov %rdi,%r12; mov %rsi,%r13; mov %rdx,%r14; mov %ecx,%ebx\n"
+/* P2 pairing is unchanged: fixture contrast lives in memory, not argc's
+ * stack placement or a deliberately different register argument. */
+"lea stdio_stack_end(%rip),%rsp; xor %ebp,%ebp\n"
+"xor %eax,%eax; xor %ecx,%ecx; xor %edx,%edx; xor %esi,%esi; xor %edi,%edi\n"
+"xor %r8d,%r8d; xor %r9d,%r9d; xor %r10d,%r10d; xor %r11d,%r11d; xor %r15d,%r15d\n"
+"patch_site: nop\n"
+"mov %r12,%rdi\n"
+"cmp $2,%ebx; jb 10f\n"
+"cmp $4,%ebx; jb 11f\n"
+"cmp $6,%ebx; jb 12f\n"
+"cmp $8,%ebx; jb 13f\n"
+"cmp $10,%ebx; jb 14f\n"
+"je 15f\n"
+"cmp $13,%ebx; je 11f\n"
+"cmp $14,%ebx; je 12f\n"
+"10: call fgetc@PLT; jmp 19f\n"
+"11: mov %r12,%rcx; mov %r13,%rdi; mov $1,%esi; mov $1,%edx\n"
+"call fread@PLT; movzbl (%r13),%eax; jmp 19f\n"
+"12: mov %r12,%rdx; mov %r13,%rdi; mov $2,%esi\n"
+"call fgets@PLT; movzbl (%r13),%eax; jmp 19f\n"
+"13: call getc@PLT; jmp 19f\n"
+"14: call getchar@PLT; jmp 19f\n"
+"15: mov %r12,%rsi; movzbl 32(%r13),%edi; call ungetc@PLT\n"
+"mov %r12,%rdi; call fgetc@PLT\n"
+"19: cmp $11,%ebx; jae 20f\n"
+"sub $48,%eax; mov %eax,%ecx; jmp 21f\n"
+"20: mov $1,%ecx\n"
+"21: mov $42,%eax; xor %edx,%edx\n"
+"fault_site: div %ecx\n"
+"xor %edi,%edi; mov $60,%eax; syscall\n"
+".bss\n.balign 16\nstdio_stack: .skip 16384\nstdio_stack_end:\n"
+);
+''', encoding="ascii")
+    guest = work / "stdio"
+    subprocess.run(["cc", "-O0", "-fno-pie", "-no-pie", "-fno-builtin",
+                    str(source), "-o", str(guest)], check=True,
+                   capture_output=True, timeout=20)
+    table = work / "stdio.plt"
     subprocess.run(paths.find_models_command(str(guest), str(table)),
                    check=True, capture_output=True, timeout=20)
     output = subprocess.run(["nm", "-n", str(guest)], check=True,
@@ -334,9 +462,140 @@ def test_real_zero_bound_never_probes_source(tmp_path, model_guest, op):
     assert not any(r["kind"] in ("copy", "overwrite") for r in records)
 
 
-def test_real_numeric_model_retains_unknown_effects(tmp_path, model_guest):
-    result, records = _capture(tmp_path, model_guest, 16, normal=True)
+@pytest.mark.parametrize("op", [16, 24, 25, 26, 27, 28, 29, 30],
+                         ids=["strtol", "atoi", "atol", "atoll", "strtoll",
+                              "strtoul", "strtoull", "endptr-alias"])
+def test_real_numeric_returns_consume_entry_bytes(tmp_path, model_guest, op):
+    plan, traces = _paired_plan(tmp_path, model_guest, op)
+    assert any(s["slice_role"] == "direct_fault" and s["evidence_complete"]
+               for s in plan["slots"]), plan
+    for records in traces:
+        patch = next(r for r in records if r["kind"] == "patch")
+        consumed = {"addr": patch["regs"][12], "size": 2}
+        summaries = [r for r in records if r["kind"] == "summary"]
+        entry = next(r for r in summaries if consumed in r["mem"])
+        assert entry["dst"] != 0  # endptr may overwrite these bytes before return
+        result = [r for r in summaries if r["dst"] == 0][-1]
+        assert result["mem"] == [] and result["src"] == [entry["dst"]]
+        _assert_complete_model_effects(records)
+        if op in (16, 27, 28, 29, 30):
+            endptr = patch["regs"][12 if op == 30 else 13]
+            store = next(r for r in records if r["kind"] == "store" and
+                         r["addr"] == endptr and r["size"] == 8)
+            assert store["src"], store
+            assert records.index(entry) < records.index(store)
+        for register in (12, 13, 14):
+            region = next(r for r in patch["regions"] if r["base"] == patch["regs"][register])
+            assert int.from_bytes(bytes.fromhex(region["init"]), "little") & 255 == 255
+
+
+@pytest.mark.parametrize("op,width", [(33, 2), (34, 4), (36, 4)],
+                         ids=["rejected-digit", "hex-prefix", "space-sign"])
+def test_numeric_summary_stops_at_actual_rejected_byte(tmp_path, model_guest, op, width):
+    result, records = _capture(tmp_path, model_guest, op)
     assert result.returncode == 0, result.stderr
-    unknown = [r for r in records if r["kind"] == "unknown"]
-    assert any(r["all_mem"] and r["all_regs"] for r in unknown)
-    assert not any(r["kind"] == "summary" for r in records)
+    patch = next(r for r in records if r["kind"] == "patch")
+    assert any(r["kind"] == "summary" and
+               r["mem"] == [{"addr": patch["regs"][12], "size": width}]
+               for r in records)
+    _assert_complete_model_effects(records)
+
+
+def test_invalid_numeric_base_does_not_invent_endptr_write(tmp_path, model_guest):
+    result, records = _capture(tmp_path, model_guest, 35)
+    assert result.returncode != 0, result.stderr
+    patch = next(r for r in records if r["kind"] == "patch")
+    endptr = patch["regs"][13]
+    assert not any(r["kind"] == "store" and r["addr"] == endptr for r in records)
+    assert not any(r["kind"] == "summary" and r["mem"] for r in records)
+    _assert_complete_model_effects(records)
+
+
+def test_numeric_scan_budget_keeps_real_guest_and_scoped_unknown(tmp_path, model_guest):
+    result, records = _capture(tmp_path, model_guest, 32)
+    assert result.returncode != 0, result.stderr
+    assert any(r["kind"] == "unknown" and r["reason"] == "libc-scan-incomplete"
+               for r in records)
+    assert all(not (r["all_regs"] or r["all_mem"] or r["lifetime"])
+               for r in records if r["kind"] == "unknown")
+    assert any(r["kind"] == "fault" for r in records)
+
+
+def test_printf_percent_n_and_numeric_preserve_unrelated_heap(tmp_path, model_guest):
+    _, traces = _paired_plan(tmp_path, model_guest, 31)
+    for records in traces:
+        patch = next(r for r in records if r["kind"] == "patch")
+        unrelated = next(r for r in patch["regions"] if r["base"] == patch["regs"][14])
+        assert int.from_bytes(bytes.fromhex(unrelated["init"]), "little") == (1 << 64) - 1
+        _assert_complete_model_effects(records)
+        target = patch["regs"][13] + 4
+        writes = [m for r in records if r["kind"] == "unknown" for m in r["mem"]
+                  if m["addr"] <= target < m["addr"] + m["size"]]
+        assert any(m["addr"] == target and m["size"] == 4 for m in writes), writes
+        assert not any(r["kind"] == "free" and r["addr"] in patch["regs"][12:15]
+                       for r in records)
+
+
+@pytest.mark.parametrize("op", [0, 2, 4, 6, 8],
+                         ids=["fgetc", "fread", "fgets", "getc", "getchar"])
+def test_stdio_buffered_before_patch_keeps_patch_origin(tmp_path, stdio_guest, op):
+    _, traces = _paired_plan(tmp_path, stdio_guest, op)
+    for records in traces:
+        patch = next(r for r in records if r["kind"] == "patch")
+        assert not any(r["kind"] == "sys_read" for r in records)
+        buffer = patch["regs"][14]
+        assert any(r["kind"] == "summary" and any(
+            buffer <= m["addr"] < buffer + 64 for m in r["mem"])
+                   for r in records)
+        _assert_complete_model_effects(records)
+
+
+@pytest.mark.parametrize("op", [1, 3, 5, 7, 9],
+                         ids=["fgetc", "fread", "fgets", "getc", "getchar"])
+def test_stdio_real_refill_keeps_postpatch_syscall_origin(tmp_path, stdio_guest, op):
+    runs = []
+    for normal in (False, True):
+        for perturb in (85, 170):
+            result, records = _capture(tmp_path / f"{normal}-{perturb}", stdio_guest,
+                                       op, normal, perturb)
+            assert (result.returncode == 0) == normal, result.stderr
+            assert any(r["kind"] == "sys_read" for r in records)
+            _assert_complete_model_effects(records)
+            runs.append({"case_id": "normal" if normal else "crash",
+                         "outcome": "normal" if normal else "target_crash",
+                         "perturb": perturb, "records": records})
+    plan = plan_observations(runs, artifact_orig_sha256="12" * 32,
+                             patch_location=stdio_guest[2]["patch_site"],
+                             fault_reference=stdio_guest[2]["fault_site"])
+    # Operation selection and PLT/GOT control are real pre-patch live-ins,
+    # so the whole window need not be exclusively post-patch input. The
+    # consumed byte must still retain its kernel origin, with no usable
+    # pre-patch byte slot or unresolved dependency masquerading as evidence.
+    assert {"code": "ORIGIN_POST_PATCH_SYSCALL"} in plan["diagnostics"], plan
+    assert plan["slots"] == [], plan
+    assert plan["analysis_completeness"] == "complete", plan
+    assert plan["unresolved_origins"] == [], plan
+
+
+@pytest.mark.parametrize("op", [11, 12, 13, 14],
+                         ids=["fgetc-eof", "fgetc-error", "fread-eof", "fgets-eof"])
+def test_stdio_eof_error_invents_no_input_or_destination_write(tmp_path, stdio_guest, op):
+    result, records = _capture(tmp_path, stdio_guest, op)
+    assert result.returncode == 0, result.stderr
+    patch = next(r for r in records if r["kind"] == "patch")
+    dst = patch["regs"][13]
+    assert not any(r["kind"] == "sys_read" for r in records)
+    assert not any(r["kind"] == "store" and dst <= r["addr"] < dst + 64
+                   for r in records)
+    assert not any(dst <= m["addr"] < dst + 64 for r in records
+                   if r["kind"] == "unknown" for m in r["mem"])
+    _assert_complete_model_effects(records)
+
+
+def test_ungetc_reuses_argument_without_inventing_kernel_input(tmp_path, stdio_guest):
+    _, traces = _paired_plan(tmp_path, stdio_guest, 10)
+    for records in traces:
+        assert not any(r["kind"] == "sys_read" for r in records)
+        assert any(r["kind"] == "store" and r["size"] == 1 and r["src"]
+                   for r in records)
+        _assert_complete_model_effects(records)

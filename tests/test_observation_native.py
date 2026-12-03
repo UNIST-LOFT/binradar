@@ -347,14 +347,14 @@ def test_real_readable_fresh_stack_is_not_initialized(tmp_path, observation_edge
     assert init & 0xFFFF == 0xFF
 
 
-def test_real_prepatch_unknown_lifetime_is_not_forgotten(tmp_path, observation_edges):
+def test_real_prepatch_mapping_keeps_unrelated_lifetime(tmp_path, observation_edges):
     result, records, _ = run_capture(tmp_path, observation_edges, ("lifetime",), patch_symbol="patch_lifetime")
     assert result.returncode == 0, (result.stderr, records[-5:])
     assert records[-1] == {"kind": "end", "status": "ok"}
     patch = next(r for r in records if r["kind"] == "patch")
     obj = next(r for r in patch["regions"] if r["kind"] == "heap" and r["base"] == patch["regs"][7])
-    assert obj["lifetime_known"] is False
-    assert int.from_bytes(bytes.fromhex(obj["init"]), "little") == 0
+    assert obj["lifetime_known"] is True
+    assert int.from_bytes(bytes.fromhex(obj["init"]), "little") == 0xFF
     global_addr = observation_edges[2]["edge_global"]
     glob = next(r for r in patch["regions"] if r["kind"] == "global" and r["base"] <= global_addr < r["base"] + r["size"])
     offset = global_addr - glob["base"]
@@ -602,3 +602,195 @@ def test_live_object_growth_and_freed_bitmap_reclamation(tmp_path, observation_p
     assert len({r["object_id"] for r in heaps}) == len(heaps)
     assert not any(r["base"] == grown["base"] and r["object_id"] == grown["object_id"]
                    for r in retired)
+
+
+@pytest.fixture(scope="module")
+def observation_p1_guest(tmp_path_factory):
+    if not Path(paths.TRACER_BIN).is_file():
+        pytest.skip("built tracer required")
+    work = tmp_path_factory.mktemp("observation-cpu-dso")
+    library = work / "writer.c"
+    library.write_text(r'''
+void p1_write(unsigned char *p, void *state) {
+    p[8] = 7;
+    p[9] = 9;
+    __asm__ volatile("fxsave (%0)" : : "r"(state) : "memory");
+}
+void p1_bad(void) {
+    __asm__ volatile("xor %%eax,%%eax; fxsave (%%rax)" : : : "rax", "memory");
+}
+''', encoding="ascii")
+    subprocess.run(["cc", "-O0", "-shared", "-fPIC", str(library), "-o", str(work / "libwriter.so")],
+                   check=True, capture_output=True, timeout=20)
+    source = work / "p1.c"
+    source.write_text(r'''
+#include <stdlib.h>
+unsigned p1_global = 42;
+unsigned char p1_state[512] __attribute__((aligned(16)));
+extern void p1_capture(void *, unsigned, void *);
+int main(int argc, char **argv) {
+    unsigned char *p = malloc(128), *other = malloc(16);
+    if (!p || !other) return 2;
+    *(unsigned long *)p = 42;
+    *(double *)(p + 16) = 6.0;
+    *(double *)(p + 24) = 2.0;
+    *(unsigned long *)other = 43;
+    p1_capture(p, argc > 1 ? argv[1][0] - '0' : 0, other);
+    return 3;
+}
+__asm__(
+".text\n.globl p1_capture, patch_zero, patch_fp, patch_indirect, patch_externalpre, patch_externalpost, patch_env, patch_bad\n"
+".globl op_add, op_mul, op_div, op_convert, op_trunc, op_compare, result_store, compare_store, indirect_return, external_return, bad_return\n"
+"p1_capture: sub $8,%rsp; mov %rdi,%r12; mov %rdx,%r13\n"
+"cmp $1,%esi; je patch_fp\n"
+"cmp $2,%esi; je patch_indirect\n"
+"cmp $3,%esi; je 3f\n"
+"cmp $4,%esi; je patch_externalpost\n"
+"cmp $5,%esi; je patch_env\n"
+"cmp $6,%esi; je patch_bad\n"
+"pxor %xmm0,%xmm0; movdqu %xmm0,32(%r12)\n"
+"patch_zero: nop; jmp p1_exit\n"
+"patch_fp: movsd 16(%r12),%xmm0\n"
+"op_add: addsd 24(%r12),%xmm0\n"
+"op_mul: mulsd 24(%r12),%xmm0\n"
+"op_div: divsd 24(%r12),%xmm0\n"
+"mov (%r12),%eax\n"
+"op_convert: cvtsi2sd %eax,%xmm1\n"
+"op_trunc: cvttsd2si %xmm0,%eax\n"
+"result_store: mov %eax,48(%r12); cmp $8,%eax; jne p1_fail\n"
+"op_compare: ucomisd %xmm1,%xmm0\n"
+"setb %al\n"
+"compare_store: mov %al,52(%r12); cmp $1,%al; jne p1_fail\n"
+"cvtsi2sdq (%r12),%xmm2; cvttsd2siq %xmm2,%rax; cmp $42,%rax; jne p1_fail\n"
+"pshufd $0,%xmm2,%xmm3; punpcklqdq %xmm1,%xmm3; pand %xmm2,%xmm3; por %xmm0,%xmm3\n"
+"jmp p1_exit\n"
+"patch_indirect: lea p1_leaf(%rip),%rax; call *%rax\n"
+"indirect_return: cmp $42,%rax; jne p1_fail\n"
+"lea p1_text(%rip),%rdi; call puts@PLT\n"
+"cmpq $42,(%r12); jne p1_fail; jmp p1_exit\n"
+"p1_leaf: mov (%r12),%rax; ret\n"
+"3: lea p1_state(%rip),%rsi; call p1_write@PLT\n"
+"patch_externalpre: nop; jmp p1_exit\n"
+"patch_externalpost: lea p1_state(%rip),%rsi; call p1_write@PLT\n"
+"external_return: cmpq $42,(%r12); jne p1_fail; cmpq $43,(%r13); jne p1_fail; jmp p1_exit\n"
+"patch_env: std; cld; mov %fs:0,%rax; mov %rax,64(%r12)\n"
+"pxor %xmm0,%xmm0; mov $42,%eax; pinsrw $3,%eax,%xmm0; movdqu %xmm0,80(%r12)\n"
+"jmp p1_exit\n"
+"patch_bad: call p1_bad@PLT\n"
+"bad_return: ud2\n"
+"p1_exit: xor %edi,%edi; mov $60,%eax; syscall\n"
+"p1_fail: mov $77,%edi; mov $60,%eax; syscall\n"
+".section .rodata\np1_text: .asciz \"local diagnostic\"\n"
+);
+''', encoding="ascii")
+    guest = work / "p1"
+    subprocess.run(["cc", "-O0", "-fno-pie", "-no-pie", "-fno-builtin", str(source),
+                    "-L", str(work), "-Wl,-rpath," + str(work), "-lwriter", "-o", str(guest)],
+                   check=True, capture_output=True, timeout=20)
+    table = work / "models.plt"
+    subprocess.run(paths.find_models_command(str(guest), str(table)),
+                   check=True, capture_output=True, timeout=20)
+    output = subprocess.check_output(["nm", "-n", str(guest)], text=True)
+    symbols = {row.split()[2]: int(row.split()[0], 16)
+               for row in output.splitlines() if len(row.split()) == 3}
+    return guest, table, symbols
+
+
+def test_pxor_zero_store_is_initialized_before_patch(tmp_path, observation_p1_guest):
+    result, records, _ = run_capture(tmp_path, observation_p1_guest, ("0",), patch_symbol="patch_zero")
+    assert result.returncode == 0, result.stderr
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    patch = next(r for r in records if r["kind"] == "patch")
+    obj = next(r for r in patch["regions"] if r["kind"] == "heap" and r["base"] == patch["regs"][12])
+    assert bytes.fromhex(obj["data"])[32:48] == bytes(16)
+    assert (int.from_bytes(bytes.fromhex(obj["init"]), "little") >> 32) & 0xFFFF == 0xFFFF
+    assert obj["lifetime_known"] is True
+
+
+def _stored_input_bytes(records, store):
+    """Follow the emitted data dependence, including simultaneous outputs."""
+    pending = set(store["src"])
+    inputs = set()
+    for row in reversed(records[:records.index(store)]):
+        kind = row["kind"]
+        if kind in {"def", "summary", "load"} and row["dst"] in pending:
+            pending.remove(row["dst"])
+            pending.update(row.get("src", row.get("addr_regs", [])))
+            spans = [{"addr": row["addr"], "size": row["size"]}] if kind == "load" else row.get("mem", [])
+            for span in spans:
+                inputs.update(range(span["addr"], span["addr"] + span["size"]))
+        elif kind == "parallel_def" and pending.intersection(row["dst"]):
+            pending.difference_update(row["dst"])
+            pending.update(row["src"])
+        elif kind == "unknown":
+            assert not row["all_mem"] and not row["lifetime"], row
+            assert not pending.intersection(row["regs"]), row
+    return inputs
+
+
+def test_scalar_fp_and_compare_keep_memory_dependencies(tmp_path, observation_p1_guest):
+    result, records, _ = run_capture(tmp_path, observation_p1_guest, ("1",), patch_symbol="patch_fp")
+    assert result.returncode == 0, (result.stderr, records[-5:])
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    patch = next(r for r in records if r["kind"] == "patch")
+    base = patch["regs"][12]
+    arithmetic = next(r for r in records if r["kind"] == "store" and r["addr"] == base + 48)
+    compare = next(r for r in records if r["kind"] == "store" and r["addr"] == base + 52)
+    assert set(range(base + 16, base + 32)) <= _stored_input_bytes(records, arithmetic)
+    assert set(range(base, base + 4)) | set(range(base + 16, base + 32)) <= _stored_input_bytes(records, compare)
+    assert not any(r["kind"] == "unknown" and r.get("helper") in
+                   {"addsd", "mulsd", "divsd", "cvtsi2sd", "cvttsd2si", "ucomisd",
+                    "pshufd_xmm", "punpcklqdq_xmm", "pand_xmm", "por_xmm"} for r in records)
+
+
+@pytest.mark.parametrize("case,patch", [("2", "patch_indirect"), ("5", "patch_env")])
+def test_guest_control_tls_flags_and_env_accesses_have_no_host_unknown(tmp_path, observation_p1_guest, case, patch):
+    result, records, _ = run_capture(tmp_path, observation_p1_guest, (case,), patch_symbol=patch)
+    assert result.returncode == 0, (result.stderr, records[-5:])
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    unknown = [r for r in records if r["kind"] == "unknown"]
+    assert not any(r.get("helper") == "lookup_tb_ptr" or
+                   r["reason"] == "undefined-scratch-live-in" or
+                   r.get("opcode", "").startswith(("ld", "st")) for r in unknown)
+    assert not any(r["all_mem"] or r["lifetime"] for r in unknown)
+
+
+def test_prepatch_dso_stores_initialize_only_actual_ranges(tmp_path, observation_p1_guest):
+    result, records, _ = run_capture(tmp_path, observation_p1_guest, ("3",), patch_symbol="patch_externalpre")
+    assert result.returncode == 0, result.stderr
+    patch = next(r for r in records if r["kind"] == "patch")
+    root = next(r for r in patch["regions"] if r["kind"] == "heap" and r["base"] == patch["regs"][12])
+    other = next(r for r in patch["regions"] if r["kind"] == "heap" and r["base"] == patch["regs"][13])
+    assert bytes.fromhex(root["data"])[8:10] == bytes([7, 9])
+    assert int.from_bytes(bytes.fromhex(root["init"]), "little") == 0xFF | 0x300 | (0xFFFF << 16)
+    assert int.from_bytes(bytes.fromhex(other["init"]), "little") == 0xFF
+    assert root["lifetime_known"] and other["lifetime_known"]
+    assert records[-1] == {"kind": "end", "status": "ok"}
+
+
+def test_postpatch_dso_and_helper_stores_emit_bounded_uncertainty(tmp_path, observation_p1_guest):
+    result, records, _ = run_capture(tmp_path, observation_p1_guest, ("4",), patch_symbol="patch_externalpost")
+    assert result.returncode == 0, (result.stderr, records[-5:])
+    patch = next(r for r in records if r["kind"] == "patch")
+    base = patch["regs"][12]
+    unknown = [r for r in records if r["kind"] == "unknown"]
+    assert not any(r["all_mem"] or r["lifetime"] or r["all_regs"] or
+                   r["reason"] == "undefined-scratch-live-in" for r in unknown)
+    spans = [s for r in unknown for s in r["mem"]]
+    heap_bytes = {a for s in spans for a in range(max(base, s["addr"]), min(base + 128, s["addr"] + s["size"]))}
+    assert heap_bytes == {base + 8, base + 9}
+    state = observation_p1_guest[2]["p1_state"]
+    assert any(s["addr"] <= state < s["addr"] + s["size"] for s in spans)
+    barriers = [r for r in unknown if r["reason"] == "unsupported-external-call-effects"]
+    assert barriers and all(set(r["regs"]) == {0, 1, 2, 6, 7, 8, 9, 10, 11} for r in barriers)
+    assert records[-1] == {"kind": "end", "status": "ok"}
+
+
+def test_faulted_helper_write_attempt_is_not_successful_store(tmp_path, observation_p1_guest):
+    result, records, _ = run_capture(tmp_path, observation_p1_guest, ("6",), patch_symbol="patch_bad",
+                                     fault_symbol="bad_return")
+    assert result.returncode != 0
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    fault = next(r for r in records if r["kind"] == "fault")
+    assert fault["pc"] == observation_p1_guest[2]["bad_return"]
+    assert not any(r["kind"] == "unknown" and any(s["addr"] < 512 for s in r["mem"]) for r in records)

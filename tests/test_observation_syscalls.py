@@ -36,8 +36,34 @@ def syscall_guest(tmp_path_factory):
             "mapping": "mov $9,%eax; xor %edi,%edi; mov $4096,%esi; mov $3,%edx; mov $34,%r10d; mov $-1,%r8; xor %r9d,%r9d; syscall",
             "helper": "xor %eax,%eax; verr %ax",
             "process": "mov $56,%eax; xor %edi,%edi; syscall",
+            "access": "mov $21,%eax; lea dot(%rip),%rdi; xor %esi,%esi; syscall",
+            "faccessat": "mov $269,%eax; mov $-100,%edi; lea dot(%rip),%rsi; xor %edx,%edx; syscall",
+            "fcntl": "mov $72,%eax; xor %edi,%edi; mov $3,%esi; syscall",
+            "flock": "mov $72,%eax; xor %edi,%edi; mov $5,%esi; lea flock(%rip),%rdx; syscall",
+            "ioctl": "mov $16,%eax; xor %edi,%edi; mov $0x541b,%esi; lea first(%rip),%rdx; syscall",
+            "umask": "mov $95,%eax; mov $18,%edi; syscall",
+            "getcwd": "mov $79,%eax; lea unamebuf(%rip),%rdi; mov $390,%esi; syscall",
+            "sigaction": "mov $13,%eax; mov $10,%edi; xor %esi,%esi; lea statbuf(%rip),%rdx; mov $8,%r10d; syscall",
+            "sigprocmask": "mov $14,%eax; xor %edi,%edi; xor %esi,%esi; lea statbuf(%rip),%rdx; mov $8,%r10d; syscall",
+            "getrlimit": "mov $97,%eax; mov $7,%edi; lea statbuf(%rip),%rsi; syscall",
+            "prlimit": "mov $302,%eax; xor %edi,%edi; mov $7,%esi; xor %edx,%edx; lea statbuf(%rip),%r10; syscall",
+            "archget": "mov $158,%eax; mov $0x1003,%edi; lea statbuf(%rip),%rsi; syscall",
+            "brk": "mov $12,%eax; xor %edi,%edi; syscall; mov %rax,%rdi; add $4096,%rdi; mov $12,%eax; syscall",
         }
-        operation = operations[kind.removesuffix("_overlap").removesuffix("_error").removesuffix("_ready")]
+        transitions = {
+            "mprotect": "mov %rax,%rdi; mov $4096,%esi; mov $1,%edx; mov $10,%eax; syscall",
+            "prot_none": "mov %rax,%rdi; mov $4096,%esi; xor %edx,%edx; mov $10,%eax; syscall",
+            "munmap": "mov %rax,%rdi; mov $4096,%esi; mov $11,%eax; syscall",
+            "mremap": "mov %rax,%rdi; mov $4096,%esi; mov $8192,%edx; mov $1,%r10d; mov $25,%eax; syscall",
+        }
+        if kind in transitions:
+            operation = operations["mapping"] + "; " + transitions[kind]
+        elif kind == "large_mapping":
+            operation = operations["mapping"].replace("$4096", "$67108864")
+        elif kind == "failed_mapping":
+            operation = operations["mapping"].replace("$4096", "$0")
+        else:
+            operation = operations[kind.removesuffix("_overlap").removesuffix("_error").removesuffix("_ready")]
         if kind.endswith("_error"):
             # A real failed read, not a tracer-side synthetic syscall event.
             operation = operation.replace("xor %edi,%edi", "mov $-1,%edi")
@@ -97,7 +123,11 @@ polls:
     .long -1; .short 1,-1
 timeout: .quad 0,0
 statbuf: .fill 144,1,85
+.global unamebuf
 unamebuf: .fill 390,1,85
+dot: .asciz "."
+.balign 8
+flock: .short 0,0; .long 0; .quad 0,0; .long 0,0
 .bss
 .balign 16
 stack: .skip 4096
@@ -196,22 +226,20 @@ def test_real_failed_output_does_not_fabricate_successful_bytes(tmp_path, syscal
     _, records = _capture(tmp_path, syscall_guest(kind))
     _complete(records)
     assert _outputs(records) == []
-    assert any(row["kind"] == "unknown" and row["all_mem"] and not row["lifetime"]
-               for row in records)
+    assert not any(row["kind"] == "unknown" and (row["all_mem"] or row["lifetime"])
+                   for row in records)
 
 
-@pytest.mark.parametrize("kind", ["unaudited", "mapping", "helper"])
-def test_real_unbounded_effects_continue_with_explicit_barrier(tmp_path, syscall_guest, kind):
+@pytest.mark.parametrize("kind", ["unaudited", "helper"])
+def test_real_unknown_effect_does_not_destroy_memory_or_lifetime(tmp_path, syscall_guest, kind):
     _, records = _capture(tmp_path, syscall_guest(kind))
     _complete(records)
-    barriers = [row for row in records if row["kind"] == "unknown"
-                and row["all_regs"] and row["all_mem"] and row["lifetime"]]
-    assert barriers
-    reason = "unsupported-semantic-producer" if kind == "helper" else "unbounded-syscall-effects"
-    assert any(row["reason"] == reason for row in barriers)
-    # The divide's load remains captured after the unsupported effect.
-    barrier_index = next(i for i, row in enumerate(records) if row in barriers)
-    assert any(row["kind"] == "load" for row in records[barrier_index + 1:])
+    unknown = [row for row in records if row["kind"] == "unknown"]
+    assert unknown
+    assert not any(row["all_mem"] or row["lifetime"] for row in unknown)
+    assert any(row["kind"] == "load" for row in records)
+    if kind == "unaudited":
+        assert any(row["reason"] == "unmodeled-syscall-effects" for row in unknown)
 
 
 @pytest.mark.parametrize("consumed", [False, True])
@@ -242,6 +270,82 @@ def test_real_syscall_return_unknown_is_relevant_only_when_consumed(tmp_path, sy
     if not consumed:
         assert plan["analysis_status"] == "ok", plan
         assert plan["slots"] and all(slot["evidence_complete"] for slot in plan["slots"])
+
+
+@pytest.mark.parametrize("kind", ["access", "faccessat", "fcntl", "umask", "failed_mapping"])
+def test_real_audited_no_write_preserves_memory(tmp_path, syscall_guest, kind):
+    _, records = _capture(tmp_path, syscall_guest(kind))
+    _complete(records)
+    assert _outputs(records) == []
+    assert not any(row["kind"] == "unknown" and
+                   (row["all_mem"] or row["lifetime"] or row["mem"]) for row in records)
+
+
+@pytest.mark.parametrize("kind,label,size", [
+    ("ioctl", "first", 4), ("sigaction", "statbuf", 32),
+    ("sigprocmask", "statbuf", 8), ("getrlimit", "statbuf", 16),
+    ("prlimit", "statbuf", 16), ("archget", "statbuf", 8),
+    ("getcwd", "unamebuf", None),
+])
+def test_real_system_queries_publish_exact_copyout(tmp_path, syscall_guest, kind, label, size):
+    fixture = syscall_guest(kind)
+    _, records = _capture(tmp_path, fixture)
+    _complete(records)
+    assert _outputs(records) == [(fixture[2][label], size or len(os.fsencode(os.getcwd())) + 1)]
+    assert not any(row["kind"] == "unknown" and
+                   (row["all_mem"] or row["lifetime"]) for row in records)
+
+
+def test_real_fcntl_lock_query_preserves_padding(tmp_path, syscall_guest):
+    fixture = syscall_guest("flock")
+    _, records = _capture(tmp_path, fixture)
+    _complete(records)
+    base = fixture[2]["flock"]
+    assert _outputs(records) == [(base + offset, size) for offset, size in
+                                 [(0, 2), (2, 2), (8, 8), (16, 8), (24, 4)]]
+
+
+@pytest.mark.parametrize("kind", ["ioctl_error", "flock_error"])
+def test_real_failed_control_query_has_no_copyout(tmp_path, syscall_guest, kind):
+    _, records = _capture(tmp_path, syscall_guest(kind))
+    _complete(records)
+    assert _outputs(records) == []
+    assert not any(row["kind"] == "unknown" and
+                   (row["all_mem"] or row["lifetime"] or row["mem"]) for row in records)
+
+
+@pytest.mark.parametrize("kind", ["mapping", "large_mapping", "mprotect", "prot_none",
+                                 "munmap", "mremap", "brk"])
+def test_real_mapping_transitions_preserve_independent_origin(tmp_path, syscall_guest, kind):
+    fixture = syscall_guest(kind)
+    runs = []
+    for normal in (False, True):
+        for perturb in (85, 170):
+            directory = tmp_path / f"{normal}-{perturb}"
+            directory.mkdir()
+            result, records = _capture(directory, fixture, normal=normal, perturb=perturb)
+            assert (result.returncode == 0) == normal, result.stderr
+            assert records[-1] == {"kind": "end", "status": "ok"}
+            unknown = [row for row in records if row["kind"] == "unknown"]
+            assert not any(row["all_regs"] or row["all_mem"] for row in unknown)
+            mappings = [row for row in unknown if row["lifetime"]]
+            assert mappings and all(row["mem"] for row in mappings)
+            spans = [span for row in mappings for span in row["mem"]]
+            assert all(not (span["addr"] <= fixture[2]["value"] < span["addr"] + span["size"])
+                       for span in spans)
+            if kind in ("mapping", "large_mapping", "mprotect", "brk"):
+                assert len(spans) == 1
+                assert spans[0]["size"] == (64 * 1024 * 1024 if kind == "large_mapping" else 4096)
+            elif kind in ("prot_none", "munmap"):
+                assert len(spans) == 2 and spans[0] == spans[1]
+            runs.append({"case_id": "normal" if normal else "crash",
+                         "outcome": "normal" if normal else "target_crash",
+                         "perturb": perturb, "records": records})
+    plan = plan_observations(runs, artifact_orig_sha256="12" * 32,
+                             patch_location=fixture[2]["patch_site"],
+                             fault_reference=fixture[2]["fault_site"])
+    assert plan["analysis_status"] == "ok", plan
+    assert plan["slots"] and not plan["unresolved_origins"]
 
 
 def test_real_process_transition_remains_hard_incomplete(tmp_path, syscall_guest):

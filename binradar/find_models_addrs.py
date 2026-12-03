@@ -8,7 +8,12 @@ import subprocess
 import sys
 import tempfile
 
-MODELS_LIBC = ["malloc", "free", "realloc", "calloc", "printf", "fprintf", "vfprintf", "fputc", "_IO_printf"]
+MODELS_LIBC = [
+    "malloc", "free", "realloc", "calloc", "printf", "fprintf", "vfprintf",
+    "fputc", "putc", "_IO_putc", "_IO_printf", "_IO_fprintf",
+    "__fprintf_chk", "__vfprintf_chk", "puts", "putchar", "fwrite", "fflush", "perror",
+    "fgetc", "getc", "_IO_getc", "getchar", "fread", "fgets", "ungetc",
+]
 MODELS = [
     # PLT entries and ordinary T/W definitions are usable.  IFUNC resolver
     # offsets are deliberately excluded by process_plt_libc.
@@ -70,17 +75,22 @@ def process_plt_libc(binary, outfile=None, *, objdump, nm):
         env={**os.environ, "LC_ALL": "C"})
     for line in symbols.splitlines():
         fields = line.split()
-        if len(fields) != 3 or fields[1] not in ("T", "W"):
+        if len(fields) != 3:
             continue
         name = fields[2].split("@", 1)[0]
+        # The stdin pointer is data, not an executable model entry.  Its
+        # relocation lets getchar inspect the guest stream, never host stdin.
+        if name == "stdin" and fields[1] in ("B", "D"):
+            address = int(fields[0], 16) - base_address
+            print(f"{os.path.basename(binary)},__binradar_stdin,0x{address:x}", file=outfile)
         # GNU IFUNC values designate resolvers, not implementations. The
         # tracer learns actual implementations from guest PLT/GOT resolution.
-        if name in MODELS_LIBC or name in MODELS:
+        elif fields[1] in ("T", "W") and (name in MODELS_LIBC or name in MODELS):
             address = int(fields[0], 16) - base_address
             print(f"{os.path.basename(binary)},{name},0x{address:x}", file=outfile)
 
 
-def _startup_slots(binary, objdump):
+def _runtime_slots(binary, objdump):
     command = [objdump, "-R", "--", binary]
     result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, encoding="utf-8", errors="replace",
@@ -92,11 +102,17 @@ def _startup_slots(binary, objdump):
                                             result.stdout, result.stderr)
     for line in result.stdout.splitlines():
         fields = line.split()
-        if (len(fields) < 3 or fields[1] not in
-                ("R_X86_64_GLOB_DAT", "R_X86_64_JUMP_SLOT") or
-                fields[2].split("@", 1)[0] != "__libc_start_main"):
+        if len(fields) < 3:
             continue
-        yield int(fields[0], 16)
+        symbol = fields[2].split("@", 1)[0]
+        if symbol == "__libc_start_main" and fields[1] in (
+                "R_X86_64_GLOB_DAT", "R_X86_64_JUMP_SLOT"):
+            yield "__libc_start_main_got", int(fields[0], 16)
+        elif symbol == "stdin" and fields[1] in (
+                "R_X86_64_GLOB_DAT", "R_X86_64_COPY"):
+            name = ("__binradar_stdin_got" if fields[1] == "R_X86_64_GLOB_DAT"
+                    else "__binradar_stdin")
+            yield name, int(fields[0], 16)
 
 
 def process_plt(binary, outfile=None, *, objdump, startup=True):
@@ -114,10 +130,10 @@ def process_plt(binary, outfile=None, *, objdump, startup=True):
     if base_address is None:
         raise ValueError(f"No disassembly base found: {binary}")
     if startup:
-        for slot in _startup_slots(binary, objdump):
+        for name, slot in _runtime_slots(binary, objdump):
             if slot < base_address:
-                raise ValueError(f"Startup relocation precedes executable base: {binary}")
-            print(f"{os.path.basename(binary)},__libc_start_main_got,0x{slot - base_address:x}",
+                raise ValueError(f"Runtime relocation precedes executable base: {binary}")
+            print(f"{os.path.basename(binary)},{name},0x{slot - base_address:x}",
                   file=outfile)
 
 

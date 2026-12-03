@@ -788,6 +788,35 @@ def test_lifetime_barrier_cannot_keep_allocation_bound_operand_as_complete():
     assert plan["slots"] == []
 
 
+@pytest.mark.parametrize("overlap", [False, True])
+def test_scoped_lifetime_hazard_follows_post_patch_allocation(overlap):
+    def builder(crash, perturb):
+        patch = _patch([_region(fields=[(8, 4, 8 if crash else 64)])])
+        alloc = {"kind": "alloc", "pc": PATCH + 12, "addr": BASE + 0x100,
+                 "size": 8 if crash else 64, "object_id": 3, "generation": 1,
+                 "src": [16], "dst": 18}
+        scope = {"addr": BASE + (0x100 if overlap else 0x1000), "size": 64}
+        return patch, [_load(), alloc, _unknown(mem=[scope], lifetime=True)]
+    plan = _plan(_fault_inputs(_corpus(builder), regs=[18], object_id=3, generation=1))
+    assert bool(plan["unresolved_origins"]) == overlap
+    if not overlap:
+        assert plan["analysis_status"] == "ok"
+        assert _scalars(plan)
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_scoped_lifetime_hazard_checks_pointer_target_not_pointer_cell(overlap):
+    def builder(crash, perturb):
+        first = _region(fields=[(8, 8, BASE + 0x100)], pointer_offsets=[8])
+        leaf = _region(BASE + 0x100, size=8 if crash else 64, object_id=2, site=0x403100)
+        scope = {"addr": BASE + (0x100 if overlap else 0x1000), "size": 64}
+        return _patch([first, leaf]), [_unknown(mem=[scope], lifetime=True), _load(size=8)]
+    plan = _plan(_corpus(builder))
+    assert bool(plan["unresolved_origins"]) == overlap
+    if overlap:
+        assert {row["reason"] for row in plan["unresolved_origins"]} == {"unsupported-helper"}
+
+
 def test_summary_tracks_saved_args_and_observed_memory_spans():
     def builder(crash, perturb):
         patch = _patch([_region(fields=[(8, 4, 0 if crash else 7), (16, 4, 1 if crash else 9)])])
@@ -941,6 +970,35 @@ def test_prior_visit_uncertain_object_veto_preserves_independent_global_origin()
     assert {entry["case_id"] for entry in plan["unresolved_origins"]} == {"normal"}
     assert {entry["hit_id"] for entry in plan["unresolved_origins"]} == {0}
     assert _plan(list(reversed(runs))) == plan
+
+
+@pytest.mark.parametrize("size", [4096, 64 * 1024 * 1024])
+def test_unrelated_mapping_lifetime_preserves_scalar_origin(size):
+    runs = _corpus()
+    for run in runs:
+        run["records"].insert(2, _unknown(mem=[{"addr": 0x4000000, "size": size}], lifetime=True))
+    plan = _plan(runs)
+    assert plan["analysis_status"] == "ok"
+    assert _scalars(plan)
+    assert plan["unresolved_origins"] == []
+
+
+def test_mapping_lifetime_only_rejects_intersecting_object_origin():
+    other = BASE + 0x1000
+
+    def builder(crash, perturb):
+        fields = [(8, 4, 0 if crash else 7)]
+        return _patch([_region(fields=fields), _region(other, fields=fields, object_id=2)]), [
+            _load(addr_regs=()), _load(other + 8, dst=18, addr_regs=())]
+
+    runs = _fault_inputs(_corpus(builder), regs=[16, 18])
+    for run in runs:
+        run["records"].insert(2, _unknown(mem=[{"addr": BASE, "size": 64}], lifetime=True))
+    plan = _plan(runs)
+    assert plan["analysis_status"] == "ok"
+    assert _scalars(plan)
+    assert {row["origin"] for row in plan["unresolved_origins"]} == {"fault:reg:16"}
+    assert all(slot["evidence_complete"] for slot in plan["slots"])
 
 
 @pytest.mark.parametrize("value", [0, 1, "false", None])

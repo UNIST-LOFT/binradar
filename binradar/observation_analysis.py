@@ -49,7 +49,9 @@ def _ids(value):
 
 def _interval(record, key="addr"):
     addr = _integer(record[key])
-    size = _integer(record["size"], 1, _MAX_BYTES)
+    # Effect intervals carry no payload. A large mapping change is not a
+    # large snapshot; only _parse_regions bounds retained guest bytes.
+    size = _integer(record["size"], 1, _U64)
     if addr + size > _U64 + 1:
         raise _Reject("malformed_trace")
     return addr, addr + size
@@ -398,6 +400,7 @@ def _slice(visit, normals):
     metadata = []
     lifetime_barrier = False
     lifetime_hazards = {}
+    lifetime_work = 0
 
     def label(role, group, origin, width=8, signed=False):
         return role, group, width, signed, origin
@@ -436,6 +439,12 @@ def _slice(visit, normals):
         for dep in deps:
             unresolved.add((dep[4], reason, pc))
 
+    def lifetime_unknown(deps, addr, size):
+        for dep in deps:
+            for reason, pc, spans in lifetime_hazards.get(dep[4], ()):
+                if not spans or any(addr < end and start < addr + size for start, end in spans):
+                    unknown((dep,), reason, pc)
+
     for index in range(len(events) - 2, -1, -1):
         event = events[index]
         kind = event["kind"]
@@ -457,20 +466,27 @@ def _slice(visit, normals):
                     remaining.append((lo, hi, dep))
             memory = remaining
             if event["lifetime"]:
-                lifetime_barrier = True
-                for deps in registers.values():
-                    for dep in deps:
-                        if dep[4] not in lifetime_hazards:
-                            lifetime_hazards[dep[4]] = ((event["reason"], event["pc"]),)
-                for _, _, dep in memory:
-                    if dep[4] not in lifetime_hazards:
-                        lifetime_hazards[dep[4]] = ((event["reason"], event["pc"]),)
+                if event["all_mem"]:
+                    spans = []
+                lifetime_barrier |= not spans
+                hazard = event["reason"], event["pc"], tuple(spans)
+                pending = {dep for deps in registers.values() for dep in deps}
+                pending.update(dep for _, _, dep in memory)
                 if object_pending:
-                    affected.add(object_label)
-                # Object-backed bytes cannot be traced across an unbounded
-                # lifetime transition, even when no explicit write is known.
+                    pending.add(object_label)
+                    if not spans:
+                        affected.add(object_label)
+                for dep in pending:
+                    hazards = lifetime_hazards.setdefault(dep[4], set())
+                    if hazard not in hazards:
+                        hazards.add(hazard)
+                        lifetime_work += 1
+                # A bounded mapping transition invalidates only intersecting
+                # objects, not every heap lifetime in the visit.
                 for lo, hi, dep in memory:
                     if any(r.kind == "heap" and lo < r.base + r.size and r.base < hi
+                           and (not spans or any(r.base < end and start < r.base + r.size
+                                                for start, end in spans))
                            for r in visit.regions):
                         affected.add(dep)
             unknown(affected, event["reason"], event["pc"])
@@ -535,26 +551,35 @@ def _slice(visit, normals):
                     deps.add(object_label)
                     object_pending = False
                 deps.update(transferred)
-                for dep in deps:
-                    for reason, pc in lifetime_hazards.get(dep[4], ()):
-                        unknown((dep,), reason, pc)
+                lifetime_unknown(deps, event["addr"], event["size"])
                 add_regs(event["src"], deps)
         elif kind == "free" and object_pending and (event["object_id"], event["generation"]) == (
                 fault["object_id"], fault["generation"]):
             add_regs(event["src"], {object_label}, "addr_dep")
-        if len(memory) + sum(map(len, registers.values())) + len(unresolved) > _MAX_WORK:
+        if len(memory) + sum(map(len, registers.values())) + len(unresolved) + lifetime_work > _MAX_WORK:
             raise _Reject("slice_capacity")
     for reg in list(registers):
         if reg >= 16:
             unknown(registers.pop(reg), "undefined_scratch_dependency", fault["pc"])
-        elif visit.region(visit.regs[reg]) is not None:
-            for dep in registers[reg]:
-                for reason, pc in lifetime_hazards.get(dep[4], ()):
-                    unknown((dep,), reason, pc)
+        elif (region := visit.region(visit.regs[reg])) is not None:
+            lifetime_unknown(registers[reg], region.base, region.size)
     for lo, hi, dep in memory:
-        if dep[4] in lifetime_hazards and visit.pointer_leaf(lo, hi - lo):
-            for reason, pc in lifetime_hazards.get(dep[4], ()):
-                unknown((dep,), reason, pc)
+        if dep[4] not in lifetime_hazards or not visit.pointer_leaf(lo, hi - lo):
+            continue
+        # Explicit pointer tags may be unaligned; also cover inferred aligned
+        # pointers whose byte fragments are part of this dependency.
+        region = visit.region(lo)
+        tagged = (region.base + off for off in region.pointers
+                  if lo < region.base + off + 8 and region.base + off < hi) if region else ()
+        for cells in (range(lo // 8 * 8, hi, 8), tagged):
+            for cell in cells:
+                status, value, _ = visit.read(cell, 8)
+                target = visit.region(value) if status == "OK" else None
+                if target is not None:
+                    lifetime_unknown((dep,), target.base, target.size)
+        # Unknown tagged pointer values remain unsafe across an unbounded
+        # transition even when no target object can be recovered.
+        lifetime_unknown((dep,), 0, 0)
     if object_pending:
         for region in visit.regions:
             if region.kind == "heap" and (region.object_id, region.generation) == (
@@ -570,8 +595,10 @@ def _slice(visit, normals):
             unknown((dep,), "unknown_object_lifetime", fault["pc"])
     for target, dep in metadata:
         region = visit.region(target)
-        if region is not None and not region.lifetime_known:
-            unknown((dep,), "unknown_object_lifetime", fault["pc"])
+        if region is not None:
+            lifetime_unknown((dep,), region.base, region.size)
+            if not region.lifetime_known:
+                unknown((dep,), "unknown_object_lifetime", fault["pc"])
     return registers, memory, metadata, postread, unresolved, lifetime_barrier
 
 
