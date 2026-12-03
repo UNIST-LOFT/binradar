@@ -7,6 +7,7 @@ The output is analysis evidence, not a repair verdict or runtime slot ABI.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import hashlib
 import json
 import math
@@ -17,6 +18,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 
 import sbsv
@@ -32,6 +34,10 @@ _MAX_INPUT_BYTES = 64 * 1024 * 1024
 
 class AnalysisError(ValueError):
     """No slot may be admitted from this execution/evidence."""
+
+
+class _SharedFailure(AnalysisError):
+    """Identity/storage failures invalidate the invocation, not just a case."""
 
 
 class PlanningTimeout(Exception):
@@ -206,6 +212,90 @@ def _environment(scratch: Path, perturb: int) -> dict[str, str]:
     }
 
 
+_worker_context = threading.local()
+
+
+class _WorkerPool:
+    """Only the main thread owns alarms; cancellation drains every process group."""
+
+    def __init__(self, workers: int, scratches: list[Path]):
+        self.executor = ThreadPoolExecutor(max_workers=workers)
+        self.lock = threading.Lock()
+        self.processes = set()
+        self.stopped = False
+        self.available = list(scratches)
+
+    def _invoke(self, function, args):
+        with self.lock:
+            if self.stopped:
+                return None
+            scratch = self.available.pop()
+        _worker_context.pool = self
+        try:
+            return function(scratch, *args)
+        finally:
+            _worker_context.pool = None
+            with self.lock:
+                self.available.append(scratch)
+
+    def submit(self, function, *args):
+        return self.executor.submit(self._invoke, function, args)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        with self.lock:
+            self.stopped = True
+            for process in self.processes:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        self.executor.shutdown(wait=True, cancel_futures=True)
+
+
+class _TraceBudget:
+    def __init__(self, scratches: list[Path]):
+        self.scratches = scratches
+        self.retained = 0
+        self.lock = threading.Lock()
+
+    def retain(self, source: Path, destination: Path):
+        with self.lock:
+            if source.is_file() and not source.is_symlink():
+                size = source.stat().st_size
+                if self.retained + size > _MAX_TRACE_BYTES:
+                    raise _SharedFailure("analysis trace byte budget exceeded")
+                shutil.copyfile(source, destination)
+                self.retained += size
+                source.unlink()
+
+    def check(self):
+        with self.lock:
+            size = self.retained
+            for scratch in self.scratches:
+                try:
+                    size += (scratch / "trace.jsonl").stat().st_size
+                except FileNotFoundError:
+                    pass
+            if size > _MAX_TRACE_BYTES:
+                raise _SharedFailure("analysis trace byte budget exceeded")
+
+
+def _await_workers(futures, budget: _Budget, traces: _TraceBudget):
+    pending = set(futures)
+    while pending:
+        budget.remaining()
+        traces.check()
+        done, pending = wait(pending, timeout=min(.02, budget.remaining()), return_when=FIRST_COMPLETED)
+        for future in done:
+            # Propagate shared identity/storage errors immediately, cancelling
+            # active siblings through the pool context rather than waiting out
+            # their full replay allowance.
+            yield future.result()
+
+
 def _run_worker(command: list[str], scratch: Path, environment: dict[str, str],
                 timeout: float, log_prefix: Path) -> int:
     """Execute directly under the caller's container policy and a host deadline."""
@@ -213,7 +303,13 @@ def _run_worker(command: list[str], scratch: Path, environment: dict[str, str],
         process = subprocess.Popen(command, cwd=scratch, env=environment,
                                    stdin=subprocess.DEVNULL, stdout=output, stderr=errors,
                                    start_new_session=True)
+        pool = getattr(_worker_context, "pool", None)
         try:
+            if pool is not None:
+                with pool.lock:
+                    pool.processes.add(process)
+                    if pool.stopped:
+                        os.killpg(process.pid, signal.SIGKILL)
             result = process.wait(timeout=timeout)
         finally:
             # A successful leader may still have children using the private cwd.
@@ -222,6 +318,9 @@ def _run_worker(command: list[str], scratch: Path, environment: dict[str, str],
             except ProcessLookupError:
                 pass
             process.wait()
+            if pool is not None:
+                with pool.lock:
+                    pool.processes.discard(process)
     return result
 
 
@@ -230,7 +329,7 @@ def _read_trace(path: Path, remaining: int) -> tuple[list[dict], int]:
         raise AnalysisError("tracer did not publish analysis trace")
     size = path.stat().st_size
     if size > remaining:
-        raise AnalysisError("analysis trace byte budget exceeded")
+        raise _SharedFailure("analysis trace byte budget exceeded")
     records = []
     with path.open() as stream:
         for line in stream:
@@ -244,6 +343,30 @@ def _read_trace(path: Path, remaining: int) -> tuple[list[dict], int]:
             or records[-1].get("kind") != "end"):
         raise AnalysisError("incomplete/unsupported native analysis trace")
     return records, remaining - size
+
+
+def _replay_fault(records: list[dict], result: int, patch_location: int) -> dict | None:
+    patches = [index for index, record in enumerate(records)
+               if record.get("kind") == "patch" and record.get("pc") == patch_location]
+    if not patches:
+        raise AnalysisError("input did not reach patch location")
+    faults = [record for record in records[patches[0] + 1:] if record.get("kind") == "fault"]
+    if any(type(record.get("pc")) is not int or not isinstance(record.get("fault_kind"), str)
+           for record in faults):
+        raise AnalysisError("invalid native fault identity")
+    signals = [record for record in faults if record["fault_kind"].startswith("signal-")]
+    for record in signals:
+        try:
+            number = int(record["fault_kind"].removeprefix("signal-"))
+        except ValueError as error:
+            raise AnalysisError("invalid native signal identity") from error
+        if not 1 <= number < signal.NSIG or result not in (-number, 128 + number):
+            raise AnalysisError("native signal and process outcome disagree")
+    if result < 0 and not signals:
+        raise AnalysisError(f"worker terminated by signal {-result} without native signal identity")
+    # Positive 128+N is also an ordinary guest exit status. Only native signal
+    # evidence (or a negative process result above) establishes termination.
+    return signals[-1] if signals else faults[-1] if faults else None
 
 
 def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
@@ -308,16 +431,19 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
         plan["inputs"].append({"case_id": case["case_id"], "outcome": case["outcome"],
                                "sha256": copied, "path": str(destination.relative_to(output))})
     tracer = str(Path(paths.TRACER_BIN).resolve(strict=True))
-    runs, remaining = [], _MAX_TRACE_BYTES
-    capture_failures = []
+    runs, capture_failures = [], []
     collection = plan["collection"]
     collection["status"] = "collecting"
     with tempfile.TemporaryDirectory(prefix="binradar-observations-") as temporary:
         root = Path(temporary)
-        # A stable guest path/argv/environment length keeps full-GPR collisions
-        # meaningful across inputs and perturbations; separate seed paths do not.
-        scratch = root / "run"
-        scratch.mkdir()
+        # All worker paths have equal byte length, including the probe's path.
+        # Scratch contents are reset between replays, never shared concurrently.
+        workers = min(args.workers, len(selected))
+        width = max(2, len(str(workers - 1)))
+        scratches = [root / f"run-{index:0{width}d}" for index in range(workers)]
+        for scratch in scratches:
+            scratch.mkdir(mode=0o700)
+        scratch = scratches[0]
         shutil.copyfile(frozen, scratch / "subject.orig")
         os.chmod(scratch / "subject.orig", 0o700)
         plt = scratch / "plt_info.txt"
@@ -333,98 +459,155 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
             plt.write_text("")
         plt_bytes = plt.read_bytes()
         (output / "plt_info.txt").write_bytes(plt_bytes)
-        budget.phase = "collection"
-        for index, (case, state) in enumerate(zip(selected, states)):
-            if budget.collection_remaining() <= 0:
-                collection["status"] = "budget_exhausted"
-                break
-            case_runs = []
-            state["status"] = "running"
-            for perturb in (85, 170):
-                if budget.collection_remaining() <= 0:
-                    collection["status"] = "budget_exhausted"
-                    state["status"] = "excluded"
-                    break
-                shutil.rmtree(scratch)
-                scratch.mkdir(mode=0o700)
-                shutil.copyfile(frozen, scratch / "subject.orig")
-                os.chmod(scratch / "subject.orig", 0o500)
-                shutil.copyfile(case["path"], scratch / "input")
-                plt.write_bytes(plt_bytes)
-                environment = _environment(scratch, perturb)
-                environment.update(BINRADAR_OBS_PATCH_LOC=hex(args.patch_location),
-                                   BINRADAR_OBS_TRACE_FILE=str(scratch / "trace.jsonl"),
-                                   BINRADAR_OBS_MAX_EVENTS=str(args.max_events), PLT_INFO_FILE=str(plt))
-                arguments = [arg.replace("@@", "input") for arg in invocation]
-                prefix = traces / f"{index:04d}-{perturb:03d}"
-                attempt = {"perturb": perturb, "status": "running"}
-                state["attempts"].append(attempt)
-                result = None
-                try:
-                    allowance = budget.collection_remaining()
+        trace_budget = _TraceBudget(scratches)
+        arguments = [arg.replace("@@", "input") for arg in invocation]
+
+        def replay(scratch, case, perturb, prefix, attempt, allowance, reference):
+            shutil.rmtree(scratch)
+            scratch.mkdir(mode=0o700)
+            shutil.copyfile(frozen, scratch / "subject.orig")
+            os.chmod(scratch / "subject.orig", 0o500)
+            shutil.copyfile(case["path"], scratch / "input")
+            plt = scratch / "plt_info.txt"
+            plt.write_bytes(plt_bytes)
+            environment = _environment(scratch, perturb)
+            environment.update(BINRADAR_OBS_PATCH_LOC=hex(args.patch_location),
+                               BINRADAR_OBS_TRACE_FILE=str(scratch / "trace.jsonl"),
+                               BINRADAR_OBS_MAX_EVENTS=str(args.max_events),
+                               BINRADAR_OBS_MODE="snapshot" if case["outcome"] == "normal" else "full",
+                               # Keep initial guest stack layout independent of mode.
+                               BINRADAR_OBS_PADDING="" if case["outcome"] == "normal" else "0000",
+                               PLT_INFO_FILE=str(plt))
+            if reference is not None:
+                environment["BINRADAR_OBS_FAULT_PC"] = hex(reference)
+            result = None
+            try:
+                result = _run_worker([tracer, "-d", "page", "subject.orig", *arguments],
+                                     scratch, environment, allowance, prefix)
+                attempt["returncode"] = result
+            finally:
+                trace_budget.retain(scratch / "trace.jsonl", prefix.with_suffix(".jsonl"))
+                if (_sha256(scratch / "subject.orig") != digest
+                        or _sha256(scratch / "input") != case["sha256"]):
+                    raise _SharedFailure("guest modified original/input during analysis")
+            records, _ = _read_trace(prefix.with_suffix(".jsonl"), _MAX_TRACE_BYTES)
+            status = records[-1].get("status")
+            if status != "ok":
+                attempt["capture_status"] = str(status or "incomplete_capture")
+                raise AnalysisError(f"native capture is incomplete: {attempt['capture_status']}")
+            fault = _replay_fault(records, result, args.patch_location)
+            if reference is None:
+                if fault is None or not any(start <= fault["pc"] < end for start, end in executable_ranges):
+                    raise AnalysisError("representative PoC lacks post-patch native main-image fault identity")
+            elif fault is not None and fault["fault_kind"].startswith("signal-") and fault["pc"] != reference:
+                raise AnalysisError(f"non-target signal ignored: expected {hex(reference)}, observed {hex(fault['pc'])}")
+            elif case["outcome"] == "target_crash":
+                if fault is None or fault["pc"] != reference:
+                    actual = hex(fault["pc"]) if fault else None
+                    raise AnalysisError(f"target input fault reference mismatch: expected {hex(reference)}, observed {actual}")
+            elif fault is not None and fault["pc"] == reference:
+                raise AnalysisError(f"normal input reproduced target fault {hex(reference)}")
+            # Preserve the original retained trace for diagnostics. The analyzer
+            # receives only the authoritative signal/target fault, never ignored
+            # deferred findings on an otherwise normal execution.
+            records = [record for record in records if record.get("kind") != "fault" or
+                       (case["outcome"] == "target_crash" and record is fault)]
+            attempt["status"] = "complete"
+            return records, fault
+
+        def failure(attempt, error):
+            attempt.update(status="timeout" if isinstance(error, subprocess.TimeoutExpired) else "unavailable",
+                           detail=str(error))
+
+        budget.phase = "native_probe"
+        representative = groups[0][0]
+        probe = collection["representative_probe"] = {
+            "case_id": representative["case_id"], "perturb": 85, "status": "running"}
+
+        def probe_worker(scratch):
+            try:
+                allowance = budget.collection_remaining()
+                if args.case_timeout is not None:
+                    allowance = min(allowance, args.case_timeout)
+                if allowance <= 0:
+                    raise subprocess.TimeoutExpired("native representative probe", 0)
+                return replay(scratch, representative, 85, traces / "probe-085", probe, allowance, None)
+            except _SharedFailure:
+                raise
+            except (ValueError, subprocess.TimeoutExpired) as error:
+                failure(probe, error)
+                return None
+
+        with _WorkerPool(workers, scratches) as pool:
+            probed = next(_await_workers([pool.submit(probe_worker)], budget, trace_budget))
+            if probed is None:
+                plan["analysis_status"] = probe.get("capture_status", "no_contrastive_pairs")
+                collection["status"] = "native_reference_unavailable"
+                plan["diagnostics"].append({"code": "native_reference_unavailable", **probe})
+                if _sha256(original) != digest:
+                    raise AnalysisError("original artifact changed during analysis")
+                if args.concrete_run and _concrete_source(run) != source_identity:
+                    raise AnalysisError("concrete producer changed during observation planning")
+                return
+            _, native_fault = probed
+            reference = native_fault["pc"]
+            plan["native_fault_reference"] = plan["fault_reference"] = hex(reference)
+            probe["fault_reference"] = hex(reference)
+            if reference != args.fault_reference:
+                plan["diagnostics"].append({"code": "native_fault_reference_mismatch",
+                                            "supplied": hex(args.fault_reference), "native": hex(reference),
+                                            "case_id": representative["case_id"]})
+            budget.phase = "collection"
+            # Share the remaining collection allowance fairly across waves of
+            # cases. Both seeds share this per-case deadline; seed 170 is never
+            # attempted after an unsuccessful seed 85.
+            case_allowance = (args.case_timeout if args.case_timeout is not None else
+                              budget.collection_remaining() / math.ceil(len(selected) / workers))
+
+            def case_worker(scratch, index):
+                case, state = selected[index], states[index]
+                deadline = min(time.monotonic() + case_allowance, budget.expires - budget.analysis_reserve)
+                case_runs, diagnostics = [], []
+                for perturb in (85, 170):
+                    allowance = deadline - time.monotonic()
                     if allowance <= 0:
-                        collection["status"] = "budget_exhausted"
-                        attempt["status"] = "not_started"
                         state["status"] = "excluded"
+                        diagnostics.append({"code": "worker_timeout", "case_id": case["case_id"],
+                                            "perturb": perturb, "detail": "case/collection budget exhausted"})
                         break
-                    result = _run_worker([tracer, "-d", "page", "subject.orig", *arguments],
-                                         scratch, environment, allowance, prefix)
-                    attempt["returncode"] = result
-                except (subprocess.TimeoutExpired, PlanningTimeout) as error:
-                    attempt.update(status="timeout", detail=str(error))
-                    state["status"] = "excluded"
-                    plan["diagnostics"].append({"code": "worker_timeout", "case_id": case["case_id"],
-                                                "perturb": perturb, "detail": str(error)})
-                    if isinstance(error, PlanningTimeout):
+                    state["status"] = "running"
+                    attempt = {"perturb": perturb, "status": "running"}
+                    state["attempts"].append(attempt)
+                    try:
+                        records, _ = replay(scratch, case, perturb, traces / f"{index:04d}-{perturb:03d}",
+                                            attempt, allowance, reference)
+                        if case_runs:
+                            visits = lambda rows: [row.get("hit_id") for row in rows if row.get("kind") == "patch"]
+                            if visits(case_runs[0]["records"]) != visits(records):
+                                raise AnalysisError("perturbation_visit_mismatch")
+                    except _SharedFailure:
                         raise
-                finally:
-                    trace = scratch / "trace.jsonl"
-                    if trace.is_file() and not trace.is_symlink():
-                        size = trace.stat().st_size
-                        if size > remaining:
-                            raise AnalysisError("analysis trace byte budget exceeded")
-                        shutil.copyfile(trace, prefix.with_suffix(".jsonl"))
-                        remaining -= size
-                budget.remaining()
-                if _sha256(scratch / "subject.orig") != digest or _sha256(scratch / "input") != case["sha256"]:
-                    raise AnalysisError("guest modified original/input during analysis")
-                if result is None:
-                    break
-                try:
-                    records, _ = _read_trace(prefix.with_suffix(".jsonl"), _MAX_TRACE_BYTES)
-                    status = records[-1].get("status")
-                    if status != "ok":
-                        # Lost/corrupt capture never contributes a half case.
-                        # Complete schema-2 unknown events are handled by slicing.
-                        capture_failures.append(str(status or "incomplete_capture"))
-                        raise AnalysisError(f"native capture is incomplete: {capture_failures[-1]}")
-                    faults = [record for record in records if record.get("kind") == "fault"]
-                    if case["outcome"] == "normal":
-                        if faults or result != 0:
-                            raise AnalysisError(f"normal input did not replay normally (exit {result})")
-                    elif not faults or faults[-1].get("pc") != args.fault_reference:
-                        actual = [hex(record["pc"]) if type(record.get("pc")) is int else record.get("pc")
-                                  for record in faults]
-                        raise AnalysisError(f"target input fault reference mismatch: expected "
-                                            f"{hex(args.fault_reference)}, observed {actual}")
-                except ValueError as error:
-                    attempt.update(status="unavailable", detail=str(error))
-                    state["status"] = "excluded"
-                    plan["diagnostics"].append({"code": "case_unavailable", "case_id": case["case_id"],
-                                                "perturb": perturb, "detail": str(error)})
-                    break
-                attempt["status"] = "complete"
-                case_runs.append({"case_id": case["case_id"], "outcome": case["outcome"],
-                                  "perturb": perturb, "records": records})
-            if len(case_runs) == 2:
+                    except (ValueError, subprocess.TimeoutExpired) as error:
+                        failure(attempt, error)
+                        state["status"] = "excluded"
+                        diagnostics.append({"code": "worker_timeout" if attempt["status"] == "timeout" else "case_unavailable",
+                                            "case_id": case["case_id"], "perturb": perturb, "detail": str(error)})
+                        break
+                    case_runs.append({"case_id": case["case_id"], "outcome": case["outcome"],
+                                      "perturb": perturb, "records": records})
+                if len(case_runs) == 2:
+                    state["status"] = "complete"
+                return index, case_runs if len(case_runs) == 2 else [], diagnostics
+
+            completed = list(_await_workers([pool.submit(case_worker, index) for index in range(len(selected))],
+                                             budget, trace_budget))
+            for index, case_runs, diagnostics in sorted(completed):
                 runs.extend(case_runs)
-                state["status"] = "complete"
-                counts["completed"] += 1
-            if budget.collection_remaining() <= 0:
-                collection["status"] = "budget_exhausted"
-                break
-        else:
-            collection["status"] = "complete"
+                counts["completed"] += bool(case_runs)
+                plan["diagnostics"].extend(diagnostics)
+                capture_failures.extend(attempt["capture_status"] for attempt in states[index]["attempts"]
+                                        if "capture_status" in attempt)
+            collection["status"] = "budget_exhausted" if budget.collection_remaining() <= 0 else "complete"
     if collection["status"] == "budget_exhausted":
         plan["diagnostics"].append({"code": "collection_budget_exhausted", "phase": "collection",
                                     "completed_cases": counts["completed"]})
@@ -439,7 +622,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
         plan["diagnostics"].append({"code": "insufficient_complete_cases"})
     else:
         analysis = plan_observations(runs, artifact_orig_sha256=digest,
-                                     patch_location=args.patch_location, fault_reference=args.fault_reference,
+                                     patch_location=args.patch_location, fault_reference=reference,
                                      max_slots=args.max_slots)
         analysis["diagnostics"] = plan["diagnostics"] + analysis["diagnostics"]
         plan.update(analysis)
@@ -450,7 +633,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline opt-in fault-to-patch observation planning (no patch execution).")
     parser.add_argument("--binary", type=Path, required=True, help="local original x86-64 ELF")
     parser.add_argument("--patch-location", type=_address, required=True, help="original ELF hexadecimal PC")
-    parser.add_argument("--fault-reference", type=_address, required=True, help="expected native tracer main-image fault PC")
+    parser.add_argument("--fault-reference", type=_address, required=True,
+                        help="supplied/QASAN main-image fault PC; representative replay freezes native identity")
     parser.add_argument("--concrete-run", type=Path, help="completed br-gen-con original-only run")
     parser.add_argument("--crash-input", type=Path, action="append", default=[])
     parser.add_argument("--normal-input", type=Path, action="append", default=[])
@@ -459,6 +643,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=float, default=900,
                         help="total planning wall-time budget in seconds (default: 900; maximum: 3600); "
                              "collection reserves min(60, timeout/4) seconds for analysis")
+    parser.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1),
+                        help="parallel replay workers (default: up to 4 CPUs)")
+    parser.add_argument("--case-timeout", type=float,
+                        help="seconds per input shared by both seeds, within the total budget; "
+                             "default divides collection time across worker waves; "
+                             "an explicit value also bounds the representative probe")
     parser.add_argument("--max-events", type=int, default=2000000)
     parser.add_argument("--max-slots", type=int, default=64)
     args = parser.parse_args(argv)
@@ -467,8 +657,11 @@ def main(argv: list[str] | None = None) -> int:
     if not args.concrete_run and not (args.crash_input and args.normal_input):
         parser.error("both crash and normal inputs are required")
     if (not math.isfinite(args.timeout) or args.timeout <= 0 or args.timeout > 3600
+            or (args.case_timeout is not None and
+                (not math.isfinite(args.case_timeout) or args.case_timeout <= 0))
+            or args.workers < 1
             or not 1 <= args.max_events <= 2000000 or not 1 <= args.max_slots <= 64):
-        parser.error("invalid timeout/event/slot budget")
+        parser.error("invalid timeout/worker/event/slot budget")
     output = args.output_dir.absolute()
     try:
         output.mkdir(parents=True, mode=0o700, exist_ok=False)
@@ -477,10 +670,12 @@ def main(argv: list[str] | None = None) -> int:
     failed = False
     plan = {"schema_version": 1, "artifact_orig_sha256": None,
             "patch_location": hex(args.patch_location), "fault_reference": hex(args.fault_reference),
+            "supplied_fault_reference": hex(args.fault_reference), "native_fault_reference": None,
             "analysis_status": "execution_error", "unobservable_reason": None,
             "diagnostics": [], "rejected_candidates": [],
             "alloc_hooks": [], "slots": [], "cooccurrence_groups": [],
-            "collection": {"timeout_seconds": args.timeout, "cases": []}}
+            "collection": {"timeout_seconds": args.timeout, "workers": args.workers,
+                           "case_timeout_seconds": args.case_timeout, "cases": []}}
     budget = _Budget(args.timeout)
     plan["collection"].update(status="not_started", analysis_reserve_seconds=budget.analysis_reserve,
                               budget_seconds=args.timeout - budget.analysis_reserve)

@@ -91,7 +91,7 @@ __asm__(
 
 
 def run_capture(tmp_path, fixture, args=(), *, enabled=True, input_bytes=b"", cap=None,
-                patch_symbol="patch_site"):
+                patch_symbol="patch_site", mode=None, fault_symbol=None):
     guest, table, symbols = fixture
     target = tmp_path / "observation.jsonl"
     env = {"PATH": os.environ["PATH"], "BINRADAR_FORKSERVER_ENABLE": "0",
@@ -104,6 +104,10 @@ def run_capture(tmp_path, fixture, args=(), *, enabled=True, input_bytes=b"", ca
         env["BINRADAR_OBS_ANALYSIS"] = "1"
     if cap is not None:
         env["BINRADAR_OBS_MAX_EVENTS"] = str(cap)
+    if mode is not None:
+        env["BINRADAR_OBS_MODE"] = mode
+    if fault_symbol is not None:
+        env["BINRADAR_OBS_FAULT_PC"] = hex(symbols[fault_symbol])
     result = subprocess.run([paths.TRACER_BIN, "-d", "page", str(guest), *args],
                             env=env, input=input_bytes, capture_output=True,
                             timeout=10, check=False)
@@ -388,3 +392,213 @@ def test_real_partial_register_initialization_preserves_only_defined_bits(tmp_pa
     obj = next(r for r in patch["regions"] if r["kind"] == "heap" and r["base"] == patch["regs"][7])
     assert bytes.fromhex(obj["data"])[8] == 0
     assert int.from_bytes(bytes.fromhex(obj["init"]), "little") == mask
+
+
+@pytest.fixture(scope="module")
+def observation_p0_guest(tmp_path_factory):
+    if not Path(paths.TRACER_BIN).is_file():
+        pytest.skip("built tracer required")
+    work = tmp_path_factory.mktemp("observation-p0")
+    source = work / "p0.c"
+    source.write_text(r'''
+#include <stdlib.h>
+void *live[2501];
+extern void capture(void *, unsigned);
+int main(int argc, char **argv) {
+    unsigned mode = argc > 1 ? argv[1][0] - '0' : 0;
+    if (mode == 4) {
+        for (unsigned i = 0; i < 5; ++i) {
+            void *p = malloc(16u << 20);
+            if (!p) return 2;
+            p = realloc(p, 0);
+            free(p);
+        }
+        capture(0, 3);
+    } else if (mode == 3) {
+        /* More live objects than the former fixed table, then churn over
+         * 16MiB of bitmap storage while retaining only one small block. */
+        for (unsigned i = 0; i < 2501; ++i) {
+            live[i] = calloc(1, 16);
+            if (!live[i]) return 2;
+        }
+        for (unsigned i = 0; i < 4097; ++i) {
+            void *p = malloc(32768);
+            if (!p) return 2;
+            free(p);
+        }
+        void *large = malloc(16u << 20);
+        if (!large) return 2;
+        free(large);
+        live[0] = realloc(live[0], 24);
+        if (!live[0]) return 2;
+        free(live[1]);
+        live[1] = 0;
+        capture(live[2], mode);
+    } else {
+        void *p = malloc(32);
+        if (!p) return 2;
+        capture(p, mode);
+    }
+    return 2;
+}
+__asm__(
+".text\n"
+".globl capture, patch_site, prefix_site, non_target_site, target_deferred, fault_site\n"
+"capture: cmp $3,%esi; je patch_site\n"
+"prefix_site: mov 32(%rdi),%ecx\n"
+"patch_site: nop\n"
+"cmp $3,%esi; je 9f\n"
+"cmp $2,%esi; je 3f\n"
+"non_target_site: mov 32(%rdi),%ecx\n"
+"test %esi,%esi; jnz 4f\n"
+"target_deferred: mov 36(%rdi),%ecx\n"
+"jmp 9f\n"
+"3: mov $4096,%r12d\n"
+"2: add $1,%r10; dec %r12d; jnz 2b\n"
+"4: mov $42,%eax; xor %ecx,%ecx; xor %edx,%edx\n"
+"fault_site: div %ecx\n"
+"9: xor %edi,%edi; mov $60,%eax; syscall\n"
+);
+''', encoding="ascii")
+    guest = work / "p0"
+    subprocess.run(["cc", "-O0", "-fno-pie", "-no-pie", "-fno-builtin",
+                    str(source), "-o", str(guest)],
+                   check=True, capture_output=True, timeout=20)
+    table = work / "models.plt"
+    subprocess.run(paths.find_models_command(str(guest), str(table)),
+                   check=True, capture_output=True, timeout=20)
+    output = subprocess.run(["nm", "-n", str(guest)], check=True,
+                            capture_output=True, text=True, timeout=5).stdout
+    symbols = {row.split()[2]: int(row.split()[0], 16)
+               for row in output.splitlines() if len(row.split()) == 3}
+    return guest, table, symbols
+
+
+@pytest.fixture(scope="module")
+def observation_calls_guest(tmp_path_factory):
+    work = tmp_path_factory.mktemp("observation-calls")
+    source = work / "calls.c"
+    source.write_text(r'''
+#include <stdlib.h>
+#include <string.h>
+extern void capture(unsigned);
+int main(int argc, char **argv) { capture(argc > 1 ? argv[1][0] - '0' : 0); return 2; }
+__asm__(
+".text\n.globl capture, patch_site, segv_return, abort_return, fault_site\n"
+"capture: sub $8,%rsp; mov %edi,%ebx; mov $26000,%r12d\n"
+"test %ebx,%ebx; jnz patch_site\n"
+"1: lea text(%rip),%rdi; call strlen@PLT; dec %r12d; jnz 1b\n"
+"patch_site: nop\n"
+"cmp $1,%ebx; je 3f\n"
+"cmp $2,%ebx; je 4f\n"
+"mov $26000,%r12d\n"
+"2: lea text(%rip),%rdi; call strlen@PLT; dec %r12d; jnz 2b\n"
+"mov $42,%eax; xor %ecx,%ecx; xor %edx,%edx\n"
+"fault_site: div %ecx\n"
+"3: mov $1,%edi; call strlen@PLT\n"
+"segv_return: ud2\n"
+"4: call abort@PLT\n"
+"abort_return: ud2\n"
+".section .rodata\ntext: .asciz \"abc\"\n"
+);
+''', encoding="ascii")
+    guest = work / "calls"
+    subprocess.run(["cc", "-O0", "-fno-pie", "-no-pie", "-fno-builtin", str(source), "-o", str(guest)],
+                   check=True, capture_output=True, timeout=20)
+    table = work / "models.plt"
+    subprocess.run(paths.find_models_command(str(guest), str(table)),
+                   check=True, capture_output=True, timeout=20)
+    output = subprocess.check_output(["nm", "-n", str(guest)], text=True)
+    symbols = {row.split()[2]: int(row.split()[0], 16)
+               for row in output.splitlines() if len(row.split()) == 3}
+    return guest, table, symbols
+
+
+@pytest.mark.parametrize("mode,signal,site", [("1", 11, "segv_return"), ("2", 6, "abort_return")])
+def test_dso_signal_uses_main_caller_and_saved_model_args(tmp_path, observation_calls_guest, mode, signal, site):
+    result, records, _ = run_capture(tmp_path, observation_calls_guest, (mode,), fault_symbol=site)
+    assert result.returncode == 128 + signal, result.stderr
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    fault, = [row for row in records if row["kind"] == "fault"]
+    assert fault["pc"] == observation_calls_guest[2][site]
+    assert fault["actual_pc"] != fault["pc"]
+    assert fault["fault_kind"] == f"signal-{signal}"
+    if signal == 11:
+        assert len(fault["regs"]) == 3
+        saved = {row["dst"]: row["src"] for row in records if row["kind"] == "def"}
+        assert [saved[reg] for reg in fault["regs"]] == [[7], [6], [2]]
+        assert fault["mem"] == []  # No uninstrumented DSO temporary/interval seed.
+    else:
+        assert fault["regs"] == []
+
+
+def test_saved_argument_slots_recycle_before_and_after_patch(tmp_path, observation_calls_guest):
+    result, records, _ = run_capture(tmp_path, observation_calls_guest, ("0",), fault_symbol="fault_site")
+    assert result.returncode == 136, result.stderr
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    summaries = [row for row in records if row["kind"] == "summary"]
+    assert len(summaries) == 26000
+    assert next(row for row in records if row["kind"] == "fault")["pc"] == observation_calls_guest[2]["fault_site"]
+
+
+def test_prefix_and_non_target_findings_cannot_reserve_target(tmp_path, observation_p0_guest):
+    result, records, _ = run_capture(tmp_path, observation_p0_guest, ("0",),
+                                     fault_symbol="target_deferred")
+    assert result.returncode == 0, result.stderr
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    faults = [r for r in records if r["kind"] == "fault"]
+    assert len(faults) == 1
+    assert faults[0]["pc"] == observation_p0_guest[2]["target_deferred"]
+    assert faults[0]["fault_kind"] == "heap-buffer-overflow"
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+def test_real_signal_outranks_earlier_deferred_finding(tmp_path, observation_p0_guest, filtered):
+    result, records, _ = run_capture(tmp_path, observation_p0_guest, ("1",),
+                                     fault_symbol="fault_site" if filtered else None)
+    assert result.returncode != 0, result.stderr
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    faults = [r for r in records if r["kind"] == "fault"]
+    assert len(faults) == 1
+    assert faults[0]["pc"] == observation_p0_guest[2]["fault_site"]
+    assert faults[0]["actual_pc"] == faults[0]["pc"]
+    assert faults[0]["fault_kind"] == "signal-8"
+
+
+def test_snapshot_mode_bounds_branches_without_window_overflow(tmp_path, observation_p0_guest):
+    result, records, _ = run_capture(tmp_path, observation_p0_guest, ("2",),
+                                     cap=1, mode="snapshot", fault_symbol="fault_site")
+    assert result.returncode != 0, result.stderr
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    assert {r["kind"] for r in records} == {"header", "patch", "branch", "fault", "end"}
+    assert len([r for r in records if r["kind"] == "branch"]) == 1024
+    assert next(r for r in records if r["kind"] == "fault")["pc"] == observation_p0_guest[2]["fault_site"]
+
+
+def test_zero_size_realloc_releases_pending_bitmap(tmp_path, observation_p0_guest):
+    result, records, _ = run_capture(tmp_path, observation_p0_guest, ("4",), mode="snapshot", cap=1)
+    assert result.returncode == 0, result.stderr
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    patch = next(row for row in records if row["kind"] == "patch")
+    heaps = [row for row in patch["regions"] if row["kind"] == "heap"]
+    assert len(heaps) == 5
+    assert all(row["state"] == "freed" and row["data"] == row["init"] == "" for row in heaps)
+
+
+def test_live_object_growth_and_freed_bitmap_reclamation(tmp_path, observation_p0_guest):
+    result, records, _ = run_capture(tmp_path, observation_p0_guest, ("3",), mode="snapshot", cap=1)
+    assert result.returncode == 0, result.stderr
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    patch = next(r for r in records if r["kind"] == "patch")
+    heaps = [r for r in patch["regions"] if r["kind"] == "heap"]
+    current = [r for r in heaps if r["state"] == "live"]
+    retired = [r for r in heaps if r["state"] == "freed"]
+    assert len(current) == 2500
+    assert len(retired) == 2048
+    grown = next(r for r in current if r["size"] == 24)
+    assert int.from_bytes(bytes.fromhex(grown["init"]), "little") == (1 << 16) - 1
+    assert all(r["data"] == r["init"] == "" for r in retired)
+    assert any(r["size"] == 16 << 20 for r in retired)
+    assert len({r["object_id"] for r in heaps}) == len(heaps)
+    assert not any(r["base"] == grown["base"] and r["object_id"] == grown["object_id"]
+                   for r in retired)

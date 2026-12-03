@@ -119,23 +119,121 @@ def test_real_observation_command(tmp_path, observation_guests, post_read):
                    and slot["width"] == 1 for slot in plan["slots"]), plan
     terminal = json.loads(result.stdout.strip().splitlines()[-1])
     assert terminal["analysis_status"] == plan["analysis_status"]
-    assert len(list((tmp_path / "plan/traces").glob("*.jsonl"))) == 4
+    assert len(list((tmp_path / "plan/traces").glob("*.jsonl"))) == 5
+    for path in (tmp_path / "plan/traces").glob("0001-*.jsonl"):
+        kinds = {json.loads(line)["kind"] for line in path.read_text().splitlines()}
+        assert kinds <= {"header", "patch", "branch", "end"}
+        assert "patch" in kinds
     assert len(plan["artifact_orig_sha256"]) == 64
 
 
-def test_wrong_target_fault_never_admits_slots(tmp_path, observation_guests):
+def test_representative_poc_resolves_supplied_native_pc_difference(tmp_path, observation_guests):
     guest, symbols = observation_guests[False]
     wrong = {**symbols, "fault_site": symbols["patch_site"]}
     result = subprocess.run(_command(tmp_path, guest, wrong), cwd=ROOT,
                             capture_output=True, text=True, timeout=15, check=False)
     plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
     assert result.returncode == 0
-    assert plan["analysis_status"] == "no_contrastive_pairs"
-    assert plan["slots"] == []
-    detail = plan["diagnostics"][0]["detail"]
-    assert "fault reference mismatch" in detail
-    assert f"expected {hex(symbols['patch_site'])}" in detail
-    assert hex(symbols["fault_site"]) in detail
+    assert plan["analysis_status"] == "ok", plan
+    assert plan["slots"]
+    assert plan["supplied_fault_reference"] == hex(symbols["patch_site"])
+    assert plan["native_fault_reference"] == plan["fault_reference"] == hex(symbols["fault_site"])
+    assert plan["collection"]["representative_probe"]["status"] == "complete"
+    assert {"code": "native_fault_reference_mismatch", "supplied": hex(symbols["patch_site"]),
+            "native": hex(symbols["fault_site"]), "case_id": "target_crash:0"} in plan["diagnostics"]
+
+
+@pytest.mark.parametrize("exit_code", [1, 2, 139, 253, 255])
+def test_real_nonzero_normal_exit_remains_contrast_evidence(tmp_path, observation_guests, exit_code):
+    original, _ = observation_guests[False]
+    source = tmp_path / "exit.S"
+    source.write_text(original.with_suffix(".S").read_text().replace(
+        "    xor %edi, %edi\n    mov $60, %eax", f"    mov ${exit_code}, %edi\n    mov $60, %eax"))
+    guest = tmp_path / "exit"
+    subprocess.run(["cc", "-nostdlib", "-static", "-no-pie", "-o", str(guest), str(source)],
+                   check=True, capture_output=True, timeout=10)
+    symbols = {parts[2]: int(parts[0], 16)
+               for line in subprocess.check_output(["nm", "-n", str(guest)], text=True).splitlines()
+               if len(parts := line.split()) == 3}
+    result = subprocess.run(_command(tmp_path, guest, symbols), cwd=ROOT,
+                            capture_output=True, text=True, timeout=10)
+    plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
+    assert result.returncode == 0 and plan["analysis_status"] == "ok", plan
+    normal, = [state for state in plan["collection"]["cases"] if state["outcome"] == "normal"]
+    assert normal["status"] == "complete"
+    assert [attempt["returncode"] for attempt in normal["attempts"]] == [exit_code, exit_code]
+    assert any(slot["kind"] == "global" for slot in plan["slots"])
+
+
+def test_non_target_deferred_finding_on_normal_is_ignored(tmp_path, observation_guests, monkeypatch):
+    from binradar import plan_observations as planner
+    guest, symbols = observation_guests[False]
+    command = _command(tmp_path, guest, symbols)[3:]
+    execute = planner._run_worker
+
+    def worker(command, scratch, environment, timeout, prefix):
+        result = execute(command, scratch, environment, timeout, prefix)
+        if (scratch / "input").read_bytes() == b"\1":
+            trace = scratch / "trace.jsonl"
+            records = [json.loads(line) for line in trace.read_text().splitlines()]
+            records.insert(-1, {"kind": "fault", "pc": symbols["patch_site"],
+                                "fault_kind": "heap-oob", "regs": [], "mem": []})
+            trace.write_text("".join(json.dumps(row) + "\n" for row in records))
+        return result
+
+    monkeypatch.setattr(planner, "_run_worker", worker)
+    assert planner.main(command) == 0
+    plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
+    assert plan["analysis_status"] == "ok" and plan["corpus_counts"]["completed"] == 2, plan
+    assert plan["slots"]
+    retained = (tmp_path / "plan/traces/0001-085.jsonl").read_text()
+    assert '"heap-oob"' in retained  # Diagnostics retain the ignored finding.
+
+
+def test_first_seed_timeout_skips_second_without_stopping_later_inputs(tmp_path, observation_guests, monkeypatch):
+    from binradar import plan_observations as planner
+    guest, symbols = observation_guests[False]
+    command = _command(tmp_path, guest, symbols)[3:]
+    bad = tmp_path / "bad"
+    bad.write_bytes(b"\0bad")
+    later = tmp_path / "later"
+    later.write_bytes(b"\0later")
+    command += ["--crash-input", str(bad), "--crash-input", str(later), "--workers", "1"]
+    execute = planner._run_worker
+    attempted = []
+
+    def worker(command, scratch, environment, timeout, prefix):
+        if (scratch / "input").read_bytes() == bad.read_bytes():
+            attempted.append(environment["MALLOC_PERTURB_"])
+            raise subprocess.TimeoutExpired(command, timeout)
+        return execute(command, scratch, environment, timeout, prefix)
+
+    monkeypatch.setattr(planner, "_run_worker", worker)
+    assert planner.main(command) == 0
+    plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
+    assert plan["analysis_status"] == "ok" and plan["corpus_counts"]["completed"] == 3, plan
+    assert attempted == ["85"]
+    assert plan["collection"]["cases"][-2]["status"] == "excluded"
+    assert plan["collection"]["cases"][-1]["status"] == "complete"
+
+
+def test_representative_timeout_does_not_install_supplied_oracle(tmp_path, observation_guests, monkeypatch):
+    from binradar import plan_observations as planner
+    guest, symbols = observation_guests[False]
+    command = _command(tmp_path, guest, symbols)[3:]
+    execute = planner._run_worker
+
+    def worker(command, scratch, environment, timeout, prefix):
+        execute(command, scratch, environment, timeout, prefix)
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr(planner, "_run_worker", worker)
+    assert planner.main(command) == 0
+    plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
+    assert plan["native_fault_reference"] is None and not plan["slots"]
+    assert plan["collection"]["status"] == "native_reference_unavailable"
+    assert plan["collection"]["representative_probe"]["status"] == "timeout"
+    assert not any(case["attempts"] for case in plan["collection"]["cases"])
 
 
 @pytest.mark.parametrize('status', [0, 125])
@@ -231,15 +329,15 @@ def test_perturb_seed_is_valid_glibc_decimal():
     assert _environment(Path('/tmp'), 170)['MALLOC_PERTURB_'] == '170'
 
 
-@pytest.mark.parametrize("failure", ["timeout", "exit", "incomplete", "mismatch", "normal_exit"])
+@pytest.mark.parametrize("failure", ["timeout", "exit", "incomplete", "mismatch", "visits", "normal_signal"])
 def test_failed_case_does_not_discard_other_complete_cases(tmp_path, observation_guests, monkeypatch, failure):
     from binradar import plan_observations as planner
 
     guest, symbols = observation_guests[False]
     command = _command(tmp_path, guest, symbols)[3:]
     bad = tmp_path / "bad"
-    bad.write_bytes(b"\1bad" if failure == "normal_exit" else b"\0bad")
-    option = "--normal-input" if failure == "normal_exit" else "--crash-input"
+    bad.write_bytes(b"\1bad" if failure == "normal_signal" else b"\0bad")
+    option = "--normal-input" if failure == "normal_signal" else "--crash-input"
     original_input = command[command.index(option) + 1]
     command[command.index(option) + 1] = str(bad)
     command += [option, original_input]
@@ -258,13 +356,21 @@ def test_failed_case_does_not_discard_other_complete_cases(tmp_path, observation
             return 125
         if failure == "incomplete":
             trace.write_text('{"kind":"header","schema_version":2}\n')
-        if failure == "mismatch":
+        if failure in ("mismatch", "visits"):
             records = [json.loads(line) for line in trace.read_text().splitlines()]
             for record in records:
-                if record.get("kind") == "fault":
+                if failure == "mismatch" and record.get("kind") == "fault":
                     record["pc"] = symbols["patch_site"]
+                if failure == "visits" and record.get("kind") == "patch":
+                    record["hit_id"] += 1
             trace.write_text("".join(json.dumps(record) + "\n" for record in records))
-        return 125 if failure == "normal_exit" else result
+        if failure == "normal_signal":
+            records = [json.loads(line) for line in trace.read_text().splitlines()]
+            records.insert(-1, {"kind": "fault", "pc": symbols["patch_site"],
+                                "fault_kind": "signal-11", "regs": [], "mem": []})
+            trace.write_text("".join(json.dumps(record) + "\n" for record in records))
+            return 139
+        return result
 
     monkeypatch.setattr(planner, "_run_worker", worker)
     assert planner.main(command) == 0
@@ -277,7 +383,7 @@ def test_failed_case_does_not_discard_other_complete_cases(tmp_path, observation
     excluded, = [state for state in states if state["status"] == "excluded"]
     assert excluded["attempts"][0]["status"] == "complete"
     assert excluded["attempts"][1]["status"] in ("timeout", "unavailable")
-    assert len(list((tmp_path / "plan/traces").glob("*.jsonl"))) == (5 if failure == "exit" else 6)
+    assert len(list((tmp_path / "plan/traces").glob("*.jsonl"))) == (6 if failure == "exit" else 7)
 
 
 @pytest.mark.parametrize("good_pair", [False, True])
@@ -307,7 +413,7 @@ def test_incomplete_capture_never_contributes_partial_case(tmp_path, observation
     plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
     assert plan["analysis_status"] == ("ok" if good_pair else "window_overflow")
     assert bool(plan["slots"]) == good_pair
-    assert plan["corpus_counts"]["completed"] == (2 if good_pair else 1)
+    assert plan["corpus_counts"]["completed"] == (2 if good_pair else 0)
     assert any("window_overflow" in row.get("detail", "") for row in plan["diagnostics"])
 
 
@@ -323,8 +429,9 @@ def test_total_deadline_is_not_restarted_for_each_worker(tmp_path, observation_g
 
     def worker(command, scratch, environment, timeout, prefix):
         budgets.append(timeout)
-        delay = .1 if len(budgets) == 1 else 10
-        return execute([sys.executable, "-c", f"import time; time.sleep({delay})"],
+        if prefix.name == "probe-085":
+            return execute(command, scratch, environment, timeout, prefix)
+        return execute([sys.executable, "-c", "import time; time.sleep(10)"],
                        scratch, environment, timeout, prefix)
 
     monkeypatch.setattr(planner, "_run_worker", worker)
@@ -334,7 +441,8 @@ def test_total_deadline_is_not_restarted_for_each_worker(tmp_path, observation_g
     plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
     assert plan["analysis_status"] == "no_contrastive_pairs", plan
     assert plan["slots"] == []
-    assert len(budgets) == 2 and budgets[1] < budgets[0] < .6
+    assert len(budgets) == 3 and all(0 < value < .6 for value in budgets)
+    assert all(value < budgets[0] for value in budgets[1:])
     assert .55 <= elapsed < 2
     assert plan["collection"]["status"] == "budget_exhausted"
     assert plan["collection"]["analysis_reserve_seconds"] == pytest.approx(.2)
@@ -540,6 +648,36 @@ def test_worker_drains_children_on_completion_and_timeout(tmp_path, timeout):
     assert ready.is_file()
     time.sleep(.45)
     assert not escaped.exists()
+
+
+def test_parallel_worker_pool_cancels_and_reaps_active_processes(tmp_path):
+    import time
+    from binradar.plan_observations import _WorkerPool, _run_worker, PlanningTimeout
+
+    scratches = [tmp_path / str(index) for index in range(2)]
+    for scratch in scratches:
+        scratch.mkdir()
+    pids = []
+
+    def worker(scratch):
+        return _run_worker([sys.executable, "-c",
+                            "import os,time; from pathlib import Path; "
+                            "Path('pid').write_text(str(os.getpid())); time.sleep(10)"],
+                           scratch, {"PATH": os.defpath}, 5, scratch / "worker")
+
+    with pytest.raises(PlanningTimeout):
+        with _WorkerPool(2, scratches) as pool:
+            futures = [pool.submit(worker) for _ in scratches]
+            deadline = time.monotonic() + 2
+            while not all((scratch / "pid").exists() for scratch in scratches):
+                assert time.monotonic() < deadline, "both workers must run concurrently"
+                time.sleep(.005)
+            pids = [int((scratch / "pid").read_text()) for scratch in scratches]
+            raise PlanningTimeout("cancel in-flight collection")
+    assert all(future.done() for future in futures)
+    for pid in pids:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
 
 
 @pytest.mark.parametrize("seconds", ["0", "-1", "nan", "inf", "3601"])

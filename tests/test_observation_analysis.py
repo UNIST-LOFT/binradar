@@ -407,6 +407,79 @@ def test_incomplete_or_unsupported_evidence_never_emits_partial_plan(mutation, r
     assert {"code": reason} in plan["diagnostics"]
 
 
+@pytest.mark.parametrize("mismatch", ["missing", "outcome", "visits"])
+def test_perturbation_mismatch_excludes_only_affected_case(mismatch):
+    runs = _corpus()
+    extra = deepcopy(runs[:2])
+    for run in extra:
+        run["case_id"] = "unstable"
+        # An excluded visit must not poison independent valid slots.
+        run["records"][1]["regions"][0]["init"] = "00" * 8
+    if mismatch == "missing":
+        extra.pop()
+        reason = "missing_perturbation_run"
+    elif mismatch == "outcome":
+        extra[1]["outcome"] = "normal"
+        extra[1]["records"].pop(-2)
+        reason = "perturbation_outcome_mismatch"
+    else:
+        extra[1]["records"][1]["hit_id"] = 1
+        reason = "perturbation_visit_mismatch"
+    plan = _plan(runs + extra)
+    assert plan["analysis_status"] == "ok"
+    assert plan["slots"] == _plan(runs)["slots"]
+    assert {"code": reason, "case_id": "unstable"} in plan["diagnostics"]
+    assert plan == _plan(list(reversed(runs + extra)))
+
+
+@pytest.mark.parametrize("defect,reason", [
+    ("incomplete", "incomplete_capture"),
+    ("capacity", "window_overflow"),
+    ("malformed", "malformed_trace"),
+])
+def test_bad_capture_does_not_discard_other_complete_cases(defect, reason):
+    runs = _corpus()
+    extra = deepcopy(runs[:2])
+    for run in extra:
+        run["case_id"] = "unavailable"
+    if defect == "incomplete":
+        extra[0]["records"].pop()
+    elif defect == "capacity":
+        extra[0]["records"][-1]["status"] = "window_overflow"
+    else:
+        extra[0]["records"][2].pop("addr")
+    plan = _plan(runs + extra)
+    assert plan["analysis_status"] == "ok"
+    assert plan["slots"] == _plan(runs)["slots"]
+    assert {"code": reason, "case_id": "unavailable"} in plan["diagnostics"]
+
+
+def test_dynamic_live_objects_and_freed_quarantine_reach_analysis():
+    runs = _corpus()
+    for run in runs:
+        regions = run["records"][1]["regions"]
+        regions.extend(_region(base=BASE + 0x1000 + index * 16, size=1,
+                               object_id=index + 2, site=0x404000)
+                       for index in range(2050))
+        regions.extend(_region(base=BASE + 0x100000 + index * 16, size=1,
+                               object_id=index + 3000, site=0x405000, state="freed")
+                       for index in range(2048))
+    plan = _plan(runs)
+    assert plan["analysis_status"] == "ok"
+    scalar, = _scalars(plan)
+    assert scalar["offsets"] == [8]
+
+
+def test_large_retired_object_does_not_consume_snapshot_payload_budget():
+    runs = _corpus()
+    for run in runs:
+        run["records"][1]["regions"].append({
+            "kind": "heap", "base": BASE + 0x100000, "size": 64 * 1024 * 1024,
+            "state": "freed", "object_id": 2, "generation": 1,
+            "alloc_pc": 0x404000, "data": "", "init": ""})
+    assert _plan(runs)["slots"] == _plan()["slots"]
+
+
 def test_slots_cap_and_expression_cooccurrence_are_deterministic():
     def builder(crash, perturb):
         patch = _patch([_region(fields=[(8, 4, 0 if crash else 7), (16, 4, 1 if crash else 9)])])

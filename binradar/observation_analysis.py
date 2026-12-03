@@ -16,7 +16,9 @@ _REGS = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
 _WIDTHS = (8, 4, 2, 1)
 _MAX_EVENTS = 2_000_000
 _MAX_BYTES = 16 * 1024 * 1024
-_MAX_REGIONS = 2050
+# One-byte live allocations fit the byte budget; retired metadata is bounded
+# by the native quarantine, not the historical 2048-allocation high-water mark.
+_MAX_REGIONS = _MAX_BYTES + 2048 + 2
 _MAX_WORK = 65536
 _MAX_CANDIDATES = 8192
 _MAX_SEARCH = 8192
@@ -153,21 +155,23 @@ def _parse_regions(records):
     if not isinstance(records, list) or len(records) > _MAX_REGIONS:
         raise _Reject("snapshot_capacity")
     regions = []
-    total = heaps = 0
+    total = 0
     for record in records:
         kind = record["kind"]
         if kind not in ("heap", "global", "stack"):
             raise _Reject("unsupported_region")
-        base, end = _interval(record, "base")
-        size = end - base
         state = record.get("state", "live")
         if state not in ("live", "freed") or (kind != "heap" and state != "live"):
             raise _Reject("malformed_trace")
+        base = _integer(record["base"])
+        size = _integer(record["size"], 0 if kind == "heap" else 1,
+                        _U64 if state == "freed" else _MAX_BYTES)
+        if base + size > _U64 + 1:
+            raise _Reject("malformed_trace")
         if kind == "stack" and size > 4096:
             raise _Reject("snapshot_capacity")
-        heaps += kind == "heap"
         total += size if state == "live" else 0
-        if heaps > 2048 or total > _MAX_BYTES:
+        if total > _MAX_BYTES:
             raise _Reject("snapshot_capacity")
         data_text, init_text = record["data"], record["init"]
         if not isinstance(data_text, str) or not isinstance(init_text, str):
@@ -799,26 +803,46 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
 
     visits = []
     by_case = defaultdict(dict)
+    excluded_cases = {}
     try:
         if not isinstance(runs, list) or not runs or len(runs) > 128:
             raise _Reject("corpus_capacity" if runs else "empty_corpus")
         for run in sorted(runs, key=lambda r: (r.get("case_id", ""), r.get("perturb", 0))):
-            parsed = _parse_run(run, patch_location, fault_reference)
             case, perturb = run["case_id"], run["perturb"]
+            if not isinstance(case, str) or not case or len(case) > 256:
+                raise _Reject("malformed_run")
+            if type(perturb) is not int or perturb not in (85, 170):
+                raise _Reject("malformed_run")
             if perturb in by_case[case]:
                 raise _Reject("duplicate_case_perturbation")
+            try:
+                parsed = _parse_run(run, patch_location, fault_reference)
+            except (_Reject, KeyError, TypeError, ValueError, AttributeError, OverflowError) as error:
+                reason = error.code if isinstance(error, _Reject) else "malformed_trace"
+                excluded_cases.setdefault(case, reason)
+                parsed = []
             by_case[case][perturb] = parsed
-            visits.extend(parsed)
         outcomes = defaultdict(int)
         for case, replays in by_case.items():
-            if set(replays) != {85, 170}:
-                raise _Reject("missing_perturbation_run")
-            left, right = replays[85], replays[170]
-            if left[-1].outcome != right[-1].outcome:
-                raise _Reject("perturbation_outcome_mismatch")
-            if [v.hit for v in left] != [v.hit for v in right]:
-                raise _Reject("perturbation_visit_mismatch")
+            reason = excluded_cases.get(case)
+            if reason is None:
+                if set(replays) != {85, 170}:
+                    reason = "missing_perturbation_run"
+                else:
+                    left, right = replays[85], replays[170]
+                    if left[-1].outcome != right[-1].outcome:
+                        reason = "perturbation_outcome_mismatch"
+                    elif [v.hit for v in left] != [v.hit for v in right]:
+                        reason = "perturbation_visit_mismatch"
+            if reason:
+                excluded_cases[case] = reason
+                plan["diagnostics"].append({"code": reason, "case_id": case})
+                continue
+            visits.extend(left)
+            visits.extend(right)
             outcomes[left[-1].outcome] += 1
+        for case in excluded_cases:
+            del by_case[case]
         if any(count > 32 for count in outcomes.values()):
             raise _Reject("corpus_capacity")
     except _Reject as error:
@@ -836,6 +860,8 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
             for other in normals[(visit.hit, visit.perturb, visit.regs)]:
                 pairs.append((index, other))
     if not pairs:
+        if excluded_cases and set(outcomes) != {"target_crash", "normal"}:
+            return fail(plan["diagnostics"][0]["code"])
         return fail("no_contrastive_pairs")
     paired_normals = defaultdict(list)
     for crash, normal in pairs:
