@@ -1,6 +1,5 @@
 """Harmless native libc calls, their real returns, and consumer slices."""
 
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -9,6 +8,7 @@ import pytest
 
 from binradar import paths
 from binradar.observation_analysis import plan_observations
+from binradar.plan_observations import _read_trace
 
 
 @pytest.fixture(scope="module")
@@ -305,8 +305,8 @@ def _capture(work, fixture, op, normal=False, perturb=85):
     args = [str(op), *(["normal"] if normal else [])]
     result = subprocess.run([paths.TRACER_BIN, "-d", "page", str(guest), *args],
                             env=env, capture_output=True, timeout=15, check=False)
-    records = [json.loads(line) for line in target.read_text().splitlines()]
-    assert records[0] == {"kind": "header", "schema_version": 2}
+    records = _read_trace(target, 256 * 1024 * 1024)[0]
+    assert records[0]["kind"] == "header" and records[0]["schema_version"] == 2
     assert records[-1] == {"kind": "end", "status": "ok"}, records[-5:]
     return result, records
 
@@ -567,8 +567,8 @@ def test_stdio_real_refill_keeps_postpatch_syscall_origin(tmp_path, stdio_guest,
     plan = plan_observations(runs, artifact_orig_sha256="12" * 32,
                              patch_location=stdio_guest[2]["patch_site"],
                              fault_reference=stdio_guest[2]["fault_site"])
-    # Operation selection and PLT/GOT control are real pre-patch live-ins,
-    # so the whole window need not be exclusively post-patch input. The
+    # Operation selection and true conditional predicates can retain
+    # independent pre-patch live-ins, so not every origin need be input. The
     # consumed byte must still retain its kernel origin, with no usable
     # pre-patch byte slot or unresolved dependency masquerading as evidence.
     assert {"code": "ORIGIN_POST_PATCH_SYSCALL"} in plan["diagnostics"], plan
@@ -592,6 +592,112 @@ def test_stdio_eof_error_invents_no_input_or_destination_write(tmp_path, stdio_g
     assert not any(dst <= m["addr"] < dst + 64 for r in records
                    if r["kind"] == "unknown" for m in r["mem"])
     _assert_complete_model_effects(records)
+
+
+@pytest.fixture(scope="module")
+def position_guest(tmp_path_factory):
+    if not Path(paths.TRACER_BIN).is_file():
+        pytest.skip("built tracer required")
+    work = tmp_path_factory.mktemp("observation-position")
+    source = work / "position.c"
+    source.write_text(r'''
+#define _LARGEFILE64_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+extern void consume(unsigned);
+unsigned long position_guard = 0x12345678;
+__attribute__((noinline)) long position_raw(FILE *stream, unsigned op) {
+    switch (op) {
+    case 0: return ftell(stream);
+    case 1: return ftello(stream);
+    case 2: return ftello64(stream);
+    case 3: return fseek(stream, 0, SEEK_END);
+    case 4: return fseeko(stream, 0, SEEK_END);
+    default: return fseeko64(stream, 0, SEEK_END);
+    }
+}
+__attribute__((noinline)) long position_call(FILE *stream, unsigned op) {
+    __asm__ volatile(".globl patch_site\npatch_site: nop" ::: "memory");
+    return position_raw(stream, op);
+}
+int main(int argc, char **argv) {
+    unsigned selected = atoi(argv[1]), op = selected % 6;
+    FILE *stream = tmpfile();
+    if (!stream || fwrite("data", 1, 4, stream) != 4 || fflush(stream)) return 2;
+    for (unsigned i = 0; i < 6; ++i) {
+        if (fseek(stream, 0, SEEK_END)) return 2;
+        long value = position_raw(stream, i);
+        if (value != (i < 3 ? 4 : 0)) return 3;
+    }
+    int error = selected >= 6;
+    if (error) {
+        int descriptors[2];
+        if (pipe(descriptors)) return 2;
+        close(descriptors[1]);
+        stream = fdopen(descriptors[0], "r");
+        if (!stream) return 2;
+    }
+    long value = position_call(stream, op);
+    long expected = error ? -1 : op < 3 ? 4 : 0;
+    if (value != expected || position_guard != 0x12345678) return 77;
+    consume(value - expected);
+    return 3;
+}
+__asm__(".text\n.globl consume,fault_site\nconsume: mov %edi,%ecx\n"
+        "mov $42,%eax; xor %edx,%edx\nfault_site: div %ecx\n"
+        "xor %edi,%edi; mov $60,%eax; syscall\n");
+''', encoding="ascii")
+    guest = work / "position"
+    subprocess.run(["cc", "-O0", "-fno-pie", "-no-pie", "-fno-builtin",
+                    str(source), "-o", str(guest)], check=True, capture_output=True, timeout=20)
+    table = work / "position.plt"
+    subprocess.run(paths.find_models_command(str(guest), str(table)),
+                   check=True, capture_output=True, timeout=20)
+    output = subprocess.check_output(["nm", "-n", str(guest)], text=True, timeout=5)
+    symbols = {row.split()[2]: int(row.split()[0], 16)
+               for row in output.splitlines() if len(row.split()) == 3}
+    return guest, table, symbols
+
+
+@pytest.mark.parametrize("op", range(6),
+                         ids=["ftell", "ftello", "ftello64", "fseek", "fseeko", "fseeko64"])
+def test_file_position_returns_are_external_state_not_fabricated_reads(tmp_path, position_guest, op):
+    runs = []
+    for perturb in (85, 170):
+        result, records = _capture(tmp_path / str(perturb), position_guest, op, perturb=perturb)
+        assert result.returncode == 136, result.stderr
+        inputs = [r for r in records if r["kind"] == "external_input"]
+        assert inputs and all(r["dst"] == 0 and r["source"] == "post_patch_io_state" and
+                              "mem" not in r for r in inputs)
+        # Seeking can really stat/refill the FILE buffer; those bounded kernel
+        # effects remain visible but must not become the scalar return's origin.
+        if op < 3:
+            assert not any(r["kind"] == "sys_read" for r in records)
+        guard = position_guest[2]["position_guard"]
+        assert not any(r["kind"] == "unknown" and any(
+            m["addr"] <= guard < m["addr"] + m["size"] for m in r["mem"]) for r in records)
+        runs.append({"case_id": "position", "outcome": "target_crash",
+                     "perturb": perturb, "records": records})
+    plan = plan_observations(runs, artifact_orig_sha256="12" * 32,
+                             patch_location=position_guest[2]["patch_site"],
+                             fault_reference=position_guest[2]["fault_site"])
+    assert {"code": "ORIGIN_POST_PATCH_IO_STATE"} in plan["diagnostics"], plan
+    assert {"code": "ORIGIN_POST_PATCH_SYSCALL"} not in plan["diagnostics"], plan
+
+
+@pytest.mark.parametrize("op", range(6, 12),
+                         ids=["ftell", "ftello", "ftello64", "fseek", "fseeko", "fseeko64"])
+def test_file_position_errors_remain_scoped_unknown_returns(tmp_path, position_guest, op):
+    result, records = _capture(tmp_path, position_guest, op)
+    assert result.returncode == 136, result.stderr
+    assert not any(r["kind"] == "external_input" for r in records)
+    if op < 9:
+        assert not any(r["kind"] == "sys_read" for r in records)
+    errors = [r for r in records if r["kind"] == "unknown" and
+              r["reason"] == "stdio-position-error-return"]
+    assert errors and all(r["regs"] == [0] and not r["mem"] and
+                          not (r["all_regs"] or r["all_mem"] or r["lifetime"]) for r in errors)
 
 
 def test_ungetc_reuses_argument_without_inventing_kernel_input(tmp_path, stdio_guest):

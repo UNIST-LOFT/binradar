@@ -194,6 +194,7 @@ def test_tool_failure_preserves_published_table(tmp_path, native_tools, images, 
 def test_stdio_plt_and_stdin_pointer_metadata(tmp_path, native_tools, pic):
     source = tmp_path / "stdio.c"
     source.write_text(r'''
+#define _LARGEFILE64_SOURCE
 #include <stdarg.h>
 #include <stdio.h>
 static void variadic(FILE *f, const char *fmt, ...) {
@@ -209,6 +210,8 @@ int main(void) {
     fflush(stdout); perror("hello");
     fgetc(stdin); getc(stdin); getchar(); fread(buf, 1, 1, stdin);
     fgets(buf, sizeof(buf), stdin); ungetc('x', stdin);
+    ftell(stdin); ftello(stdin); ftello64(stdin);
+    fseek(stdin, 0, SEEK_END); fseeko(stdin, 0, SEEK_END); fseeko64(stdin, 0, SEEK_END);
     return 0;
 }
 ''')
@@ -223,7 +226,7 @@ int main(void) {
     names = {name for image, name in rows if image == guest.name}
     assert {"printf", "fprintf", "vfprintf", "puts", "putchar", "fputc", "fwrite",
             "fflush", "perror", "fgetc", "getc", "getchar", "fread", "fgets",
-            "ungetc"} <= names
+            "ungetc", "ftell", "ftello", "ftello64", "fseek", "fseeko", "fseeko64"} <= names
     with guest.open("rb") as stream:
         elf = ELFFile(stream)
         base = elf.get_section_by_name(".init")["sh_addr"]

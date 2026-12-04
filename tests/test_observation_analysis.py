@@ -757,14 +757,14 @@ def test_one_uncertain_seed_cannot_borrow_other_seed_origin_evidence():
 
 
 def test_undefined_scratch_is_unresolved_not_a_register_index_or_global_abort():
-    runs = _fault_inputs(_corpus(), regs=[16, 65000])
+    runs = _fault_inputs(_corpus(), regs=[16, 527])
     plan = _plan(runs)
     scalar, = _scalars(plan)
     assert scalar["offsets"] == [8]
     assert plan["analysis_status"] == "ok"
     assert plan["analysis_completeness"] == "partial"
     assert {entry["reason"] for entry in plan["unresolved_origins"]} == {"undefined_scratch_dependency"}
-    only_undefined = _plan(_fault_inputs(_corpus(), regs=[65000]))
+    only_undefined = _plan(_fault_inputs(_corpus(), regs=[527]))
     assert only_undefined["analysis_status"] == "no_additional_separating_slot"
     assert only_undefined["slots"] == []
 
@@ -1665,6 +1665,461 @@ def test_malformed_sampling_excludes_affected_case_only(field, value):
     rejected = _plan(malformed)
     assert rejected["analysis_status"] == "malformed_trace"
     assert rejected["slots"] == []
+
+
+def test_direct_globals_do_not_spend_pointer_search_capacity(monkeypatch):
+    from binradar import observation_analysis as analysis
+    monkeypatch.setattr(analysis, "_MAX_SEARCH", 0)
+
+    def builder(crash, perturb):
+        region = _region(0x2000, kind="global", fields=[(8, 4, 0 if crash else 9)])
+        return _patch([region], regs=[0] * 16), [_load(0x2008, addr_regs=[])]
+
+    plan = _plan(_corpus(builder))
+    scalar, = plan["slots"]
+    assert scalar["kind"] == "global"
+    assert scalar["rva"] == "0x2008"
+    assert plan["discovery_complete"] is True
+    assert not any(row["code"] == "search_capacity" for row in plan["diagnostics"])
+
+
+@pytest.mark.parametrize("source", ["target", "root", "edge"])
+def test_got_ranges_exclude_values_roots_and_intermediate_edges(source):
+    def builder(crash, perturb):
+        bias = 0x4000000 if perturb == 85 else 0x5000000
+        global_base = bias + 0x2000
+        leaf = _region(BASE + 0x1000, fields=[(8, 4, 0 if crash else 9)], site=None, object_id=2)
+        regs = [0] * 16
+        if source == "target":
+            global_ = _region(global_base, kind="global", fields=[(8, 4, 0 if crash else 9),
+                                                                 (24, 4, 1 if crash else 7)])
+            events = [_load(global_base + 8, addr_regs=[]),
+                      _load(global_base + 24, dst=18, addr_regs=[])]
+            regions = [global_]
+        else:
+            global_ = _region(global_base, kind="global", fields=[(8, 8, leaf["base"])],
+                              pointer_offsets=[8])
+            regions = [global_, leaf]
+            events = [_load(leaf["base"] + 8, addr_regs=[])]
+            if source == "edge":
+                regions.append(_region(fields=[(0, 8, global_base)], site=None, object_id=3))
+                regs[7] = BASE
+        return _patch(regions, regs=regs, bias=bias), events
+
+    runs = _corpus(builder)
+    for run in runs:
+        run["records"][0]["excluded_global_ranges"] = [[0x2008, 0x2010]]
+    if source == "target":
+        _fault_inputs(runs, regs=[16, 18])
+    plan = _plan(runs, allocator_returns=set())
+    if source == "target":
+        scalar, = plan["slots"]
+        assert scalar["kind"] == "global"
+        assert scalar["rva"] == "0x2018"
+    else:
+        assert plan["slots"] == []
+        assert any(row["code"] == "unreachable_from_patch_roots" for row in plan["diagnostics"])
+
+
+@pytest.mark.parametrize("kind,offset,allowed", [
+    ("heap", -65, False), ("heap", -64, True), ("heap", 4096, True), ("heap", 4097, False),
+    ("stack", -1, False), ("stack", 0, True), ("stack", 4088, True),
+])
+def test_scalar_target_offsets_respect_heap_and_stack_bounds(kind, offset, allowed):
+    def builder(crash, perturb):
+        target = BASE + max(offset, 0)
+        region = _region(size=8192 if kind == "heap" else 4096, kind=kind, site=None,
+                         fields=[(target - BASE, 4, 0 if crash else 9)])
+        regs = [0] * 16
+        regs[7] = target - offset
+        return _patch([region], regs=regs), [_load(target, addr_regs=[])]
+
+    plan = _plan(_corpus(builder), allocator_returns=set())
+    assert bool(_scalars(plan)) is allowed
+    if allowed:
+        scalar, = _scalars(plan)
+        assert scalar["root"] == {"kind": "reg", "reg": "rdi"}
+        assert scalar["offsets"] == [offset]
+
+
+@pytest.mark.parametrize("kind,offset,allowed", [
+    ("heap", -65, False), ("heap", -64, True), ("heap", 4096, True), ("heap", 4097, False),
+    ("global", -1, False), ("global", 0, True), ("global", 4096, True),
+    ("global", 4097, False), ("stack", -1, False), ("stack", 0, True),
+])
+def test_intermediate_pointer_offsets_use_source_region_bounds(kind, offset, allowed):
+    def builder(crash, perturb):
+        cell = BASE + max(offset, 0)
+        leaf_base = BASE + 0x10000
+        first = _region(size=8192 if kind != "stack" else 4096, kind=kind, site=None,
+                        fields=[(cell - BASE, 8, leaf_base)], pointer_offsets=[cell - BASE])
+        leaf = _region(leaf_base, fields=[(8, 4, 0 if crash else 9)], site=None, object_id=2)
+        regs = [0] * 16
+        regs[7] = cell - offset
+        return _patch([first, leaf], regs=regs), [_load(leaf_base + 8, addr_regs=[])]
+
+    plan = _plan(_corpus(builder), allocator_returns=set())
+    scalars = _scalars(plan)
+    if kind == "global":
+        # Its shorter global root wins even when the register route is valid.
+        scalar, = scalars
+        assert scalar["root"]["kind"] == "global"
+        assert scalar["offsets"] == [8]
+        candidates = scalars + [entry["candidate"] for entry in plan["rejected_candidates"]]
+        assert any(slot["kind"] == "deref_chain" and
+                   slot["root"] == {"kind": "reg", "reg": "rdi"} and
+                   slot["offsets"] == [offset, 8] for slot in candidates) is allowed
+    elif allowed:
+        scalar, = scalars
+        assert scalar["root"] == {"kind": "reg", "reg": "rdi"}
+        assert scalar["offsets"] == [offset, 8]
+    else:
+        assert scalars == []
+
+
+def test_direct_fault_admission_precedes_earlier_case_control_noise(monkeypatch):
+    from binradar import observation_analysis as analysis
+    monkeypatch.setattr(analysis, "_MAX_CANDIDATES", 1)
+    runs = []
+    for case in ("a_control", "z_direct", "normal"):
+        crash = case != "normal"
+        for perturb in (85, 170):
+            patch = _patch([_region(0x2000, kind="global", fields=[(8, 4, 0 if crash else 9),
+                                                                   (24, 4, 1 if crash else 7)])],
+                           regs=[0] * 16)
+            if case == "z_direct":
+                events = [_load(0x2018, addr_regs=[])]
+            else:
+                events = [_load(0x2008, addr_regs=[]),
+                          {"kind": "branch", "pc": PATCH + 12, "src": [16], "taken": crash}]
+            if crash:
+                events.append(_fault(regs=[16] if case == "z_direct" else []))
+            runs.append(_run(case, "target_crash" if crash else "normal", perturb, patch, events))
+    plan = _plan(runs)
+    scalar, = plan["slots"]
+    assert scalar["rva"] == "0x2018"
+    assert scalar["slice_role"] == "direct_fault"
+    assert {"code": "candidate_capacity"} in plan["diagnostics"]
+    assert plan == _plan(list(reversed(runs)))
+
+
+@pytest.mark.parametrize("reg,reason", [
+    (527, "undefined_scratch_dependency"), (528, "unobservable_non_gpr_live_in"),
+    (1000, "unobservable_non_gpr_live_in"), (1404, "undefined_saved_argument_dependency"),
+    (65000, "undefined_saved_argument_dependency"),
+])
+def test_architectural_and_saved_liveins_are_origin_scoped(reg, reason):
+    plan = _plan(_fault_inputs(_corpus(), regs=[16, reg]))
+    scalar, = _scalars(plan)
+    assert scalar["offsets"] == [8]
+    assert {row["reason"] for row in plan["unresolved_origins"]} == {reason}
+    assert {row["origin"] for row in plan["unresolved_origins"]} == {"fault:reg:%d" % reg}
+    assert plan["analysis_completeness"] == "partial"
+
+
+@pytest.mark.parametrize("proof", ["fixed", "unproven", "missing", "different", "non_gpr", "stability_missing"])
+def test_fixed_architectural_livein_requires_consistent_whole_slot_proof(proof):
+    runs = _fault_inputs(_corpus(), regs=[16, 600])
+    for run in runs:
+        run["records"][0]["architecture"] = {
+            "scratch_base": 16, "hidden_base": 528, "saved_base": 1404, "saved_limit": 65536}
+        run["records"][1]["architectural_live_ins"] = [
+            {"reg": 600, "kind": "fixed", "value": 0, "proof": "x86_64_flat_segment_base"}]
+    if proof == "unproven":
+        del runs[-1]["records"][1]["architectural_live_ins"][0]["proof"]
+    elif proof == "missing":
+        del runs[-1]["records"][1]["architectural_live_ins"]
+    elif proof == "different":
+        runs[-1]["records"][1]["architectural_live_ins"][0]["value"] = 1
+    elif proof == "non_gpr":
+        runs[-1]["records"][1]["architectural_live_ins"][0]["kind"] = "non_gpr"
+    elif proof == "stability_missing":
+        for run in runs:
+            if run["perturb"] == 170:
+                run["stability_only"] = True
+                del run["records"][1]["architectural_live_ins"]
+    plan = _plan(runs)
+    scalar, = _scalars(plan)
+    assert scalar["offsets"] == [8]
+    assert bool(plan["unresolved_origins"]) is (proof != "fixed")
+    if proof != "fixed":
+        assert {row["reason"] for row in plan["unresolved_origins"]} == {"unobservable_non_gpr_live_in"}
+
+
+def test_hidden_livein_invalidates_shared_origin_not_independent_fault_input():
+    def builder(crash, perturb):
+        patch = _patch([_region(fields=[(8, 4, 0 if crash else 9), (16, 4, 1 if crash else 7)])])
+        return patch, [_load(), {"kind": "def", "pc": PATCH + 12, "dst": 18, "src": [16, 528]},
+                       _load(BASE + 16, dst=20)]
+    plan = _plan(_fault_inputs(_corpus(builder), regs=[18, 20]))
+    scalar, = _scalars(plan)
+    assert scalar["offsets"] == [16]
+    assert {row["origin"] for row in plan["unresolved_origins"]} == {"fault:reg:18"}
+    assert {row["reason"] for row in plan["unresolved_origins"]} == {"unobservable_non_gpr_live_in"}
+
+
+def test_saved_argument_definition_resolves_before_architectural_livein_classification():
+    runs = _fault_inputs(_corpus(), regs=[1404])
+    for run in runs:
+        run["records"].insert(3, {"kind": "def", "pc": PATCH + 12, "dst": 1404, "src": [16]})
+    plan = _plan(runs)
+    scalar, = _scalars(plan)
+    assert scalar["offsets"] == [8]
+    assert plan["unresolved_origins"] == []
+
+
+@pytest.mark.parametrize("interior", [0, 8])
+def test_heap_metadata_aliases_share_object_ops_but_preserve_remaining_offset(interior):
+    def builder(crash, perturb):
+        regs = [0] * 16
+        regs[7], regs[6] = BASE, BASE + interior
+        return _patch([_region(site=None)], regs=regs), []
+    plan = _plan(_fault_inputs(_corpus(builder), regs=[6, 7]), allocator_returns=set())
+    metadata = plan["slots"]
+    assert all(slot["kind"] == "heap_meta" for slot in metadata)
+    assert sum(slot["meta_op"] == "obj_size" for slot in metadata) == 1
+    assert sum(slot["meta_op"] == "is_live" for slot in metadata) == 1
+    remaining = [slot for slot in metadata if slot["meta_op"] == "obj_remaining"]
+    assert len(remaining) == (2 if interior else 1)
+    assert {slot["root"]["reg"] for slot in remaining} == ({"rsi", "rdi"} if interior else {"rdi"})
+
+
+def test_heap_metadata_alias_dedup_checks_object_identity_at_every_visit():
+    def builder(crash, perturb):
+        regs = [0] * 16
+        regs[6] = regs[7] = BASE
+        return _patch([_region(site=None), _region(BASE + 0x1000, site=None, object_id=2)], regs=regs), []
+    runs = _fault_inputs(_corpus(builder), regs=[6, 7])
+    for run in runs:
+        first = deepcopy(run["records"][1])
+        run["records"][1]["hit_id"] = 1
+        first["regs"][6] = BASE + 0x1000
+        run["records"].insert(1, first)
+    plan = _plan(runs, allocator_returns=set())
+    sizes = [slot for slot in plan["slots"] if slot.get("meta_op") == "obj_size"]
+    assert {slot["root"]["reg"] for slot in sizes} == {"rsi", "rdi"}
+    assert plan == _plan(list(reversed(runs)), allocator_returns=set())
+
+
+def test_freed_metadata_aliases_preserve_distinct_object_evidence():
+    def builder(crash, perturb):
+        regs = [0] * 16
+        regs[7], regs[6] = BASE, BASE + 0x1000 if crash else BASE
+        regions = [_region(site=None, state="freed" if crash else "live"),
+                   _region(BASE + 0x1000, site=None, object_id=2, state="freed")]
+        return _patch(regions, regs=regs), []
+    plan = _plan(_fault_inputs(_corpus(builder), regs=[6, 7]), allocator_returns=set())
+    sizes = [slot for slot in plan["slots"] if slot.get("meta_op") == "obj_size"]
+    assert {slot["root"]["reg"] for slot in sizes} == {"rsi", "rdi"}
+    assert all(slot["availability_discriminating"] for slot in sizes)
+
+
+def test_heap_metadata_distinct_null_and_freed_status_vectors_are_not_aliases():
+    def builder(crash, perturb):
+        regs = [0] * 16
+        regs[6] = regs[7] = BASE
+        return _patch([_region(site=None), _region(BASE + 0x1000, site=None, object_id=2,
+                                                state="freed")], regs=regs), []
+    runs = _fault_inputs(_corpus(builder), regs=[6, 7])
+    for run in runs:
+        first = deepcopy(run["records"][1])
+        run["records"][1]["hit_id"] = 1
+        if run["outcome"] == "target_crash":
+            first["regs"][7] = 0
+            first["regs"][6] = BASE + 0x1000
+        run["records"].insert(1, first)
+    plan = _plan(runs, allocator_returns=set())
+    sizes = [slot for slot in plan["slots"] if slot.get("meta_op") == "obj_size"]
+    assert {slot["root"]["reg"] for slot in sizes} == {"rsi", "rdi"}
+    assert all(slot["availability_discriminating"] for slot in sizes)
+
+
+def test_constant_tier_three_liveness_does_not_compete_with_stronger_payload():
+    plan = _plan()
+    assert any(slot["ranking_tier"] < 3 for slot in _scalars(plan))
+    assert not any(slot.get("meta_op") == "is_live" for slot in plan["slots"])
+    assert "constant_liveness_redundant" in _reasons(plan)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_external_file_state_origin_is_not_mislabeled_as_syscall_bytes(mixed):
+    runs = _fault_inputs(_corpus(), regs=[0, 16] if mixed else [0])
+    for run in runs:
+        run["records"].insert(2, {"kind": "external_input", "pc": PATCH + 4,
+                                   "dst": 0, "source": "post_patch_io_state"})
+    plan = _plan(runs)
+    assert {"code": "ORIGIN_POST_PATCH_IO_STATE"} in plan["diagnostics"]
+    assert {"code": "ORIGIN_POST_PATCH_SYSCALL"} not in plan["diagnostics"]
+    assert bool(_scalars(plan)) is mixed
+    if not mixed:
+        assert plan["unobservable_reason"] == "post-patch-io-state"
+
+
+@pytest.mark.parametrize("metadata", [
+    {"excluded_global_ranges": [[0x2010, 0x2000]]},
+    {"excluded_global_ranges": [[0x2000, True]]},
+    {"excluded_global_ranges": ["0x2000"]},
+    {"architecture": {"scratch_base": 16, "hidden_base": 527, "saved_base": 1404, "saved_limit": 65536}},
+    {"architecture": {"scratch_base": 16, "hidden_base": 528, "saved_base": 528, "saved_limit": 65536}},
+])
+def test_malformed_architecture_and_global_exclusion_metadata_fail_closed(metadata):
+    runs = _corpus()
+    runs[0]["records"][0].update(metadata)
+    plan = _plan(runs)
+    assert plan["slots"] == []
+    assert plan["analysis_status"] == "malformed_trace"
+
+
+@pytest.mark.parametrize("live_ins", [
+    [{"reg": 16, "kind": "fixed", "value": 0}],
+    [{"reg": 600, "kind": "fixed", "value": True}],
+    [{"reg": 600, "kind": "constant", "value": 0}],
+    [{"reg": 600, "kind": "fixed", "value": 0}, {"reg": 600, "kind": "non_gpr"}],
+])
+def test_malformed_architectural_proofs_cannot_certify_origin(live_ins):
+    runs = _corpus()
+    runs[0]["records"][1]["architectural_live_ins"] = live_ins
+    plan = _plan(runs)
+    assert plan["slots"] == []
+    assert plan["analysis_status"] == "malformed_trace"
+
+
+@pytest.mark.parametrize("source,dst", [("syscall", 0), (False, 0), ("post_patch_io_state", True)])
+def test_malformed_external_state_origin_is_not_admitted(source, dst):
+    runs = _corpus()
+    runs[0]["records"].insert(2, {"kind": "external_input", "pc": PATCH + 4,
+                                  "dst": dst, "source": source})
+    plan = _plan(runs)
+    assert plan["slots"] == []
+    assert plan["analysis_status"] == "malformed_trace"
+
+
+def test_heap_negative_offset_cannot_be_borrowed_by_normal_stack_target():
+    def builder(crash, perturb):
+        regs = [0] * 16
+        regs[7] = BASE + 8
+        return _patch([_region(kind="heap" if crash else "stack", site=None,
+                               fields=[(0, 4, 0 if crash else 9)])], regs=regs), [
+                                   _load(BASE, addr_regs=[])]
+    plan = _plan(_corpus(builder), allocator_returns=set())
+    assert _scalars(plan) == []
+    assert "offset_out_of_bounds" in _reasons(plan)
+
+
+def test_later_slice_budget_expiry_preserves_prior_direct_checkpoint(monkeypatch):
+    from binradar import observation_analysis as analysis
+    original = analysis._slice
+
+    def expire_later(visit, *args):
+        if visit.case == "z_later":
+            raise analysis._BudgetExpired
+        return original(visit, *args)
+
+    runs = _corpus()
+    extra = deepcopy(runs[:2])
+    for run in extra:
+        run["case_id"] = "z_later"
+    monkeypatch.setattr(analysis, "_slice", expire_later)
+    checkpoints = []
+    plan = _plan(runs + extra, checkpoint=lambda value: checkpoints.append(deepcopy(value)))
+    scalar, = _scalars(plan)
+    assert scalar["offsets"] == [8]
+    assert any(_scalars(checkpoint) for checkpoint in checkpoints)
+    assert {"code": "analysis_budget_exhausted"} in plan["diagnostics"]
+    assert plan["discovery_complete"] is False
+
+
+@pytest.mark.parametrize("sampling", ["none", "matched", "unmatched"])
+def test_lazy_trace_loaders_preserve_complete_and_sampled_analysis(sampling):
+    if sampling == "unmatched":
+        runs = _sampled_differing_tails()
+    elif sampling == "matched":
+        runs = _sample_runs(_corpus())
+    else:
+        runs = _corpus()
+    expected = _plan(runs)
+    lazy = []
+    calls = {}
+    for run in runs:
+        metadata = {key: value for key, value in run.items() if key != "records"}
+        encoded = json.dumps(run["records"])
+        key = run["case_id"], run["perturb"]
+
+        def load(encoded=encoded, key=key):
+            calls[key] = calls.get(key, 0) + 1
+            return json.loads(encoded)
+
+        lazy.append(dict(metadata, records_loader=load))
+    assert _plan(lazy) == expected
+    for run in runs:
+        key = run["case_id"], run["perturb"]
+        assert 1 <= calls[key] <= 2
+        if run["outcome"] == "normal" or run.get("stability_only", False):
+            assert calls[key] == 1
+        elif run["perturb"] == 85:
+            assert calls[key] == 2
+
+
+def test_lazy_normal_branch_summaries_preserve_early_divergence():
+    def builder(crash, perturb):
+        patch = _patch([_region(fields=[(8, 4, 0 if crash else 9)])])
+        branches = [{"kind": "branch", "pc": PATCH + 12 + index, "src": [16] if index == 0 else [],
+                     "taken": crash if index == 0 else True} for index in range(20)]
+        return patch, [_load(), *branches]
+    runs = _fault_inputs(_corpus(builder), regs=[])
+    expected = _plan(runs)
+    lazy = []
+    for run in runs:
+        encoded = json.dumps(run["records"])
+        lazy.append({**{key: value for key, value in run.items() if key != "records"},
+                     "records_loader": lambda encoded=encoded: json.loads(encoded)})
+    assert _scalars(expected)
+    assert _plan(lazy) == expected
+
+
+def test_lazy_raw_operations_are_released_before_loading_next_trace():
+    import weakref
+
+    class Record(dict):
+        __slots__ = ("__weakref__",)
+
+    operations = []
+    lazy = []
+    for run in _corpus():
+        encoded = json.dumps(run["records"])
+
+        def load(encoded=encoded):
+            assert all(reference() is None for reference in operations)
+            records = json.loads(encoded, object_hook=Record)
+            operations.extend(weakref.ref(row) for row in records if row.get("kind") == "load")
+            return records
+
+        lazy.append({**{key: value for key, value in run.items() if key != "records"},
+                     "records_loader": load})
+    plan = _plan(lazy)
+    assert _scalars(plan)
+    assert all(reference() is None for reference in operations)
+
+
+@pytest.mark.parametrize("failure_call", [1, 2])
+def test_lazy_identity_failure_is_fatal_during_admission_and_slice_reload(failure_call):
+    class IdentityFailure(ValueError):
+        pass
+
+    runs = _corpus()
+    encoded = json.dumps(runs[0].pop("records"))
+    calls = 0
+
+    def load():
+        nonlocal calls
+        calls += 1
+        if calls == failure_call:
+            raise IdentityFailure("capture identity changed")
+        return json.loads(encoded)
+
+    runs[0]["records_loader"] = load
+    with pytest.raises(IdentityFailure, match="capture identity changed"):
+        _plan(runs)
 
 
 @pytest.mark.parametrize("memory_fault", [False, True])

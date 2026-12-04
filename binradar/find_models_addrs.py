@@ -13,6 +13,7 @@ MODELS_LIBC = [
     "fputc", "putc", "_IO_putc", "_IO_printf", "_IO_fprintf",
     "__fprintf_chk", "__vfprintf_chk", "puts", "putchar", "fwrite", "fflush", "perror",
     "fgetc", "getc", "_IO_getc", "getchar", "fread", "fgets", "ungetc",
+    "ftell", "ftello", "ftello64", "fseek", "fseeko", "fseeko64",
 ]
 MODELS = [
     # PLT entries and ordinary T/W definitions are usable.  IFUNC resolver

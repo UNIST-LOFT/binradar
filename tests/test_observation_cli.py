@@ -13,6 +13,10 @@ from binradar.plan_observations import AnalysisError, _corpus, _read_trace
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _trace_records(path):
+    return _read_trace(path, 256 * 1024 * 1024)[0]
+
+
 @pytest.fixture(scope="module")
 def observation_guests(tmp_path_factory):
     if not Path(paths.TRACER_BIN).is_file():
@@ -121,7 +125,7 @@ def test_real_observation_command(tmp_path, observation_guests, post_read):
     assert terminal["analysis_status"] == plan["analysis_status"]
     assert len(list((tmp_path / "plan/traces").glob("*.jsonl"))) == 5
     for path in (tmp_path / "plan/traces").glob("0001-*.jsonl"):
-        kinds = {json.loads(line)["kind"] for line in path.read_text().splitlines()}
+        kinds = {row["kind"] for row in _trace_records(path)}
         assert kinds <= {"header", "patch", "branch", "end"}
         assert "patch" in kinds
     assert len(plan["artifact_orig_sha256"]) == 64
@@ -155,7 +159,7 @@ def test_repeated_snapshots_keep_target_slots_with_serial_and_parallel_workers(
     assert plan["analysis_completeness"] == "partial" and not plan["discovery_complete"]
     assert any(row["code"] == "snapshot_sampling" for row in plan["diagnostics"])
     for path in sorted((tmp_path / "plan/traces").glob("000*-*.jsonl")):
-        records = [json.loads(line) for line in path.read_text().splitlines()]
+        records = _trace_records(path)
         snapshots = [row for row in records if row["kind"] == "patch"]
         assert 1 <= len(snapshots) <= 16
         assert snapshots[-1]["hit_id"] == 64
@@ -220,7 +224,7 @@ def test_non_target_deferred_finding_on_normal_is_ignored(tmp_path, observation_
         result = execute(command, scratch, environment, timeout, prefix)
         if (scratch / "input").read_bytes() == b"\1":
             trace = scratch / "trace.jsonl"
-            records = [json.loads(line) for line in trace.read_text().splitlines()]
+            records = _trace_records(trace)
             records.insert(-1, {"kind": "fault", "pc": symbols["patch_site"],
                                 "fault_kind": "heap-oob", "regs": [], "mem": []})
             trace.write_text("".join(json.dumps(row) + "\n" for row in records))
@@ -231,8 +235,8 @@ def test_non_target_deferred_finding_on_normal_is_ignored(tmp_path, observation_
     plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
     assert plan["analysis_status"] == "ok" and plan["corpus_counts"]["completed"] == 2, plan
     assert plan["slots"]
-    retained = (tmp_path / "plan/traces/0001-085.jsonl").read_text()
-    assert '"heap-oob"' in retained  # Diagnostics retain the ignored finding.
+    retained = _trace_records(tmp_path / "plan/traces/0001-085.jsonl")
+    assert any(row.get("fault_kind") == "heap-oob" for row in retained)
 
 
 def test_first_seed_timeout_skips_second_without_stopping_later_inputs(tmp_path, observation_guests, monkeypatch):
@@ -414,7 +418,11 @@ def test_failed_case_does_not_discard_other_complete_cases(tmp_path, observation
     excluded, = [state for state in states if state["status"] == "excluded"]
     assert excluded["attempts"][0]["status"] == "complete"
     assert excluded["attempts"][1]["status"] in ("timeout", "unavailable")
-    assert len(list((tmp_path / "plan/traces").glob("*.jsonl"))) == (6 if failure == "exit" else 7)
+    assert len(list((tmp_path / "plan/traces").glob("*.jsonl"))) == 5
+    summaries = list((tmp_path / "plan/traces").glob("*.summary.json"))
+    assert len(summaries) == 2
+    assert all(path.stat().st_size < 16 * 1024 for path in summaries)
+    assert all(json.loads(path.read_text())["attempt"] for path in summaries)
 
 
 @pytest.mark.parametrize("good_pair", [False, True])
@@ -465,31 +473,32 @@ def test_trace_capacity_keeps_completed_cases(tmp_path, observation_guests, monk
         attempts.append(prefix.name)
         if prefix.name != "0002-085":
             return execute(command, scratch, environment, timeout, prefix)
-        retained = sum(path.stat().st_size for path in prefix.parent.glob("*.jsonl"))
+        ceiling = int(environment["BINRADAR_OBS_MAX_TRACE_BYTES"])
         if live_writer:
-            monkeypatch.setattr(planner, "_MAX_TRACE_BYTES", retained + 4096)
-            # A real producer must be killed, not awaited until its replay cap.
-            command = [sys.executable, "-c", "import time\n"
-                       "with open('trace.jsonl','wb',buffering=0) as f:\n"
-                       " while True: f.write(b'x'*1024); time.sleep(.005)\n"]
+            # A producer ignoring its native lease must be killed locally.
+            command = [sys.executable, "-c",
+                       f"from pathlib import Path; import time; "
+                       f"Path('trace.jsonl').write_bytes(b'x'*{ceiling + 1}); time.sleep(10)"]
             return execute(command, scratch, environment, timeout, prefix)
-        result = execute(command, scratch, environment, timeout, prefix)
-        monkeypatch.setattr(planner, "_MAX_TRACE_BYTES", retained)
-        return result
+        (scratch / "trace.jsonl").write_bytes(b"x" * (ceiling + 1))
+        return 0
 
     monkeypatch.setattr(planner, "_run_worker", worker)
+    monkeypatch.setattr(planner, "_MAX_TRACE_BYTES", 512 * 1024)
     started = time.monotonic()
     assert planner.main(command) == 0
     assert time.monotonic() - started < 3
     plan, binding = load_observation_plan(tmp_path / "plan/observation-plan.json")
     assert binding["count"] > 0 and plan["analysis_status"] == "ok"
-    assert plan["corpus_counts"]["completed"] == 2
+    assert plan["corpus_counts"]["completed"] == 3
     assert plan["analysis_completeness"] == "partial" and plan["discovery_complete"] is False
     assert plan["collection"]["status"] == "trace_capacity_exhausted"
     assert all(state["status"] in ("complete", "excluded") for state in plan["collection"]["cases"])
     assert any(row["code"] == "collection_trace_capacity_exhausted" for row in plan["diagnostics"])
     assert sum(path.stat().st_size for path in (tmp_path / "plan/traces").glob("*.jsonl")) <= planner._MAX_TRACE_BYTES
-    assert "0002-170" not in attempts and "0003-085" not in attempts
+    assert "0002-170" not in attempts and "0003-170" in attempts
+    assert not (tmp_path / "plan/traces/0002-085.jsonl").exists()
+    assert (tmp_path / "plan/traces/0002-085.summary.json").stat().st_size < 16 * 1024
     assert any(slot["kind"] == "global" and int(slot["rva"], 16) == symbols["value"] for slot in plan["slots"])
 
 
@@ -625,7 +634,7 @@ def test_complete_unknown_effect_trace_reaches_admission(tmp_path, observation_g
     def worker(command, scratch, environment, timeout, prefix):
         result = execute(command, scratch, environment, timeout, prefix)
         trace = scratch / "trace.jsonl"
-        records = [json.loads(line) for line in trace.read_text().splitlines()]
+        records = _trace_records(trace)
         faults = [record for record in records if record["kind"] == "fault"]
         if faults:
             record = {"kind": "unknown", "pc": symbols["fault_site"], "reason": "test-unknown-result",
@@ -855,6 +864,373 @@ def test_parallel_worker_pool_cancels_and_reaps_active_processes(tmp_path):
     for pid in pids:
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
+
+
+def test_elf_got_fault_value_is_not_admitted_as_observation(tmp_path, observation_guests):
+    from binradar import plan_observations as planner
+
+    original, _ = observation_guests[False]
+    source = tmp_path / "got.S"
+    source.write_text(original.with_suffix(".S").read_text().replace(
+        ".section .data\nvalue:", '.section .got,"aw",@progbits\nvalue:'))
+    guest = tmp_path / "got"
+    subprocess.run(["cc", "-nostdlib", "-static", "-no-pie", "-o", str(guest), str(source)],
+                   check=True, capture_output=True, timeout=10)
+    symbols = {parts[2]: int(parts[0], 16)
+               for line in subprocess.check_output(["nm", "-n", str(guest)], text=True).splitlines()
+               if len(parts := line.split()) == 3}
+    assert planner.main(_command(tmp_path, guest, symbols)[3:]) == 0
+    plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
+    assert plan["corpus_counts"]["completed"] == 2, plan
+    assert plan["analysis_status"] == "no_additional_separating_slot" and not plan["slots"], plan
+
+
+@pytest.mark.parametrize("encoding", ["plain", "gzip", "members"])
+def test_trace_reader_accepts_bounded_plain_and_gzip_members(tmp_path, encoding):
+    import gzip
+
+    rows = [{"kind": "header", "schema_version": 2, "architecture": {"name": "x86_64"}},
+            {"kind": "patch", "pc": 0x401000}, {"kind": "end", "status": "ok"}]
+    lines = [(json.dumps(row) + "\n").encode() for row in rows]
+    payload = b"".join(lines)
+    if encoding == "gzip":
+        payload = gzip.compress(payload)
+    elif encoding == "members":
+        payload = b"".join(gzip.compress(line) for line in lines)
+    trace = tmp_path / "trace.jsonl"
+    trace.write_bytes(payload)
+    records, remaining = _read_trace(trace, len(payload))
+    assert records == rows and remaining == 0
+    with pytest.raises(AnalysisError, match="compressed byte budget"):
+        _read_trace(trace, len(payload) - 1)
+
+
+@pytest.mark.parametrize("encoding", ["plain", "gzip"])
+@pytest.mark.parametrize("operation", ["open", "payload"])
+def test_trace_reader_preserves_storage_errors(tmp_path, monkeypatch, encoding, operation):
+    import errno
+    import gzip
+    import io
+
+    payload = b'{"kind":"header","schema_version":2}\n{"kind":"end","status":"ok"}\n'
+    if encoding == "gzip":
+        payload = gzip.compress(payload)
+    trace = tmp_path / "trace.jsonl"
+    trace.write_bytes(payload)
+    failure = OSError(errno.EIO, "injected trace storage failure")
+
+    class FailedTrace(io.BytesIO):
+        reads = 0
+
+        def read(self, *args):
+            self.reads += 1
+            if self.reads > 1:  # Permit sniffing; fail inside gzip decoding.
+                raise failure
+            return super().read(*args)
+
+        def readline(self, *args):
+            raise failure  # Plain-text payload reads bypass read().
+
+    original_open = Path.open
+
+    def opened(path, *args, **kwargs):
+        if path == trace:
+            if operation == "open":
+                raise failure
+            return FailedTrace(payload)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", opened)
+    with pytest.raises(OSError) as raised:
+        _read_trace(trace, len(payload))
+    assert raised.value is failure
+
+
+@pytest.mark.parametrize("phase", ["primary", "partner", "reload"])
+def test_trace_storage_error_invalidates_complete_pairs(
+        tmp_path, observation_guests, monkeypatch, phase):
+    import errno
+    from binradar import plan_observations as planner
+
+    guest, symbols = observation_guests[False]
+    command = _command(tmp_path, guest, symbols)[3:] + ["--workers", "1"]
+    traces = tmp_path / "plan/traces"
+    failed_path = traces / "0001-085.jsonl" if phase == "reload" else None
+    execute, original_open = planner._run_worker, Path.open
+    failures = []
+
+    def worker(command, scratch, environment, timeout, prefix):
+        nonlocal failed_path
+        result = execute(command, scratch, environment, timeout, prefix)
+        seed = "170" if phase == "partner" else "085"
+        if phase != "reload" and prefix.name == f"0001-{seed}":
+            failed_path = scratch / "trace.jsonl"
+        return result
+
+    def opened(path, *args, **kwargs):
+        if path == failed_path:
+            failures.append(path)
+            raise OSError(errno.EIO, "injected trace storage failure", str(path))
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(planner, "_run_worker", worker)
+    monkeypatch.setattr(Path, "open", opened)
+    assert planner.main(command) == 1
+    assert failures
+    assert all((traces / f"0000-{seed}.jsonl").is_file() for seed in ("085", "170"))
+    plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
+    assert plan["analysis_status"] == "execution_error" and not plan["slots"], plan
+    assert plan["collection"]["status"] == "failed"
+    assert plan["diagnostics"][-1]["reason"] == "OSError"
+    assert "injected trace storage failure" in plan["diagnostics"][-1]["detail"]
+
+
+@pytest.mark.parametrize("damage", ["truncated", "crc", "deflate", "trailing", "record"])
+def test_trace_reader_rejects_corrupt_or_truncated_gzip(tmp_path, damage):
+    import gzip
+
+    raw = b'{"kind":"header","schema_version":2}\n{"kind":"end","status":"ok"}\n'
+    payload = gzip.compress(raw)
+    if damage == "truncated":
+        payload = payload[:-1]
+    elif damage == "crc":
+        payload = payload[:-8] + bytes([payload[-8] ^ 1]) + payload[-7:]
+    elif damage == "deflate":
+        payload = payload[:10] + b"\xff" * 16 + payload[-8:]
+    elif damage == "trailing":
+        payload += b"invalid trailing member"
+    else:
+        payload = gzip.compress(raw.rstrip(b"\n"))
+    trace = tmp_path / "trace.jsonl"
+    trace.write_bytes(payload)
+    with pytest.raises(AnalysisError, match="corrupt|truncated"):
+        _read_trace(trace, len(payload))
+
+
+@pytest.mark.parametrize("members", [False, True])
+def test_trace_reader_bounds_decompressed_bytes_across_members(tmp_path, monkeypatch, members):
+    import gzip
+    from binradar import plan_observations as planner
+
+    header = b'{"kind":"header","schema_version":2}\n'
+    rest = (json.dumps({"kind": "def", "data": "x" * 2048}) + "\n").encode()
+    rest += b'{"kind":"end","status":"ok"}\n'
+    trace = tmp_path / "trace.jsonl"
+    trace.write_bytes(gzip.compress(header) + gzip.compress(rest) if members else gzip.compress(header + rest))
+    monkeypatch.setattr(planner, "_MAX_DECOMPRESSED_TRACE_BYTES", 256)
+    with pytest.raises(AnalysisError, match="decompressed byte budget"):
+        _read_trace(trace, trace.stat().st_size)
+
+
+def test_pair_leases_account_private_buffers_and_preserve_admitted_partner(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from binradar import plan_observations as planner
+
+    monkeypatch.setattr(planner, "_MAX_TRACE_BYTES", 1024 * 1024)
+    budget = planner._TraceBudget([tmp_path / "a", tmp_path / "b"])
+    ready = threading.Barrier(2)
+    failed = threading.Event()
+    observed = {}
+
+    def successful_pair():
+        lease = budget.acquire()
+        assert lease is not None
+        ready.wait(timeout=2)
+        assert failed.wait(2)
+        source = tmp_path / "primary"
+        source.write_bytes(b"primary")
+        lease.retain(source, tmp_path / "primary.jsonl", lease.primary)
+        partner = tmp_path / "partner"
+        partner.write_bytes(b"snapshot")
+        assert lease.partner >= 32 * 1024
+        lease.retain(partner, tmp_path / "partner.jsonl", lease.partner)
+        lease.close(complete=True)
+
+    def failed_primary():
+        lease = budget.acquire()
+        assert lease is not None
+        ready.wait(timeout=2)
+        try:
+            assert budget.reserved == budget.limit and budget.retained == 0
+            assert budget.acquire() is None  # Invisible buffers own all capacity.
+            raw = tmp_path / "failed.jsonl"
+            raw.write_bytes(b"x" * lease.primary)
+            planner._discard_trace(raw, {"detail": "window_overflow"})
+            observed["summary"] = raw.with_suffix(".summary.json")
+        finally:
+            lease.close()
+            failed.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(successful_pair), pool.submit(failed_primary)]
+        for future in futures:
+            future.result(timeout=3)
+    assert budget.reserved == 0 and budget.retained == len(b"primarysnapshot")
+    assert (tmp_path / "primary.jsonl").read_bytes() == b"primary"
+    assert (tmp_path / "partner.jsonl").read_bytes() == b"snapshot"
+    assert not (tmp_path / "failed.jsonl").exists()
+    assert observed["summary"].stat().st_size < 16 * 1024
+    retry = budget.acquire()
+    assert retry is not None  # A failed primary did not poison later admission.
+    retry.close()
+
+
+def test_failed_partner_releases_primary_retention_and_diagnostic_is_bounded(tmp_path, monkeypatch):
+    from binradar import plan_observations as planner
+
+    monkeypatch.setattr(planner, "_MAX_TRACE_BYTES", 512 * 1024)
+    budget = planner._TraceBudget([tmp_path])
+    lease = budget.acquire()
+    source, primary = tmp_path / "source", tmp_path / "primary.jsonl"
+    source.write_bytes(b"useful primary")
+    lease.retain(source, primary, lease.primary)
+    assert budget.retained == primary.stat().st_size
+    planner._discard_trace(primary, {"detail": "timeout"},
+                           [{"kind": "header", "schema_version": 2},
+                            {"kind": "unknown", "detail": "x" * 20000}])
+    lease.close()
+    assert budget.retained == budget.reserved == 0 and not primary.exists()
+    summary = primary.with_suffix(".summary.json")
+    assert summary.stat().st_size < 16 * 1024
+    assert json.loads(summary.read_text())["records"][0]["kind"] == "header"
+
+
+@pytest.mark.parametrize("result", [-6, 134])
+def test_exact_target_finding_precedes_validated_terminal_signal(result):
+    from binradar.plan_observations import _replay_fault
+
+    target = {"kind": "fault", "pc": 0x401020, "fault_kind": "heap-oob", "regs": [], "mem": []}
+    terminal = {"kind": "terminal_signal", "pc": 0x401030, "actual_pc": 0x401030,
+                "fault_kind": "signal-6"}
+    records = [{"kind": "patch", "pc": 0x401010}, target, terminal]
+    assert _replay_fault(records, result, 0x401010, 0x401020) is target
+    assert _replay_fault(records, result, 0x401010, 0x401040) is terminal
+    with pytest.raises(AnalysisError, match="outcome disagree"):
+        _replay_fault(records, 0, 0x401010, 0x401020)
+
+
+def test_concurrent_primary_capacity_failure_does_not_cancel_target_partner(
+        tmp_path, observation_guests, monkeypatch):
+    import threading
+    from binradar import plan_observations as planner
+
+    guest, symbols = observation_guests[False]
+    command = _command(tmp_path, guest, symbols)[3:]
+    command += ["--workers", "2", "--crash-input", str(tmp_path / "crash"),
+                "--normal-input", str(tmp_path / "normal")]
+    monkeypatch.setattr(planner, "_MAX_TRACE_BYTES", 1024 * 1024)
+    execute = planner._run_worker
+    partner_started, primary_failed = threading.Event(), threading.Event()
+
+    def worker(command, scratch, environment, timeout, prefix):
+        if prefix.name == "0000-170":
+            partner_started.set()
+            assert primary_failed.wait(2)
+        if prefix.name == "0001-085":
+            assert partner_started.wait(2)
+            ceiling = int(environment["BINRADAR_OBS_MAX_TRACE_BYTES"])
+            (scratch / "trace.jsonl").write_bytes(b"x" * (ceiling + 1))
+            primary_failed.set()
+            return 0
+        return execute(command, scratch, environment, timeout, prefix)
+
+    monkeypatch.setattr(planner, "_run_worker", worker)
+    assert planner.main(command) == 0
+    plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
+    assert plan["analysis_status"] == "ok" and plan["corpus_counts"]["completed"] == 3, plan
+    assert plan["collection"]["cases"][0]["status"] == "complete"
+    assert plan["collection"]["cases"][1]["status"] == "excluded"
+    assert (tmp_path / "plan/traces/0000-170.jsonl").is_file()
+    assert not (tmp_path / "plan/traces/0001-085.jsonl").exists()
+    assert (tmp_path / "plan/traces/0001-085.summary.json").stat().st_size < 16 * 1024
+
+
+def test_changed_retained_trace_is_invocation_failure_not_case_rejection(
+        tmp_path, observation_guests, monkeypatch):
+    from binradar import plan_observations as planner
+
+    guest, symbols = observation_guests[False]
+    command = _command(tmp_path, guest, symbols)[3:]
+    analyze = planner.plan_observations
+
+    def changed(runs, **kwargs):
+        target = tmp_path / "plan/traces/0000-085.jsonl"
+        target.write_bytes(b"changed retained capture")
+        return analyze(runs, **kwargs)
+
+    monkeypatch.setattr(planner, "plan_observations", changed)
+    assert planner.main(command) == 1
+    plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
+    assert plan["analysis_status"] == "execution_error" and not plan["slots"], plan
+    assert "retained analysis trace changed" in plan["diagnostics"][-1]["detail"]
+
+
+def test_collection_drops_decoded_events_before_analyzing_complete_pairs(
+        tmp_path, observation_guests, monkeypatch):
+    import weakref
+    from binradar import plan_observations as planner
+
+    class DecodedRecords(list):
+        pass
+
+    guest, symbols = observation_guests[False]
+    command = _command(tmp_path, guest, symbols)[3:]
+    command += ["--workers", "1", "--crash-input", str(tmp_path / "crash"),
+                "--normal-input", str(tmp_path / "normal")]
+    read_trace, analyze = planner._read_trace, planner.plan_observations
+    decoded = []
+
+    def tracked(path, remaining):
+        records, remaining = read_trace(path, remaining)
+        tracked_records = DecodedRecords(records)
+        decoded.append(weakref.ref(tracked_records))
+        return tracked_records, remaining
+
+    def bounded(runs, **kwargs):
+        # Complete evidence remains analyzable without retaining every decoded
+        # event stream from the corpus throughout native collection.
+        assert not any(ref() for ref in decoded)
+        result = analyze(runs, **kwargs)
+        assert result["slots"]
+        return result
+
+    monkeypatch.setattr(planner, "_read_trace", tracked)
+    monkeypatch.setattr(planner, "plan_observations", bounded)
+    assert planner.main(command) == 0
+    plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
+    assert plan["analysis_status"] == "ok" and plan["corpus_counts"]["completed"] == 4, plan
+
+
+def test_representative_supplied_target_survives_later_unrelated_signal(
+        tmp_path, observation_guests, monkeypatch):
+    from binradar import plan_observations as planner
+
+    guest, symbols = observation_guests[False]
+    command = _command(tmp_path, guest, symbols)[3:]
+    execute = planner._run_worker
+
+    def worker(command, scratch, environment, timeout, prefix):
+        assert environment["BINRADAR_OBS_FAULT_PC"] == hex(symbols["fault_site"])
+        result = execute(command, scratch, environment, timeout, prefix)
+        if (scratch / "input").read_bytes() == b"\0":
+            trace = scratch / "trace.jsonl"
+            rows = _trace_records(trace)
+            fault = next(row for row in rows if row["kind"] == "fault")
+            fault["fault_kind"] = "heap-oob"
+            rows.insert(-1, {"kind": "terminal_signal", "pc": symbols["patch_site"],
+                             "fault_kind": "signal-8"})
+            trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return result
+
+    monkeypatch.setattr(planner, "_run_worker", worker)
+    assert planner.main(command) == 0
+    plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
+    assert plan["analysis_status"] == "ok" and plan["native_fault_reference"] == hex(symbols["fault_site"])
+    assert plan["corpus_counts"]["completed"] == 2
+    probe = plan["collection"]["representative_probe"]
+    assert probe["terminal_signal"] == {"pc": symbols["patch_site"], "fault_kind": "signal-8"}
+    assert not any(row["code"] == "native_fault_reference_mismatch" for row in plan["diagnostics"])
 
 
 @pytest.mark.parametrize("seconds", ["0", "-1", "nan", "inf", "3601"])

@@ -1,5 +1,6 @@
 """Real opt-in native capture; fixtures contain only local allocation/syscalls."""
 
+import gzip
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import subprocess
 import pytest
 
 from binradar import paths
+from binradar.plan_observations import _read_trace
 
 
 @pytest.fixture(scope="module")
@@ -92,7 +94,7 @@ __asm__(
 
 
 def run_capture(tmp_path, fixture, args=(), *, enabled=True, input_bytes=b"", cap=None,
-                patch_symbol="patch_site", mode=None, fault_symbol=None):
+                patch_symbol="patch_site", mode=None, fault_symbol=None, byte_cap=None):
     guest, table, symbols = fixture
     target = tmp_path / "observation.jsonl"
     env = {"PATH": os.environ["PATH"], "BINRADAR_FORKSERVER_ENABLE": "0",
@@ -105,6 +107,8 @@ def run_capture(tmp_path, fixture, args=(), *, enabled=True, input_bytes=b"", ca
         env["BINRADAR_OBS_ANALYSIS"] = "1"
     if cap is not None:
         env["BINRADAR_OBS_MAX_EVENTS"] = str(cap)
+    if byte_cap is not None:
+        env["BINRADAR_OBS_MAX_TRACE_BYTES"] = str(byte_cap)
     if mode is not None:
         env["BINRADAR_OBS_MODE"] = mode
     if fault_symbol is not None:
@@ -112,7 +116,7 @@ def run_capture(tmp_path, fixture, args=(), *, enabled=True, input_bytes=b"", ca
     result = subprocess.run([paths.TRACER_BIN, "-d", "page", str(guest), *args],
                             env=env, input=input_bytes, capture_output=True,
                             timeout=10, check=False)
-    records = [json.loads(line) for line in target.read_text().splitlines()] if target.exists() else []
+    records = _read_trace(target, 256 * 1024 * 1024)[0] if target.exists() else []
     return result, records, target
 
 
@@ -120,7 +124,7 @@ def run_capture(tmp_path, fixture, args=(), *, enabled=True, input_bytes=b"", ca
 def test_real_heap_two_hop_global_and_initialization(tmp_path, observation_guest, normal):
     result, records, _ = run_capture(tmp_path, observation_guest, ("normal",) if normal else ())
     assert bool(result.returncode == 0) == normal, (result.stdout, result.stderr)
-    assert records[0] == {"kind": "header", "schema_version": 2}
+    assert records[0]["kind"] == "header" and records[0]["schema_version"] == 2
     assert records[-1] == {"kind": "end", "status": "ok"}, records[-5:]
     patch = next(r for r in records if r["kind"] == "patch")
     heaps = {r["base"]: r for r in patch["regions"] if r["kind"] == "heap" and r["state"] == "live"}
@@ -571,6 +575,24 @@ def test_real_signal_outranks_earlier_deferred_finding(tmp_path, observation_p0_
     assert faults[0]["pc"] == observation_p0_guest[2]["fault_site"]
     assert faults[0]["actual_pc"] == faults[0]["pc"]
     assert faults[0]["fault_kind"] == "signal-8"
+    assert not any(r["kind"] == "terminal_signal" for r in records)
+
+
+@pytest.mark.parametrize("mode", ["full", "snapshot", "oracle"])
+def test_exact_target_finding_survives_unrelated_later_signal(tmp_path, observation_p0_guest, mode):
+    result, records, target = run_capture(tmp_path, observation_p0_guest, ("1",),
+                                         mode=mode, fault_symbol="non_target_site")
+    assert result.returncode == 136, result.stderr
+    assert target.read_bytes().startswith(b"\x1f\x8b")
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    fault, = [r for r in records if r["kind"] == "fault"]
+    terminal, = [r for r in records if r["kind"] == "terminal_signal"]
+    assert fault["pc"] == observation_p0_guest[2]["non_target_site"]
+    assert fault["fault_kind"] == "heap-buffer-overflow"
+    assert terminal["pc"] == observation_p0_guest[2]["fault_site"]
+    assert terminal["actual_pc"] == terminal["pc"]
+    assert terminal["fault_kind"] == "signal-8"
+    assert records[-3:-1] == [fault, terminal], "target events end at the admitted finding"
 
 
 def test_snapshot_mode_bounds_branches_without_window_overflow(tmp_path, observation_p0_guest):
@@ -844,15 +866,33 @@ def observation_p3_guests(tmp_path_factory):
     work = tmp_path_factory.mktemp("observation-p3")
     source = work / "p3.c"
     source.write_text(r'''
-unsigned long field, prefix_count, after_count;
+#include <string.h>
+unsigned long field, prefix_count, after_count, libc_effects;
+char libc_source[8] = "fixture", libc_destination[8];
+__attribute__((noinline)) int libc_effect(void) {
+    memcpy(libc_destination, libc_source, sizeof(libc_source));
+    ++libc_effects;
+    return strcmp(libc_destination, libc_source);
+}
 #ifdef LARGE
 unsigned char large_snapshot[3 * 1024 * 1024];
 #endif
 extern void middle(void *), cached(void *), cache_write(void *);
 extern void first_fault(void), first_call(void), first_ret(void);
-extern void visits(void *, unsigned), buffered(void);
+extern void visits(void *, unsigned), buffered(void), libc_boundary(void), constant_kill(void *);
 int main(int argc, char **argv) {
     char mode = argc > 1 ? argv[1][0] : 'm';
+    if (mode == 'l') { if (libc_effect()) return 4; libc_boundary(); }
+#ifdef LARGE
+    if (mode == 'z') {
+        unsigned x = 1;
+        for (unsigned i = 0; i < 65536; ++i) {
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            large_snapshot[i] = x;
+        }
+    }
+#endif
+    if (mode == 'k') { constant_kill(&field); return field != 7; }
     if (mode == 'm') { middle(&field); return prefix_count != 1 || after_count != 1; }
     if (mode == 'c') { cache_write(&field); cached(&field); return field != 2; }
     if (mode == 'f') first_fault();
@@ -889,6 +929,20 @@ __asm__(
 "callee: incq after_count(%rip); ret\n"
 "first_ret:\n"
 "patch_first_ret: ret\n"
+".globl constant_kill, patch_kill, constant_store\n"
+"constant_kill:\npatch_kill: nop\n"
+"mov (%rdi),%rax\n"
+"constant_store: movq $7,(%rdi); ret\n"
+".globl libc_boundary, patch_libc, fault_libc, libc_ret\n"
+"libc_boundary: sub $8,%rsp\n"
+"patch_libc: incq after_count(%rip)\n"
+"call libc_effect; test %eax,%eax; jnz bad\n"
+"cmpq $2,libc_effects(%rip); jne bad\n"
+"cmpq $1,after_count(%rip); jne bad\n"
+"call ret_only\n"
+"mov $42,%eax; xor %edx,%edx; xor %ecx,%ecx\n"
+"fault_libc: div %ecx\n"
+"ret_only:\nlibc_ret: ret\n"
 ".globl visits, patch_many, fault_many, buffered, patch_buffered, fault_buffered\n"
 "visits: mov %esi,%r12d; lea -1(%rsi),%r13d\n"
 "patch_many: mov (%rdi),%ecx\n"
@@ -908,11 +962,12 @@ __asm__(
     fixtures = {}
     for size, flags in (("small", []), ("large", ["-DLARGE"])):
         guest = work / size
-        subprocess.run(["cc", "-O0", "-fno-pie", "-no-pie", *flags,
+        subprocess.run(["cc", "-O0", "-fno-pie", "-no-pie", "-fno-builtin", *flags,
                         str(source), "-o", str(guest)],
                        check=True, capture_output=True, timeout=20)
         table = work / f"{size}.plt"
-        table.write_text("", encoding="ascii")
+        subprocess.run(paths.find_models_command(str(guest), str(table)),
+                       check=True, capture_output=True, timeout=20)
         output = subprocess.check_output(["nm", "-n", str(guest)], text=True, timeout=5)
         symbols = {row.split()[2]: int(row.split()[0], 16)
                    for row in output.splitlines() if len(row.split()) == 3}
@@ -960,6 +1015,8 @@ def test_first_patch_instruction_preserves_fault_call_and_ret(tmp_path, observat
         assert fault["fault_kind"] == "signal-11" and fault["mem"] == [{"addr": 0, "size": 4}]
         assert fault["regs"]
     elif mode == "r":
+        assert not any(r["kind"] == "branch" and r["pc"] == fixture[2][symbol]
+                       for r in records), "ret is not a conditional predicate"
         patch = next(r for r in records if r["kind"] == "patch")
         assert any(r["kind"] == "load" and r["pc"] == fixture[2][symbol]
                    and r["addr"] == patch["regs"][4] for r in records)
@@ -1018,23 +1075,87 @@ def test_snapshot_payload_and_events_remain_in_memory_until_finish(tmp_path, obs
         try:
             assert select.select([process.stdout], [], [], 5)[0], "guest did not reach post-patch handshake"
             assert os.read(process.stdout.fileno(), 1) == b"x"
-            assert target.read_text() == '{"kind":"header","schema_version":2}\n'
+            compressed_header = target.read_bytes()
+            assert compressed_header.startswith(b"\x1f\x8b")
+            live_header = json.loads(gzip.decompress(compressed_header))
+            assert live_header["kind"] == "header" and live_header["schema_version"] == 2
+            assert "architecture" in live_header
+            assert len(compressed_header) < 1024
             _, stderr = process.communicate(b"x", timeout=5)
             assert process.returncode == 136, stderr
         finally:
             if process.poll() is None:
                 process.kill()
                 process.communicate(timeout=5)
-    records = [json.loads(line) for line in target.read_text().splitlines()]
+    records = _read_trace(target, 256 * 1024 * 1024)[0]
+    encoded = target.read_bytes()
+    decoded = gzip.decompress(encoded)
+    assert records == [json.loads(line) for line in decoded.splitlines()]
+    assert len(encoded) < len(decoded) // 4
     assert records[-1] == {"kind": "end", "status": "ok"}
     assert records[-2]["pc"] == symbols["fault_buffered"]
     assert any(r["kind"] == "store" and r["addr"] == symbols["after_count"] for r in records)
     assert len(next(r for r in records if r["kind"] == "patch")["regions"][0]["data"]) > 6 * 1024 * 1024
 
 
+def test_modeled_libc_before_after_activation_has_exact_once_guest_effects(tmp_path, observation_p3_guests):
+    fixture = observation_p3_guests["small"]
+    captured = {}
+    for mode in ("oracle", "full"):
+        work = tmp_path / mode
+        work.mkdir()
+        result, records, _ = run_capture(work, fixture, ("l",), mode=mode,
+                                         patch_symbol="patch_libc", fault_symbol="fault_libc")
+        assert result.returncode == 136, result.stderr
+        assert records[-1] == {"kind": "end", "status": "ok"}
+        fault, = [r for r in records if r["kind"] == "fault"]
+        assert fault["pc"] == fixture[2]["fault_libc"]
+        captured[mode] = records
+    records = captured["full"]
+    patch, = [r for r in records if r["kind"] == "patch"]
+    glob = next(r for r in patch["regions"] if r["kind"] == "global")
+    raw = bytes.fromhex(glob["data"])
+    for symbol, expected in (("libc_effects", 1), ("after_count", 0)):
+        offset = fixture[2][symbol] - glob["base"]
+        assert int.from_bytes(raw[offset:offset + 8], "little") == expected
+        stores = [r for r in records if r["kind"] == "store" and r["addr"] == fixture[2][symbol]]
+        assert len(stores) == 1, "post-flush main-image effects execute and instrument once"
+    copies = [r for r in records if r["kind"] == "copy" and
+              r["dst_addr"] == fixture[2]["libc_destination"]]
+    assert len(copies) == 1 and copies[0]["size"] == 8
+    assert any(r["kind"] == "summary" and any(
+        m["addr"] == fixture[2]["libc_source"] for m in r["mem"]) for r in records)
+    eip_id = records[0]["architecture"]["hidden_base"] + 16
+    assert not any(r["kind"] == "def" and r["dst"] == eip_id for r in records)
+    assert not any(r["kind"] == "branch" and
+                   (eip_id in r["src"] or r["pc"] == fixture[2]["libc_ret"]) for r in records)
+
+
+def test_constant_store_kills_reused_scratch_origin(tmp_path, observation_p3_guests):
+    fixture = observation_p3_guests["small"]
+    result, records, _ = run_capture(tmp_path, fixture, ("k",), patch_symbol="patch_kill")
+    assert result.returncode == 0, result.stderr
+    store, = [r for r in records if r["kind"] == "store" and
+              r["pc"] == fixture[2]["constant_store"]]
+    assert _stored_input_bytes(records, store) == set(), "constant reuse must kill the earlier load"
+
+
+@pytest.mark.parametrize("kind", ["events", "snapshot"])
+def test_compressed_trace_ceiling_includes_snapshots_and_terminal(tmp_path, observation_calls_guest,
+                                                                observation_p3_guests, kind):
+    fixture = observation_calls_guest if kind == "events" else observation_p3_guests["large"]
+    result, records, target = run_capture(tmp_path, fixture, ("0",) if kind == "events" else ("z",),
+                                         patch_symbol="patch_site" if kind == "events" else "patch_many",
+                                         byte_cap=32768)
+    assert result.returncode == 136, result.stderr
+    assert 0 < target.stat().st_size <= 32768
+    assert records[-1]["status"] == "trace-byte-capacity"
+    assert records == [json.loads(line) for line in gzip.decompress(target.read_bytes()).splitlines()]
+
+
 def test_no_hit_full_capture_allocates_no_scalar_descriptors(tmp_path, observation_p3_guests):
     result, records, _ = run_capture(tmp_path, observation_p3_guests["small"], ("m",), patch_symbol="patch_many")
     assert result.returncode == 0, result.stderr
-    assert records == [{"kind": "header", "schema_version": 2},
-                       {"kind": "end", "status": "patch-not-reached"}]
+    assert records[0]["kind"] == "header" and records[0]["schema_version"] == 2
+    assert records[1:] == [{"kind": "end", "status": "patch-not-reached"}]
     assert "descriptors=0 activated=0" in result.stderr.decode()

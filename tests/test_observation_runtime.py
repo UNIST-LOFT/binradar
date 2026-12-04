@@ -177,19 +177,21 @@ __asm__(".text\n.globl observe,patch_site\nobserve:\npatch_site:\n"
                                          [], observation=binding)
     env.update(BRCACHED_E9_EXCLUDE_RANGES=metadata.exclude_ranges_str(),
                BRCACHED_E9_RELOCATED_CALL_JUMPS=metadata.relocated_calls_str(),
-               BINRADAR_PATCH_KIND="generic-erm")
+               BINRADAR_PATCH_KIND="generic-erm", BRCACHE_STACK_SIZE="128")
     subprocess.run(paths.find_models_command(str(original), str(work / "models.plt")),
                    check=True, capture_output=True, timeout=15)
     return work, env, binding
 
 
-def _capture(tmp_path, runtime_artifact, engine, mode="l", descriptor="p0"):
+def _capture(tmp_path, runtime_artifact, engine, mode="l", descriptor="p0",
+             accepted_exits=(0, 128)):
     work, settings, binding = runtime_artifact
     artifact = work / "fixture.brcached"
     environment = {"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C",
                    "HOME": str(tmp_path), "TMPDIR": str(tmp_path),
                    "PATCH_ID": "1", "TAOSC_PRED": descriptor, "PATCH_FD": "2",
-                   "BRCACHE_STACK_SIZE": "128", "BINRADAR_FORKSERVER_ENABLE": "0",
+                   "BRCACHE_STACK_SIZE": settings["BRCACHE_STACK_SIZE"],
+                   "BINRADAR_FORKSERVER_ENABLE": "0",
                    "BINRADAR_REPLAY_SERVER": "0", "BINRADAR_OSPREY_ENABLE": "0",
                    "BINRADAR_TRACE_FILE": "none", "BINRADAR_MEMCHECK_ENABLE": "1",
                    "BINRADAR_MEMCHECK_POLICY": "coverage-v7",
@@ -214,7 +216,7 @@ def _capture(tmp_path, runtime_artifact, engine, mode="l", descriptor="p0"):
         result = subprocess.run(command, cwd=tmp_path, env=environment,
                                 pass_fds=(capture.fileno(),), capture_output=True,
                                 start_new_session=True, timeout=8, check=False)
-    assert result.returncode in (0, 128), (
+    assert result.returncode in accepted_exits, (
         f"{engine}: exit {result.returncode}\n"
         + result.stdout.decode("utf-8", errors="replace")
         + result.stderr.decode("utf-8", errors="replace"))
@@ -441,28 +443,29 @@ __asm__(".text\n.globl observe,patch_site,fault_site\nobserve:\npatch_site:\n"
     (tmp_path / "stack-size").write_text("0\n")
     (tmp_path / "patch-destination").write_text("0\n")
     shutil.copyfile(paths.BRPATCH_SOURCE, tmp_path / "brpatch.c")
-    settings = {"BINARY": "fixture", "PATCH_LOC": hex(symbols["patch_site"]), "TEST_CMD": "@@"}
-    binradar_setup.build_cached_binary(tmp_path, tmp_path, settings,
-                                      predicates.PredicateFamily.GENERIC_ERM, None, persist_metadata=False)
-    artifact = tmp_path / "fixture.brcached"
+    settings = {"BINARY": "fixture", "PATCH_LOC": hex(symbols["patch_site"]), "TEST_CMD": "@@",
+                "BRCACHE_STACK_SIZE": "0", "BINRADAR_PATCH_KIND": "generic-erm"}
+    e9 = binradar_setup.build_cached_binary(tmp_path, tmp_path, settings,
+                                           predicates.PredicateFamily.GENERIC_ERM, None,
+                                           persist_metadata=False)
     binding = load_observation_binding(tmp_path)
-    environment = {"PATCH_ID": "0", "TAOSC_PRED": "p0", "PATCH_FD": "2", "BRCACHE_STACK_SIZE": "0",
-                   **artifact_observation_environment(artifact)}
-    with (tmp_path / "heap.brch").open("wb") as stream:
-        environment["PATCH_CACHED_FD"] = str(stream.fileno())
-        result = subprocess.run([str(artifact), str(normal)], env=environment, pass_fds=(stream.fileno(),),
-                                capture_output=True, timeout=5)
-    assert result.returncode == 1, result.stderr
-    captures, error = predicates.parse_cached_snapshots(
-        (tmp_path / "heap.brch").read_bytes(), expected_observation_count=binding["count"],
-        expected_observation_plan_crc32=binding["plan_crc32"])
-    assert error is None and len(captures) == 1
-    capture = captures[0]
-    for slot in payloads:
-        assert capture.observation_status[slot] == 0 and capture.observation_values[slot] == 1
-    for slot in metadata:
-        assert capture.observation_status[slot] == 0 and capture.observation_values[slot] == 16
-    assert capture.stack == b""
+    predicates.write_runtime_predicates(tmp_path / "brpatches.json",
+                                         predicates.PredicateFamily.GENERIC_ERM, [], observation=binding)
+    settings.update(BRCACHED_E9_EXCLUDE_RANGES=e9.exclude_ranges_str(),
+                    BRCACHED_E9_RELOCATED_CALL_JUMPS=e9.relocated_calls_str())
+    subprocess.run(paths.find_models_command(str(original), str(tmp_path / "models.plt")),
+                   check=True, capture_output=True, timeout=10)
+    observed = []
+    for engine in ("native", "tracer", "qasan"):
+        capture = _capture(tmp_path, (tmp_path, settings, binding), engine,
+                           str(normal), accepted_exits=(1,))
+        for slot in payloads:
+            assert capture.observation_status[slot] == 0 and capture.observation_values[slot] == 1
+        for slot in metadata:
+            assert capture.observation_status[slot] == 0 and capture.observation_values[slot] == 16
+        assert capture.stack == b""
+        observed.append((capture.observation_status, capture.observation_values, capture.branch))
+    assert observed[0] == observed[1] == observed[2]
 
 
 def test_legacy_artifact_without_bound_sidecar_is_rejected(tmp_path):

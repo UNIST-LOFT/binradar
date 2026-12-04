@@ -1,6 +1,5 @@
 """Real raw-syscall guests: successful byte effects and conservative gaps."""
 
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -9,6 +8,7 @@ import pytest
 
 from binradar import paths
 from binradar.observation_analysis import plan_observations
+from binradar.plan_observations import _read_trace
 
 
 @pytest.fixture(scope="module")
@@ -163,12 +163,12 @@ def _capture(tmp_path, fixture, payload=b"", *, normal=False, perturb=85, enable
         result = subprocess.run([paths.TRACER_BIN, "-d", "page", str(guest)],
                                 env=env, stdin=stdin, capture_output=True,
                                 timeout=10, check=False)
-    records = [json.loads(row) for row in target.read_text().splitlines()] if target.exists() else []
+    records = _read_trace(target, 256 * 1024 * 1024)[0] if target.exists() else []
     return result, records
 
 
 def _complete(records):
-    assert records[0] == {"kind": "header", "schema_version": 2}
+    assert records[0]["kind"] == "header" and records[0]["schema_version"] == 2
     assert records[-1] == {"kind": "end", "status": "ok"}
     assert any(row["kind"] == "fault" for row in records)
 

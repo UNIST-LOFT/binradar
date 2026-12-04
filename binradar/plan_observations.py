@@ -7,6 +7,7 @@ The output is analysis evidence, not a repair verdict or runtime slot ABI.
 from __future__ import annotations
 
 import argparse
+import gzip
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import hashlib
 import json
@@ -20,6 +21,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import zlib
 
 import sbsv
 from elftools.common.exceptions import ELFError
@@ -29,6 +31,10 @@ from . import binradar_verifier as verifier, paths
 from .observation_analysis import plan_observations
 
 _MAX_TRACE_BYTES = 256 * 1024 * 1024
+_MAX_DECOMPRESSED_TRACE_BYTES = 256 * 1024 * 1024
+_MAX_PARTNER_TRACE_BYTES = 16 * 1024 * 1024
+_MIN_NATIVE_TRACE_BYTES = 32 * 1024
+_MIN_TRACE_LEASE_BYTES = 4 * _MIN_NATIVE_TRACE_BYTES
 _MAX_INPUT_BYTES = 64 * 1024 * 1024
 
 
@@ -259,52 +265,95 @@ class _WorkerPool:
 
 
 class _TraceBudget:
+    """Charge retained evidence plus worst-case invisible native buffers.
+
+    A pair owns both seed allowances before its primary starts. Refusing a new
+    pair never revokes another pair's snapshot allowance or kills its worker.
+    """
+
     def __init__(self, scratches: list[Path]):
-        self.scratches = scratches
+        self.limit = _MAX_TRACE_BYTES
+        self.worker_limit = self.limit // len(scratches)
         self.retained = 0
+        self.reserved = 0
         self.exhausted = False
         self.lock = threading.Lock()
 
-    def retain(self, source: Path, destination: Path):
+    def acquire(self, paired=True):
         with self.lock:
-            if source.is_file() and not source.is_symlink():
-                size = source.stat().st_size
-                if self.retained + size > _MAX_TRACE_BYTES:
-                    self.exhausted = True
-                    source.unlink()
-                    return False
-                shutil.copyfile(source, destination)
-                self.retained += size
-                source.unlink()
-            return True
-
-    def check(self):
-        with self.lock:
-            size = self.retained
-            for scratch in self.scratches:
-                try:
-                    size += (scratch / "trace.jsonl").stat().st_size
-                except FileNotFoundError:
-                    pass
-            if size > _MAX_TRACE_BYTES:
+            available = self.limit - self.retained - self.reserved
+            amount = min(self.worker_limit, available)
+            if amount < (_MIN_TRACE_LEASE_BYTES if paired else _MIN_NATIVE_TRACE_BYTES):
                 self.exhausted = True
-            return not self.exhausted
+                return None
+            partner = min(_MAX_PARTNER_TRACE_BYTES, amount // 4) if paired else 0
+            self.reserved += amount
+            return _TraceLease(self, amount - partner, partner)
 
 
-def _await_workers(futures, budget: _Budget, traces: _TraceBudget, pool: _WorkerPool):
+class _TraceLease:
+    def __init__(self, owner, primary, partner):
+        self.owner = owner
+        self.primary = primary
+        self.partner = partner
+        self.reserved = primary + partner
+        self.files = []
+
+    def retain(self, source: Path, destination: Path, allowance: int):
+        size = source.stat().st_size
+        if size > allowance:
+            self.owner.exhausted = True
+            raise AnalysisError("worker trace capacity exceeded")
+        with self.owner.lock:
+            shutil.move(source, destination)
+            self.owner.reserved -= allowance
+            self.reserved -= allowance
+            self.owner.retained += size
+            self.files.append((destination, size))
+
+    def close(self, complete=False):
+        with self.owner.lock:
+            self.owner.reserved -= self.reserved
+            self.reserved = 0
+            if not complete:
+                for path, size in self.files:
+                    path.unlink(missing_ok=True)
+                    self.owner.retained -= size
+            self.files.clear()
+
+
+def _discard_trace(path: Path, attempt: dict, records=()):
+    """Failed evidence is diagnostic only: no raw payload or budget charge."""
+    summary = {"attempt": {key: value[:4096] if isinstance(value, str) else value
+                            for key, value in attempt.items()}, "records": []}
+    if path.is_file() and not path.is_symlink():
+        summary["raw_bytes"] = path.stat().st_size
+    candidates = [record for record in records if record.get("kind") in
+                  ("header", "fault", "terminal_signal", "end")]
+    candidates.extend(records[-64:])
+    for record in candidates:
+        # Snapshots can contain megabytes of hex payload; diagnostics retain
+        # record identity/status, never another serialization of that payload.
+        compact = {key: value[:256] if isinstance(value, str) else value
+                   for key, value in record.items()
+                   if value is None or isinstance(value, (str, int, float, bool))}
+        summary["records"].append(compact)
+        if len(json.dumps(summary).encode()) >= 15 * 1024:
+            summary["records"].pop()
+            break
+    path.unlink(missing_ok=True)
+    path.with_suffix(".summary.json").write_text(json.dumps(summary) + "\n")
+
+
+def _await_workers(futures, budget: _Budget):
     pending = set(futures)
     while pending:
         budget.remaining()
-        if not traces.check():
-            pool.stop()
-            for future in pending:
-                future.cancel()
         done, pending = wait(pending, timeout=min(.02, budget.remaining()), return_when=FIRST_COMPLETED)
         for future in done:
             if future.cancelled():
                 continue
-            # Keep completed results after capacity cancellation. Real shared
-            # identity/storage errors still invalidate the invocation.
+            # Real shared identity/storage errors invalidate the invocation.
             result = future.result()
             if result is not None:
                 yield result
@@ -324,7 +373,25 @@ def _run_worker(command: list[str], scratch: Path, environment: dict[str, str],
                     pool.processes.add(process)
                     if pool.stopped:
                         os.killpg(process.pid, signal.SIGKILL)
-            result = process.wait(timeout=timeout)
+            ceiling = environment.get("BINRADAR_OBS_MAX_TRACE_BYTES")
+            if ceiling is None:
+                result = process.wait(timeout=timeout)
+            else:
+                deadline = time.monotonic() + timeout
+                trace = scratch / "trace.jsonl"
+                while True:
+                    if trace.exists() and trace.stat().st_size > int(ceiling):
+                        raise AnalysisError("worker trace capacity exceeded")
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    try:
+                        result = process.wait(timeout=min(.02, remaining))
+                        if trace.exists() and trace.stat().st_size > int(ceiling):
+                            raise AnalysisError("worker trace capacity exceeded")
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
         finally:
             # A successful leader may still have children using the private cwd.
             try:
@@ -342,33 +409,60 @@ def _read_trace(path: Path, remaining: int) -> tuple[list[dict], int]:
     if not path.is_file() or path.is_symlink():
         raise AnalysisError("tracer did not publish analysis trace")
     size = path.stat().st_size
-    if size > remaining:
-        raise _SharedFailure("analysis trace byte budget exceeded")
+    if size > min(remaining, _MAX_TRACE_BYTES):
+        raise AnalysisError("analysis trace compressed byte budget exceeded")
     records = []
-    with path.open() as stream:
-        for line in stream:
-            if not line.endswith("\n"):
-                raise AnalysisError("truncated trace record")
-            record = json.loads(line)
-            if not isinstance(record, dict):
-                raise AnalysisError("invalid trace record")
-            records.append(record)
-    if (not records or records[0] != {"kind": "header", "schema_version": 2}
+    decoded = 0
+    try:
+        with path.open("rb") as raw:
+            compressed = raw.read(2) == b"\x1f\x8b"
+            raw.seek(0)
+            stream = gzip.GzipFile(fileobj=raw) if compressed else raw
+            try:
+                while True:
+                    line = stream.readline(_MAX_DECOMPRESSED_TRACE_BYTES - decoded + 1)
+                    if not line:
+                        break
+                    decoded += len(line)
+                    if decoded > _MAX_DECOMPRESSED_TRACE_BYTES:
+                        raise AnalysisError("analysis trace decompressed byte budget exceeded")
+                    if not line.endswith(b"\n"):
+                        raise AnalysisError("truncated trace record")
+                    record = json.loads(line)
+                    if not isinstance(record, dict):
+                        raise AnalysisError("invalid trace record")
+                    records.append(record)
+            finally:
+                if compressed:
+                    stream.close()
+    except (gzip.BadGzipFile, EOFError, UnicodeError, json.JSONDecodeError, zlib.error) as error:
+        # Storage OSError must reach main(), not become a skippable case failure.
+        raise AnalysisError(f"corrupt/truncated analysis trace: {error}") from error
+    if (not records or records[0].get("kind") != "header" or records[0].get("schema_version") != 2
             or records[-1].get("kind") != "end"):
         raise AnalysisError("incomplete/unsupported native analysis trace")
     return records, remaining - size
 
 
-def _replay_fault(records: list[dict], result: int, patch_location: int) -> dict | None:
-    patches = [index for index, record in enumerate(records)
-               if record.get("kind") == "patch" and record.get("pc") == patch_location]
-    if not patches:
+def _replay_fault(records: list[dict], result: int, patch_location: int,
+                  target_pc: int | None = None) -> dict | None:
+    patch = next((index for index, record in enumerate(records)
+                  if record.get("kind") == "patch" and record.get("pc") == patch_location), None)
+    if patch is None:
         raise AnalysisError("input did not reach patch location")
-    faults = [record for record in records[patches[0] + 1:] if record.get("kind") == "fault"]
-    if any(type(record.get("pc")) is not int or not isinstance(record.get("fault_kind"), str)
-           for record in faults):
-        raise AnalysisError("invalid native fault identity")
-    signals = [record for record in faults if record["fault_kind"].startswith("signal-")]
+    faults, signals = [], []
+    for index in range(patch + 1, len(records)):
+        record = records[index]
+        if record.get("kind") not in ("fault", "terminal_signal"):
+            continue
+        if type(record.get("pc")) is not int or not isinstance(record.get("fault_kind"), str):
+            raise AnalysisError("invalid native fault identity")
+        if record["kind"] == "fault":
+            faults.append(record)
+        if record["fault_kind"].startswith("signal-"):
+            signals.append(record)
+        elif record["kind"] == "terminal_signal":
+            raise AnalysisError("invalid native terminal signal identity")
     for record in signals:
         try:
             number = int(record["fault_kind"].removeprefix("signal-"))
@@ -378,9 +472,42 @@ def _replay_fault(records: list[dict], result: int, patch_location: int) -> dict
             raise AnalysisError("native signal and process outcome disagree")
     if result < 0 and not signals:
         raise AnalysisError(f"worker terminated by signal {-result} without native signal identity")
-    # Positive 128+N is also an ordinary guest exit status. Only native signal
-    # evidence (or a negative process result above) establishes termination.
-    return signals[-1] if signals else faults[-1] if faults else None
+    exact = next((record for record in reversed(faults) if record["pc"] == target_pc), None)
+    # Terminal evidence is always validated, even when an earlier exact target
+    # finding owns the analysis identity. High positive exits alone are not signals.
+    return exact if exact is not None else signals[-1] if signals else faults[-1] if faults else None
+
+
+def _records_loader(path: Path, allowance: int, *, result: int, patch_location: int,
+                    target_pc: int, outcome: str, stability_only: bool, excluded_global_ranges):
+    """Keep compressed evidence, never a closure over decoded event lists."""
+    def identity():
+        if path.is_symlink() or not path.is_file():
+            raise _SharedFailure("retained analysis trace changed after admission")
+        state = path.stat()
+        return state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns
+
+    admitted = identity()
+
+    def load():
+        if identity() != admitted:
+            raise _SharedFailure("retained analysis trace changed after admission")
+        records, _ = _read_trace(path, allowance)
+        if identity() != admitted:
+            records.clear()
+            raise _SharedFailure("retained analysis trace changed during loading")
+        if records[-1].get("status") != "ok":
+            raise _SharedFailure("retained analysis trace lost complete capture")
+        fault = _replay_fault(records, result, patch_location, target_pc)
+        records[0]["excluded_global_ranges"] = excluded_global_ranges
+        for index in range(len(records) - 1, -1, -1):
+            row = records[index]
+            if row.get("kind") == "terminal_signal" or (row.get("kind") == "fault" and
+                    (stability_only or outcome != "target_crash" or row is not fault)):
+                records.pop(index)
+        return records
+
+    return load
 
 
 def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
@@ -393,6 +520,9 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
         if elf.elfclass != 64 or elf.get_machine_arch() != "x64" or not elf.little_endian:
             raise AnalysisError("observation analysis requires little-endian x86-64 ELF")
         dynamic = any(segment["p_type"] == "PT_INTERP" for segment in elf.iter_segments())
+        excluded_global_ranges = [[section["sh_addr"], section["sh_addr"] + section["sh_size"]]
+                                  for section in elf.iter_sections()
+                                  if section.name in (".got", ".got.plt") and section["sh_size"]]
         executable_ranges = [(segment["p_vaddr"], segment["p_vaddr"] + segment["p_memsz"])
                              for segment in elf.iter_segments()
                              if segment["p_type"] == "PT_LOAD" and segment["p_flags"] & 1]
@@ -477,7 +607,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
         trace_budget = _TraceBudget(scratches)
         arguments = [arg.replace("@@", "input") for arg in invocation]
 
-        def replay(scratch, case, perturb, prefix, attempt, allowance, reference):
+        def replay(scratch, case, perturb, prefix, attempt, allowance, reference, lease, oracle=False):
             shutil.rmtree(scratch)
             scratch.mkdir(mode=0o700)
             shutil.copyfile(frozen, scratch / "subject.orig")
@@ -486,65 +616,82 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
             plt = scratch / "plt_info.txt"
             plt.write_bytes(plt_bytes)
             environment = _environment(scratch, perturb)
-            stability_only = reference is not None and perturb == 170
-            mode = "oracle" if reference is None else "snapshot" if stability_only or case["outcome"] == "normal" else "full"
+            stability_only = not oracle and perturb == 170
+            mode = "oracle" if oracle else "snapshot" if stability_only or case["outcome"] == "normal" else "full"
+            trace_allowance = lease.partner if stability_only else lease.primary
             environment.update(BINRADAR_OBS_PATCH_LOC=hex(args.patch_location),
                                BINRADAR_OBS_TRACE_FILE=str(scratch / "trace.jsonl"),
                                BINRADAR_OBS_MAX_EVENTS=str(args.max_events),
+                               BINRADAR_OBS_MAX_TRACE_BYTES=f"{trace_allowance:09d}",
+                               BINRADAR_OBS_FAULT_PC=hex(reference),
                                BINRADAR_OBS_MODE=mode,
                                # Equal byte lengths preserve the initial guest stack layout.
                                BINRADAR_OBS_PADDING="0" * (8 - len(mode)),
                                PLT_INFO_FILE=str(plt))
-            if reference is not None:
-                environment["BINRADAR_OBS_FAULT_PC"] = hex(reference)
-            result = None
             started = time.monotonic()
-            attempt["started_seconds"] = started - (budget.expires - budget.seconds)
-            attempt["allowance_seconds"] = allowance
+            attempt.update(started_seconds=started - (budget.expires - budget.seconds),
+                           allowance_seconds=allowance, trace_limit_bytes=trace_allowance)
+            source, destination = scratch / "trace.jsonl", prefix.with_suffix(".jsonl")
+            records = []
             try:
-                result = _run_worker([tracer, "-d", "page", "subject.orig", *arguments],
-                                     scratch, environment, allowance, prefix)
-                attempt["returncode"] = result
-            finally:
-                attempt["elapsed_seconds"] = time.monotonic() - started
-                retained = trace_budget.retain(scratch / "trace.jsonl", prefix.with_suffix(".jsonl"))
-                if (_sha256(scratch / "subject.orig") != digest
-                        or _sha256(scratch / "input") != case["sha256"]):
-                    raise _SharedFailure("guest modified original/input during analysis")
-                if not retained:
-                    raise AnalysisError("aggregate trace capacity exhausted; attempt trace not retained")
-            records, _ = _read_trace(prefix.with_suffix(".jsonl"), _MAX_TRACE_BYTES)
-            status = records[-1].get("status")
-            if status != "ok":
-                attempt["capture_status"] = str(status or "incomplete_capture")
-                raise AnalysisError(f"native capture is incomplete: {attempt['capture_status']}")
-            fault = _replay_fault(records, result, args.patch_location)
-            attempt["fault_reference"] = hex(fault["pc"]) if fault is not None else None
-            attempt["fault_kind"] = fault["fault_kind"] if fault is not None else None
-            attempt["stability_only"] = stability_only
-            if stability_only:
-                # A perturbation checks patch-site value stability, not a second
-                # fault oracle. Preserve its real exit/fault above and raw trace;
-                # never promote an unrelated signal to normal evidence.
-                pass
-            elif reference is None:
-                if fault is None or not any(start <= fault["pc"] < end for start, end in executable_ranges):
-                    raise AnalysisError("representative PoC lacks post-patch native main-image fault identity")
-            elif fault is not None and fault["fault_kind"].startswith("signal-") and fault["pc"] != reference:
-                raise AnalysisError(f"non-target signal ignored: expected {hex(reference)}, observed {hex(fault['pc'])}")
-            elif case["outcome"] == "target_crash":
-                if fault is None or fault["pc"] != reference:
-                    actual = hex(fault["pc"]) if fault else None
-                    raise AnalysisError(f"target input fault reference mismatch: expected {hex(reference)}, observed {actual}")
-            elif fault is not None and fault["pc"] == reference:
-                raise AnalysisError(f"normal input reproduced target fault {hex(reference)}")
-            # Preserve the original retained trace for diagnostics. The analyzer
-            # receives only the authoritative signal/target fault, never ignored
-            # deferred findings on an otherwise normal execution.
-            records = [record for record in records if record.get("kind") != "fault" or
-                       (not stability_only and case["outcome"] == "target_crash" and record is fault)]
-            attempt["status"] = "complete"
-            return records, fault
+                try:
+                    result = _run_worker([tracer, "-d", "page", "subject.orig", *arguments],
+                                         scratch, environment, allowance, prefix)
+                    attempt["returncode"] = result
+                finally:
+                    attempt["elapsed_seconds"] = time.monotonic() - started
+                    if (_sha256(scratch / "subject.orig") != digest
+                            or _sha256(scratch / "input") != case["sha256"]):
+                        raise _SharedFailure("guest modified original/input during analysis")
+                records, _ = _read_trace(source, trace_allowance)
+                status = records[-1].get("status")
+                if status != "ok":
+                    if status == "trace-byte-capacity":
+                        trace_budget.exhausted = True
+                    attempt["capture_status"] = str(status or "incomplete_capture")
+                    raise AnalysisError(f"native capture is incomplete: {attempt['capture_status']}")
+                records[0]["excluded_global_ranges"] = excluded_global_ranges
+                fault = _replay_fault(records, result, args.patch_location, reference)
+                terminal = next((row for row in reversed(records)
+                                 if row.get("kind") == "terminal_signal" or
+                                 row.get("kind") == "fault" and row.get("fault_kind", "").startswith("signal-")), None)
+                if terminal is not None:
+                    attempt["terminal_signal"] = {key: terminal[key] for key in ("pc", "actual_pc", "fault_kind")
+                                                  if key in terminal}
+                attempt["fault_reference"] = hex(fault["pc"]) if fault is not None else None
+                attempt["fault_kind"] = fault["fault_kind"] if fault is not None else None
+                attempt["stability_only"] = stability_only
+                if stability_only:
+                    pass  # Value stability, never a second fault oracle or normal evidence.
+                elif oracle:
+                    if fault is None or not any(start <= fault["pc"] < end for start, end in executable_ranges):
+                        raise AnalysisError("representative PoC lacks post-patch native main-image fault identity")
+                elif fault is not None and fault["fault_kind"].startswith("signal-") and fault["pc"] != reference:
+                    raise AnalysisError(f"non-target signal ignored: expected {hex(reference)}, observed {hex(fault['pc'])}")
+                elif case["outcome"] == "target_crash":
+                    if fault is None or fault["pc"] != reference:
+                        actual = hex(fault["pc"]) if fault else None
+                        raise AnalysisError(f"target input fault reference mismatch: expected {hex(reference)}, observed {actual}")
+                elif fault is not None and fault["pc"] == reference:
+                    raise AnalysisError(f"normal input reproduced target fault {hex(reference)}")
+                lease.retain(source, destination, trace_allowance)
+                attempt["status"] = "complete"
+                if oracle:
+                    return None, fault
+                loader = _records_loader(destination, trace_allowance, result=result,
+                                         patch_location=args.patch_location, target_pc=reference,
+                                         outcome=case["outcome"], stability_only=stability_only,
+                                         excluded_global_ranges=excluded_global_ranges)
+                records.clear()
+                return loader, fault
+            except BaseException as error:
+                if source.is_file() and not source.is_symlink() and source.stat().st_size > trace_allowance:
+                    trace_budget.exhausted = True
+                _discard_trace(source, {**attempt, "detail": str(error),
+                                        "status": "timeout" if isinstance(error, subprocess.TimeoutExpired)
+                                        else "unavailable"}, records)
+                source.with_suffix(".summary.json").replace(prefix.with_suffix(".summary.json"))
+                raise
 
         def failure(attempt, error):
             attempt.update(status="timeout" if isinstance(error, subprocess.TimeoutExpired) else "unavailable",
@@ -556,21 +703,31 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
             "case_id": representative["case_id"], "perturb": 85, "status": "running"}
 
         def probe_worker(scratch):
+            lease = trace_budget.acquire(paired=False)
+            complete = False
             try:
+                if lease is None:
+                    raise AnalysisError("representative trace capacity exhausted")
                 allowance = budget.collection_remaining()
                 if args.case_timeout is not None:
                     allowance = min(allowance, args.case_timeout)
                 if allowance <= 0:
                     raise subprocess.TimeoutExpired("native representative probe", 0)
-                return replay(scratch, representative, 85, traces / "probe-085", probe, allowance, None)
+                result = replay(scratch, representative, 85, traces / "probe-085", probe, allowance,
+                                args.fault_reference, lease, oracle=True)
+                complete = True
+                return result
             except _SharedFailure:
                 raise
             except (ValueError, subprocess.TimeoutExpired) as error:
                 failure(probe, error)
                 return None
+            finally:
+                if lease is not None:
+                    lease.close(complete)
 
         with _WorkerPool(workers, scratches) as pool:
-            probed = next(_await_workers([pool.submit(probe_worker)], budget, trace_budget, pool), None)
+            probed = next(_await_workers([pool.submit(probe_worker)], budget), None)
             if probed is None:
                 plan["analysis_status"] = probe.get("capture_status", "native_reference_unavailable")
                 collection["status"] = "native_reference_unavailable"
@@ -580,8 +737,8 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                 if args.concrete_run and _concrete_source(run) != source_identity:
                     raise AnalysisError("concrete producer changed during observation planning")
                 return
-            _, native_fault = probed
-            reference = native_fault["pc"]
+            reference = probed[1]["pc"]
+            del probed
             plan["native_fault_reference"] = plan["fault_reference"] = hex(reference)
             probe["fault_reference"] = hex(reference)
             if reference != args.fault_reference:
@@ -602,48 +759,57 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                     deadline = min(deadline, started + args.case_timeout)
                 state["started_seconds"] = started - (budget.expires - budget.seconds)
                 case_runs, diagnostics = [], []
-                for perturb in (85, 170):
-                    if trace_budget.exhausted:
-                        state["status"] = "excluded"
-                        diagnostics.append({"code": "trace_capacity_exhausted", "case_id": case["case_id"],
-                                            "perturb": perturb})
-                        break
-                    allowance = deadline - time.monotonic()
-                    if allowance <= 0:
-                        state["status"] = "excluded"
-                        diagnostics.append({"code": "worker_timeout", "case_id": case["case_id"],
-                                            "perturb": perturb, "detail": "case/collection budget exhausted"})
-                        break
-                    state["status"] = "running"
-                    attempt = {"perturb": perturb, "status": "running"}
-                    state["attempts"].append(attempt)
-                    try:
-                        records, _ = replay(scratch, case, perturb, traces / f"{index:04d}-{perturb:03d}",
-                                            attempt, allowance, reference)
-
-                    except _SharedFailure:
-                        raise
-                    except (ValueError, subprocess.TimeoutExpired) as error:
-                        failure(attempt, error)
-                        state["status"] = "excluded"
-                        diagnostics.append({"code": "worker_timeout" if attempt["status"] == "timeout" else "case_unavailable",
-                                            "case_id": case["case_id"], "perturb": perturb, "detail": str(error)})
-                        break
-                    case_runs.append({"case_id": case["case_id"], "outcome": case["outcome"],
-                                      "perturb": perturb, "stability_only": perturb == 170,
-                                      "records": records})
-                state["elapsed_seconds"] = time.monotonic() - started
-                if len(case_runs) == 2:
-                    state["status"] = "complete"
-                return index, case_runs if len(case_runs) == 2 else [], diagnostics
+                lease = trace_budget.acquire()
+                if lease is None:
+                    state["status"] = "excluded"
+                    return index, [], [{"code": "trace_capacity_exhausted", "case_id": case["case_id"]}]
+                try:
+                    for perturb in (85, 170):
+                        allowance = deadline - time.monotonic()
+                        if allowance <= 0:
+                            state["status"] = "excluded"
+                            diagnostics.append({"code": "worker_timeout", "case_id": case["case_id"],
+                                                "perturb": perturb, "detail": "case/collection budget exhausted"})
+                            break
+                        state["status"] = "running"
+                        attempt = {"perturb": perturb, "status": "running"}
+                        state["attempts"].append(attempt)
+                        try:
+                            loader, _ = replay(scratch, case, perturb, traces / f"{index:04d}-{perturb:03d}",
+                                               attempt, allowance, reference, lease)
+                        except _SharedFailure:
+                            raise
+                        except (ValueError, subprocess.TimeoutExpired) as error:
+                            failure(attempt, error)
+                            state["status"] = "excluded"
+                            diagnostics.append({"code": "worker_timeout" if attempt["status"] == "timeout" else "case_unavailable",
+                                                "case_id": case["case_id"], "perturb": perturb, "detail": str(error)})
+                            break
+                        case_runs.append({"case_id": case["case_id"], "outcome": case["outcome"],
+                                          "perturb": perturb, "stability_only": perturb == 170,
+                                          "records_loader": loader})
+                    state["elapsed_seconds"] = time.monotonic() - started
+                    if len(case_runs) == 2:
+                        state["status"] = "complete"
+                        return index, case_runs, diagnostics
+                    return index, [], diagnostics
+                finally:
+                    complete = len(case_runs) == 2
+                    if not complete:
+                        for captured, attempt in zip(case_runs, state["attempts"]):
+                            _discard_trace(traces / f"{index:04d}-{captured['perturb']:03d}.jsonl",
+                                           {**attempt, "pair_status": "incomplete"})
+                        case_runs.clear()
+                    lease.close(complete)
 
             futures = [pool.submit(case_worker, index) for index in range(len(selected))]
-            for index, case_runs, diagnostics in _await_workers(futures, budget, trace_budget, pool):
+            for index, case_runs, diagnostics in _await_workers(futures, budget):
                 runs.extend(case_runs)
                 counts["completed"] += bool(case_runs)
                 plan["diagnostics"].extend(diagnostics)
                 capture_failures.extend(attempt["capture_status"] for attempt in states[index]["attempts"]
                                         if "capture_status" in attempt)
+            futures.clear()
             if trace_budget.exhausted:
                 collection["status"] = "trace_capacity_exhausted"
                 for state in states:
@@ -689,6 +855,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                                      deadline=budget.expires - min(.1, budget.seconds / 100),
                                      checkpoint=checkpoint)
         checkpoint(analysis)
+    runs.clear()
     budget.remaining()
 
 
