@@ -36,6 +36,10 @@ _MAX_PARTNER_TRACE_BYTES = 16 * 1024 * 1024
 _MIN_NATIVE_TRACE_BYTES = 32 * 1024
 _MIN_TRACE_LEASE_BYTES = 4 * _MIN_NATIVE_TRACE_BYTES
 _MAX_INPUT_BYTES = 64 * 1024 * 1024
+_MAX_TELEMETRY_BYTES = 8192
+_MAX_TELEMETRY_LINE_BYTES = 2048
+_TELEMETRY_KINDS = frozenset({"start", "patch", "finding_candidate", "finding_admitted",
+                              "refusal", "finish", "published"})
 
 
 class AnalysisError(ValueError):
@@ -322,8 +326,70 @@ class _TraceLease:
             self.files.clear()
 
 
+def _read_telemetry(path: Path) -> dict:
+    """Read optional diagnostics, never evidence or a replacement process outcome."""
+    result = {"schema_version": 1, "status": "missing", "records": []}
+
+    def invalid(reason):
+        result.update(status="invalid", reason=reason)
+        return result
+
+    if path.is_symlink():
+        return invalid("diagnostic path is a symlink")
+    try:
+        with path.open("rb") as stream:
+            payload = stream.read(_MAX_TELEMETRY_BYTES + 1)
+    except FileNotFoundError:
+        return result
+    # Genuine filesystem errors retain their invocation-fatal classification.
+    if len(payload) > _MAX_TELEMETRY_BYTES:
+        return invalid("diagnostic byte limit exceeded")
+    result["status"] = "partial"
+    seen, previous_time = set(), 0
+    for line in payload.splitlines(keepends=True):
+        if len(line) > _MAX_TELEMETRY_LINE_BYTES or len(seen) == len(_TELEMETRY_KINDS):
+            return invalid("diagnostic record limit exceeded")
+        if not line.endswith(b"\n"):
+            result["truncated"] = True
+            break  # A killed writer can leave one incomplete final record.
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeError):
+            return invalid("malformed diagnostic JSON")
+        if (not isinstance(row, dict) or len(row) > 64 or
+                any(len(key) > 64 for key in row) or
+                any(not (value is None or type(value) is bool or
+                         type(value) is int and 0 <= value < 2**64 or
+                         isinstance(value, str) and len(value) <= 128)
+                    for value in row.values())):
+            return invalid("diagnostic values are not bounded scalars")
+        kind, timestamp = row.get("kind"), row.get("elapsed_us")
+        if (type(row.get("schema_version")) is not int or row["schema_version"] != 1 or
+                kind not in _TELEMETRY_KINDS or kind in seen or "published" in seen or
+                type(timestamp) is not int or timestamp < previous_time):
+            return invalid("invalid diagnostic schema, phase or timestamp")
+        if not seen and (kind != "start" or timestamp != 0 or row.get("clock") != "monotonic"
+                         or type(row.get("monotonic_start_us")) is not int
+                         or row.get("mode") not in ("full", "snapshot", "oracle")):
+            return invalid("missing diagnostic clock origin")
+        if ((kind == "finding_admitted" and "finding_candidate" not in seen) or
+                (kind == "published" and "finish" not in seen)):
+            return invalid("missing diagnostic predecessor")
+        result["records"].append(row)
+        if len(json.dumps(result).encode()) > _MAX_TELEMETRY_BYTES + 1024:
+            result["records"].pop()
+            return invalid("diagnostic representation limit exceeded")
+        seen.add(kind)
+        previous_time = timestamp
+    if "published" in seen and not result.get("truncated"):
+        result["status"] = "complete"
+    return result
+
+
 def _discard_trace(path: Path, attempt: dict, records=()):
     """Failed evidence is diagnostic only: no raw payload or budget charge."""
+    # Validated telemetry is already bounded and stays intact, including when
+    # the raw trace is incomplete or a completed primary loses its partner.
     summary = {"attempt": {key: value[:4096] if isinstance(value, str) else value
                             for key, value in attempt.items()}, "records": []}
     if path.is_file() and not path.is_symlink():
@@ -621,6 +687,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
             trace_allowance = lease.partner if stability_only else lease.primary
             environment.update(BINRADAR_OBS_PATCH_LOC=hex(args.patch_location),
                                BINRADAR_OBS_TRACE_FILE=str(scratch / "trace.jsonl"),
+                               BINRADAR_OBS_DIAGNOSTICS_FILE=str(scratch / "diagnostics.jsonl"),
                                BINRADAR_OBS_MAX_EVENTS=str(args.max_events),
                                BINRADAR_OBS_MAX_TRACE_BYTES=f"{trace_allowance:09d}",
                                BINRADAR_OBS_FAULT_PC=hex(reference),
@@ -640,6 +707,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                     attempt["returncode"] = result
                 finally:
                     attempt["elapsed_seconds"] = time.monotonic() - started
+                    attempt["telemetry"] = _read_telemetry(scratch / "diagnostics.jsonl")
                     if (_sha256(scratch / "subject.orig") != digest
                             or _sha256(scratch / "input") != case["sha256"]):
                         raise _SharedFailure("guest modified original/input during analysis")

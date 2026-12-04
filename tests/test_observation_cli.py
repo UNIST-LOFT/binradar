@@ -939,6 +939,186 @@ def test_elf_got_fault_value_is_not_admitted_as_observation(tmp_path, observatio
     assert plan["analysis_status"] == "no_additional_separating_slot" and not plan["slots"], plan
 
 
+@pytest.fixture
+def telemetry_records():
+    rows = [
+        {"kind": "start", "clock": "monotonic", "monotonic_start_us": 1000000, "mode": "full"},
+        {"kind": "patch", "pc": 0x401000},
+        {"kind": "finding_candidate", "pc": 0x401010},
+        {"kind": "finding_admitted", "pc": 0x401010, "event_count": 12, "finding_end_bytes": 100},
+        {"kind": "refusal", "reason": "window_overflow", "resource": "event", "detail": "event-limit",
+         "event_count": 21, "event_limit": 20, "finding_admitted": True},
+        {"kind": "finish", "status": "ok"},
+        {"kind": "published", "status": "ok"},
+    ]
+    return [{"schema_version": 1, "elapsed_us": index * 100, **row}
+            for index, row in enumerate(rows)]
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_telemetry_reader_preserves_completed_prefix(tmp_path, telemetry_records, complete):
+    from binradar import plan_observations as planner
+
+    rows = telemetry_records if complete else telemetry_records[:3]
+    payload = b"".join((json.dumps(row) + "\n").encode() for row in rows)
+    if not complete:
+        payload += b'{"schema_version":1,"kind":"finding_admitted"'
+    path = tmp_path / "diagnostics.jsonl"
+    path.write_bytes(payload)
+    observed = planner._read_telemetry(path)
+    assert observed["records"] == rows
+    assert observed["status"] == ("complete" if complete else "partial")
+    assert observed.get("truncated", False) == (not complete)
+    if not complete:
+        assert not any(row["kind"] in ("finding_admitted", "finish", "published")
+                       for row in observed["records"])
+
+
+@pytest.mark.parametrize("defect", ["bytes", "line", "duplicate", "backward", "boolean-time",
+                                    "schema", "nested", "missing-start", "missing-finish", "float"])
+def test_invalid_telemetry_is_not_complete(tmp_path, telemetry_records, defect):
+    from binradar import plan_observations as planner
+
+    rows = telemetry_records
+    if defect == "duplicate":
+        rows[2] = dict(rows[1])
+    elif defect == "backward":
+        rows[3]["elapsed_us"] = 0
+    elif defect == "boolean-time":
+        rows[1]["elapsed_us"] = True
+    elif defect == "schema":
+        rows[1]["schema_version"] = 2
+    elif defect == "nested":
+        rows[1]["payload"] = {"unbounded": []}
+    elif defect == "missing-start":
+        rows = rows[1:]
+    elif defect == "missing-finish":
+        rows = rows[:-2] + rows[-1:]
+    elif defect == "float":
+        rows[1]["pc"] = 1.5
+    payload = b"".join((json.dumps(row) + "\n").encode() for row in rows)
+    if defect == "bytes":
+        payload = b"x" * (planner._MAX_TELEMETRY_BYTES + 1)
+    elif defect == "line":
+        payload = b"x" * planner._MAX_TELEMETRY_LINE_BYTES + b"\n"
+    path = tmp_path / "diagnostics.jsonl"
+    path.write_bytes(payload)
+    observed = planner._read_telemetry(path)
+    assert observed["status"] == "invalid"
+    assert "reason" in observed
+
+
+def test_missing_telemetry_is_unavailable_and_storage_errors_propagate(tmp_path, monkeypatch):
+    import errno
+    from binradar import plan_observations as planner
+
+    path = tmp_path / "diagnostics.jsonl"
+    assert planner._read_telemetry(path)["status"] == "missing"
+    original_open = Path.open
+
+    def failed(source, *args, **kwargs):
+        if source == path:
+            raise OSError(errno.EIO, "injected diagnostic storage failure")
+        return original_open(source, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", failed)
+    with pytest.raises(OSError) as error:
+        planner._read_telemetry(path)
+    assert error.value.errno == errno.EIO
+
+
+def test_failed_summary_keeps_bounded_telemetry(tmp_path, telemetry_records):
+    from binradar import plan_observations as planner
+
+    for row in telemetry_records:
+        row.update({f"extra{i}": "x" * 128 for i in range(5)})
+    diagnostic = tmp_path / "diagnostics.jsonl"
+    diagnostic.write_text("".join(json.dumps(row) + "\n" for row in telemetry_records))
+    telemetry = planner._read_telemetry(diagnostic)
+    assert telemetry["status"] == "complete"
+    raw = tmp_path / "trace.jsonl"
+    raw.write_bytes(b"incomplete")
+    planner._discard_trace(raw, {"detail": "x" * 20000, "telemetry": telemetry})
+    summary = raw.with_suffix(".summary.json")
+    assert summary.stat().st_size < 16 * 1024
+    assert json.loads(summary.read_text())["attempt"]["telemetry"] == telemetry
+    assert not raw.exists()
+
+
+def test_native_capacity_telemetry_survives_failed_capture(tmp_path, observation_guests):
+    from binradar import plan_observations as planner
+
+    guest, symbols = observation_guests[False]
+    command = _command(tmp_path, guest, symbols)[3:] + ["--max-events", "1"]
+    assert planner.main(command) == 0
+    plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
+    assert plan["analysis_status"] == "window_overflow" and not plan["slots"], plan
+    attempt = plan["collection"]["cases"][0]["attempts"][0]
+    telemetry = attempt["telemetry"]
+    assert telemetry["status"] == "complete"
+    refusal, = [row for row in telemetry["records"] if row["kind"] == "refusal"]
+    assert refusal["reason"] == "window_overflow"
+    assert refusal["event_count"] > refusal["event_limit"] == 1
+    summary = tmp_path / "plan/traces/0000-085.summary.json"
+    assert summary.stat().st_size < 16 * 1024
+    assert json.loads(summary.read_text())["attempt"]["telemetry"] == telemetry
+    assert not summary.with_name("0000-085.jsonl").exists()
+
+
+def test_timeout_summary_preserves_only_flushed_telemetry(
+        tmp_path, observation_guests, monkeypatch, telemetry_records):
+    from binradar import plan_observations as planner
+
+    guest, symbols = observation_guests[False]
+    command = _command(tmp_path, guest, symbols)[3:]
+    command += ["--crash-input", str(tmp_path / "crash")]
+    execute = planner._run_worker
+    prefix_records = telemetry_records[:3]
+
+    def worker(command, scratch, environment, timeout, prefix):
+        if prefix.name == "0000-085":
+            diagnostic = Path(environment["BINRADAR_OBS_DIAGNOSTICS_FILE"])
+            diagnostic.write_text("".join(json.dumps(row) + "\n" for row in prefix_records)
+                                  + '{"schema_version":1,"kind":"finding_admitted"')
+            raise subprocess.TimeoutExpired(command, timeout)
+        return execute(command, scratch, environment, timeout, prefix)
+
+    monkeypatch.setattr(planner, "_run_worker", worker)
+    assert planner.main(command) == 0
+    plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
+    assert plan["analysis_status"] == "ok" and plan["corpus_counts"]["completed"] == 2, plan
+    attempt = plan["collection"]["cases"][0]["attempts"][0]
+    assert attempt["status"] == "timeout"
+    assert attempt["telemetry"]["status"] == "partial"
+    assert attempt["telemetry"]["records"] == prefix_records
+    summary = tmp_path / "plan/traces/0000-085.summary.json"
+    assert json.loads(summary.read_text())["attempt"]["telemetry"] == attempt["telemetry"]
+    assert summary.stat().st_size < 16 * 1024
+    assert not (tmp_path / "plan/traces/0000-085.jsonl").exists()
+
+
+@pytest.mark.parametrize("diagnostic", [b"invalid\n", b"x" * 8193])
+def test_malformed_diagnostics_do_not_replace_analysis_evidence(
+        tmp_path, observation_guests, monkeypatch, diagnostic):
+    from binradar import plan_observations as planner
+
+    guest, symbols = observation_guests[False]
+    command = _command(tmp_path, guest, symbols)[3:]
+    execute = planner._run_worker
+
+    def worker(command, scratch, environment, timeout, prefix):
+        result = execute(command, scratch, environment, timeout, prefix)
+        if prefix.name == "0000-085":
+            (scratch / "diagnostics.jsonl").write_bytes(diagnostic)
+        return result
+
+    monkeypatch.setattr(planner, "_run_worker", worker)
+    assert planner.main(command) == 0
+    plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
+    assert plan["analysis_status"] == "ok" and plan["slots"], plan
+    assert plan["collection"]["cases"][0]["attempts"][0]["telemetry"]["status"] == "invalid"
+
+
 @pytest.mark.parametrize("encoding", ["plain", "gzip", "members"])
 def test_trace_reader_accepts_bounded_plain_and_gzip_members(tmp_path, encoding):
     import gzip
