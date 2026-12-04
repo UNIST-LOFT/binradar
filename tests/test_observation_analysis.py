@@ -81,6 +81,376 @@ def _reasons(plan):
     return {candidate["reason"] for candidate in plan["rejected_candidates"]}
 
 
+def _segment(offset, data, *, init=None):
+    if init is None:
+        init = b"\xff" * ((len(data) + 7) // 8)
+    return {"offset": offset, "data": data.hex(), "init": init.hex()}
+
+
+def _sparse_region(base=BASE, *, size=64, segments=(), lifetime_known=True, **metadata):
+    # Construct full object metadata without ever allocating its extent.
+    region = _region(base, size=0, **metadata)
+    region.pop("data")
+    region.pop("init")
+    region.update(size=size, segments=list(segments), lifetime_known=lifetime_known)
+    return region
+
+
+def _sparse_patch(regions, **kwargs):
+    return dict(_patch(regions, **kwargs), capture_complete=False)
+
+
+def test_small_useful_field_survives_giant_metadata_only_object():
+    runs = _corpus()
+    for run in runs:
+        patch = run["records"][1]
+        patch["capture_complete"] = False
+        patch["regions"].append(_sparse_region(1 << 40, size=1 << 60,
+                                                site=None, object_id=2))
+    plan = _plan(runs)
+    assert plan["slots"] == _plan()["slots"]
+    assert plan["analysis_completeness"] == "partial"
+    assert plan["discovery_complete"] is False
+    assert {tuple(sorted(row.items())) for row in plan["diagnostics"]
+            if row["code"] == "snapshot_byte_sampling"} == {
+        tuple(sorted({"code": "snapshot_byte_sampling", "case_id": case,
+                      "perturb": perturb, "hit_id": 0}.items()))
+        for case in ("crash", "normal") for perturb in (85, 170)}
+    assert plan == _plan(list(reversed(runs)))
+
+
+def test_sparse_interior_field_and_giant_fault_span_only_visit_captured_bytes():
+    extent, interior = 1 << 60, 1 << 48
+
+    def builder(crash, perturb):
+        regs = [0] * 16
+        regs[7] = BASE + interior
+        region = _sparse_region(size=extent, segments=[
+            _segment(interior + 8, (0 if crash else 9).to_bytes(8, "little"))])
+        return _sparse_patch([region], regs=regs), []
+
+    runs = _fault_inputs(_corpus(builder), regs=[], mem=[{"addr": BASE, "size": extent}])
+    plan = _plan(runs)
+    scalar, = _scalars(plan)
+    assert scalar["root"] == {"kind": "reg", "reg": "rdi"}
+    assert scalar["offsets"] == [8]
+    assert scalar["width"] == 8
+    assert scalar["evidence_complete"] is True
+    assert scalar["population_score"] > 0
+    assert plan["discovery_complete"] is False
+
+
+@pytest.mark.parametrize("tagged", [False, True])
+def test_sparse_interior_global_pointer_stitches_adjacent_segments(tagged):
+    global_base, interior, leaf_base = 0x500000, 1 << 40, 1 << 55
+
+    def builder(crash, perturb):
+        pointer = leaf_base.to_bytes(8, "little")
+        root = _sparse_region(global_base, kind="global", site=None, size=1 << 48,
+                              pointer_offsets=[interior] if tagged else [], segments=[
+                                  _segment(interior, pointer[:3]),
+                                  _segment(interior + 3, pointer[3:])])
+        leaf = _region(leaf_base, site=None, object_id=2, fields=[(8, 4, 0 if crash else 9)])
+        return _sparse_patch([root, leaf]), [_load(leaf_base + 8)]
+
+    scalar, = _scalars(_plan(_corpus(builder), allocator_returns=set()))
+    assert scalar["root"] == {"kind": "global", "rva": hex(global_base + interior)}
+    assert scalar["offsets"] == [8]
+
+
+@pytest.mark.parametrize("change,reason", [
+    ({"segments": None}, "malformed_trace"),
+    ({"segments": {}}, "malformed_trace"),
+    ({"data": ""}, "malformed_trace"),
+    ({"init": ""}, "malformed_trace"),
+    ({"state": "freed"}, "malformed_trace"),
+    ({"base": (1 << 64) - 32}, "malformed_trace"),
+    ({"size": 1 << 64}, "malformed_trace"),
+    ({"base": 0, "size": (1 << 64) - 1,
+      "segments": [_segment((1 << 64) - 2, b"\0" * 4)]}, "malformed_trace"),
+    ({"segments": [{"offset": 8, "data": "00000000"}]}, "malformed_trace"),
+    ({"segments": [{"offset": 8, "data": "00000000", "init": ""}]}, "incomplete_snapshot"),
+    ({"segments": [{"offset": 8, "data": "00000000", "init": "ffff"}]}, "incomplete_snapshot"),
+    ({"segments": [{"offset": 8, "data": "", "init": ""}]}, "malformed_trace"),
+    ({"segments": [{"offset": 8, "data": "000", "init": "ff"}]}, "incomplete_snapshot"),
+    ({"segments": [{"offset": 8, "data": "zz000000", "init": "ff"}]}, "malformed_trace"),
+    ({"segments": [{"offset": 8, "data": "00  0000", "init": "ff"}]}, "malformed_trace"),
+    ({"segments": [{"offset": -1, "data": "00", "init": "ff"}]}, "malformed_trace"),
+    ({"segments": [{"offset": True, "data": "00", "init": "ff"}]}, "malformed_trace"),
+    ({"segments": [{"offset": 1 << 64, "data": "00", "init": "ff"}]}, "malformed_trace"),
+    ({"segments": [{"offset": 63, "data": "0000", "init": "ff"}]}, "malformed_trace"),
+    ({"segments": [_segment(8, b"\0" * 4), _segment(10, b"\0" * 4)]}, "malformed_trace"),
+    ({"segments": [_segment(16, b"\0" * 4), _segment(8, b"\0" * 4)]}, "malformed_trace"),
+])
+def test_malformed_sparse_payloads_fail_closed(change, reason):
+    def builder(crash, perturb):
+        region = _sparse_region(segments=[_segment(8, b"\0" * 4)])
+        region.update(deepcopy(change))
+        return _sparse_patch([region]), [_load()]
+
+    plan = _plan(_corpus(builder))
+    assert plan["slots"] == []
+    assert plan["analysis_status"] == reason
+
+
+@pytest.mark.parametrize("annotation,reason", [
+    ("missing", "incomplete_snapshot"), (True, "incomplete_snapshot"),
+    (0, "malformed_trace"), (1, "malformed_trace"),
+    ("false", "malformed_trace"), (None, "malformed_trace"),
+])
+def test_partial_sparse_snapshot_requires_explicit_false_annotation(annotation, reason):
+    def builder(crash, perturb):
+        patch = _patch([_sparse_region(segments=[_segment(8, b"\0" * 4)])])
+        if annotation != "missing":
+            patch["capture_complete"] = annotation
+        return patch, [_load()]
+
+    plan = _plan(_corpus(builder))
+    assert plan["analysis_status"] == reason
+    assert plan["slots"] == []
+
+
+@pytest.mark.parametrize("annotation", ["missing", True, False])
+def test_complete_sparse_coverage_matches_dense_evidence(annotation):
+    runs = _corpus()
+    for run in runs:
+        patch = run["records"][1]
+        dense = patch["regions"][0]
+        data = bytes.fromhex(dense["data"])
+        patch["regions"] = [_sparse_region(segments=[_segment(0, data[:9]), _segment(9, data[9:])])]
+        if annotation != "missing":
+            patch["capture_complete"] = annotation
+    plan = _plan(runs)
+    assert plan["slots"] == _plan()["slots"]
+    assert plan["discovery_complete"] is (annotation is not False)
+    assert plan["analysis_completeness"] == ("partial" if annotation is False else "complete")
+
+
+@pytest.mark.parametrize("initialized", [False, True])
+def test_sparse_adjacent_segments_keep_local_initialization_bits(initialized):
+    def builder(crash, perturb):
+        value = (0 if crash else 9).to_bytes(4, "little")
+        region = _sparse_region(segments=[_segment(8, value[:1], init=b"\x01"),
+                                        _segment(9, value[1:], init=b"\x07" if initialized else b"\x06")])
+        return _sparse_patch([region]), [_load()]
+
+    plan = _plan(_corpus(builder))
+    scalar, = _scalars(plan)
+    assert scalar["offsets"] == [8]
+    assert any(row["code"] == "initialization_shadow_incomplete"
+               for row in plan["diagnostics"]) == (not initialized)
+
+
+@pytest.mark.parametrize("kind", ["heap", "global"])
+@pytest.mark.parametrize("gap", [0, 1, 3])
+def test_sparse_cross_gap_consumer_never_becomes_zero_or_availability(kind, gap):
+    def builder(crash, perturb):
+        value = (0 if crash else 9).to_bytes(4, "little")
+        segments = []
+        if gap:
+            segments.append(_segment(8, value[:gap]))
+        if gap < 3:
+            segments.append(_segment(9 + gap, value[gap + 1:]))
+        segments.append(_segment(16, (1 if crash else 7).to_bytes(4, "little")))
+        region = _sparse_region(kind=kind, segments=segments)
+        return _sparse_patch([region]), [_load(), _load(BASE + 16, dst=18)]
+
+    plan = _plan(_fault_inputs(_corpus(builder), regs=[16, 18]))
+    scalar, = _scalars(plan)
+    if kind == "heap":
+        assert scalar["offsets"] == [16]
+    else:
+        assert scalar["rva"] == hex(BASE + 16)
+    assert "uncaptured_snapshot_bytes" in _reasons(plan)
+    assert not any(slot["availability_discriminating"] for slot in plan["slots"])
+
+
+@pytest.mark.parametrize("gap", ["leaf", "pointer", "global_root", "stack_root"])
+@pytest.mark.parametrize("missing_replays", ["partner", "normal_pair"])
+def test_paired_sparse_gaps_reject_leaf_and_pointer_paths(gap, missing_replays):
+    root_base, leaf_base = 0x500000, BASE + 0x100
+
+    def builder(crash, perturb):
+        missing = (perturb == 170) if missing_replays == "partner" else not crash
+        value = (0 if crash else 9).to_bytes(4, "little")
+        leaf = _sparse_region(leaf_base, site=None, object_id=2, segments=(
+            [] if missing and gap == "leaf" else [_segment(8, value)]))
+        if gap == "leaf":
+            regs = [0] * 16
+            regs[7] = leaf_base
+            return _sparse_patch([leaf], regs=regs), [_load(leaf_base + 8)]
+        if gap == "pointer":
+            root_base_local, root_kind = BASE, "heap"
+        elif gap == "global_root":
+            root_base_local, root_kind = root_base, "global"
+        else:
+            root_base_local, root_kind = 0x800000, "stack"
+        pointer = leaf_base.to_bytes(8, "little")
+        root = _sparse_region(root_base_local, kind=root_kind, site=None,
+                              pointer_offsets=[0], segments=[
+                                  _segment(0, pointer[:3] if missing else pointer)])
+        return _sparse_patch([root, leaf]), [_load(leaf_base + 8)]
+
+    runs = _corpus(builder)
+    for run in runs:
+        if run["perturb"] == 170:
+            run["stability_only"] = True
+    plan = _plan(runs, allocator_returns=set())
+    assert _scalars(plan) == []
+    assert "uncaptured_snapshot_bytes" in _reasons(plan)
+    assert not any(slot["availability_discriminating"] for slot in plan["slots"])
+
+
+def test_sparse_reads_distinguish_capture_gaps_from_bounds_and_lifetime():
+    from binradar.observation_analysis import _parse_run
+
+    patch = _sparse_patch([_sparse_region(segments=[_segment(8, b"\0\0"), _segment(11, b"\0")]),
+                           _region(BASE + 0x100, state="freed", object_id=2),
+                           _sparse_region(BASE + 0x200, object_id=3, lifetime_known=False)])
+    visit, = _parse_run(_run("case", "normal", 85, patch, []), PATCH, FAULT)
+    assert visit.read(BASE + 8, 2)[:2] == ("OK", 0)
+    assert visit.read(BASE + 10, 1) == ("UNCAPTURED", None, None)
+    assert visit.read(BASE + 8, 4) == ("UNCAPTURED", None, None)
+    assert visit.read(BASE + 63, 2)[0] == "OOB"
+    assert visit.read(BASE + 64, 1)[0] == "UNMAPPED"
+    assert visit.read(BASE + 0x100, 1)[0] == "FREED"
+    assert visit.read(BASE + 0x200, 1)[0] == "UNKNOWN_LIFETIME"
+
+
+@pytest.mark.parametrize("lifetime_known", [False, True])
+def test_giant_metadata_only_extent_does_not_require_payload(lifetime_known):
+    from binradar.observation_analysis import _evaluate, _parse_run
+
+    extent, interior = 1 << 60, 17
+
+    def builder(crash, perturb):
+        regs = [0] * 16
+        regs[7] = BASE + interior
+        region = _sparse_region(size=extent + (0 if crash else 32),
+                                lifetime_known=lifetime_known)
+        return _sparse_patch([region], regs=regs), []
+
+    runs = _fault_inputs(_corpus(builder), regs=[], mem=[{"addr": BASE, "size": extent}])
+    plan = _plan(runs)
+    assert _scalars(plan) == []
+    assert plan["discovery_complete"] is False
+    if not lifetime_known:
+        assert plan["slots"] == []
+        assert {row["reason"] for row in plan["unresolved_origins"]} == {"unknown_object_lifetime"}
+    else:
+        sizes = [slot for slot in plan["slots"] if slot.get("meta_op") == "obj_size"]
+        remaining = [slot for slot in plan["slots"] if slot.get("meta_op") == "obj_remaining"]
+        visit, = _parse_run(runs[0], PATCH, FAULT)
+        assert any(_evaluate(visit, slot)[:2] == ("OK", extent) for slot in sizes)
+        assert any(_evaluate(visit, slot)[:2] == ("OK", extent - interior) for slot in remaining)
+        assert all(slot["population_score"] > 0 for slot in sizes)
+
+
+@pytest.mark.parametrize("resource", ["segments", "snapshot_segments", "metadata", "retained_segments", "captured_bytes", "retained_bytes"])
+def test_sparse_resource_bounds_charge_payload_and_descriptors(monkeypatch, resource):
+    from binradar import observation_analysis as analysis
+
+    monkeypatch.setattr(analysis, "_MAX_SEGMENTS", 2)
+    monkeypatch.setattr(analysis, "_MAX_SPARSE_REGIONS", 2)
+    if resource == "snapshot_segments":
+        monkeypatch.setattr(analysis, "_MAX_SEGMENTS", 10)
+        monkeypatch.setattr(analysis, "_MAX_SNAPSHOT_SEGMENTS", 2)
+    if resource in ("captured_bytes", "retained_bytes"):
+        monkeypatch.setattr(analysis, "_MAX_BYTES", 3 if resource == "captured_bytes" else 7)
+
+    def builder(crash, perturb):
+        segments = [_segment(8, b"\0" * 4)]
+        if resource in ("segments", "snapshot_segments", "retained_segments"):
+            segments = [_segment(8, b"\0"), _segment(9, b"\0"), _segment(10, b"\0\0")]
+            if resource == "retained_segments":
+                segments.pop()
+        regions = [_sparse_region(size=1 << 40, segments=segments)]
+        if resource == "metadata":
+            regions = [_sparse_region(BASE + index * 0x100, object_id=index + 1)
+                       for index in range(3)]
+        return _sparse_patch(regions), [_load()]
+
+    runs = _corpus(builder)
+    if resource in ("retained_segments", "retained_bytes"):
+        for run in runs:
+            first = deepcopy(run["records"][1])
+            run["records"][1]["hit_id"] = 1
+            run["records"].insert(1, first)
+    plan = _plan(runs)
+    assert plan["slots"] == []
+    assert plan["analysis_status"] == "snapshot_capacity"
+
+
+@pytest.mark.parametrize("retained_visits", [2, 3])
+def test_sparse_metadata_budget_is_per_visit_and_retained_dense_records_are_exempt(monkeypatch, retained_visits):
+    from binradar import observation_analysis as analysis
+
+    monkeypatch.setattr(analysis, "_MAX_SNAPSHOT_SEGMENTS", 1)
+    monkeypatch.setattr(analysis, "_MAX_SPARSE_REGIONS", 1)
+    monkeypatch.setattr(analysis, "_MAX_RETAINED_SPARSE_REGIONS", 2)
+    runs = _corpus()
+    for run in runs:
+        patch = run["records"][1]
+        patch["capture_complete"] = False
+        patch["regions"].extend([
+            _region(BASE + 0x1000, size=1, site=None, object_id=2),
+            _sparse_region(1 << 40, size=1 << 40, site=None, object_id=3)])
+        prior = [dict(deepcopy(patch), hit_id=hit) for hit in range(retained_visits - 1)]
+        patch["hit_id"] = retained_visits - 1
+        run["records"][1:1] = prior
+    plan = _plan(runs)
+    if retained_visits == 2:
+        assert plan["slots"] == _plan()["slots"]
+        assert plan["discovery_complete"] is False
+    else:
+        assert plan["analysis_status"] == "snapshot_capacity"
+        assert plan["slots"] == []
+
+
+@pytest.mark.parametrize("memory_available", [False, True])
+def test_sparse_partial_annotations_remain_runtime_admissible(tmp_path, memory_available):
+    from binradar.observation_plan import load_observation_plan
+
+    def builder(crash, perturb):
+        segments = [_segment(8, (0 if crash else 9).to_bytes(4, "little"))] if memory_available else []
+        return _sparse_patch([_sparse_region(kind="global", segments=segments)]), [_load()]
+
+    plan = _plan(_corpus(builder))
+    assert bool(plan["slots"]) is memory_available
+    assert plan["analysis_completeness"] == "partial"
+    assert plan["discovery_complete"] is False
+    assert all(slot["evidence_complete"] for slot in plan["slots"])
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(plan))
+    admitted, _ = load_observation_plan(path)
+    assert admitted["slots"] == plan["slots"]
+    plan["discovery_complete"] = True
+    path.write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match="completeness"):
+        load_observation_plan(path)
+
+
+def test_lazy_sparse_trace_loaders_preserve_certification_and_gap_rejection():
+    def builder(crash, perturb):
+        segments = [_segment(8, (0 if crash else 9).to_bytes(4, "little"))]
+        if perturb == 85:
+            segments.append(_segment(16, (1 if crash else 7).to_bytes(4, "little")))
+        return _sparse_patch([_sparse_region(segments=segments)]), [_load(), _load(BASE + 16, dst=18)]
+
+    runs = _fault_inputs(_corpus(builder), regs=[16, 18])
+    expected = _plan(runs)
+    scalar, = _scalars(expected)
+    assert scalar["offsets"] == [8]
+    assert "uncaptured_snapshot_bytes" in _reasons(expected)
+    lazy = []
+    for run in runs:
+        entry = dict(run)
+        records = entry.pop("records")
+        entry["records_loader"] = lambda records=records: deepcopy(records)
+        lazy.append(entry)
+    assert _plan(lazy) == expected
+
+
 def test_schema_and_scalar_consumer_path_are_deterministic():
     runs = _corpus()
     before = deepcopy(runs)

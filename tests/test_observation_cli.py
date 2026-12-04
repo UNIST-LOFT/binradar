@@ -592,6 +592,7 @@ def test_total_deadline_is_not_restarted_for_each_worker(tmp_path, observation_g
     guest, symbols = observation_guests[False]
     command = _command(tmp_path, guest, symbols)[3:]
     command[-1] = "0.8"
+    command += ["--workers", "2"]
     execute = planner._run_worker
     budgets = []
 
@@ -1351,7 +1352,7 @@ def test_concurrent_primary_capacity_failure_does_not_cancel_target_partner(
 
     guest, symbols = observation_guests[False]
     command = _command(tmp_path, guest, symbols)[3:]
-    command += ["--workers", "2", "--crash-input", str(tmp_path / "crash"),
+    command += ["--workers", "4", "--crash-input", str(tmp_path / "crash"),
                 "--normal-input", str(tmp_path / "normal")]
     monkeypatch.setattr(planner, "_MAX_TRACE_BYTES", 1024 * 1024)
     execute = planner._run_worker
@@ -1477,3 +1478,283 @@ def test_cli_rejects_invalid_total_budget(tmp_path, seconds):
               "--output-dir", str(tmp_path / "plan")])
     assert error.value.code == 2
     assert not (tmp_path / "plan").exists()
+
+
+@pytest.fixture
+def synthetic_collection(tmp_path, monkeypatch):
+    """Exercise host admission and cleanup without executing a native subject."""
+    from elftools.elf.elffile import ELFFile
+    from binradar import observation_plan, plan_observations as planner
+
+    binary = Path(sys.executable).resolve()
+    with binary.open("rb") as stream:
+        entry = ELFFile(stream).header["e_entry"]
+    symbols = {"patch_site": entry, "fault_site": entry + 1}
+    execute = planner._run_worker
+    budgets, admitted = [], []
+    trace_budget = planner._TraceBudget
+
+    class TrackedBudget(trace_budget):
+        def __init__(self, scratches):
+            super().__init__(scratches)
+            budgets.append(self)
+
+    def analyze(runs, **kwargs):
+        for run in runs:
+            assert run["records_loader"]()[-1]["status"] == "ok"
+            admitted.append((run["case_id"], run["perturb"]))
+        return {"analysis_status": "ok", "slots": [], "diagnostics": []}
+
+    monkeypatch.setattr(paths, "TRACER_BIN", str(binary))
+    monkeypatch.setattr(paths, "find_models_command", lambda *args, **kwargs: ["models"])
+    monkeypatch.setattr(observation_plan, "_allocator_calls", lambda *args: [])
+    monkeypatch.setattr(planner, "plan_observations", analyze)
+    monkeypatch.setattr(planner, "_TraceBudget", TrackedBudget)
+    monkeypatch.setattr(planner, "_MAX_TRACE_BYTES", 1024 * 1024)
+
+    def run(hook, *, workers=2, case_timeout=None, timeout=3, extra=0):
+        command = _command(tmp_path, binary, symbols)[3:]
+        command[-1] = str(timeout)
+        command += ["--workers", str(workers)]
+        if case_timeout is not None:
+            command += ["--case-timeout", str(case_timeout)]
+        for _ in range(extra):
+            command += ["--crash-input", str(tmp_path / "crash"),
+                        "--normal-input", str(tmp_path / "normal")]
+
+        def worker(command, scratch, environment, allowance, prefix):
+            if "BINRADAR_OBS_MODE" not in environment:
+                (scratch / "plt_info.txt").write_text("")
+                return 0
+
+            def publish():
+                records = [{"kind": "header", "schema_version": 2},
+                           {"kind": "patch", "pc": symbols["patch_site"]}]
+                if (scratch / "input").read_bytes() == b"\0":
+                    records.append({"kind": "fault", "pc": symbols["fault_site"],
+                                    "fault_kind": "heap-oob", "regs": [], "mem": []})
+                records.append({"kind": "end", "status": "ok"})
+                (scratch / "trace.jsonl").write_text("".join(json.dumps(row) + "\n" for row in records))
+                return 0
+
+            if environment["BINRADAR_OBS_MODE"] == "oracle":
+                return publish()
+            return hook(scratch, environment, allowance, prefix, publish)
+
+        monkeypatch.setattr(planner, "_run_worker", worker)
+        status = planner.main(command)
+        plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
+        budget, = budgets
+        assert budget.reserved == 0
+        assert budget.retained == sum(path.stat().st_size for path in (tmp_path / "plan/traces").glob("*.jsonl"))
+        return status, plan, admitted
+
+    return run, execute
+
+
+@pytest.mark.parametrize("workers", [1, 2, 3, 4])
+def test_paired_scheduler_starts_mates_within_worker_ceiling_and_publishes_in_order(
+        tmp_path, synthetic_collection, workers):
+    import threading
+    import time
+
+    run, _ = synthetic_collection
+    barrier = threading.Barrier(4 if workers == 4 else 2) if workers > 1 else None
+    lock = threading.Lock()
+    active, peak, launches = 0, 0, []
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            launches.append(prefix.name)
+        try:
+            if barrier is not None:
+                barrier.wait(timeout=1)
+            # The stability snapshot finishes ahead of a long primary tail.
+            if environment["MALLOC_PERTURB_"] == "85":
+                time.sleep(.03)
+            return publish()
+        finally:
+            with lock:
+                active -= 1
+
+    status, plan, admitted = run(worker, workers=workers, extra=1)
+    expected = [(case, seed) for case in ("target_crash:0", "normal:0", "target_crash:1", "normal:1")
+                for seed in (85, 170)]
+    assert status == 0 and plan["corpus_counts"]["completed"] == 4, plan
+    assert admitted == expected
+    assert peak <= workers and peak >= min(workers, 2)
+    if workers == 4:
+        assert peak == 4
+    if workers == 1:
+        assert launches == [f"{index:04d}-{seed:03d}" for index in range(4) for seed in (85, 170)]
+    for case in plan["collection"]["cases"]:
+        assert case["status"] == "complete"
+        assert [attempt["perturb"] for attempt in case["attempts"]] == [85, 170]
+        if workers > 1:
+            primary, partner = case["attempts"]
+            assert partner["started_seconds"] < primary["started_seconds"] + primary["elapsed_seconds"]
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_case_timeout_bounds_complete_pair_without_seed_budget_restart(
+        tmp_path, synthetic_collection, workers):
+    import time
+
+    run, execute = synthetic_collection
+    allowances = {}
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        allowances[prefix.name] = allowance
+        if environment["MALLOC_PERTURB_"] == "85":
+            time.sleep(.08)
+            return publish()
+        return execute([sys.executable, "-c", "import time; time.sleep(10)"],
+                       scratch, environment, allowance, prefix)
+
+    started = time.monotonic()
+    status, plan, admitted = run(worker, workers=workers, case_timeout=.2)
+    assert time.monotonic() - started < 1.2
+    assert status == 0 and not admitted and plan["corpus_counts"]["completed"] == 0
+    assert all(case["status"] == "excluded" for case in plan["collection"]["cases"])
+    assert 0 < allowances["0000-170"] <= .2
+    if workers == 1:
+        assert allowances["0000-170"] < allowances["0000-085"] - .06
+    else:
+        assert allowances["0000-170"] > .12
+    assert all(case["elapsed_seconds"] < .4 for case in plan["collection"]["cases"])
+    assert not (tmp_path / "plan/traces/0000-085.jsonl").exists()
+    assert (tmp_path / "plan/traces/0000-085.summary.json").is_file()
+
+
+def test_shared_collection_deadline_does_not_launch_late_pairs(synthetic_collection):
+    import time
+
+    run, execute = synthetic_collection
+    launched = {}
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        launched[prefix.name] = allowance
+        return execute([sys.executable, "-c", "import time; time.sleep(10)"],
+                       scratch, environment, allowance, prefix)
+
+    started = time.monotonic()
+    status, plan, admitted = run(worker, timeout=.5, extra=1)
+    assert time.monotonic() - started < 1.2
+    assert status == 0 and not admitted
+    assert set(launched) == {"0000-085", "0000-170"}
+    assert all(.15 < allowance < .375 for allowance in launched.values())
+    assert plan["collection"]["status"] == "budget_exhausted"
+    assert all(case["attempts"] == [] for case in plan["collection"]["cases"][1:])
+    assert all(case["status"] == "excluded" for case in plan["collection"]["cases"])
+
+
+@pytest.mark.parametrize("seed,defect", [(85, "incomplete"), (170, "incomplete"),
+                                         (85, "timeout"), (170, "timeout"), (85, "fault_mismatch")])
+def test_concurrent_failed_pair_discards_completed_mate_and_releases_lease(
+        tmp_path, synthetic_collection, seed, defect):
+    import threading
+
+    run, _ = synthetic_collection
+    mate_published = threading.Event()
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        if not prefix.name.startswith("0000-"):
+            return publish()
+        if int(environment["MALLOC_PERTURB_"]) != seed:
+            result = publish()
+            mate_published.set()
+            return result
+        assert mate_published.wait(1)
+        if defect == "timeout":
+            raise subprocess.TimeoutExpired("synthetic replay", allowance)
+        result = publish()
+        path = scratch / "trace.jsonl"
+        records = _trace_records(path)
+        if defect == "incomplete":
+            records[-1]["status"] = "window_overflow"
+        else:
+            next(row for row in records if row["kind"] == "fault")["pc"] += 16
+        path.write_text("".join(json.dumps(row) + "\n" for row in records))
+        return result
+
+    status, plan, admitted = run(worker, extra=1)
+    assert status == 0 and plan["corpus_counts"]["completed"] == 3, plan
+    failed = plan["collection"]["cases"][0]
+    assert failed["status"] == "excluded"
+    assert [attempt["perturb"] for attempt in failed["attempts"]] == [85, 170]
+    failed_attempt, = [attempt for attempt in failed["attempts"] if attempt["perturb"] == seed]
+    mate_attempt, = [attempt for attempt in failed["attempts"] if attempt["perturb"] != seed]
+    assert failed_attempt["status"] in ("timeout", "unavailable")
+    assert mate_attempt["status"] == "complete"
+    assert all(case != "target_crash:0" for case, _ in admitted)
+    for perturb in (85, 170):
+        assert not (tmp_path / f"plan/traces/0000-{perturb:03d}.jsonl").exists()
+        summary = tmp_path / f"plan/traces/0000-{perturb:03d}.summary.json"
+        assert summary.stat().st_size < 16 * 1024
+    mate = 170 if seed == 85 else 85
+    summary = json.loads((tmp_path / f"plan/traces/0000-{mate:03d}.summary.json").read_text())
+    assert summary["attempt"]["perturb"] == mate
+    assert summary["attempt"]["status"] == "complete"
+    assert summary["attempt"]["pair_status"] == "incomplete"
+
+
+@pytest.mark.parametrize("defect", ["storage", "identity"])
+def test_fatal_concurrent_partner_failure_reaps_primary_before_lease_rollback(
+        tmp_path, synthetic_collection, defect):
+    import errno
+    import time
+
+    run, execute = synthetic_collection
+    pidfile = tmp_path / "active.pid"
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        if prefix.name == "0000-085":
+            code = ("import os,time; from pathlib import Path; "
+                    f"p=Path({str(pidfile)!r}); p.with_suffix('.part').write_text(str(os.getpid())); "
+                    "p.with_suffix('.part').replace(p); time.sleep(10)")
+            return execute([sys.executable, "-c", code], scratch, environment, allowance, prefix)
+        deadline = time.monotonic() + 1
+        while not pidfile.exists() and time.monotonic() < deadline:
+            time.sleep(.005)
+        assert pidfile.exists()
+        if defect == "storage":
+            raise OSError(errno.EIO, "synthetic partner storage failure")
+        result = publish()
+        (scratch / "input").write_bytes(b"changed")
+        return result
+
+    status, plan, admitted = run(worker)
+    assert status == 1 and not admitted and not plan["slots"], plan
+    assert plan["analysis_status"] == "execution_error" and plan["collection"]["status"] == "failed"
+    expected = "storage failure" if defect == "storage" else "guest modified original/input"
+    assert expected in plan["diagnostics"][-1]["detail"]
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pidfile.read_text()), 0)
+    assert not list((tmp_path / "plan/traces").glob("0000-*.jsonl"))
+    assert not plan["collection"]["cases"][1]["attempts"]
+
+
+def test_deadline_drain_does_not_hide_partner_storage_failure(synthetic_collection):
+    import errno
+    import time
+
+    run, execute = synthetic_collection
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        if environment["MALLOC_PERTURB_"] == "85":
+            return execute([sys.executable, "-c", "import time; time.sleep(10)"],
+                           scratch, environment, allowance, prefix)
+        # Model an outstanding host I/O operation reporting its failure after
+        # the main thread has already entered deadline cancellation/draining.
+        time.sleep(.55)
+        raise OSError(errno.EIO, "storage failure during deadline drain")
+
+    started = time.monotonic()
+    status, plan, admitted = run(worker, timeout=.5)
+    assert time.monotonic() - started < 1.2
+    assert status == 1 and not admitted
+    assert plan["analysis_status"] == "execution_error"
+    assert "storage failure during deadline drain" in plan["diagnostics"][-1]["detail"]

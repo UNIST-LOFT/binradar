@@ -386,7 +386,8 @@ def test_partial_plan_requires_certified_slots_and_typed_origins(tmp_path, defec
 
 
 @pytest.mark.parametrize("allocation_root", [False, True], ids=["register-root", "return-pc-root"])
-def test_analyzed_heap_plan_builds_and_captures(tmp_path, allocation_root):
+@pytest.mark.parametrize("sparse_snapshot", [False, True], ids=["dense", "sparse"])
+def test_analyzed_heap_plan_builds_and_captures(tmp_path, allocation_root, sparse_snapshot):
     from binradar import plan_observations as planner
     from binradar.observation_plan import _allocator_calls
 
@@ -401,6 +402,11 @@ int main(int argc, char **argv) {
     FILE *input = fopen(argv[1], "rb");
     uint32_t *value = malloc(16);
     if (!input || !value) return 3;
+#if OBSERVER_BACKGROUND_BYTES
+    volatile unsigned char *background = malloc(OBSERVER_BACKGROUND_BYTES);
+    if (!background) return 3;
+    background[OBSERVER_BACKGROUND_BYTES - 1] = 1;
+#endif
     *value = (unsigned char)fgetc(input);
     fclose(input);
     observe(value);
@@ -410,7 +416,9 @@ __asm__(".text\n.globl observe,patch_site,fault_site\nobserve:\npatch_site:\n"
         "mov $42,%eax\nmov (%rdi),%ecx\nxor %edx,%edx\nfault_site:\ndiv %ecx\nret\n");
 ''')
     original = tmp_path / "fixture.orig"
-    subprocess.run(["cc", "-O0", "-fno-pie", "-no-pie", "-fno-builtin", str(source),
+    background_bytes = 16 * 1024 * 1024 if sparse_snapshot else 0
+    subprocess.run(["cc", "-O0", "-fno-pie", "-no-pie", "-fno-builtin",
+                    f"-DOBSERVER_BACKGROUND_BYTES={background_bytes}", str(source),
                     "-o", str(original)], check=True, capture_output=True, timeout=10)
     symbols = {fields[2]: int(fields[0], 16)
                for line in subprocess.check_output(["nm", "-n", str(original)], text=True).splitlines()
@@ -425,6 +433,8 @@ __asm__(".text\n.globl observe,patch_site,fault_site\nobserve:\npatch_site:\n"
                          "--timeout", "8"]) == 0
     plan = json.loads((output / "observation-plan.json").read_text())
     assert plan["analysis_status"] == "ok", plan
+    if sparse_snapshot:
+        assert plan["analysis_completeness"] == "partial", plan
     payloads = [slot["id"] for slot in plan["slots"] if slot["kind"] == "deref_chain"
                 and slot["root"]["kind"] == "reg" and slot["offsets"] == [0]]
     metadata = [slot["id"] for slot in plan["slots"] if slot["kind"] == "heap_meta"

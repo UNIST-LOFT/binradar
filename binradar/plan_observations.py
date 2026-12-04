@@ -649,7 +649,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
         root = Path(temporary)
         # All worker paths have equal byte length, including the probe's path.
         # Scratch contents are reset between replays, never shared concurrently.
-        workers = min(args.workers, len(selected))
+        workers = min(args.workers, 2 * len(selected))
         width = max(2, len(str(workers - 1)))
         scratches = [root / f"run-{index:0{width}d}" for index in range(workers)]
         for scratch in scratches:
@@ -673,7 +673,8 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
         trace_budget = _TraceBudget(scratches)
         arguments = [arg.replace("@@", "input") for arg in invocation]
 
-        def replay(scratch, case, perturb, prefix, attempt, allowance, reference, lease, oracle=False):
+        def replay(scratch, case, perturb, prefix, attempt, allowance, reference, lease, oracle=False,
+                   deadline=None):
             shutil.rmtree(scratch)
             scratch.mkdir(mode=0o700)
             shutil.copyfile(frozen, scratch / "subject.orig")
@@ -696,12 +697,16 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                                BINRADAR_OBS_PADDING="0" * (8 - len(mode)),
                                PLT_INFO_FILE=str(plt))
             started = time.monotonic()
+            if deadline is not None:
+                allowance = min(allowance, deadline - started)
             attempt.update(started_seconds=started - (budget.expires - budget.seconds),
-                           allowance_seconds=allowance, trace_limit_bytes=trace_allowance)
+                           allowance_seconds=max(0.0, allowance), trace_limit_bytes=trace_allowance)
             source, destination = scratch / "trace.jsonl", prefix.with_suffix(".jsonl")
             records = []
             try:
                 try:
+                    if allowance <= 0:
+                        raise subprocess.TimeoutExpired("native replay preparation", 0)
                     result = _run_worker([tracer, "-d", "page", "subject.orig", *arguments],
                                          scratch, environment, allowance, prefix)
                     attempt["returncode"] = result
@@ -814,70 +819,136 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                                             "supplied": hex(args.fault_reference), "native": hex(reference),
                                             "case_id": representative["case_id"]})
             budget.phase = "collection"
-            # The total deadline is authoritative. Dividing it by corpus size
-            # made a successful representative impossible to replay twice in a
-            # small diagnostic budget. Only an explicit option adds a case cap.
-            # Seed 170 is never attempted after an unsuccessful seed 85.
+            # Admit whole pairs, owning their bytes and (when possible) two
+            # execution slots before either seed starts. Workers never wait for
+            # queued partners. An odd spare slot cannot strand a new pair's mate.
+            pair_width = 2 if workers >= 2 else 1
+            pairs, futures, completed, case_diagnostics = {}, {}, {}, {}
+            next_index = 0
 
-            def case_worker(scratch, index):
-                case, state = selected[index], states[index]
-                started = time.monotonic()
-                deadline = budget.expires - budget.analysis_reserve
-                if args.case_timeout is not None:
-                    deadline = min(deadline, started + args.case_timeout)
-                state["started_seconds"] = started - (budget.expires - budget.seconds)
-                case_runs, diagnostics = [], []
-                lease = trace_budget.acquire()
-                if lease is None:
-                    state["status"] = "excluded"
-                    return index, [], [{"code": "trace_capacity_exhausted", "case_id": case["case_id"]}]
+            def seed_worker(scratch, index, perturb):
+                pair, case, state = pairs[index], selected[index], states[index]
+                allowance = pair["deadline"] - time.monotonic()
+                if allowance <= 0:
+                    return None, {"code": "worker_timeout", "case_id": case["case_id"],
+                                  "perturb": perturb, "detail": "case/collection budget exhausted"}
+                attempt = {"perturb": perturb, "status": "running"}
+                state["attempts"].append(attempt)
                 try:
-                    for perturb in (85, 170):
-                        allowance = deadline - time.monotonic()
-                        if allowance <= 0:
-                            state["status"] = "excluded"
-                            diagnostics.append({"code": "worker_timeout", "case_id": case["case_id"],
-                                                "perturb": perturb, "detail": "case/collection budget exhausted"})
-                            break
-                        state["status"] = "running"
-                        attempt = {"perturb": perturb, "status": "running"}
-                        state["attempts"].append(attempt)
-                        try:
-                            loader, _ = replay(scratch, case, perturb, traces / f"{index:04d}-{perturb:03d}",
-                                               attempt, allowance, reference, lease)
-                        except _SharedFailure:
-                            raise
-                        except (ValueError, subprocess.TimeoutExpired) as error:
-                            failure(attempt, error)
-                            state["status"] = "excluded"
-                            diagnostics.append({"code": "worker_timeout" if attempt["status"] == "timeout" else "case_unavailable",
-                                                "case_id": case["case_id"], "perturb": perturb, "detail": str(error)})
-                            break
-                        case_runs.append({"case_id": case["case_id"], "outcome": case["outcome"],
-                                          "perturb": perturb, "stability_only": perturb == 170,
-                                          "records_loader": loader})
-                    state["elapsed_seconds"] = time.monotonic() - started
-                    if len(case_runs) == 2:
-                        state["status"] = "complete"
-                        return index, case_runs, diagnostics
-                    return index, [], diagnostics
-                finally:
-                    complete = len(case_runs) == 2
-                    if not complete:
-                        for captured, attempt in zip(case_runs, state["attempts"]):
-                            _discard_trace(traces / f"{index:04d}-{captured['perturb']:03d}.jsonl",
-                                           {**attempt, "pair_status": "incomplete"})
-                        case_runs.clear()
-                    lease.close(complete)
+                    loader, _ = replay(scratch, case, perturb, traces / f"{index:04d}-{perturb:03d}",
+                                       attempt, allowance, reference, pair["lease"], deadline=pair["deadline"])
+                    if time.monotonic() >= pair["deadline"]:
+                        raise subprocess.TimeoutExpired("native replay pair", allowance)
+                    return {"case_id": case["case_id"], "outcome": case["outcome"],
+                            "perturb": perturb, "stability_only": perturb == 170,
+                            "records_loader": loader}, None
+                except _SharedFailure:
+                    raise
+                except (ValueError, subprocess.TimeoutExpired) as error:
+                    failure(attempt, error)
+                    return None, {"code": "worker_timeout" if attempt["status"] == "timeout" else "case_unavailable",
+                                  "case_id": case["case_id"], "perturb": perturb, "detail": str(error)}
 
-            futures = [pool.submit(case_worker, index) for index in range(len(selected))]
-            for index, case_runs, diagnostics in _await_workers(futures, budget):
-                runs.extend(case_runs)
-                counts["completed"] += bool(case_runs)
-                plan["diagnostics"].extend(diagnostics)
+            def finish_pair(index, interrupted=False):
+                pair, state = pairs.pop(index), states[index]
+                complete = not interrupted and len(pair["runs"]) == 2
+                state["attempts"].sort(key=lambda attempt: attempt["perturb"])
+                if interrupted:
+                    for attempt in state["attempts"]:
+                        if attempt["status"] == "running":
+                            attempt["status"] = "interrupted"
+                state.update(status="complete" if complete else "excluded",
+                             elapsed_seconds=time.monotonic() - pair["started"])
+                try:
+                    if complete:
+                        completed[index] = [pair["runs"][perturb] for perturb in (85, 170)]
+                        counts["completed"] += 1
+                    else:
+                        # A partner may finish first, or retain just as another
+                        # worker raises a fatal error. Roll back every owned file,
+                        # not merely the results already consumed by the main loop.
+                        attempts = {attempt["perturb"]: attempt for attempt in state["attempts"]}
+                        for path, _ in pair["lease"].files:
+                            perturb = int(path.stem.rsplit("-", 1)[1])
+                            _discard_trace(path, {**attempts[perturb], "pair_status": "incomplete"})
+                finally:
+                    pair["lease"].close(complete)
+
+            try:
+                while next_index < len(selected) or futures:
+                    while next_index < len(selected) and workers - len(futures) >= pair_width:
+                        index = next_index
+                        next_index += 1
+                        state, case = states[index], selected[index]
+                        diagnostics = case_diagnostics[index] = []
+                        started = time.monotonic()
+                        deadline = budget.expires - budget.analysis_reserve
+                        if args.case_timeout is not None:
+                            deadline = min(deadline, started + args.case_timeout)
+                        if deadline <= started:
+                            state.update(status="excluded", reason="collection_budget_exhausted")
+                            diagnostics.append({"code": "worker_timeout", "case_id": case["case_id"],
+                                                "perturb": 85, "detail": "case/collection budget exhausted"})
+                            continue
+                        lease = trace_budget.acquire()
+                        if lease is None:
+                            state.update(status="excluded", reason="trace_capacity_exhausted")
+                            diagnostics.append({"code": "trace_capacity_exhausted", "case_id": case["case_id"]})
+                            continue
+                        state.update(status="running",
+                                     started_seconds=started - (budget.expires - budget.seconds))
+                        pairs[index] = {"started": started, "deadline": deadline,
+                                        "lease": lease, "runs": {}, "pending": pair_width}
+                        for perturb in ((85, 170) if pair_width == 2 else (85,)):
+                            futures[pool.submit(seed_worker, index, perturb)] = (index, perturb)
+                    if not futures:
+                        continue
+                    budget.remaining()
+                    done, _ = wait(futures, timeout=min(.02, budget.remaining()), return_when=FIRST_COMPLETED)
+                    for future in sorted(done, key=futures.__getitem__):
+                        index, perturb = futures.pop(future)
+                        captured, diagnostic = future.result()
+                        pair = pairs[index]
+                        pair["pending"] -= 1
+                        if captured is not None:
+                            pair["runs"][perturb] = captured
+                        if diagnostic is not None:
+                            case_diagnostics[index].append(diagnostic)
+                        if pair_width == 1 and perturb == 85 and captured is not None:
+                            pair["pending"] += 1
+                            futures[pool.submit(seed_worker, index, 170)] = (index, 170)
+                        if pair["pending"] == 0:
+                            finish_pair(index)
+            finally:
+                if pairs:
+                    # Reap before releasing leases or touching files that active
+                    # workers may still publish. Shared failures stay fatal.
+                    pool.stop()
+                    pool.executor.shutdown(wait=True, cancel_futures=True)
+                    try:
+                        for index in list(pairs):
+                            finish_pair(index, interrupted=True)
+                    finally:
+                        # Even a failed diagnostic write cannot strand another
+                        # pair's reservation or retained payload.
+                        for index, pair in pairs.items():
+                            states[index]["status"] = "excluded"
+                            pair["lease"].close()
+                    # Local failures were returned as diagnostics. Any uncaught
+                    # worker error is fatal, even if discovered while draining a
+                    # hard-deadline cancellation rather than the normal loop.
+                    for future in sorted(futures, key=futures.__getitem__):
+                        if not future.cancelled():
+                            error = future.exception()
+                            if error is not None:
+                                raise error
+            for index in range(len(selected)):
+                runs.extend(completed.get(index, ()))
+                plan["diagnostics"].extend(sorted(case_diagnostics.get(index, ()),
+                                                   key=lambda diagnostic: diagnostic.get("perturb", 0)))
                 capture_failures.extend(attempt["capture_status"] for attempt in states[index]["attempts"]
                                         if "capture_status" in attempt)
-            futures.clear()
+            completed.clear()
             if trace_budget.exhausted:
                 collection["status"] = "trace_capacity_exhausted"
                 for state in states:

@@ -9,7 +9,7 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
 from dataclasses import dataclass
 import json
-from struct import unpack_from
+import re
 from time import monotonic
 from typing import Callable
 
@@ -19,6 +19,10 @@ _REGS = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
 _WIDTHS = (8, 4, 2, 1)
 _MAX_EVENTS = 2_000_000
 _MAX_BYTES = 16 * 1024 * 1024
+_MAX_SEGMENTS = 65536
+_MAX_SNAPSHOT_SEGMENTS = 4096
+_MAX_SPARSE_REGIONS = 65536 + 2
+_MAX_RETAINED_SPARSE_REGIONS = _MAX_SPARSE_REGIONS * 16
 # One-byte live allocations fit the byte budget; retired metadata is bounded
 # by the native quarantine, not the historical 2048-allocation high-water mark.
 _MAX_REGIONS = _MAX_BYTES + 2048 + 2
@@ -29,6 +33,7 @@ _MAX_POINTER_CELLS = 256
 _MAX_UNRESOLVED = 1024
 _ROLE = {"direct_fault": 0, "control_dep": 1, "addr_dep": 2}
 _U64 = (1 << 64) - 1
+_HEX = re.compile(r"[0-9a-fA-F]*")
 
 
 class _BudgetExpired(Exception):
@@ -69,12 +74,18 @@ def _canonical(value):
 
 
 @dataclass
+class _Segment:
+    offset: int
+    data: bytes
+    init: bytes
+
+
+@dataclass
 class _Region:
     kind: str
     base: int
     size: int
-    data: bytes
-    init: bytes
+    segments: tuple
     state: str
     site: int | None
     object_id: int
@@ -82,10 +93,56 @@ class _Region:
     pointers: tuple
     lifetime_known: bool = True
     ordinal: int = 0
+    sparse: bool = False
 
-    def initialized(self, offset, width):
-        return all(self.init[i >> 3] & (1 << (i & 7))
-                   for i in range(offset, offset + width))
+    def __post_init__(self):
+        self._offsets = tuple(segment.offset for segment in self.segments)
+        self.captured_size = sum(len(segment.data) for segment in self.segments)
+
+    def read(self, offset, width, *, initialization=True):
+        """Return a scalar and init proof, or None for any uncaptured byte."""
+        index = bisect_right(self._offsets, offset) - 1
+        if index < 0:
+            return None
+        value, initialized, shift = 0, True, 0
+        while width:
+            if index >= len(self.segments):
+                return None
+            segment = self.segments[index]
+            local = offset - segment.offset
+            if not 0 <= local < len(segment.data):
+                return None
+            count = min(width, len(segment.data) - local)
+            value |= int.from_bytes(memoryview(segment.data)[local:local + count], "little") << shift
+            if initialization:
+                initialized &= all(segment.init[i >> 3] & (1 << (i & 7))
+                                   for i in range(local, local + count))
+            offset += count
+            width -= count
+            shift += count * 8
+            index += 1
+        return value, initialized
+
+    def captured_ranges(self, start, end):
+        """Yield contiguous captured intersections in absolute coordinates."""
+        index = max(0, bisect_right(self._offsets, start - self.base) - 1)
+        lo = hi = None
+        for index in range(index, len(self.segments)):
+            segment = self.segments[index]
+            begin = max(start, self.base + segment.offset)
+            stop = min(end, self.base + segment.offset + len(segment.data))
+            if begin >= end:
+                break
+            if begin >= stop:
+                continue
+            if hi == begin:
+                hi = stop
+            else:
+                if lo is not None:
+                    yield lo, hi
+                lo, hi = begin, stop
+        if lo is not None:
+            yield lo, hi
 
 
 @dataclass
@@ -105,6 +162,7 @@ class _Visit:
     excluded_global_ranges: tuple = ()
     harmless_live_ins: frozenset = frozenset()
     records_loader: Callable | None = None
+    capture_complete: bool = True
 
     def excluded_global(self, addr, width):
         return any(addr < self.bias + end and self.bias + start < addr + width
@@ -165,10 +223,44 @@ class _Visit:
         off = addr - region.base
         if off + width > region.size:
             return "OOB", None, None
-        if not region.initialized(off, width):
+        captured = region.read(off, width)
+        if captured is None:
+            return "UNCAPTURED", None, None
+        value, initialized = captured
+        if not initialized:
             self._shadow_gap = True
-        return ("OK", int.from_bytes(region.data[off:off + width], "little"),
-                self.identity(region, off, width))
+        return "OK", value, self.identity(region, off, width)
+
+    def captured_ranges(self, start, end):
+        index = max(0, bisect_right(self._bases, start) - 1)
+        for index in range(index, len(self._live)):
+            region = self._live[index]
+            if region.base >= end:
+                break
+            yield from region.captured_ranges(start, end)
+
+    def captured_cells(self, start, end):
+        for lo, hi in self.captured_ranges(start, end):
+            yield from range(lo + (-lo) % 8, hi, 8)
+
+    def memory_chunks(self, start, end):
+        # Keep the consumer's original 8/4/2/1 partition, including chunks
+        # crossing gaps; never split a missing consumer into readable fragments.
+        if end - start <= 8:
+            while start < end:
+                width = next(w for w in _WIDTHS if w <= end - start)
+                yield start, width
+                start += width
+            return
+        previous = None
+        for lo, hi in self.captured_ranges(start, end):
+            cursor = start + ((lo - start) // 8) * 8
+            while cursor < hi:
+                width = next(w for w in _WIDTHS if w <= end - cursor)
+                if cursor + width > lo and cursor != previous:
+                    yield cursor, width
+                    previous = cursor
+                cursor += width
 
     def pointer_leaf(self, addr, width):
         region = self.region(addr)
@@ -180,18 +272,20 @@ class _Visit:
             return True
         # Reject fragments of an untagged, aligned live pointer as well.
         start = (addr // 8) * 8
-        for cell in range(start, addr + width, 8):
+        for cell in self.captured_cells(start, addr + width):
             status, value, _ = self.read(cell, 8)
             if status == "OK" and self.region(value) is not None:
                 return True
         return False
 
 
-def _parse_regions(records, check=lambda: None):
+def _parse_regions(records, check=lambda: None, *, captured_bytes=0,
+                   segment_count=0, sparse_count=0):
     if not isinstance(records, list) or len(records) > _MAX_REGIONS:
         raise _Reject("snapshot_capacity")
     regions = []
-    total = 0
+    total = captured_bytes
+    visit_segments = visit_sparse_regions = 0
     for index, record in enumerate(records):
         if index % 256 == 0:
             check()
@@ -201,31 +295,59 @@ def _parse_regions(records, check=lambda: None):
         state = record.get("state", "live")
         if state not in ("live", "freed") or (kind != "heap" and state != "live"):
             raise _Reject("malformed_trace")
+        sparse = "segments" in record
+        if sparse and (state != "live" or "data" in record or "init" in record):
+            raise _Reject("malformed_trace")
         base = _integer(record["base"])
         size = _integer(record["size"], 0 if kind == "heap" else 1,
-                        _U64 if state == "freed" else _MAX_BYTES)
+                        _U64 if sparse or state == "freed" else _MAX_BYTES)
         if base + size > _U64 + 1:
             raise _Reject("malformed_trace")
         if kind == "stack" and size > 4096:
             raise _Reject("snapshot_capacity")
-        total += size if state == "live" else 0
-        if total > _MAX_BYTES:
-            raise _Reject("snapshot_capacity")
-        data_text, init_text = record["data"], record["init"]
-        if not isinstance(data_text, str) or not isinstance(init_text, str):
-            raise _Reject("malformed_trace")
-        # Validate lengths before decoding, including retired-object records.
-        if state == "live" and (len(data_text) != size * 2 or
-                                len(init_text) != ((size + 7) // 8) * 2):
-            raise _Reject("incomplete_snapshot")
-        if state == "freed" and (data_text or init_text):
-            if (len(data_text) != size * 2 or
-                    len(init_text) != ((size + 7) // 8) * 2):
-                raise _Reject("incomplete_snapshot")
-            total += size
+        if sparse:
+            encoded = record["segments"]
+            if not isinstance(encoded, list):
+                raise _Reject("malformed_trace")
+            segment_count += len(encoded)
+            sparse_count += 1
+            visit_segments += len(encoded)
+            visit_sparse_regions += 1
+            if (segment_count > _MAX_SEGMENTS or visit_segments > _MAX_SNAPSHOT_SEGMENTS or
+                    visit_sparse_regions > _MAX_SPARSE_REGIONS or
+                    sparse_count > _MAX_RETAINED_SPARSE_REGIONS):
+                raise _Reject("snapshot_capacity")
+        else:
+            encoded = [{"offset": 0, "data": record["data"], "init": record["init"]}]
+        validated = []
+        previous_end = 0
+        for segment_index, segment in enumerate(encoded):
+            if segment_index % 256 == 0:
+                check()
+            if not isinstance(segment, dict) or (sparse and set(segment) != {"offset", "data", "init"}):
+                raise _Reject("malformed_trace")
+            offset = _integer(segment["offset"])
+            data_text, init_text = segment["data"], segment["init"]
+            if not isinstance(data_text, str) or not isinstance(init_text, str):
+                raise _Reject("malformed_trace")
+            captured = len(data_text) // 2 if sparse else size
+            if not sparse and state == "freed" and not data_text and not init_text:
+                captured = 0
+            if sparse and (not captured or offset < previous_end or offset + captured > size):
+                raise _Reject("malformed_trace")
+            total += captured
             if total > _MAX_BYTES:
                 raise _Reject("snapshot_capacity")
-        data, init = bytes.fromhex(data_text), bytes.fromhex(init_text)
+            # Reject oversized/ambiguous encodings before allocating decoded
+            # bytes; whitespace must not shorten a nominally exact payload.
+            if (len(data_text) != captured * 2 or
+                    len(init_text) != ((captured + 7) // 8) * 2):
+                raise _Reject("incomplete_snapshot")
+            if (_HEX.fullmatch(data_text) is None or _HEX.fullmatch(init_text) is None):
+                raise _Reject("malformed_trace")
+            previous_end = offset + captured
+            if captured:
+                validated.append((offset, data_text, init_text))
         pointers = record.get("pointer_offsets", [])
         if not isinstance(pointers, list) or len(pointers) > _MAX_BYTES // 8:
             raise _Reject("malformed_trace")
@@ -239,10 +361,13 @@ def _parse_regions(records, check=lambda: None):
         lifetime_known = record.get("lifetime_known", True)
         if type(lifetime_known) is not bool:
             raise _Reject("malformed_trace")
-        regions.append(_Region(kind, base, size, data, init, state, site,
-                               _integer(record.get("object_id", 0)),
-                               _integer(record.get("generation", 0)),
-                               tuple(sorted(set(pointers))), lifetime_known))
+        object_id = _integer(record.get("object_id", 0))
+        generation = _integer(record.get("generation", 0))
+        segments = tuple(_Segment(offset, bytes.fromhex(data), bytes.fromhex(init))
+                         for offset, data, init in validated)
+        regions.append(_Region(kind, base, size, segments, state, site, object_id,
+                               generation, tuple(sorted(set(pointers))), lifetime_known,
+                               sparse=sparse))
     # Overlap is legitimate only for allocator reuse with distinct generations.
     ordered = sorted(regions, key=lambda r: (r.base, r.size))
     active = []
@@ -416,7 +541,7 @@ def _parse_run(run, patch_location, fault_reference, check=lambda: None, *, reco
     visits = []
     fault_count = 0
     events = 0
-    snapshot_bytes = 0
+    snapshot_bytes = snapshot_segments = sparse_regions = 0
     for record_index in range(1, len(records) - 1):
         if record_index % 256 == 1:
             check()
@@ -442,10 +567,17 @@ def _parse_run(run, patch_location, fault_reference, check=lambda: None, *, reco
                 raise _Reject("malformed_trace")
             for reg in regs:
                 _integer(reg)
-            regions = _parse_regions(record["regions"], check)
-            snapshot_bytes += sum(len(region.data) for region in regions)
-            if snapshot_bytes > _MAX_BYTES:
-                raise _Reject("snapshot_capacity")
+            capture_complete = record.get("capture_complete", True)
+            if type(capture_complete) is not bool:
+                raise _Reject("malformed_trace")
+            regions = _parse_regions(record["regions"], check, captured_bytes=snapshot_bytes,
+                                     segment_count=snapshot_segments, sparse_count=sparse_regions)
+            if capture_complete and any(region.state == "live" and
+                                        region.captured_size != region.size for region in regions):
+                raise _Reject("incomplete_snapshot")
+            snapshot_bytes += sum(region.captured_size for region in regions)
+            snapshot_segments += sum(len(region.segments) for region in regions if region.sparse)
+            sparse_regions += sum(region.sparse for region in regions)
             live_ins = record.get("architectural_live_ins", [])
             if not isinstance(live_ins, list) or len(live_ins) > saved_base - hidden_base:
                 raise _Reject("malformed_trace")
@@ -465,7 +597,8 @@ def _parse_run(run, patch_location, fault_reference, check=lambda: None, *, reco
                 raise _Reject("malformed_trace")
             visits.append(_Visit(hit, tuple(regs), bias,
                                  regions, [], run["outcome"], run["case_id"], run["perturb"],
-                                 hidden_base, saved_base, saved_limit, tuple(fixed.items()), excluded))
+                                 hidden_base, saved_base, saved_limit, tuple(fixed.items()), excluded,
+                                 capture_complete=capture_complete))
         else:
             if not visits or fault_count:
                 raise _Reject("malformed_event_order")
@@ -687,7 +820,7 @@ def _slice(visit, normals, check=lambda: None):
         region = visit.region(lo)
         tagged = (region.base + off for off in region.pointers
                   if lo < region.base + off + 8 and region.base + off < hi) if region else ()
-        for cells in (range(lo // 8 * 8, hi, 8), tagged):
+        for cells in (visit.captured_cells(lo // 8 * 8, hi), tagged):
             for cell in cells:
                 status, value, _ = visit.read(cell, 8)
                 target = visit.region(value) if status == "OK" else None
@@ -719,20 +852,26 @@ def _slice(visit, normals, check=lambda: None):
 
 
 def _pointer_cells(visit, region, check=lambda: None):
-    # Examine the full captured region; only successful edges consume budget.
-    # Tagged (possibly unaligned) cells come first, without copying all offsets.
+    # Tagged (possibly unaligned) cells come first. Aligned discovery visits
+    # captured intervals only; giant object extents never become scan bounds.
+    aligned = (addr - region.base
+               for lo, hi in region.captured_ranges(region.base, region.base + region.size)
+               for addr in range(lo + (-lo) % 8, min(hi, region.base + region.size - 7), 8))
     edges = 0
-    for offsets in (region.pointers, range((-region.base) % 8, region.size - 7, 8)):
+    for tagged, offsets in ((True, region.pointers), (False, aligned)):
         for index, off in enumerate(offsets):
             if index % 256 == 0:
                 check()
-            if isinstance(offsets, range) and region.pointers:
+            if not tagged and region.pointers:
                 index = bisect_left(region.pointers, off)
                 if index < len(region.pointers) and region.pointers[index] == off:
                     continue
             if visit.excluded_global(region.base + off, 8):
                 continue
-            value, = unpack_from("<Q", region.data, off)
+            captured = region.read(off, 8, initialization=False)
+            if captured is None:
+                continue
+            value, _ = captured
             if visit.excluded_global(value, 1):
                 continue
             index = bisect_right(visit._bases, value) - 1
@@ -1052,6 +1191,9 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
     returning fresh, normalized records from an authenticated immutable capture.
     Lazy runs retain snapshots/normal branches, reload each target once for
     slicing, then release its raw event objects. Loader failures propagate.
+    Sparse regions preserve full extents with bounded captured segments. Partial
+    visits require capture_complete=False and limit discovery; any missing leaf
+    or pointer byte excludes the candidate, never supplying availability evidence.
     """
     _integer(patch_location)
     _integer(fault_reference)
@@ -1140,6 +1282,9 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                 records = run.get("records")
             try:
                 parsed = _parse_run(run, patch_location, fault_reference, check, records=records)
+                for visit in parsed:
+                    if not visit.capture_complete:
+                        limited("snapshot_byte_sampling", case_id=case, perturb=perturb, hit_id=visit.hit)
                 sampling = records[-1].get("sampling")
                 if sampling is not None:
                     limited("snapshot_sampling", case_id=case, perturb=perturb,
@@ -1273,7 +1418,9 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
         check()
         statuses = {value[0] for value in values}
         reason = None
-        if "UNKNOWN_LIFETIME" in statuses:
+        if "UNCAPTURED" in statuses:
+            reason = "uncaptured_snapshot_bytes"
+        elif "UNKNOWN_LIFETIME" in statuses:
             reason = "unknown_object_lifetime"
         elif "EXCLUDED_GLOBAL" in statuses:
             reason = "excluded_global_range"
@@ -1500,9 +1647,12 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                         continue
                     if role != "addr_dep":
                         main_livein = True
-                    while start < end:
-                        # Preserve every byte of a partially overwritten consumer.
-                        width = next(w for w in _WIDTHS if w <= end - start)
+                    if not lifetime_barrier:
+                        metadata.extend((max(start, region.base), label) for region in visit.regions
+                                        if region.kind == "heap" and start < region.base + region.size
+                                        and region.base < end)
+                    for start, width in visit.memory_chunks(start, end):
+                        check()
                         reachable = False
                         target_pointer = width == 8 and visit.pointer_leaf(start, width)
                         for slot in paths(visit, start, width, label[3] and width == label[2]):
@@ -1524,10 +1674,6 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                                                     "width": 8, "signed": False}
                                     admit(pointer_slot, label, (visit.case, label[1]))
                         unreachable_targets += not reachable
-                        region = visit.region(start)
-                        if region is not None and region.kind == "heap" and not lifetime_barrier:
-                            metadata.append((start, label))
-                        start += width
                 for target, label in metadata:
                     for slot in paths(visit, target, 8, False, metadata=True):
                         admit(slot, label, (visit.case, label[1]))

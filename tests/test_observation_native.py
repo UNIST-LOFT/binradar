@@ -1,6 +1,7 @@
 """Real opt-in native capture; fixtures contain only local allocation/syscalls."""
 
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -36,7 +37,7 @@ int main(int argc, char **argv) {
     calloc_block = calloc(3, 8);
     if (!r || !calloc_block) return 2;
     global_value = argc > 1;
-    capture(r, argc > 4 ? 3 : argc > 3 ? 2 : argc > 2);
+    capture(r, argc > 5 ? 4 : argc > 4 ? 3 : argc > 3 ? 2 : argc > 2);
     return 3;
 }
 __asm__(
@@ -45,10 +46,15 @@ __asm__(
 "capture: mov $2,%r13d\n"
 "patch_site: nop\n"
 "cmp $3,%esi\n"
-"jne 4f\n"
+"jl 4f\n"
 ".globl deferred_site, after_deferred_site\n"
 "deferred_site: mov 32(%rdi),%ecx\n"
-"after_deferred_site: mov $1,%ecx\n"
+"after_deferred_site: cmp $4,%esi; jne 7f\n"
+/* The collector refuses this before executing any process transition. */
+"mov $57,%eax; syscall\n"
+"7: mov $4096,%ecx\n"
+"8: add $1,%r10; dec %ecx; jnz 8b\n"
+"mov $1,%eax; mov $1,%edi; lea deferred_done(%rip),%rsi; mov $1,%edx; syscall\n"
 "xor %edi,%edi\n"
 "mov $60,%eax\n"
 "syscall\n"
@@ -77,6 +83,7 @@ __asm__(
 "xor %edi,%edi\n"
 "mov $60,%eax\n"
 "syscall\n"
+".section .rodata\ndeferred_done: .byte 120\n"
 );
 ''', encoding="ascii")
     guest = work / "observation"
@@ -280,6 +287,7 @@ def test_native_first_refusal_survives_admitted_cutoff(tmp_path, observation_gue
     cap = admitted["event_count"]
     result, records, _ = run_capture(limited, observation_guest, args, cap=cap)
     assert original.returncode == result.returncode == 0, (original.stderr, result.stderr)
+    assert original.stdout == result.stdout == b"x", "the actual guest must finish its continuation"
     assert original_records[-1] == records[-1] == {"kind": "end", "status": "ok"}
     original_fault, = [row for row in original_records if row["kind"] == "fault"]
     fault, = [row for row in records if row["kind"] == "fault"]
@@ -295,7 +303,35 @@ def test_native_first_refusal_survives_admitted_cutoff(tmp_path, observation_gue
     assert refusal["finding_end_bytes"] == phases["finding_admitted"]["finding_end_bytes"] > 0
     assert phases["finding_admitted"]["elapsed_us"] <= refusal["elapsed_us"]
     assert phases["finish"]["finding_admitted"] is True
+    assert phases["finish"]["event_count"] == cap + 1
     assert phases["finish"]["status"] == phases["published"]["status"] == "ok"
+
+
+@pytest.mark.parametrize("mode", ["full", "snapshot", "oracle"])
+def test_native_process_transition_after_finding_stays_refused(tmp_path, observation_guest, mode):
+    result, records, _ = run_capture(tmp_path, observation_guest,
+                                     ("normal", "deferred", "continue", "exit", "transition"),
+                                     mode=mode, fault_symbol="deferred_site")
+    assert result.returncode == 1, result.stderr
+    assert result.stdout == b"", "no fork or continuation may execute after the hard refusal"
+    assert records[-1] == {"kind": "end", "status": "unsupported-process-or-thread-transition"}
+    phases = _native_diagnostics(tmp_path)
+    assert phases["finding_admitted"]["pc"] == observation_guest[2]["deferred_site"]
+    assert phases["finish"]["status"] == phases["published"]["status"] == records[-1]["status"]
+
+
+@pytest.mark.parametrize("mode", ["snapshot", "oracle"])
+def test_native_lightweight_finding_keeps_real_terminal_effects(tmp_path, observation_guest, mode):
+    result, records, _ = run_capture(tmp_path, observation_guest,
+                                     ("normal", "deferred", "continue", "exit"),
+                                     mode=mode, cap=1, fault_symbol="deferred_site")
+    assert result.returncode == 0 and result.stdout == b"x", result.stderr
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    fault, = [r for r in records if r["kind"] == "fault"]
+    assert fault["pc"] == observation_guest[2]["deferred_site"]
+    phases = _native_diagnostics(tmp_path)
+    assert "refusal" not in phases
+    assert phases["finish"]["event_count"] == phases["finding_admitted"]["event_count"]
 
 
 def test_real_prior_snapshots_preserve_uninitialized_visit(tmp_path, observation_guest):
@@ -642,7 +678,7 @@ def test_dso_signal_uses_main_caller_and_saved_model_args(tmp_path, observation_
     if signal == 11:
         assert len(fault["regs"]) == 3
         saved = {row["dst"]: row["src"] for row in records if row["kind"] == "def"}
-        assert [saved[reg] for reg in fault["regs"]] == [[7], [6], [2]]
+        assert [saved[reg] for reg in fault["regs"]] == [[], [6], [2]]
         assert fault["mem"] == []  # No uninstrumented DSO temporary/interval seed.
     else:
         assert fault["regs"] == []
@@ -1338,15 +1374,57 @@ def observation_resource_guests(tmp_path_factory):
     source = work / "resources.c"
     source.write_text(r'''
 #include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <sys/mman.h>
+unsigned independent_value = 1;
+void *resource_objects[3];
 #ifdef LARGE_GLOBAL
 unsigned char oversized_global[9u * 1024u * 1024u];
 #endif
 extern void *resource_malloc(unsigned long);
 extern void resource_capture(void *);
+extern void resource_constants(void);
+unsigned constant_result;
 int main(int argc, char **argv) {
     char mode = argc > 1 ? argv[1][0] : 'g';
+    if (mode == 'c') { resource_constants(); return 2; }
     void *crossing = 0;
-    if (mode == 'h') crossing = resource_malloc(9ul << 20);
+    if (mode == 'h' || mode == 'p' || mode == 'n') crossing = resource_malloc(9ul << 20);
+    if (mode == 'p') independent_value = 0;
+    if (mode == 'i') {
+        unsigned char *src = malloc(32), *dst = calloc(1, 32);
+        if (!src || !dst) return 2;
+        src[1] = 9;
+        memcpy(dst, src, 16);
+        memmove(dst + 1, dst, 16);
+        dst = realloc(dst, 48);
+        if (!dst) return 2;
+        resource_objects[0] = src; resource_objects[1] = dst;
+        crossing = dst;
+    }
+    if (mode == 'z') {
+        unsigned char *p = calloc(1, (64ul << 20) + 8);
+        if (!p) return 2;
+        p = realloc(p, (64ul << 20) + 32);
+        if (!p) return 2;
+        resource_objects[0] = p;
+        crossing = p + (64ul << 20);
+    }
+    if (mode == 'v') {
+        unsigned char *src = resource_malloc(9ul << 20), *dst = resource_malloc(9ul << 20);
+        if (!src || !dst) return 2;
+        memset(src, 0, 9ul << 20);
+        memcpy(dst, src, 9ul << 20);
+        resource_objects[0] = src; resource_objects[1] = dst;
+        crossing = dst;
+    }
+    if (mode == 'u') {
+        crossing = resource_malloc(16384);
+        if (!crossing) return 2;
+        uintptr_t gap = (((uintptr_t)crossing + 4095) & ~(uintptr_t)4095) + 4096;
+        if (mprotect((void *)gap, 4096, PROT_NONE)) return 2;
+    }
     if (mode == 'b') crossing = resource_malloc((64ul << 20) + 8);
     if (mode == 'a') {
         if (!resource_malloc(32ul << 20)) return 2;
@@ -1367,6 +1445,16 @@ __asm__(
 /* Report only the pointer metadata, never touch the large allocations. */
 "mov $1,%eax; mov $1,%edi; mov %rsp,%rsi; mov $8,%edx; syscall\n"
 "patch_site: nop\n"
+"mov independent_value(%rip),%ecx; mov $42,%eax; xor %edx,%edx\n"
+".globl resource_fault\nresource_fault: div %ecx\n"
+"mov $1,%eax; mov $1,%edi; lea resource_done(%rip),%rsi; mov $1,%edx; syscall\n"
+"xor %edi,%edi; mov $60,%eax; syscall\n"
+".globl resource_constants, patch_constants, constant_dependency_store\n"
+"resource_constants:\npatch_constants: nop\n"
+"mov independent_value(%rip),%r9d; mov $1,%r10d; mov $128,%ecx\n"
+"1: mov $7,%r10d; mov $8,%r10d; mov $9,%r10d; mov $10,%r10d\n"
+"dec %ecx; jnz 1b\n"
+"constant_dependency_store: mov %r9d,constant_result(%rip)\n"
 "mov $1,%eax; mov $1,%edi; lea resource_done(%rip),%rsi; mov $1,%edx; syscall\n"
 "xor %edi,%edi; mov $60,%eax; syscall\n"
 ".section .rodata\nresource_done: .byte 120\n"
@@ -1388,78 +1476,166 @@ __asm__(
     return fixtures
 
 
+def test_native_repeated_constants_compact_without_losing_load_dependency(tmp_path, observation_resource_guests):
+    fixture = observation_resource_guests["small"]
+    result, records, _ = run_capture(tmp_path, fixture, ("c",), patch_symbol="patch_constants",
+                                     cap=2048)
+    assert result.returncode == 0 and result.stdout == b"x", result.stderr
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    constants = [r for r in records if r["kind"] == "def" and r["dst"] == 10]
+    assert len(constants) == 1 and constants[0]["src"] == []
+    assert len([r for r in records if r["kind"] == "branch"]) == 128
+    store, = [r for r in records if r["kind"] == "store" and
+              r["pc"] == fixture[2]["constant_dependency_store"]]
+    address = fixture[2]["independent_value"]
+    assert _stored_input_bytes(records, store) == set(range(address, address + 4))
+
+
+def _captured_segments(region):
+    if "segments" in region:
+        assert "data" not in region and "init" not in region
+        return region["segments"]
+    return [{"offset": 0, "data": region["data"], "init": region["init"]}]
+
+
 @pytest.mark.parametrize("case", ["global", "heap"])
-def test_native_individual_snapshot_refusal_identifies_demand(tmp_path, observation_resource_guests, case):
+def test_native_oversized_snapshot_is_explicitly_partial(tmp_path, observation_resource_guests, case):
     fixture = observation_resource_guests["global" if case == "global" else "small"]
     result, records, _ = run_capture(tmp_path, fixture, ("g" if case == "global" else "h",),
                                      perturb=0)
     assert result.returncode == 0 and result.stdout[8:] == b"x", result.stderr
-    assert len(result.stdout) == 9
-    assert records[-1] == {"kind": "end", "status": "snapshot-capacity"}
-    assert not any(row["kind"] == "patch" for row in records)
-    phases = _native_diagnostics(tmp_path)
-    refusal = phases["refusal"]
-    assert phases["patch"]["pc"] == refusal["pc"] == fixture[2]["patch_site"]
-    assert refusal["reason"] == "snapshot-capacity" and refusal["resource"] == "snapshot"
-    limit = phases["start"]["snapshot_limit_bytes"]
-    assert refusal["snapshot_limit_bytes"] == limit == 8 * 1024 * 1024
-    assert refusal["snapshot_bytes"] == refusal["retained_snapshots"] == refusal["visits"] == 0
-    assert refusal["finding_admitted"] is False
-    if case == "global":
-        assert refusal["detail"] == "global-stack"
-        assert refusal["global_bytes"] >= 9 * 1024 * 1024
-        assert refusal["global_bytes"] + refusal["stack_bytes"] > limit
-        assert refusal["heap_bytes"] == 0
-        assert all(refusal[key] == 0 for key in
-                   ("object_id", "generation", "object_base", "object_size", "object_site"))
-    else:
-        assert refusal["detail"] == "live-heap"
-        assert refusal["projected_bytes"] == (refusal["global_bytes"] +
-                                               refusal["stack_bytes"] + refusal["heap_bytes"])
-        assert refusal["projected_bytes"] <= limit
-        assert refusal["requested_bytes"] == refusal["object_size"] == 9 * 1024 * 1024
-        assert refusal["projected_bytes"] + refusal["requested_bytes"] > limit
-        assert refusal["object_base"] == int.from_bytes(result.stdout[:8], "little") > 0
-        assert refusal["object_id"] > 0 and refusal["generation"] > 0
-        assert refusal["object_site"] in {fixture[2]["resource_malloc_call"],
-                                           fixture[2]["resource_malloc_return"]}
-    assert phases["finish"]["status"] == phases["published"]["status"] == "snapshot-capacity"
+    patch, = [row for row in records if row["kind"] == "patch"]
+    assert patch["capture_complete"] is False
+    large, = [r for r in patch["regions"] if r["size"] >= 9 * 1024 * 1024]
+    assert large["kind"] == case and "segments" in large
+    assert large["segments"]
+    if case == "heap":
+        assert large["base"] == int.from_bytes(result.stdout[:8], "little")
+        assert large["object_id"] > 0 and large["generation"] > 0
+        assert large["state"] == "live" and large["lifetime_known"] is True
+    captured = 0
+    for region in patch["regions"]:
+        end = 0
+        for segment in _captured_segments(region):
+            data, init = bytes.fromhex(segment["data"]), bytes.fromhex(segment["init"])
+            assert len(init) == (len(data) + 7) // 8
+            assert end <= segment["offset"] <= region["size"] - len(data)
+            end = segment["offset"] + len(data)
+            captured += len(data)
+    assert 0 < captured <= 8 * 1024 * 1024
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    assert "refusal" not in _native_diagnostics(tmp_path)
 
 
-@pytest.mark.parametrize("case,size,detail", [
-    ("b", (64 << 20) + 8, "bitmap-oversize"),
-    ("a", 32 << 20, "shadow-aggregate"),
-], ids=["bitmap-oversize", "shadow-aggregate"])
-def test_native_allocation_refusal_identifies_bitmap_demand(tmp_path, observation_resource_guests,
-                                                          case, size, detail):
-    fixture = observation_resource_guests["small"]
-    result, records, _ = run_capture(tmp_path, fixture, (case,), perturb=0)
+def test_native_unreadable_object_page_is_an_explicit_gap(tmp_path, observation_resource_guests):
+    result, records, _ = run_capture(tmp_path, observation_resource_guests["small"], ("u",),
+                                     mode="snapshot", perturb=0)
     assert result.returncode == 0 and result.stdout[8:] == b"x", result.stderr
-    assert len(result.stdout) == 9
-    assert records[-1] == {"kind": "end", "status": "object-or-shadow-capacity"}
-    assert not any(row["kind"] == "patch" for row in records)
-    phases = _native_diagnostics(tmp_path)
-    refusal = phases["refusal"]
-    assert refusal["reason"] == "object-or-shadow-capacity"
-    assert refusal["resource"] == "shadow" and refusal["detail"] == detail
-    limit = phases["start"]["shadow_limit_bytes"]
-    assert refusal["shadow_limit_bytes"] == limit == 8 * 1024 * 1024
-    assert refusal["requested_bytes"] == (size + 7) // 8
-    assert refusal["object_size"] == size
-    assert refusal["object_base"] == int.from_bytes(result.stdout[:8], "little") > 0
-    assert refusal["object_id"] > 0 and refusal["generation"] > 0
-    assert refusal["object_site"] in {fixture[2]["resource_malloc_call"],
-                                       fixture[2]["resource_malloc_return"]}
-    assert refusal["realloc_credit_bytes"] == 0
-    assert refusal["address_wrap"] is False
-    assert refusal["bitmap_oversize"] is (case == "b")
-    assert refusal["shadow_exhausted"] is True
-    assert refusal["shadow_bytes"] <= limit
-    assert refusal["shadow_bytes"] + refusal["requested_bytes"] > limit
-    if case == "a":
-        assert refusal["requested_bytes"] <= limit
-        assert refusal["shadow_bytes"] >= 4 * 1024 * 1024
-        assert refusal["live_objects"] >= 1
-    assert refusal["finding_admitted"] is False
-    assert refusal["snapshot_bytes"] == refusal["retained_snapshots"] == 0
-    assert phases["finish"]["status"] == phases["published"]["status"] == "object-or-shadow-capacity"
+    patch, = [r for r in records if r["kind"] == "patch"]
+    base = int.from_bytes(result.stdout[:8], "little")
+    obj, = [r for r in patch["regions"] if r["kind"] == "heap" and r["base"] == base]
+    assert obj["size"] == 16384 and obj["state"] == "live"
+    assert obj["lifetime_known"] is False
+    gap = ((base + 4095) & ~4095) + 4096 - base
+    assert sum(len(bytes.fromhex(s["data"])) for s in obj["segments"]) == 16384 - 4096
+    assert all(s["offset"] + len(bytes.fromhex(s["data"])) <= gap or
+               s["offset"] >= gap + 4096 for s in obj["segments"])
+    assert patch["capture_complete"] is False
+    assert records[-1] == {"kind": "end", "status": "ok"}
+
+
+@pytest.mark.parametrize("case,size", [("b", (64 << 20) + 8), ("a", 32 << 20)],
+                         ids=["untouched-large", "aggregate-logical-size"])
+def test_native_large_allocations_use_lazy_shadow(tmp_path, observation_resource_guests, case, size):
+    result, records, _ = run_capture(tmp_path, observation_resource_guests["small"], (case,),
+                                     perturb=0)
+    assert result.returncode == 0 and result.stdout[8:] == b"x", result.stderr
+    patch, = [r for r in records if r["kind"] == "patch"]
+    obj, = [r for r in patch["regions"] if r["kind"] == "heap" and
+            r["base"] == int.from_bytes(result.stdout[:8], "little")]
+    assert obj["size"] == size and obj["state"] == "live"
+    assert obj["segments"]
+    assert all(not any(bytes.fromhex(s["init"])) for s in obj["segments"])
+    assert patch["capture_complete"] is False
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    assert "refusal" not in _native_diagnostics(tmp_path)
+
+
+def test_native_large_uniform_fill_and_copy_do_not_allocate_dense_shadow(tmp_path, observation_resource_guests):
+    result, records, _ = run_capture(tmp_path, observation_resource_guests["small"], ("v",),
+                                     mode="snapshot", perturb=0)
+    assert result.returncode == 0 and result.stdout[8:] == b"x", result.stderr
+    patch, = [r for r in records if r["kind"] == "patch"]
+    objects = [r for r in patch["regions"] if r["kind"] == "heap" and r["state"] == "live"
+               and r["size"] == 9 << 20]
+    assert len(objects) == 2
+    for obj in objects:
+        assert obj["segments"]
+        for segment in obj["segments"]:
+            data = bytes.fromhex(segment["data"])
+            assert data == bytes(len(data))
+            assert int.from_bytes(bytes.fromhex(segment["init"]), "little") == (1 << len(data)) - 1
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    assert "refusal" not in _native_diagnostics(tmp_path)
+
+
+def test_native_copy_overlap_and_realloc_retain_exact_init(tmp_path, observation_resource_guests):
+    result, records, _ = run_capture(tmp_path, observation_resource_guests["small"], ("i",),
+                                     mode="snapshot", perturb=0)
+    assert result.returncode == 0, result.stderr
+    patch, = [r for r in records if r["kind"] == "patch"]
+    heaps = [r for r in patch["regions"] if r["kind"] == "heap" and r["state"] == "live"]
+    src, = [r for r in heaps if r["size"] == 32]
+    dst, = [r for r in heaps if r["size"] == 48]
+    assert int.from_bytes(bytes.fromhex(src["init"]), "little") == 1 << 1
+    expected = (((1 << 32) - 1) & ~((1 << 17) - 1)) | (1 << 2)
+    assert int.from_bytes(bytes.fromhex(dst["init"]), "little") == expected
+    assert records[-1] == {"kind": "end", "status": "ok"}
+
+
+def test_native_large_calloc_realloc_extension_is_uninitialized(tmp_path, observation_resource_guests):
+    result, records, _ = run_capture(tmp_path, observation_resource_guests["small"], ("z",),
+                                     mode="snapshot", perturb=0)
+    assert result.returncode == 0, result.stderr
+    patch, = [r for r in records if r["kind"] == "patch"]
+    obj, = [r for r in patch["regions"] if r["kind"] == "heap" and r["state"] == "live"
+            and r["size"] == (64 << 20) + 32]
+    old_size = (64 << 20) + 8
+    assert any(s["offset"] <= old_size < s["offset"] + len(bytes.fromhex(s["data"]))
+               for s in obj["segments"])
+    for segment in obj["segments"]:
+        count = len(bytes.fromhex(segment["data"]))
+        initialized_count = min(count, max(0, old_size - segment["offset"]))
+        assert int.from_bytes(bytes.fromhex(segment["init"]), "little") == (1 << initialized_count) - 1
+    assert records[-1] == {"kind": "end", "status": "ok"}
+
+
+@pytest.mark.parametrize("image", ["small", "global"])
+def test_native_sparse_capture_plans_independent_field_across_perturbations(
+        tmp_path, observation_resource_guests, image):
+    from binradar.observation_analysis import plan_observations
+
+    fixture = observation_resource_guests[image]
+    runs = []
+    for case, argument, outcome in (("target", "p", "target_crash"), ("normal", "n", "normal")):
+        for perturb in (85, 170):
+            work = tmp_path / f"{case}-{perturb}"
+            work.mkdir()
+            result, records, _ = run_capture(work, fixture, (argument,), perturb=perturb,
+                                             fault_symbol="resource_fault")
+            assert result.returncode == (136 if case == "target" else 0), result.stderr
+            assert records[-1] == {"kind": "end", "status": "ok"}
+            patch, = [r for r in records if r["kind"] == "patch"]
+            assert patch["capture_complete"] is False
+            runs.append({"case_id": case, "outcome": outcome,
+                         "perturb": perturb, "records": records})
+    plan = plan_observations(runs, artifact_orig_sha256=hashlib.sha256(fixture[0].read_bytes()).hexdigest(),
+                             patch_location=fixture[2]["patch_site"],
+                             fault_reference=fixture[2]["resource_fault"])
+    assert plan["slots"], plan
+    assert any(slot["kind"] == "global" and slot["width"] == 4
+               and slot["rva"] == hex(fixture[2]["independent_value"])
+               for slot in plan["slots"])
+    assert plan["analysis_completeness"] == "partial" and plan["discovery_complete"] is False
+    assert any(row["code"] == "snapshot_byte_sampling" for row in plan["diagnostics"])
+    assert all(slot["evidence_complete"] is True for slot in plan["slots"])
