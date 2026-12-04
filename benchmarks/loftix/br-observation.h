@@ -44,7 +44,7 @@ struct brobs_object {
 	uint32_t site;
 	/* Links are index+1; zero terminates a bucket/retirement queue. */
 	uint32_t hash_next, hash_prev, retired_next, retired_prev;
-	uint8_t state; /* 0 empty, 1 live, 2 retired. Only retired entries are reused. */
+	uint8_t state; /* 0 empty, 1 live, 2 freed, 3 unobserved realloc result. */
 };
 struct brobs_call {
 	uint64_t old, size, stack_pointer;
@@ -56,7 +56,10 @@ static uint32_t brobs_buckets[BROBS_OBJECT_CAPACITY];
 static uint32_t brobs_object_count, brobs_retired_head, brobs_retired_tail;
 static struct brobs_call brobs_calls[BROBS_CALL_DEPTH];
 static uint64_t brobs_last[BROBS_ALLOC_SITE_COUNT ? BROBS_ALLOC_SITE_COUNT : 1];
-static unsigned brobs_call_depth, brobs_call_overflow;
+static unsigned brobs_call_depth, brobs_call_overflow, brobs_pending_allocations;
+static uint64_t brobs_overflow_stack_pointer;
+static uint32_t brobs_overflow_site;
+#define BROBS_NOT_ENTERED 4u
 static int brobs_tracker_failed;
 static int brobs_pipe[2] = {-1, -1};
 static struct stat brobs_pipe_identity;
@@ -102,7 +105,7 @@ static struct brobs_object *brobs_object_slot(uint64_t begin)
 {
 	struct brobs_object *object = brobs_exact(begin);
 	if (object) {
-		if (object->state == 2) brobs_unretire(object);
+		if (object->state >= 2) brobs_unretire(object);
 		return object;
 	}
 	uint32_t link;
@@ -144,7 +147,12 @@ static void brobs_retire(uint64_t begin)
 {
 	if (!begin) return;
 	struct brobs_object *object = brobs_exact(begin);
-	if (!object || object->state != 1) return;
+	if (!object) return;
+	if (object->state == 3) {
+		object->state = 2; /* Already queued, now genuinely proved freed. */
+		return;
+	}
+	if (object->state != 1) return;
 	object->state = 2;
 	uint32_t link = (uint32_t)(object - brobs_objects) + 1;
 	object->retired_prev = brobs_retired_tail;
@@ -153,49 +161,105 @@ static void brobs_retire(uint64_t begin)
 	brobs_retired_tail = link;
 }
 
+/* An allocator entry with no main return can still invalidate a known old
+ * realloc object. Forget its liveness locally, without inventing FREED or a
+ * successful size and without poisoning unrelated tracked objects. */
+static void brobs_forget_realloc(uint64_t begin)
+{
+	struct brobs_object *object = brobs_exact(begin);
+	if (!object || object->state != 1) return;
+	brobs_retire(begin);
+	object->state = 3;
+}
+
 /* Supported execution model: single guest thread, bounded nested calls.
  * Lost live capacity/nesting poisons tracking: unknown lifetimes cannot be
  * recovered by reclaiming tombstones after an allocation was missed. */
-void brobs_alloc_enter(uint32_t site, uint32_t kind, uint64_t rdi, uint64_t rsi,
-                       uint64_t stack_pointer)
+void brobs_alloc_arm(uint32_t site, uint64_t stack_pointer)
 {
 	brobs_lock();
 	if (brobs_call_depth == BROBS_CALL_DEPTH || brobs_call_overflow) {
+		if (!brobs_call_overflow) {
+			brobs_overflow_stack_pointer = stack_pointer;
+			brobs_overflow_site = site;
+		}
 		++brobs_call_overflow;
 		brobs_tracker_failed = 1;
 		mutex_unlock(&brobs_mutex);
 		return;
 	}
-	struct brobs_call call = {.site = site, .kind = kind, .stack_pointer = stack_pointer};
-	call.invalid = !brobs_site_valid(site) || kind > 3;
-	switch (kind) {
-	case 0: call.size = rdi; break;
-	case 1: call.invalid |= __builtin_mul_overflow(rdi, rsi, &call.size); break;
-	case 2: call.old = rdi; call.size = rsi; break;
-	case 3: brobs_retire(rdi); break;
+	brobs_calls[brobs_call_depth++] = (struct brobs_call){
+		.site = site, .kind = BROBS_NOT_ENTERED, .stack_pointer = stack_pointer};
+	mutex_unlock(&brobs_mutex);
+}
+
+void brobs_alloc_entry(uint32_t kind, uint64_t rdi, uint64_t rsi,
+                       uint64_t stack_pointer)
+{
+	brobs_lock();
+	/* A canonical non-PIE PLT address can also be called from inside libc.
+	 * Only a matching armed main CALL has an observable return boundary.
+	 * Never adopt a DSO-internal entry or reinterpret its caller's RAX. */
+	if (kind == 3) brobs_retire(rdi);
+	if (stack_pointer > UINT64_MAX - 8 || brobs_call_overflow || !brobs_call_depth) {
+		if (kind == 2) brobs_forget_realloc(rdi);
+		mutex_unlock(&brobs_mutex);
+		return;
 	}
-	brobs_calls[brobs_call_depth++] = call;
-	if (!brobs_site_valid(site) || kind > 3) brobs_tracker_failed = 1;
+	struct brobs_call *call = &brobs_calls[brobs_call_depth - 1];
+	if (call->stack_pointer != stack_pointer + 8) {
+		if (kind == 2) brobs_forget_realloc(rdi);
+		mutex_unlock(&brobs_mutex);
+		return;
+	}
+	if (call->kind != BROBS_NOT_ENTERED) {
+		mutex_unlock(&brobs_mutex);
+		return;
+	}
+	/* Arguments here are the actual request, after wrapper transformations.
+	 * Match post-RET SP without reading or rewriting the return address. */
+	call->kind = kind;
+	call->invalid = kind > 3;
+	switch (kind) {
+	case 0: call->size = rdi; break;
+	case 1: call->invalid |= __builtin_mul_overflow(rdi, rsi, &call->size); break;
+	case 2: call->old = rdi; call->size = rsi; break;
+	case 3: break; /* Retired at entry even for an unarmed DSO caller. */
+	}
+	++brobs_pending_allocations;
+	if (kind > 3) brobs_tracker_failed = 1;
 	mutex_unlock(&brobs_mutex);
 }
 
 void brobs_alloc_leave(uint32_t site, uint64_t rax, uint64_t stack_pointer)
 {
 	brobs_lock();
-	if (brobs_call_overflow) {
-		--brobs_call_overflow;
+	if (!brobs_site_valid(site)) {
 		mutex_unlock(&brobs_mutex);
 		return;
 	}
-	/* A return PC can also be a branch join that skipped this call. Match
-	 * both the call site and its original SP, including recursive frames. */
+	if (brobs_call_overflow) {
+		/* Arbitrary return/join hooks inside the overflowing frame do not
+		 * consume it. Its exact outer boundary restores frame accounting. */
+		if (stack_pointer == brobs_overflow_stack_pointer && site == brobs_overflow_site)
+			brobs_call_overflow = 0;
+		mutex_unlock(&brobs_mutex);
+		return;
+	}
+	/* A return PC can also be a branch join that skipped this CALL. Match
+	 * both its armed site and original SP, including recursive frames.
+	 * An armed wrapper that never reached an allocator simply pops here. */
 	if (!brobs_call_depth || brobs_calls[brobs_call_depth - 1].site != site
 	    || brobs_calls[brobs_call_depth - 1].stack_pointer != stack_pointer) {
 		mutex_unlock(&brobs_mutex);
 		return;
 	}
 	const struct brobs_call call = brobs_calls[--brobs_call_depth];
+	if (call.kind == BROBS_NOT_ENTERED) goto done;
+	--brobs_pending_allocations;
 	if (call.invalid || call.kind == 3) goto done;
+	struct brobs_object *old = call.kind == 2 ? brobs_exact(call.old) : NULL;
+	uint64_t previous_extent = old && old->state == 1 ? old->extent : 0;
 	/* Linux/glibc realloc(p,0) retires p on NULL too. Positive-size failure
 	 * preserves the old object, prefix and last successful site pointer. */
 	if (call.kind == 2 && (rax || !call.size)) brobs_retire(call.old);
@@ -211,13 +275,13 @@ void brobs_alloc_leave(uint32_t site, uint64_t rax, uint64_t stack_pointer)
 	}
 	uint64_t extent = call.size;
 	/* Retain an in-place shrink's previous extent as OOB evidence. */
-	if (call.kind == 2 && call.old == rax && object->state && object->extent > extent)
-		extent = object->extent;
+	if (call.kind == 2 && call.old == rax && previous_extent > extent)
+		extent = previous_extent;
 	object->size = call.size;
 	object->extent = extent;
-	object->site = call.site;
+	object->site = site;
 	object->state = 1;
-	brobs_last[call.site] = rax;
+	brobs_last[site] = rax;
  done:
 	mutex_unlock(&brobs_mutex);
 }
@@ -316,7 +380,7 @@ static int brobs_add(uint64_t base, int64_t offset, uint64_t *out)
 static struct brobs_object *brobs_containing(uint64_t address)
 {
 	struct brobs_object *exact = brobs_exact(address);
-	if (exact && exact->state == 1) return exact;
+	if (exact && (exact->state == 1 || exact->state == 3)) return exact;
 	struct brobs_object *retired = exact && exact->state ? exact : NULL;
 	for (unsigned i = 0; i < brobs_object_count; ++i) {
 		struct brobs_object *object = &brobs_objects[i];
@@ -332,6 +396,7 @@ static struct brobs_object *brobs_containing(uint64_t address)
 static int brobs_object_range(const struct brobs_object *object, uint64_t address, size_t width)
 {
 	if (object->state == 2) return BR_OBS_FREED;
+	if (object->state == 3) return BR_OBS_UNMAPPED;
 	if (address < object->begin || address - object->begin > object->size
 	    || width > object->size - (address - object->begin)) return BR_OBS_OOB;
 	return BR_OBS_OK;
@@ -384,14 +449,14 @@ static int brobs_checked_read(const struct STATE *state, uint64_t bias, uint64_t
 		/* Known FREED/OOB takes priority even while tracking is pending/failed. */
 		status = brobs_object_range(object, address, width);
 		if (status) return status;
-		if (brobs_tracker_failed || brobs_call_depth || brobs_call_overflow)
+		if (brobs_tracker_failed || brobs_pending_allocations || brobs_call_overflow)
 			return BR_OBS_UNMAPPED;
 	} else if (!brobs_global_range(bias, address, width)
 	           && !brobs_stack_range(state, address, width)) {
 		/* Only deref_chain payloads may probe untracked mapped storage.
 		 * The exact private syscall capability is already kernel/QASAN-safe;
 		 * readable bytes do not establish object bounds or initialization. */
-		if (!payload || brobs_tracker_failed || brobs_call_depth || brobs_call_overflow)
+		if (!payload || brobs_tracker_failed || brobs_pending_allocations || brobs_call_overflow)
 			return BR_OBS_UNMAPPED;
 	}
 	return brobs_read(address, width, value);
@@ -436,7 +501,7 @@ static int brobs_hop(const struct STATE *state, uint64_t bias, uint64_t base,
 	if (object) {
 		status = brobs_object_range(object, address, width);
 		if (status) return status;
-		if (brobs_tracker_failed || brobs_call_depth || brobs_call_overflow)
+		if (brobs_tracker_failed || brobs_pending_allocations || brobs_call_overflow)
 			return BR_OBS_UNMAPPED;
 		return brobs_read(address, width, out);
 	}
@@ -483,7 +548,7 @@ static int brobs_slot_value(const struct STATE *state, uint64_t bias,
 			if (!object) return BR_OBS_UNMAPPED;
 			status = brobs_object_range(object, value, 1);
 			if (status) return status;
-			if (brobs_tracker_failed || brobs_call_depth || brobs_call_overflow)
+			if (brobs_tracker_failed || brobs_pending_allocations || brobs_call_overflow)
 				return BR_OBS_UNMAPPED;
 			switch (slot->meta_op) {
 			case BROBS_OBJ_SIZE: value = object->size; break;

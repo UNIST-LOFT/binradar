@@ -1,5 +1,6 @@
 import math
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -44,6 +45,38 @@ def e9_metadata_keys(prefix: str) -> Tuple[str, str]:
     upper = E9_METADATA_PREFIXES[prefix]
     return (f"{upper}_E9_EXCLUDE_RANGES",
             f"{upper}_E9_RELOCATED_CALL_JUMPS")
+
+
+def e9_relative_address(address: int) -> int:
+    """Decode a uint64 E9 coordinate to its signed image-relative offset."""
+    if type(address) is not int or not -(1 << 63) <= address < 1 << 64:
+        raise ValueError("E9 coordinate must fit signed/encoded 64 bits")
+    return address - (1 << 64) if address >= 1 << 63 else address
+
+
+def e9_encoded_address(address: int) -> int:
+    """Canonical uint64 two's-complement representation of an E9 offset."""
+    return e9_relative_address(address) & ((1 << 64) - 1)
+
+
+def parse_e9_relative_ranges(value: str) -> List[Tuple[int, int]]:
+    """Parse exact unsigned-hex wire intervals in signed relative order.
+
+    A range ending at or crossing image offset zero has encoded start >
+    encoded end; only decoded signed endpoints determine its validity.
+    """
+    if not value:
+        return []
+    ranges = []
+    for token in value.split(","):
+        match = re.fullmatch(r"0x([0-9a-fA-F]+)-0x([0-9a-fA-F]+)", token)
+        if match is None:
+            raise ValueError(f"malformed E9 exclude range {token!r}")
+        start, end = (e9_relative_address(int(bound, 16)) for bound in match.groups())
+        if start >= end:
+            raise ValueError(f"invalid E9 exclude range {token!r}: start must be < end")
+        ranges.append((start, end))
+    return ranges
 
 
 def set_e9_metadata(env: Dict[str, str], prefix: str,

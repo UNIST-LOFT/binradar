@@ -10,6 +10,8 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 import json
 from struct import unpack_from
+from time import monotonic
+from typing import Callable
 
 
 _REGS = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
@@ -27,6 +29,10 @@ _MAX_POINTER_CELLS = 256
 _MAX_UNRESOLVED = 1024
 _ROLE = {"direct_fault": 0, "control_dep": 1, "addr_dep": 2}
 _U64 = (1 << 64) - 1
+
+
+class _BudgetExpired(Exception):
+    pass
 
 
 class _Reject(Exception):
@@ -102,6 +108,19 @@ class _Visit:
         self._bases = [r.base for r in self._live]
         self._retired = sorted((r for r in self.regions if r.state == "freed"),
                                key=lambda r: (r.generation, r.object_id), reverse=True)
+        self._edges = {}
+        self._pointers = {}
+        self._access_paths = None
+        sites = defaultdict(list)
+        for region in self.regions:
+            if region.kind == "heap" and region.site is not None:
+                sites[region.site].append(region)
+        self._sites = {}
+        for site, objects in sites.items():
+            latest = max(objects, key=lambda r: (r.generation, r.object_id))
+            self._sites[site] = (latest if sum(
+                (r.generation, r.object_id) == (latest.generation, latest.object_id)
+                for r in objects) == 1 else None)
 
     def region(self, addr):
         # Live regions do not overlap; retired allocations can overlap on reuse.
@@ -143,9 +162,9 @@ class _Visit:
         if region is None:
             return False
         off = addr - region.base
-        for pointer in region.pointers:
-            if off < pointer + 8 and pointer < off + width:
-                return True
+        index = bisect_left(region.pointers, off + width)
+        if index and off < region.pointers[index - 1] + 8:
+            return True
         # Reject fragments of an untagged, aligned live pointer as well.
         start = (addr // 8) * 8
         for cell in range(start, addr + width, 8):
@@ -155,12 +174,14 @@ class _Visit:
         return False
 
 
-def _parse_regions(records):
+def _parse_regions(records, check=lambda: None):
     if not isinstance(records, list) or len(records) > _MAX_REGIONS:
         raise _Reject("snapshot_capacity")
     regions = []
     total = 0
-    for record in records:
+    for index, record in enumerate(records):
+        if index % 256 == 0:
+            check()
         kind = record["kind"]
         if kind not in ("heap", "global", "stack"):
             raise _Reject("unsupported_region")
@@ -324,7 +345,10 @@ def _event(record):
         raise _Reject("malformed_trace")
 
 
-def _parse_run(run, patch_location, fault_reference):
+def _parse_run(run, patch_location, fault_reference, check=lambda: None):
+    stability_only = run.get("stability_only", False)
+    if type(stability_only) is not bool or (stability_only and run.get("perturb") != 170):
+        raise _Reject("malformed_run")
     if (not isinstance(run["case_id"], str) or not run["case_id"] or
             len(run["case_id"]) > 256 or run["outcome"] not in ("target_crash", "normal") or
             type(run["perturb"]) is not int or run["perturb"] not in (85, 170)):
@@ -344,7 +368,10 @@ def _parse_run(run, patch_location, fault_reference):
     fault_count = 0
     events = 0
     snapshot_bytes = 0
-    for record in records[1:-1]:
+    for record_index in range(1, len(records) - 1):
+        if record_index % 256 == 1:
+            check()
+        record = records[record_index]
         if not isinstance(record, dict):
             raise _Reject("malformed_trace")
         if record.get("status", "ok") != "ok":
@@ -364,7 +391,7 @@ def _parse_run(run, patch_location, fault_reference):
                 raise _Reject("malformed_trace")
             for reg in regs:
                 _integer(reg)
-            regions = _parse_regions(record["regions"])
+            regions = _parse_regions(record["regions"], check)
             snapshot_bytes += sum(len(region.data) for region in regions)
             if snapshot_bytes > _MAX_BYTES:
                 raise _Reject("snapshot_capacity")
@@ -380,11 +407,15 @@ def _parse_run(run, patch_location, fault_reference):
             visits[-1].events.append(record)
             if record["kind"] == "fault":
                 fault_count += 1
-                if record["pc"] != fault_reference:
+                if not stability_only and record["pc"] != fault_reference:
                     raise _Reject("fault_reference_mismatch")
     if not visits:
         raise _Reject("patch_not_visited")
-    if fault_count != (run["outcome"] == "target_crash"):
+    if stability_only:
+        # Replay supplies snapshots, never slicing or outcome evidence.
+        for visit in visits:
+            visit.events = []
+    elif fault_count != (run["outcome"] == "target_crash"):
         raise _Reject("fault_outcome_mismatch")
     return visits
 
@@ -392,7 +423,7 @@ def _parse_run(run, patch_location, fault_reference):
 # Labels keep expression cooccurrence (group) separate from completeness
 # (origin). Each fault input is independent; a branch's operands stay together.
 # Memory spans are half-open and split exactly at overlapping writes.
-def _slice(visit, normals):
+def _slice(visit, normals, check=lambda: None):
     events = visit.events
     fault = events[-1]
     registers = defaultdict(set)
@@ -448,6 +479,8 @@ def _slice(visit, normals):
                     unknown((dep,), reason, pc)
 
     for index in range(len(events) - 2, -1, -1):
+        if index % 256 == 0:
+            check()
         event = events[index]
         kind = event["kind"]
         if kind == "branch" and index in selected:
@@ -604,12 +637,14 @@ def _slice(visit, normals):
     return registers, memory, metadata, postread, unresolved, lifetime_barrier
 
 
-def _pointer_cells(visit, region):
+def _pointer_cells(visit, region, check=lambda: None):
     # Examine the full captured region; only successful edges consume budget.
     # Tagged (possibly unaligned) cells come first, without copying all offsets.
     edges = 0
     for offsets in (region.pointers, range((-region.base) % 8, region.size - 7, 8)):
-        for off in offsets:
+        for index, off in enumerate(offsets):
+            if index % 256 == 0:
+                check()
             if isinstance(offsets, range) and region.pointers:
                 index = bisect_left(region.pointers, off)
                 if index < len(region.pointers) and region.pointers[index] == off:
@@ -628,7 +663,7 @@ def _pointer_cells(visit, region):
 def _path_rank(slot):
     kind = slot["kind"]
     if kind in ("global", "reg"):
-        return (0, 0, _canonical(slot))
+        return 0, 0
     root = slot["root"]["kind"]
     depth = len(slot["offsets"])
     stack_register = root == "reg" and slot["root"]["reg"] in ("rsp", "rbp")
@@ -636,89 +671,121 @@ def _path_rank(slot):
             1 if root == "reg" and depth <= 1 else
             2 if root == "global" and depth <= 1 else
             3 if root in ("reg", "global") else 4 if root == "stack" else 5)
-    return tier, depth, _canonical(slot)
+    return tier, depth
 
 
-def _paths(visit, target, width, signed, *, metadata=False, allocator_returns=None):
-    """Yield deterministic bounded root-relative paths, never concrete addresses."""
+class _AccessPaths:
+    """One incremental, shortest-path forest per snapshot, shared by all leaves."""
+
+    def __init__(self, visit, allocator_returns, check):
+        self.visit = visit
+        self.allocator_returns = allocator_returns
+        self.check = check
+        self.by_region = defaultdict(list)
+        self.limited = False
+        self.walk = self._walk()
+
+    def edges(self, region):
+        key = id(region)
+        if key not in self.visit._edges:
+            edges = tuple(_pointer_cells(self.visit, region, self.check))
+            self.visit._edges[key] = edges
+            if len(edges) == _MAX_POINTER_CELLS:
+                self.limited = True
+        return self.visit._edges[key]
+
+    def _roots(self):
+        visit = self.visit
+        for reg, value in enumerate(visit.regs):
+            if visit.region(value) is not None:
+                yield {"kind": "reg", "reg": _REGS[reg]}, value
+        for region in sorted(visit.regions, key=lambda r: (r.kind, r.base)):
+            self.check()
+            if region.state != "live" or region.kind not in ("global", "stack"):
+                continue
+            for off, value in self.edges(region):
+                if region.kind == "global":
+                    root = {"kind": "global", "rva": hex(region.base + off - visit.bias)}
+                else:
+                    offset = region.base + off - visit.regs[4]
+                    if not 0 <= offset <= 4096 - 8:
+                        continue
+                    root = {"kind": "stack", "offset": offset}
+                yield root, value
+        for site, latest in sorted(visit._sites.items()):
+            if latest is not None and (self.allocator_returns is None or site in self.allocator_returns):
+                yield {"kind": "alloc_site", "site_pc": hex(site), "selection": "last"}, latest.base
+
+    def _walk(self):
+        queue = deque()
+        seen = set()
+
+        def add(root_id, root, pointer, offsets):
+            marker = root_id, pointer
+            if marker in seen:
+                return None
+            if len(seen) >= _MAX_SEARCH:
+                self.limited = True
+                return None
+            seen.add(marker)
+            obj = self.visit.region(pointer)
+            if obj is None:
+                return None
+            entry = (root_id, root, pointer, offsets, obj)
+            queue.append(entry)
+            self.by_region[id(obj)].append((root, pointer, offsets))
+            return entry
+
+        # Visit every direct root before spending the search budget on children.
+        # Duplicate edges are collapsed when enqueued, not after path explosion.
+        for root_id, (root, pointer) in enumerate(self._roots()):
+            self.check()
+            entry = add(root_id, root, pointer, ())
+            if entry is not None:
+                yield entry
+            elif len(seen) >= _MAX_SEARCH:
+                break
+        while queue:
+            self.check()
+            root_id, root, pointer, offsets, obj = queue.popleft()
+            if len(offsets) >= 4 or obj.state != "live":
+                continue
+            for off, value in self.edges(obj):
+                entry = add(root_id, root, value, offsets + (obj.base + off - pointer,))
+                if entry is not None:
+                    yield entry
+
+    def paths(self, region):
+        yield from self.by_region.get(id(region), ())
+        if self.walk is not None:
+            for _, root, pointer, offsets, obj in self.walk:
+                if obj is region:
+                    yield root, pointer, offsets
+            self.walk = None
+        if self.limited:
+            raise _Reject("search_capacity")
+
+
+def _paths(visit, target, width, signed, *, metadata=False, allocator_returns=None,
+           check=lambda: None):
+    """Yield bounded root-relative paths; share graph discovery across targets."""
     region = visit.region(target)
     if region is None:
         return
     if not metadata and region.kind == "global":
         yield {"kind": "global", "rva": hex(target - visit.bias),
                "width": width, "signed": signed}
-    roots = []
-    root_limit = False
-    for reg, value in enumerate(visit.regs):
-        pointed = visit.region(value)
-        if pointed is not None and pointed.kind in ("heap", "global", "stack"):
-            roots.append(({"kind": "reg", "reg": _REGS[reg]}, value))
-    for cell_region in sorted(visit.regions, key=lambda r: (r.kind, r.base)):
-        if cell_region.state != "live" or cell_region.kind not in ("global", "stack"):
-            continue
-        for off, value in _pointer_cells(visit, cell_region):
-            if len(roots) >= _MAX_SEARCH:
-                root_limit = True
-                break
-            if cell_region.kind == "global":
-                root = {"kind": "global", "rva": hex(cell_region.base + off - visit.bias)}
-            else:
-                offset = cell_region.base + off - visit.regs[4]
-                if not 0 <= offset <= 4096 - 8:
-                    continue
-                root = {"kind": "stack", "offset": offset}
-            roots.append((root, value))
-    sites = defaultdict(list)
-    for obj in visit.regions:
-        if obj.kind == "heap" and obj.site is not None:
-            sites[obj.site].append(obj)
-    for site, objects in sorted(sites.items()):
-        if allocator_returns is not None and site not in allocator_returns:
-            continue
-        latest = max(objects, key=lambda r: (r.generation, r.object_id))
-        if sum((r.generation, r.object_id) == (latest.generation, latest.object_id)
-               for r in objects) != 1:
-            continue
-        if len(roots) >= _MAX_SEARCH:
-            root_limit = True
-            break
-        roots.append(({"kind": "alloc_site", "site_pc": hex(site),
-                       "selection": "last"}, latest.base))
-    # Separate visited sets preserve alternative roots for cross-run stability
-    # filtering. Within a root, BFS retains the shortest pointer path.
-    queue = deque((root, value, [], frozenset()) for root, value in roots)
-    searched = 0
-    while queue:
-        root, pointer, offsets, seen = queue.popleft()
-        searched += 1
-        if searched > _MAX_SEARCH:
-            raise _Reject("search_capacity")
-        obj = visit.region(pointer)
-        if obj is None:
-            continue
-        marker = (obj.base, obj.generation, pointer - obj.base)
-        if marker in seen:
-            continue
-        seen = seen | {marker}
-        if obj is region and (metadata or target + width <= obj.base + obj.size):
-            if metadata:
-                # The current pointer, including its interior offset, defines
-                # remaining bytes. No synthetic leaf address is dereferenced.
-                for operation in ("obj_size", "obj_remaining", "is_live"):
-                    yield {"kind": "heap_meta", "root": root, "offsets": offsets,
-                           "meta_op": operation, "width": 8, "signed": False}
-            else:
-                yield {"kind": "deref_chain", "root": root,
-                       "offsets": offsets + [target - pointer],
-                       "width": width, "signed": signed}
-        if len(offsets) >= (4 if metadata else 3) or obj.state != "live":
-            continue
-        for off, value in _pointer_cells(visit, obj):
-            queue.append((root, value, offsets + [obj.base + off - pointer], seen))
-            if len(queue) + searched > _MAX_SEARCH:
-                raise _Reject("search_capacity")
-    if root_limit:
-        raise _Reject("search_capacity")
+    if visit._access_paths is None:
+        visit._access_paths = _AccessPaths(visit, allocator_returns, check)
+    for root, pointer, offsets in visit._access_paths.paths(region):
+        if metadata:
+            for operation in ("obj_size", "obj_remaining", "is_live"):
+                yield {"kind": "heap_meta", "root": root, "offsets": list(offsets),
+                       "meta_op": operation, "width": 8, "signed": False}
+        elif len(offsets) <= 3 and target + width <= region.base + region.size:
+            yield {"kind": "deref_chain", "root": root,
+                   "offsets": [*offsets, target - pointer],
+                   "width": width, "signed": signed}
 
 
 def _root_pointer(visit, root):
@@ -730,17 +797,46 @@ def _root_pointer(visit, root):
     elif kind == "stack":
         addr = visit.regs[4] + root["offset"]
     else:
-        objects = [r for r in visit.regions if r.kind == "heap" and
-                   r.site == int(root["site_pc"], 16)]
-        if not objects:
+        site = int(root["site_pc"], 16)
+        if site not in visit._sites:
             return "UNMAPPED", None
-        latest = max(objects, key=lambda r: (r.generation, r.object_id))
-        if sum((r.generation, r.object_id) == (latest.generation, latest.object_id)
-               for r in objects) != 1:
+        latest = visit._sites[site]
+        if latest is None:
             return "AMBIGUOUS_ALLOC_SITE", None
         return "OK", latest.base
     status, value, _ = visit.read(addr, 8)
     return status, value
+
+
+def _resolve_pointer(visit, root, steps):
+    key = (tuple(root.items()), tuple(steps))
+    cached = visit._pointers.get(key)
+    if cached is not None:
+        status, pointer, shadow_gap = cached
+        visit._shadow_gap |= shadow_gap
+        return status, pointer
+    status, pointer = _root_pointer(visit, root)
+    if status == "OK":
+        for offset in steps:
+            if pointer == 0:
+                status = "NULL"
+                break
+            pointed = visit.region(pointer)
+            if pointed is not None and not pointed.lifetime_known:
+                status = "UNKNOWN_LIFETIME"
+                break
+            status, pointer, _ = visit.read(pointer + offset, 8)
+            if status != "OK":
+                break
+        if status == "OK":
+            if pointer == 0:
+                status = "NULL"
+            else:
+                pointed = visit.region(pointer)
+                if pointed is not None and not pointed.lifetime_known:
+                    status = "UNKNOWN_LIFETIME"
+    visit._pointers[key] = status, pointer, visit._shadow_gap
+    return status, pointer
 
 
 def _evaluate(visit, slot):
@@ -757,24 +853,10 @@ def _evaluate(visit, slot):
         if kind == "global":
             addr = visit.bias + int(slot["rva"], 16)
         else:
-            status, pointer = _root_pointer(visit, slot["root"])
+            steps = slot["offsets"] if kind == "heap_meta" else slot["offsets"][:-1]
+            status, pointer = _resolve_pointer(visit, slot["root"], steps)
             if status != "OK":
                 return status, None, None
-            steps = slot["offsets"] if kind == "heap_meta" else slot["offsets"][:-1]
-            for offset in steps:
-                if pointer == 0:
-                    return "NULL", None, None
-                pointed = visit.region(pointer)
-                if pointed is not None and not pointed.lifetime_known:
-                    return "UNKNOWN_LIFETIME", None, None
-                status, pointer, _ = visit.read(pointer + offset, 8)
-                if status != "OK":
-                    return status, None, None
-            if pointer == 0:
-                return "NULL", None, None
-            pointed = visit.region(pointer)
-            if pointed is not None and not pointed.lifetime_known:
-                return "UNKNOWN_LIFETIME", None, None
             if kind == "heap_meta":
                 region = visit.region(pointer)
                 if region is None or region.kind != "heap":
@@ -838,7 +920,9 @@ def _separation(visits, values, indexes):
 def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                       patch_location: int, fault_reference: int,
                       max_slots: int = 64,
-                      allocator_returns: set[int] | None = None) -> dict:
+                      allocator_returns: set[int] | None = None,
+                      deadline: float | None = None,
+                      checkpoint: Callable[[dict], None] | None = None) -> dict:
     """Discover bounded fault-slice ingredients, including admissible K=0 plans.
 
     Both perturbations are required per case. Scalar-GPR collisions and
@@ -849,6 +933,11 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
     and unresolved dependencies exclude only affected candidates/origins.
     allocator_returns, when supplied, limits allocator-site roots to hookable
     return PCs; other roots do not depend on allocator-site proof.
+    deadline is an absolute time.monotonic() deadline. checkpoint synchronously
+    consumes a borrowed plan containing only fully evaluated slots; intermediate
+    plans are explicitly partial. Neither callback nor deadline renews a budget.
+    stability_only=True is restricted to perturbation 170: its completed patch
+    snapshots validate values, never supply fault slices or outcome labels.
     """
     _integer(patch_location)
     _integer(fault_reference)
@@ -867,11 +956,27 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
         plan["unresolved_origins"].sort(key=lambda item: (
             item["case_id"], item["perturb"], item["hit_id"], item["origin"], item["reason"], item["pc"]))
 
-    def fail(code, **context):
-        plan["analysis_status"] = code
-        plan["diagnostics"].append({"code": code, **context})
+    def finish():
         order_unresolved()
+        if checkpoint is not None:
+            checkpoint(plan)
         return plan
+
+    def limited(code, **context):
+        plan["analysis_completeness"] = "partial"
+        plan["discovery_complete"] = False
+        diagnostic = {"code": code, **context}
+        if diagnostic not in plan["diagnostics"]:
+            plan["diagnostics"].append(diagnostic)
+
+    def check():
+        if deadline is not None and monotonic() >= deadline:
+            raise _BudgetExpired
+
+    def fail(code, **context):
+        limited(code, **context)
+        plan["analysis_status"] = code
+        return finish()
 
     unresolved_seen = set()
 
@@ -894,6 +999,7 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
     visits = []
     by_case = defaultdict(dict)
     excluded_cases = {}
+    stability_cases = set()
     try:
         if not isinstance(runs, list) or not runs or len(runs) > 128:
             raise _Reject("corpus_capacity" if runs else "empty_corpus")
@@ -906,7 +1012,9 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
             if perturb in by_case[case]:
                 raise _Reject("duplicate_case_perturbation")
             try:
-                parsed = _parse_run(run, patch_location, fault_reference)
+                parsed = _parse_run(run, patch_location, fault_reference, check)
+                if run.get("stability_only", False):
+                    stability_cases.add(case)
             except (_Reject, KeyError, TypeError, ValueError, AttributeError, OverflowError) as error:
                 reason = error.code if isinstance(error, _Reject) else "malformed_trace"
                 excluded_cases.setdefault(case, reason)
@@ -920,13 +1028,23 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                     reason = "missing_perturbation_run"
                 else:
                     left, right = replays[85], replays[170]
-                    if left[-1].outcome != right[-1].outcome:
+                    stability_only = case in stability_cases
+                    if not stability_only and left[-1].outcome != right[-1].outcome:
                         reason = "perturbation_outcome_mismatch"
                     elif [v.hit for v in left] != [v.hit for v in right]:
-                        reason = "perturbation_visit_mismatch"
+                        common = {v.hit for v in left} & {v.hit for v in right}
+                        limited("perturbation_visit_mismatch", case_id=case)
+                        if not common:
+                            reason = "perturbation_visit_mismatch"
+                        else:
+                            left = replays[85] = [v for v in left if v.hit in common]
+                            right = replays[170] = [v for v in right if v.hit in common]
+                    if stability_only:
+                        for visit in right:
+                            visit.outcome = left[-1].outcome
             if reason:
                 excluded_cases[case] = reason
-                plan["diagnostics"].append({"code": reason, "case_id": case})
+                limited(reason, case_id=case)
                 continue
             visits.extend(left)
             visits.extend(right)
@@ -935,6 +1053,9 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
             del by_case[case]
         if any(count > 32 for count in outcomes.values()):
             raise _Reject("corpus_capacity")
+    except _BudgetExpired:
+        limited("analysis_budget_exhausted")
+        return finish()
     except _Reject as error:
         return fail(error.code)
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
@@ -947,7 +1068,8 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
     collisions = defaultdict(list)
     normal_indexes = defaultdict(list)
     for index, visit in enumerate(visits):
-        collisions[(visit.perturb, _scalar_gprs(visit))].append(index)
+        if visit.perturb == 85:
+            collisions[_scalar_gprs(visit)].append(index)
         if visit.outcome == "normal":
             normal_indexes[visit.perturb].append(index)
     collision_groups = [indexes for indexes in collisions.values()
@@ -967,14 +1089,124 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
     main_livein = False
     unreachable_targets = 0
 
-    def limited(code, **context):
-        plan["analysis_completeness"] = "partial"
-        plan["discovery_complete"] = False
-        diagnostic = {"code": code, **context}
-        if diagnostic not in plan["diagnostics"]:
-            plan["diagnostics"].append(diagnostic)
+    visit_indexes = {(v.case, v.perturb, v.hit): i for i, v in enumerate(visits)}
+    pairs = [(visit_indexes[(case, 85, v.hit)], visit_indexes[(case, 170, v.hit)])
+             for case, replays in by_case.items() for v in replays[85]]
+    primary_indexes = [i for i, visit in enumerate(visits) if visit.perturb == 85]
+    last_checkpoint = None
+
+    def evaluate_entry(entry):
+        slot = entry["slot"]
+        values = []
+        shadow_gaps = 0
+        for index, visit in enumerate(visits):
+            if index % 32 == 0:
+                check()
+            values.append(_evaluate(visit, slot))
+            shadow_gaps += visit._shadow_gap
+        check()
+        statuses = {value[0] for value in values}
+        reason = None
+        if "UNKNOWN_LIFETIME" in statuses:
+            reason = "unknown_object_lifetime"
+        elif "POINTER_VALUE" in statuses:
+            reason = "pointer_value_not_scalar"
+        elif "AMBIGUOUS_ALLOC_SITE" in statuses:
+            reason = "ambiguous_alloc_site"
+        elif any(values[a][:2] != values[b][:2] for a, b in pairs):
+            reason = "malloc_perturbation_inconsistent"
+        elif "OK" not in statuses:
+            reason = "unavailable_all_visits"
+        if reason:
+            entry.update(reason=reason, values=values)
+            return
+        separation = 0
+        availability = False
+        for indexes in collision_groups:
+            score, differs = _separation(visits, values, indexes)
+            separation += score
+            availability |= differs
+        population_score, population_availability = _separation(visits, values, primary_indexes)
+        entry.update(values=values, separation=separation,
+                     availability=availability or population_availability,
+                     population_score=population_score,
+                     tier=1 if separation else 2 if population_score else 3)
+        if shadow_gaps:
+            plan["diagnostics"].append({"code": "initialization_shadow_incomplete",
+                                        "candidate": slot, "visit_count": shadow_gaps})
+
+    def publish(*, final=False):
+        accepted = []
+        rejected = []
+        for key, entry in sorted(candidates.items()):
+            # An interrupted vector is never evidence, even for available hits.
+            if "values" not in entry:
+                continue
+            reason = entry.get("reason")
+            if reason == "unknown_object_lifetime":
+                for visit, value in zip(visits, entry["values"]):
+                    if value[0] == "UNKNOWN_LIFETIME":
+                        for label in sorted(entry["labels"]):
+                            record_unresolved(visit, label[4], reason, fault_reference)
+            role = min((label[0] for label in entry["labels"]), key=_ROLE.__getitem__)
+            if reason is None and entry["tier"] == 3 and outcomes.get("normal") and role != "direct_fault":
+                reason = "non_separating_populations"
+            if reason:
+                rejected.append({"candidate": entry["slot"], "reason": reason})
+                continue
+            entry.update(role=role, key=key,
+                         divergence=any(label[1].startswith("divergence:") for label in entry["labels"]))
+            accepted.append(entry)
+        accepted.sort(key=lambda e: (e["tier"], -e["separation"], -e["population_score"],
+                                    _ROLE[e["role"]], not e["divergence"],
+                                    *_path_rank(e["slot"])[:2], -e["slot"]["width"], e["key"]))
+        seen = set()
+        selected = []
+        slots = []
+        for entry in accepted:
+            identity = tuple(value[2] if value[0] == "OK" else (value[0],)
+                             for value in entry["values"])
+            if identity in seen:
+                rejected.append({"candidate": entry["slot"], "reason": "canonical_duplicate"})
+                continue
+            seen.add(identity)
+            if len(selected) >= max_slots:
+                rejected.append({"candidate": entry["slot"], "reason": "slot_cap"})
+                continue
+            slots.append(dict(entry["slot"], id=len(selected), slice_role=entry["role"],
+                              evidence_complete=True,
+                              semantic_kind="size_or_index" if entry["slot"]["kind"] == "heap_meta" else "scalar",
+                              nullable_observed=any(v[0] == "NULL" for v in entry["values"]),
+                              availability_discriminating=entry["availability"],
+                              separated_pair_count=entry["separation"], ranking_tier=entry["tier"],
+                              population_score=entry["population_score"], signedness_source="dynamic-insn"))
+            selected.append(entry)
+        groups = defaultdict(set)
+        for slot_id, entry in enumerate(selected):
+            for origin in entry["origins"]:
+                groups[origin].add(slot_id)
+        sites = sorted({int(entry["slot"]["root"]["site_pc"], 16) for entry in selected
+                        if entry["slot"].get("root", {}).get("kind") == "alloc_site"})
+        plan.update(slots=slots, rejected_candidates=rejected,
+                    cooccurrence_groups=[list(group) for group in sorted({
+                        tuple(sorted(group)) for group in groups.values() if len(group) > 1})],
+                    alloc_hooks=[{"site_id": i, "kind": "tracked_allocator", "ret_pc": hex(site)}
+                                 for i, site in enumerate(sites)],
+                    analysis_status="ok" if selected else "no_additional_separating_slot")
+        if final:
+            if not selected and plan["unresolved_origins"]:
+                plan["diagnostics"].append({"code": "incomplete_dependencies"})
+            return finish()
+        completeness, discovered = plan["analysis_completeness"], plan["discovery_complete"]
+        plan.update(analysis_completeness="partial", discovery_complete=False)
+        try:
+            finish()
+        finally:
+            plan.update(analysis_completeness=completeness, discovery_complete=discovered)
 
     def admit(slot, label, origin):
+        nonlocal last_checkpoint
+        check()
         key = _canonical(slot)
         if key not in candidates and len(candidates) >= _MAX_CANDIDATES:
             limited("candidate_capacity")
@@ -982,80 +1214,102 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
         entry = candidates.setdefault(key, {"slot": slot, "labels": set(), "origins": set()})
         entry["labels"].add(label)
         entry["origins"].add(origin)
+        if "values" not in entry:
+            evaluate_entry(entry)
+            if checkpoint is not None and "reason" not in entry:
+                now = monotonic()
+                if last_checkpoint is None or now - last_checkpoint >= 0.1:
+                    publish()
+                    last_checkpoint = now
+        return entry
 
     def paths(visit, *args, **kwargs):
+        check()
         try:
-            yield from _paths(visit, *args, allocator_returns=allocator_returns, **kwargs)
+            yield from _paths(visit, *args, allocator_returns=allocator_returns, check=check, **kwargs)
         except _Reject as error:
             limited(error.code, case_id=visit.case, perturb=visit.perturb, hit_id=visit.hit)
 
+    slice_groups = defaultdict(list)
+    for index, visit in enumerate(visits):
+        if visit.outcome == "target_crash" and visit.events and visit.events[-1]["kind"] == "fault":
+            slice_groups[(visit.case, visit.hit)].append(index)
     try:
-        slices = []
-        incomplete = set()
-        for index, visit in enumerate(visits):
-            # Earlier windows still participate in every admission gate below.
-            if visit.outcome != "target_crash" or not visit.events or visit.events[-1]["kind"] != "fault":
+        for indexes in slice_groups.values():
+            slices = []
+            incomplete = set()
+            failed = False
+            # Resolve both discovery windows before borrowing either seed's
+            # origins. Other cases need not finish slicing before publication.
+            for index in indexes:
+                visit = visits[index]
+                try:
+                    check()
+                    sliced = _slice(visit, paired_normals[index], check)
+                except _Reject as error:
+                    limited(error.code, case_id=visit.case, perturb=visit.perturb, hit_id=visit.hit)
+                    failed = True
+                    continue
+                slices.append((index, sliced))
+                for origin, reason, pc in sorted(sliced[4]):
+                    incomplete.add(origin)
+                    record_unresolved(visit, origin, reason, pc)
+            if failed:
                 continue
-            try:
-                sliced = _slice(visit, paired_normals[index])
-            except _Reject as error:
-                limited(error.code, case_id=visit.case, perturb=visit.perturb, hit_id=visit.hit)
-                continue
-            slices.append((index, sliced))
-            for origin, reason, pc in sorted(sliced[4]):
-                incomplete.add((visit.case, visit.hit, origin))
-                record_unresolved(visit, origin, reason, pc)
-        if incomplete:
-            plan["analysis_completeness"] = "partial"
-        for index, sliced in slices:
-            visit = visits[index]
-            registers, memory, metadata, origins, _, lifetime_barrier = sliced
-            complete = lambda dep: (visit.case, visit.hit, dep[4]) not in incomplete
-            metadata = [(target, dep) for target, dep in metadata if complete(dep) and not lifetime_barrier]
-            postread |= any(role != "addr_dep" for role, _ in origins)
-            main_livein |= bool(metadata)
-            for reg, labels in sorted(registers.items()):
-                for label in sorted(labels):
+            for index, sliced in slices:
+                visit = visits[index]
+                registers, memory, metadata, origins, _, lifetime_barrier = sliced
+                complete = lambda dep: dep[4] not in incomplete
+                metadata = [(target, dep) for target, dep in metadata if complete(dep) and not lifetime_barrier]
+                postread |= any(role != "addr_dep" for role, _ in origins)
+                main_livein |= bool(metadata)
+                for reg, labels in sorted(registers.items()):
+                    for label in sorted(labels):
+                        if not complete(label):
+                            continue
+                        if label[0] != "addr_dep" and visit.region(visit.regs[reg]) is None:
+                            main_livein = True
+                        region = visit.region(visit.regs[reg])
+                        if region is not None and region.kind == "heap" and not lifetime_barrier:
+                            metadata.append((visit.regs[reg], label))
+                for start, end, label in sorted(set(memory)):
                     if not complete(label):
                         continue
-                    if label[0] != "addr_dep" and visit.region(visit.regs[reg]) is None:
+                    if label[0] != "addr_dep":
                         main_livein = True
-                    region = visit.region(visit.regs[reg])
-                    if region is not None and region.kind == "heap" and not lifetime_barrier:
-                        metadata.append((visit.regs[reg], label))
-            for start, end, label in sorted(set(memory)):
-                if not complete(label):
-                    continue
-                if label[0] != "addr_dep":
-                    main_livein = True
-                while start < end:
-                    # Preserve every byte of a partially overwritten consumer.
-                    width = next(w for w in _WIDTHS if w <= end - start)
-                    reachable = False
-                    for slot in paths(visit, start, width, label[3] and width == label[2]):
-                        reachable = True
+                    while start < end:
+                        # Preserve every byte of a partially overwritten consumer.
+                        width = next(w for w in _WIDTHS if w <= end - start)
+                        reachable = False
+                        target_pointer = width == 8 and visit.pointer_leaf(start, width)
+                        for slot in paths(visit, start, width, label[3] and width == label[2]):
+                            reachable = True
+                            entry = admit(slot, label, (visit.case, label[1]))
+                            if entry is None:
+                                continue
+                            pointer_cell = (width == 8 and
+                                            (target_pointer or any(entry["values"][visit_indexes[
+                                                (normal.case, normal.perturb, normal.hit)]][0] == "POINTER_VALUE"
+                                                for normal in paired_normals[index])))
+                            if pointer_cell and not lifetime_barrier:
+                                root = ({"kind": "global", "rva": slot["rva"]}
+                                        if slot["kind"] == "global" else slot["root"])
+                                offsets = [] if slot["kind"] == "global" else slot["offsets"]
+                                for operation in ("obj_size", "obj_remaining", "is_live"):
+                                    pointer_slot = {"kind": "heap_meta", "root": root,
+                                                    "offsets": offsets, "meta_op": operation,
+                                                    "width": 8, "signed": False}
+                                    admit(pointer_slot, label, (visit.case, label[1]))
+                        unreachable_targets += not reachable
+                        region = visit.region(start)
+                        if region is not None and region.kind == "heap" and not lifetime_barrier:
+                            metadata.append((start, label))
+                        start += width
+                for target, label in metadata:
+                    for slot in paths(visit, target, 8, False, metadata=True):
                         admit(slot, label, (visit.case, label[1]))
-                        pointer_cell = (width == 8 and
-                                        (visit.pointer_leaf(start, width) or
-                                         any(_evaluate(normal, slot)[0] == "POINTER_VALUE"
-                                             for normal in paired_normals[index])))
-                        if pointer_cell and not lifetime_barrier:
-                            root = ({"kind": "global", "rva": slot["rva"]}
-                                    if slot["kind"] == "global" else slot["root"])
-                            offsets = [] if slot["kind"] == "global" else slot["offsets"]
-                            for operation in ("obj_size", "obj_remaining", "is_live"):
-                                pointer_slot = {"kind": "heap_meta", "root": root,
-                                                "offsets": offsets, "meta_op": operation,
-                                                "width": 8, "signed": False}
-                                admit(pointer_slot, label, (visit.case, label[1]))
-                    unreachable_targets += not reachable
-                    region = visit.region(start)
-                    if region is not None and region.kind == "heap" and not lifetime_barrier:
-                        metadata.append((start, label))
-                    start += width
-            for target, label in metadata:
-                for slot in paths(visit, target, 8, False, metadata=True):
-                    admit(slot, label, (visit.case, label[1]))
+    except _BudgetExpired:
+        limited("analysis_budget_exhausted")
     except _Reject as error:
         limited(error.code)
     if unreachable_targets:
@@ -1064,110 +1318,12 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                                     "max_depth": 4, "max_pointer_cells": _MAX_POINTER_CELLS})
     if postread:
         plan["diagnostics"].append({"code": "ORIGIN_POST_PATCH_SYSCALL"})
-    if postread and not main_livein and not plan["unresolved_origins"]:
+    if (postread and not main_livein and not plan["unresolved_origins"] and
+            plan["discovery_complete"]):
         plan["diagnostics"].append({"code": "post_patch_input_read"})
         plan["unobservable_reason"] = "post-patch-input-read"
         # Address-only facts do not make newly read input observable upstream.
-        return plan
+        candidates.clear()
+        return publish(final=True)
 
-    accepted = []
-    visit_indexes = {(v.case, v.perturb, v.hit): i for i, v in enumerate(visits)}
-    for key, entry in sorted(candidates.items()):
-        slot = entry["slot"]
-        values = []
-        shadow_gaps = 0
-        for visit in visits:
-            values.append(_evaluate(visit, slot))
-            shadow_gaps += visit._shadow_gap
-        statuses = {value[0] for value in values}
-        reason = None
-        if "UNKNOWN_LIFETIME" in statuses:
-            reason = "unknown_object_lifetime"
-            for visit, value in zip(visits, values):
-                if value[0] == "UNKNOWN_LIFETIME":
-                    for label in sorted(entry["labels"]):
-                        record_unresolved(visit, label[4], reason, fault_reference)
-        elif "POINTER_VALUE" in statuses:
-            reason = "pointer_value_not_scalar"
-        elif "AMBIGUOUS_ALLOC_SITE" in statuses:
-            reason = "ambiguous_alloc_site"
-        else:
-            for case, replays in by_case.items():
-                for visit in replays[85]:
-                    a = values[visit_indexes[(case, 85, visit.hit)]]
-                    b = values[visit_indexes[(case, 170, visit.hit)]]
-                    if a[:2] != b[:2]:
-                        reason = "malloc_perturbation_inconsistent"
-                        break
-                if reason:
-                    break
-        if reason is None and "OK" not in statuses:
-            reason = "unavailable_all_visits"
-        if reason:
-            plan["rejected_candidates"].append({"candidate": slot, "reason": reason})
-            continue
-        separation = 0
-        availability = False
-        for indexes in collision_groups:
-            score, differs = _separation(visits, values, indexes)
-            separation += score
-            availability |= differs
-        population_score, population_availability = _separation(visits, values, range(len(visits)))
-        availability |= population_availability
-        tier = 1 if separation else 2 if population_score else 3
-        role = min((label[0] for label in entry["labels"]), key=_ROLE.__getitem__)
-        if tier == 3 and outcomes.get("normal") and role != "direct_fault":
-            plan["rejected_candidates"].append({"candidate": slot,
-                                                "reason": "non_separating_populations"})
-            continue
-        if shadow_gaps:
-            plan["diagnostics"].append({"code": "initialization_shadow_incomplete",
-                                        "candidate": slot, "visit_count": shadow_gaps})
-        entry.update(values=values, separation=separation, availability=availability,
-                     population_score=population_score, tier=tier,
-                     divergence=any(label[1].startswith("divergence:") for label in entry["labels"]),
-                     role=role, key=key)
-        accepted.append(entry)
-    accepted.sort(key=lambda e: (e["tier"], -e["separation"], -e["population_score"],
-                                _ROLE[e["role"]], not e["divergence"],
-                                *_path_rank(e["slot"])[:2], -e["slot"]["width"], e["key"]))
-    seen = set()
-    selected = []
-    for entry in accepted:
-        # Equal resolved leaf vectors (not raw addresses or allocator generation)
-        # deduplicate aliases only after cross-run stability has been checked.
-        identity = tuple(value[2] if value[0] == "OK" else (value[0],)
-                         for value in entry["values"])
-        if identity in seen:
-            plan["rejected_candidates"].append({"candidate": entry["slot"],
-                                                "reason": "canonical_duplicate"})
-            continue
-        seen.add(identity)
-        if len(selected) >= max_slots:
-            plan["rejected_candidates"].append({"candidate": entry["slot"], "reason": "slot_cap"})
-            continue
-        slot = dict(entry["slot"], id=len(selected), slice_role=entry["role"], evidence_complete=True,
-                    semantic_kind="size_or_index" if entry["slot"]["kind"] == "heap_meta" else "scalar",
-                    nullable_observed=any(v[0] == "NULL" for v in entry["values"]),
-                    availability_discriminating=entry["availability"],
-                    separated_pair_count=entry["separation"], ranking_tier=entry["tier"],
-                    population_score=entry["population_score"], signedness_source="dynamic-insn")
-        plan["slots"].append(slot)
-        selected.append(entry)
-    groups = defaultdict(set)
-    for slot_id, entry in enumerate(selected):
-        for origin in entry["origins"]:
-            groups[origin].add(slot_id)
-    plan["cooccurrence_groups"] = sorted({tuple(sorted(group)) for group in groups.values() if len(group) > 1})
-    plan["cooccurrence_groups"] = [list(group) for group in plan["cooccurrence_groups"]]
-    sites = {int(entry["slot"]["root"]["site_pc"], 16) for entry in selected
-             if entry["slot"].get("root", {}).get("kind") == "alloc_site"}
-    sites = sorted(sites)
-    plan["alloc_hooks"] = [{"site_id": i, "kind": "tracked_allocator", "ret_pc": hex(site)}
-                           for i, site in enumerate(sites)]
-    if selected:
-        plan["analysis_status"] = "ok"
-    elif plan["unresolved_origins"]:
-        plan["diagnostics"].append({"code": "incomplete_dependencies"})
-    order_unresolved()
-    return plan
+    return publish(final=True)

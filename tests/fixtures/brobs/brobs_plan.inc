@@ -7,6 +7,7 @@
 #define BROBS_GLOBAL_END 128ull
 #define BROBS_STACK_SIZE 4096ull
 #define BROBS_ALLOC_SITE_COUNT 4
+/* Site identities are CALL return PCs, assigned when an entry frame returns. */
 static const uint64_t brobs_alloc_sites[4] = {0x1010, 0x1020, 0x1030, 0x1040};
 static const struct brobs_slot brobs_slots[BROBS_COUNT] = {
 	{.kind=0,.width=1,.is_signed=1,.root_index=0},

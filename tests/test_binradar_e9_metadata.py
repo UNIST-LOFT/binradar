@@ -17,6 +17,8 @@ parsed by parse_e9patch_config) so the tests exercise the real production
 parser without invoking e9tool.
 """
 
+import ctypes
+import shutil
 import signal
 import struct
 import subprocess
@@ -41,6 +43,19 @@ from binradar.observation_plan import publish_artifact_observations
 def _e9_executables(monkeypatch):
     monkeypatch.setenv("E9TOOL", "/bin/true")
     monkeypatch.setenv("E9COMPILE", "/bin/false")
+    monkeypatch.setenv("E9PATCH", "/bin/echo")
+
+
+def _fake_e9_output(cmd):
+    import json
+    if cmd[0] == "/bin/true":
+        Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps({
+            "jsonrpc": "2.0", "method": "emit", "id": 1,
+            "params": {"filename": "a.out", "format": "binary"},
+        }) + "\n")
+    elif cmd[0] == "/bin/echo":
+        message = json.loads(Path(cmd[cmd.index("--input") + 1]).read_text())
+        Path(message["params"]["filename"]).write_bytes(b"\x7fELF" + b"\0" * 100)
 
 
 PAGE = binradar_setup.PAGE_SIZE
@@ -239,14 +254,19 @@ def test_absolute_excluded_map_is_rejected(tmp_path):
         binradar_setup.extract_e9_runtime_metadata(patched)
 
 
-def test_exclude_ranges_serialize_parse_roundtrip():
-    """Canonical serialization round-trips through the strict parser."""
-    ranges = (
-        binradar_setup.AddressRange(0x54b000, 0x54c000),
-        binradar_setup.AddressRange(0x2cc7000, 0x2cc9000),
-    )
+@pytest.mark.parametrize("intervals,expected", [
+    ([(0x54b000, 0x54c000), (0x2cc7000, 0x2cc9000)],
+     "0x54b000-0x54c000,0x2cc7000-0x2cc9000"),
+    ([(-0x2000, -0x1000), (0x5000, 0x6000)],
+     "0xffffffffffffe000-0xfffffffffffff000,0x5000-0x6000"),
+    ([(-0x1000, 0)], "0xfffffffffffff000-0x0"),
+    ([(-0x1000, 0x1000)], "0xfffffffffffff000-0x1000"),
+])
+def test_exclude_ranges_serialize_parse_roundtrip(intervals, expected):
+    """Canonical uint64 wire endpoints round-trip in signed relative space."""
+    ranges = tuple(binradar_setup.AddressRange(*bounds) for bounds in intervals)
     text = binradar_setup.serialize_exclude_ranges(ranges)
-    assert text == "0x54b000-0x54c000,0x2cc7000-0x2cc9000"
+    assert text == expected
     assert binradar_setup.parse_exclude_ranges(text) == ranges
 
 
@@ -255,9 +275,27 @@ def test_parse_exclude_ranges_empty_and_malformed():
     assert binradar_setup.parse_exclude_ranges("") == ()
     for bad in ("0x1000", "0x1000-0x2000,", "0x1000-0x2000junk",
                 "0x2000-0x1000", "0x1000-0x1000", "1000-0x2000",
-                "0x1000-2000", "0xzz00-0x3000", "0x1000-0x2000,0x3000"):
+                "0x1000-2000", "0xzz00-0x3000", "0x1000-0x2000,0x3000",
+                "0x10000000000000000-0x1000", "0x1000-0x10000000000000000",
+                "0xfffffffffffff000-0xffffffffffffe000", "0x0-0xfffffffffffff000"):
         with pytest.raises(ValueError):
             binradar_setup.parse_exclude_ranges(bad)
+
+
+def test_signed_address_ranges_merge_and_exact_membership():
+    ranges = binradar_setup.normalize_address_ranges([
+        (0, 0x1000), (-0x3000, -0x2000),
+        (0xffffffffffffe000, 0xfffffffffffff000), (-0x1000, 0),
+        (0x5000, 0x6000),
+    ])
+    assert ranges == (binradar_setup.AddressRange(-0x3000, 0x1000),
+                      binradar_setup.AddressRange(0x5000, 0x6000))
+    text = binradar_setup.serialize_exclude_ranges(ranges)
+    assert binradar_setup.parse_exclude_ranges(text) == ranges
+    for pc in (-0x3000, 0xffffffffffffd000, 0xffffffffffffffff, 0, 0xfff, 0x5000):
+        assert binradar.binradar_verifier.addr_in_e9_ranges(pc, text)
+    for pc in (-0x3001, 0x1000, 0x4000, 0x6000):
+        assert not binradar.binradar_verifier.addr_in_e9_ranges(pc, text)
 
 
 def test_normalize_address_ranges_validation():
@@ -437,6 +475,22 @@ def test_verifier_selects_brcached_by_binary_path(tmp_path):
     assert "0x7c254091:0x4d60a5:0x4d60aa" not in cmd
 
 
+@pytest.mark.parametrize("payload", [
+    b"",
+    b'{"jsonrpc":"2.0","method":"instruction","params":{"offset":4096},"id":1}\n',
+    b'{"jsonrpc":"2.0","method":"emit","params":{"filename":"a.out","format":"patch"},"id":1}\n',
+    b'{"jsonrpc":"2.0","method":"emit","params":{"filename":"a.out","filename":"other","format":"binary"},"id":1}\n',
+    b'{"jsonrpc":"2.0","method":"emit","params":{"filename":"a.out","format":"binary"},"id":1',
+    b'[]\n',
+])
+def test_backend_rejects_invalid_terminal_stream_without_corrupting_evidence(tmp_path, payload):
+    metadata = tmp_path / "artifact.json"
+    metadata.write_bytes(payload)
+    with pytest.raises(ValueError, match="terminal"):
+        binradar_setup._prepare_e9_backend_command(metadata, tmp_path / "artifact")
+    assert metadata.read_bytes() == payload
+
+
 def test_cached_build_persists_brcached_metadata(tmp_path, monkeypatch):
     """build_cached_binary e9compiles brpatch-cached.c, instruments the
     original binary, and persists the BRCACHED_* metadata."""
@@ -457,10 +511,7 @@ def test_cached_build_persists_brcached_metadata(tmp_path, monkeypatch):
 
     def fake_run(cmd, cwd=None, **kwargs):
         calls.append((list(cmd), cwd))
-        # e9compile and e9tool both succeed; e9tool writes the outputs.
-        if cmd[0] == "/bin/true":
-            out = cmd[cmd.index("-o") + 1]
-            Path(out).write_bytes(b"\x7fELF" + b"\0" * 100)
+        _fake_e9_output(cmd)
         return subprocess.CompletedProcess(cmd, 0)
 
     monkeypatch.setattr(binradar_setup.subprocess, "run", fake_run)
@@ -485,17 +536,6 @@ def test_cached_build_persists_brcached_metadata(tmp_path, monkeypatch):
     assert compile_cmds, "e9compile brpatch-cached.c not invoked"
     assert "-DTAOSC_DEST=0x4106d8" in compile_cmds[0]
     assert "-DBRPATCH_CWE805" not in compile_cmds[0]
-    # e9tool ran the JSON and binary commands from one spec.
-    tool_cmds = [c for c, _ in calls if c[0] == "/bin/true"]
-    assert len(tool_cmds) == 2
-    json_cmd = tool_cmds[0]
-    bin_cmd = tool_cmds[1]
-    assert "--format=json" in json_cmd
-    assert "--format=json" not in bin_cmd
-    assert "if dest(state)@brpatch-cached goto" in bin_cmd
-    assert any("imginfo.brcached.json" in c for c in json_cmd)
-    assert any("imginfo.brcached" in c for c in bin_cmd)
-
     # The BRCACHED_* keys landed in binradar.env.
     env = binradar_setup.load_env(workdir / "binradar.env")
     assert env["BRCACHED_E9_EXCLUDE_RANGES"] == "0x7c254000-0x7c255000"
@@ -516,9 +556,7 @@ def test_cwe805_cached_build_uses_allocator_hooks(tmp_path, monkeypatch):
 
     def fake_run(cmd, cwd=None, **kwargs):
         calls.append(list(cmd))
-        if cmd[0] == "/bin/true":
-            Path(cmd[cmd.index("-o") + 1]).write_bytes(
-                b"\x7fELF" + b"\0" * 100)
+        _fake_e9_output(cmd)
         return subprocess.CompletedProcess(cmd, 0)
 
     monkeypatch.setattr(binradar_setup.subprocess, "run", fake_run)
@@ -534,7 +572,6 @@ def test_cwe805_cached_build_uses_allocator_hooks(tmp_path, monkeypatch):
     assert "-DBRPATCH_CWE805" in compile_cmd
     assert "-DBRPATCH_ALLOC_MALLOC" in compile_cmd
     tool_cmds = [cmd for cmd in calls if cmd[0] == "/bin/true"]
-    assert len(tool_cmds) == 2
     for cmd in tool_cmds:
         assert "-O0" in cmd
         joined = " ".join(cmd)
@@ -788,9 +825,7 @@ def test_prepare_patch_empty_predicates_builds_zero_candidates(
     binradar_env = {"BINARY": "imginfo", "PATCH_LOC": "0x410735"}
 
     def fake_run(cmd, cwd=None, **kwargs):
-        if cmd[0] == "/bin/true":
-            out = cmd[cmd.index("-o") + 1]
-            Path(out).write_bytes(b"\x7fELF" + b"\0" * 100)
+        _fake_e9_output(cmd)
         return subprocess.CompletedProcess(cmd, 0)
 
     monkeypatch.setattr(binradar_setup.subprocess, "run", fake_run)
@@ -1036,12 +1071,12 @@ def test_original_binary_run_has_no_e9_metadata(tmp_path, monkeypatch):
 # Relocated-call extraction on synthetic artifacts (fixture guard)
 # ---------------------------------------------------------------------------
 
-def _write_original_instruction(path, instruction, address=0x401000):
+def _write_original_instruction(path, instruction, address=0x401000, *, elf_type=2):
     """Minimal ELF64 executable with one file-backed executable segment."""
     data = bytearray(PAGE * 2)
     data[:16] = b"\x7fELF\x02\x01\x01" + b"\0" * 9
     struct.pack_into("<HHIQQQIHHHHHH", data, 16,
-                     2, 62, 1, address, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+                     elf_type, 62, 1, address, 64, 0, 0, 64, 56, 1, 0, 0, 0)
     struct.pack_into("<IIQQQQQQ", data, 64,
                      1, 5, PAGE, address, address, PAGE, PAGE, PAGE)
     data[PAGE:PAGE + len(instruction)] = instruction
@@ -1279,6 +1314,45 @@ def test_extract_relocated_call_jumps_synthetic(tmp_path):
     assert payload["instructions"] == [{"relocated": 0x54b005, "original": 0x401000}]
 
 
+@pytest.mark.parametrize("altered_last_target", [False, True])
+def test_large_call_inventory_retains_every_exact_identity(tmp_path, altered_last_target):
+    import json
+    count = 129
+    original, metadata, patched = (tmp_path / "bin.orig", tmp_path / "bin.brpatched.json",
+                                   tmp_path / "bin.brpatched")
+    _write_original_instruction(original, (b"\xe8\x00\x01\x00\x00" + b"\x90" * 11) * count)
+    _write_synthetic_e9_binary(patched, loader_base=0x20e9e9000, loader_size=PAGE,
+        maps=[(0x401000, PAGE, PAGE, REFACTOR, False),
+              (0x54b000, 2 * PAGE, PAGE, TRAMPOLINE, False)])
+    data = bytearray(patched.read_bytes())
+    data.extend(b"\xcc" * (3 * PAGE - len(data)))
+    records, expected = [], []
+    for index in range(count):
+        source, pc = 0x401000 + index * 16, 0x54b000 + index * 16
+        offset, ret = PAGE + index * 16, source + 5
+        data[offset:offset + 5] = b"\xe9" + struct.pack("<i", pc - source - 5)
+        target = ret + (257 if altered_last_target and index == count - 1 else 256)
+        code = b"\x68" + struct.pack("<I", ret) + b"\xe9" + struct.pack("<i", target - pc - 10)
+        data[2 * PAGE + index * 16:2 * PAGE + index * 16 + len(code)] = code
+        records.extend([
+            json.dumps({"method": "instruction", "params": {
+                "address": hex(source), "length": 5, "offset": offset}}),
+            json.dumps({"method": "patch", "params": {"offset": offset}}),
+        ])
+        expected.append((pc + 5, source, ret))
+    patched.write_bytes(data)
+    metadata.write_text("\n".join(records))
+    if altered_last_target:
+        with pytest.raises(ValueError, match="expected one proved relocated call-equivalent jump"):
+            binradar_setup.extract_e9_runtime_metadata(patched, metadata, original, 0x401000)
+        assert not Path(str(patched) + ".e9map.json").exists()
+    else:
+        result = binradar_setup.extract_e9_runtime_metadata(patched, metadata, original, 0x401000)
+        assert result.relocated_calls == tuple(expected)
+        assert json.loads(Path(str(patched) + ".e9map.json").read_text())["instructions"] == [
+            {"relocated": pc, "original": source} for pc, source, _ret in expected]
+
+
 def _write_instruction_artifacts(tmp_path, instruction, *, relocated=None,
                                  trampoline_address=0x54b000, prefix=b"",
                                  suffix="brpatched"):
@@ -1308,12 +1382,341 @@ def _write_instruction_artifacts(tmp_path, instruction, *, relocated=None,
     return original, metadata, patched, relocated_pc
 
 
+def _write_split_trampoline_artifacts(tmp_path, instruction, code, *,
+                                      entry=0x54bfe0, boundary="valid", refactor=True,
+                                      pie=False, trap=False):
+    """Virtual neighbors need not have neighboring file offsets (jq/50246)."""
+    original = tmp_path / "bin.orig"
+    metadata = tmp_path / "bin.brcached.json"
+    patched = tmp_path / "bin.brcached"
+    _write_original_instruction(original, instruction, elf_type=3 if pie else 2)
+    metadata.write_text(
+        '{"method":"instruction","params":{"address":"0x401000",'
+        f'"length":{len(instruction)},"offset":4096}}}}\n'
+        '{"method":"patch","params":{"offset":4096}}\n')
+    base = entry // PAGE * PAGE
+    maps = [(base, 3 * PAGE, PAGE, TRAMPOLINE, False),
+            (base + (PAGE if boundary != "gap" else 2 * PAGE),
+             2 * PAGE, PAGE, TRAMPOLINE, False)]
+    if refactor:
+        maps.append((0x401000, PAGE, PAGE, REFACTOR, False))
+    if boundary == "overlap":
+        maps.append((base + PAGE, 4 * PAGE, PAGE, TRAMPOLINE, False))
+    _write_synthetic_e9_binary(patched, loader_base=0x20e9e9000,
+                               loader_size=PAGE, maps=maps)
+    data = bytearray(patched.read_bytes())
+    data.extend(b"\xcc" * ((5 if boundary == "overlap" else 4) * PAGE - len(data)))
+    data[PAGE:PAGE + 5] = b"\xe9" + struct.pack("<i", entry - 0x401005)
+    first = min(len(code), base + PAGE - entry)
+    offset = 3 * PAGE + entry - base
+    data[offset:offset + first] = code[:first]
+    data[2 * PAGE:2 * PAGE + len(code) - first] = code[first:]
+    if trap:
+        fields = list(binradar_setup.E9_CONFIG_STRUCT.unpack_from(data))
+        fields[20:22] = [1, 512]
+        binradar_setup.E9_CONFIG_STRUCT.pack_into(data, 0, *fields)
+        struct.pack_into("<qq", data, 512, 0x401000, entry)
+        data[PAGE] = 0x27
+    if not refactor:
+        # Native entry comes from the patched ELF, not a REFACTOR map. Move
+        # config away from the ELF header without changing its map offsets.
+        data.extend(data[:PAGE])
+        data[:PAGE] = original.read_bytes()[:PAGE]
+    patched.write_bytes(data)
+    return original, metadata, patched
+
+
+def test_instruction_crossing_relative_zero_keeps_exact_identity(tmp_path, native_e9_parser):
+    instruction = bytes.fromhex("48 c7 c0 0a 00 00 00")
+    pc = -4
+    jump_pc = pc + len(instruction)
+    tail = b"\xe9" + struct.pack("<i", 0x401007 - jump_pc - 5)
+    original, metadata, patched = _write_split_trampoline_artifacts(
+        tmp_path, instruction, instruction + tail, entry=pc)
+    runtime = binradar_setup.extract_e9_runtime_metadata(patched, metadata, original, 0x401000)
+    assert runtime.exclude_ranges[0] == binradar_setup.AddressRange(-PAGE, PAGE)
+    assert runtime.exclude_ranges_str().startswith("0xfffffffffffff000-0x1000,")
+    runner = binradar.binradar_verifier.BinRadarQemuRunner.from_env(str(tmp_path), {
+        "BINARY": "bin", "TEST_CMD": "@@", "PATCH_LOC": "0x401000",
+        "BRCACHED_E9_EXCLUDE_RANGES": runtime.exclude_ranges_str(),
+    })
+    assert runner.load_instruction_map(str(patched)) == {0xfffffffffffffffc: 0x401000}
+    pairs = runner.tracer_instruction_pairs(str(patched))
+    parser, release = native_e9_parser
+    regions = ctypes.POINTER(_NativeE9Range)()
+    mappings = ctypes.POINTER(_NativeE9Instruction)()
+    count, capacity, map_count = (ctypes.c_size_t() for _ in range(3))
+    bias = 0x400000
+    try:
+        assert parser.e9_parse_exclude_ranges(runtime.exclude_ranges_str().encode(), bias,
+            ctypes.byref(regions), ctypes.byref(count), ctypes.byref(capacity)) == 0
+        assert parser.e9_parse_relocated_instructions(pairs.encode(), bias, regions, count,
+            ctypes.byref(mappings), ctypes.byref(map_count)) == 0
+        assert map_count.value == 1
+        assert (mappings[0].relocated, mappings[0].original) == (bias - 4, bias + 0x401000)
+    finally:
+        release(regions)
+        release(mappings)
+
+
+def _allocator_hook_prefix(pc):
+    # Exact jq/50246 allocator hook shape: mov rdi,0xa starts at page-6,
+    # so its final immediate byte lives in the next virtual map. That map's
+    # independent linear decode starts in the middle of this instruction.
+    head = bytes.fromhex(
+        "48 8d a4 24 00 c0 ff ff 51 50 0f 90 c0 9f 50 "
+        "41 53 41 52 41 51 41 50 52 56 57 48 c7 c7 0a 00 00 00 "
+        "48 c7 c6 03 00 00 00 48 8b 14 24 48 8b 4c 24 08 "
+        "4c 8d 84 24 50 40 00 00")
+    call = b"\xe8" + struct.pack("<i", 0x700030d0 - pc - len(head) - 5)
+    tail = bytes.fromhex(
+        "5f 5e 5a 41 58 41 59 41 5a 41 5b 58 04 7f 9e 58 59 "
+        "48 8d a4 24 00 40 00 00")
+    return head + call + tail
+
+
+@pytest.mark.parametrize("refactor,trap", [(False, False), (True, False), (False, True)],
+                         ids=["ELF-jump", "REFACTOR", "B0-trap"])
+@pytest.mark.parametrize("pie", [False, True], ids=["absolute", "PIE"])
+@pytest.mark.parametrize("instruction,jump", [
+    (b"\xe8\x00\x01\x00\x00", None),
+    (b"\xff\xd0", b"\xff\xe0"),
+    (b"\xff\x14\x24", b"\xff\x64\x24\x08"),
+], ids=["direct", "register", "rsp-memory"])
+def test_split_virtual_map_call_identity(tmp_path, instruction, jump, pie, refactor, trap):
+    import json
+    entry = 0x54bfe0
+    prefix = _allocator_hook_prefix(entry)
+    ret = 0x401000 + len(instruction)
+    pc = entry + len(prefix)
+    if pie:
+        setup = _pie_call_emulation(pc, return_address=ret)[:12]
+    else:
+        setup = b"\x68" + struct.pack("<I", ret)
+    jump_pc = pc + len(setup)
+    if jump is None:
+        jump = b"\xe9" + struct.pack("<i", 0x401105 - jump_pc - 5)
+    original, metadata, patched = _write_split_trampoline_artifacts(
+        tmp_path, instruction, prefix + setup + jump, refactor=refactor, pie=pie, trap=trap)
+    runtime = binradar_setup.extract_e9_runtime_metadata(patched, metadata, original, 0x401000)
+    assert runtime.relocated_calls == ((jump_pc, 0x401000, ret),)
+    assert json.loads(Path(str(patched) + ".e9map.json").read_text())["instructions"] == [
+        {"relocated": jump_pc, "original": 0x401000}]
+
+
+@pytest.mark.parametrize("defect", ["target", "return", "dead", "ambiguous", "gap", "overlap"])
+def test_split_virtual_map_call_rejects_unproved_identity(tmp_path, defect):
+    entry = 0x54bfe0
+    prefix = _allocator_hook_prefix(entry)
+
+    def emulation(pc, *, target=0x401105, ret=0x401005):
+        return b"\x68" + struct.pack("<I", ret) + b"\xe9" + struct.pack("<i", target - pc - 10)
+
+    pc = entry + len(prefix)
+    if defect == "ambiguous":
+        # Both exact return/target pairs are reachable through the branch.
+        code = prefix + b"\x74" + bytes((128 - len(prefix) - 2,)) + emulation(pc + 2)
+        code += b"\xcc" * (128 - len(code)) + emulation(entry + 128)
+    elif defect == "dead":
+        # A correct dead copy cannot rescue an altered reached target.
+        code = prefix + emulation(pc, target=0x401106)
+        code += b"\xcc" * (128 - len(code)) + emulation(entry + 128)
+    else:
+        code = prefix + emulation(pc, target=0x401106 if defect == "target" else 0x401105,
+                                  ret=0x401006 if defect == "return" else 0x401005)
+    original, metadata, patched = _write_split_trampoline_artifacts(
+        tmp_path, b"\xe8\x00\x01\x00\x00", code,
+        boundary=defect if defect in ("gap", "overlap") else "valid")
+    with pytest.raises(ValueError, match="expected one proved relocated call-equivalent jump"):
+        binradar_setup.extract_e9_runtime_metadata(patched, metadata, original, 0x401000)
+    assert not Path(str(patched) + ".e9map.json").exists()
+
+
+@pytest.mark.parametrize("entry", [0x54bffc, -4], ids=["virtual-page", "relative-zero"])
+@pytest.mark.parametrize("defect", [None, "target", "dead", "ambiguous"])
+def test_split_virtual_map_noncall_run_proof(tmp_path, defect, entry):
+    import json
+    instruction = b"\x48\x8b\x05" + struct.pack("<i", 0x402100 - 0x401007)
+
+    def copied_run(pc, target=0x402100):
+        return (b"\x48\x8b\x05" + struct.pack("<i", target - pc - 7)
+                + b"\xe9" + struct.pack("<i", 0x401007 - pc - 12))
+
+    if defect == "ambiguous":
+        code = b"\x74\x3e" + copied_run(entry + 2)
+        code += b"\xcc" * (64 - len(code)) + copied_run(entry + 64)
+    elif defect == "dead":
+        code = copied_run(entry, target=0x402101)
+        code += b"\xcc" * (64 - len(code)) + copied_run(entry + 64)
+    else:
+        code = copied_run(entry, target=0x402101 if defect == "target" else 0x402100)
+    original, metadata, patched = _write_split_trampoline_artifacts(
+        tmp_path, instruction, code, entry=entry)
+    binradar_setup.extract_e9_runtime_metadata(patched, metadata, original, 0x401000)
+    expected = [{"relocated": binradar_utils.e9_encoded_address(entry),
+                 "original": 0x401000}] if defect is None else []
+    assert json.loads(Path(str(patched) + ".e9map.json").read_text())["instructions"] == expected
+
+
 def _pie_call_emulation(pc, *, return_address=0x401005, target=0x401105):
     # push rax; lea rax,[rip+disp32]; xchg [rsp],rax; jmp target.
     return (b"\x50\x48\x8d\x05"
             + struct.pack("<i", return_address - pc - 8)
             + b"\x48\x87\x04\x24\xe9"
             + struct.pack("<i", target - pc - 17))
+
+
+class _NativeE9Range(ctypes.Structure):
+    _fields_ = [("start", ctypes.c_size_t), ("end", ctypes.c_size_t)]
+
+
+class _NativeE9Instruction(ctypes.Structure):
+    _fields_ = [("relocated", ctypes.c_size_t), ("original", ctypes.c_size_t)]
+
+
+class _NativeE9Call(ctypes.Structure):
+    _fields_ = [("jump_addr", ctypes.c_size_t), ("call_site", ctypes.c_size_t),
+                ("ret_addr", ctypes.c_size_t)]
+
+
+@pytest.fixture(scope="module")
+def native_e9_parser(tmp_path_factory):
+    compiler = shutil.which("cc")
+    if compiler is None:
+        pytest.skip("C compiler unavailable")
+    library = tmp_path_factory.mktemp("native-e9-parser") / "ranges.so"
+    source = Path(__file__).resolve().parents[1] / "tracer/linux-user/e9-ranges.c"
+    subprocess.run([compiler, "-shared", "-fPIC", "-std=c11", str(source), "-o", str(library)],
+                   check=True, capture_output=True, text=True)
+    parser = ctypes.CDLL(str(library))
+    region_pointer = ctypes.POINTER(_NativeE9Range)
+    size_pointer = ctypes.POINTER(ctypes.c_size_t)
+    parser.e9_parse_exclude_ranges.argtypes = [
+        ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(region_pointer), size_pointer, size_pointer]
+    parser.e9_parse_exclude_ranges.restype = ctypes.c_int
+    for name, record in (("e9_parse_relocated_instructions", _NativeE9Instruction),
+                         ("e9_parse_relocated_calls", _NativeE9Call)):
+        function = getattr(parser, name)
+        function.argtypes = [ctypes.c_char_p, ctypes.c_size_t, region_pointer, ctypes.c_size_t,
+                             ctypes.POINTER(ctypes.POINTER(record)), size_pointer]
+        function.restype = ctypes.c_int
+    parser.e9_lookup_original_instruction.argtypes = [
+        ctypes.POINTER(_NativeE9Instruction), ctypes.c_size_t, ctypes.c_size_t, size_pointer]
+    parser.e9_lookup_original_instruction.restype = ctypes.c_bool
+    parser.e9_is_in_exclude_region.argtypes = [region_pointer, ctypes.c_size_t, ctypes.c_size_t]
+    parser.e9_is_in_exclude_region.restype = ctypes.c_bool
+    libc = ctypes.CDLL(None)
+    libc.free.argtypes = [ctypes.c_void_p]
+    libc.free.restype = None
+    return parser, libc.free
+
+
+@pytest.mark.parametrize("entry_kind", ["jump", "trap"])
+@pytest.mark.parametrize("pie", [False, True], ids=["absolute-return", "PIE-return"])
+@pytest.mark.parametrize("kind", ["direct", "register", "rsp-memory", "rip-memory"])
+def test_negative_e9_call_setup_verifier_native_identity(tmp_path, native_e9_parser,
+                                                        kind, pie, entry_kind):
+    # Negative E9 pages are legal signed int32 page offsets, even though
+    # sidecars and environment values carry canonical uint64 coordinates.
+    addresses = (0x401000, 0x401010)
+    trampolines = (-0x2000, 0x54b000)
+
+    def original_call(address):
+        if kind == "direct":
+            return b"\xe8\x00\x01\x00\x00"
+        if kind == "register":
+            return b"\xff\xd0"
+        if kind == "rsp-memory":
+            return b"\xff\x14\x24"
+        return b"\xff\x15" + struct.pack("<i", 0x402100 - address - 6)
+
+    instructions = [original_call(address) for address in addresses]
+    original, patched, metadata = (tmp_path / "bin.orig", tmp_path / "bin.brpatched",
+                                   tmp_path / "bin.brpatched.json")
+    _write_original_instruction(original, instructions[0]
+        + b"\x90" * (16 - len(instructions[0])) + instructions[1], elf_type=3 if pie else 2)
+    _write_synthetic_e9_binary(patched, loader_base=0x20e9e9000, loader_size=PAGE,
+        maps=[(0x401000, PAGE, PAGE, REFACTOR, False),
+              (-0x2000, 2 * PAGE, PAGE, TRAMPOLINE, False),
+              (0x54b000, 3 * PAGE, PAGE, TRAMPOLINE, False)])
+    data = bytearray(patched.read_bytes())
+    data.extend(b"\xcc" * (4 * PAGE - len(data)))
+    records, expected = [], []
+    for i, (address, pc, instruction) in enumerate(zip(addresses, trampolines, instructions)):
+        ret = address + len(instruction)
+        setup = (_pie_call_emulation(pc, return_address=ret, target=ret + 256)[:12]
+                 if pie else b"\x68" + struct.pack("<I", ret))
+        jump_pc = pc + len(setup)
+        if kind == "direct":
+            jump = b"\xe9" + struct.pack("<i", ret + 256 - jump_pc - 5)
+        elif kind == "register":
+            jump = b"\xff\xe0"
+        elif kind == "rsp-memory":
+            jump = b"\xff\x64\x24\x08"
+        else:
+            jump = b"\xff\x25" + struct.pack("<i", 0x402100 - jump_pc - 6)
+        offset = PAGE + i * 16
+        data[offset:offset + 6] = b"\x48\xe9" + struct.pack("<i", pc - address - 6)
+        code = setup + jump
+        data[(2 + i) * PAGE:(2 + i) * PAGE + len(code)] = code
+        records.extend([
+            '{"method":"instruction","params":{'
+            f'"address":"0x{address:x}","length":{len(instruction)},"offset":{offset}}}}}',
+            f'{{"method":"patch","params":{{"offset":{offset}}}}}',
+        ])
+        expected.append((jump_pc, address, ret))
+    patched.write_bytes(data)
+    metadata.write_text("\n".join(records))
+    if entry_kind == "trap":
+        _install_trap_records(patched, list(zip(addresses, trampolines)), trap_sites=addresses)
+    runtime = binradar_setup.extract_e9_runtime_metadata(patched, metadata, original, addresses[0])
+    encoded = lambda pc: pc & ((1 << 64) - 1)
+    expected_map = {encoded(pc): address for pc, address, _ in expected}
+    runner = binradar.binradar_verifier.BinRadarQemuRunner.from_env(str(tmp_path), {
+        "BINARY": "bin", "TEST_CMD": "@@", "PATCH_LOC": "0x401000",
+        "BRPATCHED_E9_EXCLUDE_RANGES": runtime.exclude_ranges_str(),
+        "BRPATCHED_E9_RELOCATED_CALL_JUMPS": runtime.relocated_calls_str(),
+    })
+    assert runner.load_instruction_map(str(patched)) == expected_map
+    for pc, address, _ in expected:
+        assert runner.concrete_fault_identity(pc, str(patched)) == (address, "relocated")
+        assert runner.concrete_fault_identity(encoded(pc), str(patched)) == (address, "relocated")
+        assert runner.concrete_fault_identity(encoded(pc + 1), str(patched))[1] == "unavailable"
+    pairs = runner.tracer_instruction_pairs(str(patched))
+    assert pairs == ",".join(f"{encoded(pc):x}:{address:x}" for pc, address, _ in expected)
+    assert set(runtime.relocated_calls) == {(encoded(pc), address, ret) for pc, address, ret in expected}
+
+    parser, release = native_e9_parser
+    regions = ctypes.POINTER(_NativeE9Range)()
+    mappings = ctypes.POINTER(_NativeE9Instruction)()
+    calls = ctypes.POINTER(_NativeE9Call)()
+    regions_len, capacity, map_len, calls_len = (ctypes.c_size_t() for _ in range(4))
+    bias = 0x400000
+    try:
+        assert parser.e9_parse_exclude_ranges(runtime.exclude_ranges_str().encode(), bias,
+            ctypes.byref(regions), ctypes.byref(regions_len), ctypes.byref(capacity)) == 0
+        assert parser.e9_parse_relocated_instructions(pairs.encode(), bias, regions, regions_len,
+            ctypes.byref(mappings), ctypes.byref(map_len)) == 0
+        assert [(mappings[i].relocated, mappings[i].original) for i in range(map_len.value)] == [
+            (pc + bias, address + bias) for pc, address, _ in expected]
+        assert parser.e9_parse_relocated_calls(runtime.relocated_calls_str().encode(), bias,
+            regions, regions_len, ctypes.byref(calls), ctypes.byref(calls_len)) == 0
+        assert {(calls[i].jump_addr, calls[i].call_site, calls[i].ret_addr)
+                for i in range(calls_len.value)} == {
+                    (pc + bias, address + bias, ret + bias) for pc, address, ret in expected}
+        for pc, address, _ in expected:
+            resolved = ctypes.c_size_t(0xdead)
+            assert parser.e9_lookup_original_instruction(mappings, map_len, pc + bias,
+                                                         ctypes.byref(resolved))
+            assert resolved.value == address + bias
+            assert not parser.e9_lookup_original_instruction(mappings, map_len, pc + bias + 1,
+                                                             ctypes.byref(resolved))
+            assert resolved.value == address + bias
+        assert not parser.e9_is_in_exclude_region(regions, regions_len, bias - 0x1000)
+    finally:
+        release(regions)
+        release(mappings)
+        release(calls)
 
 
 @pytest.mark.parametrize("trampoline", [0x301000, 0x54b000])
@@ -1453,17 +1856,21 @@ def test_rip_relative_instruction_adjustment(tmp_path, opcode):
     assert payload["instructions"] == [{"relocated": pc, "original": 0x401000}]
 
 
-@pytest.mark.parametrize("defect", ["operand", "continuation", "rip-target"])
+@pytest.mark.parametrize("defect", ["operand", "continuation", "rip-target",
+                                    "terminal-operand", "terminal-continuation"])
 def test_unproved_instruction_semantics_are_omitted(tmp_path, defect):
     import json
     instruction = b"\x80\x38\x03"
     moved = b"\x80\x38\x04" if defect == "operand" else instruction
+    if defect.startswith("terminal-"):
+        instruction = b"\xff\x20"
+        moved = b"\xff\x21" if defect == "terminal-operand" else instruction
     if defect == "rip-target":
         instruction = b"\x48\x8b\x05" + struct.pack("<i", 0x402100 - 0x401007)
         moved = b"\x48\x8b\x05" + struct.pack("<i", 0x402101 - 0x54b007)
     original, metadata, patched, pc = _write_instruction_artifacts(
         tmp_path, instruction, relocated=moved)
-    if defect == "continuation":
+    if defect in ("continuation", "terminal-continuation"):
         data = bytearray(patched.read_bytes())
         # A helper can have exactly the original bytes, but a different
         # continuation is not the relocated original instruction.
@@ -1487,13 +1894,14 @@ def test_relocated_direct_branch_preserves_target(tmp_path, opcode):
         {"relocated": pc, "original": 0x401000}]
 
 
-def test_dead_instruction_copy_does_not_map(tmp_path):
+@pytest.mark.parametrize("instruction", [b"\x80\x38\x03", b"\xff\x20"])
+def test_dead_instruction_copy_does_not_map(tmp_path, instruction):
     import json
-    instruction = b"\x80\x38\x03"
     original, metadata, patched, pc = _write_instruction_artifacts(tmp_path, instruction)
     data = bytearray(patched.read_bytes())
     dead_pc = pc + 0x100
-    duplicate = instruction + b"\xe9" + struct.pack("<i", 0x401003 - dead_pc - 8)
+    duplicate = instruction + b"\xe9" + struct.pack(
+        "<i", 0x401000 + len(instruction) - dead_pc - len(instruction) - 5)
     data[2 * PAGE + 0x100:2 * PAGE + 0x100 + len(duplicate)] = duplicate
     patched.write_bytes(data)
     binradar_setup.extract_e9_runtime_metadata(patched, metadata, original, 0x401000)
@@ -1501,16 +1909,17 @@ def test_dead_instruction_copy_does_not_map(tmp_path):
     assert payload["instructions"] == [{"relocated": pc, "original": 0x401000}]
 
 
-def test_ambiguous_reachable_instruction_copies_are_omitted(tmp_path):
+@pytest.mark.parametrize("instruction", [b"\x80\x38\x03", b"\xff\x20"])
+def test_ambiguous_reachable_instruction_copies_are_omitted(tmp_path, instruction):
     import json
-    instruction = b"\x80\x38\x03"
     # Both arms are reachable and both reproduce the instruction and its
     # continuation. No address-order tiebreaker is an identity proof.
     original, metadata, patched, pc = _write_instruction_artifacts(
         tmp_path, instruction, prefix=b"\x74\x0e")
     data = bytearray(patched.read_bytes())
     duplicate_pc = 0x54b010
-    duplicate = instruction + b"\xe9" + struct.pack("<i", 0x401003 - duplicate_pc - 8)
+    duplicate = instruction + b"\xe9" + struct.pack(
+        "<i", 0x401000 + len(instruction) - duplicate_pc - len(instruction) - 5)
     data[2 * PAGE + 0x10:2 * PAGE + 0x10 + len(duplicate)] = duplicate
     patched.write_bytes(data)
     binradar_setup.extract_e9_runtime_metadata(patched, metadata, original, 0x401000)

@@ -12,6 +12,7 @@ from binradar import paths
 def isolated_lookup(monkeypatch):
     monkeypatch.delenv("E9TOOL", raising=False)
     monkeypatch.delenv("E9COMPILE", raising=False)
+    monkeypatch.delenv("E9PATCH", raising=False)
     paths._guix_e9_bin_dir.cache_clear()
     yield
     paths._guix_e9_bin_dir.cache_clear()
@@ -21,7 +22,7 @@ def no_guix(*args, **kwargs):
     pytest.fail("an explicit E9 override must not invoke Guix")
 
 
-@pytest.mark.parametrize("name", ["e9tool", "e9compile"])
+@pytest.mark.parametrize("name", ["e9tool", "e9compile", "e9patch"])
 def test_explicit_relative_executable_survives_child_cwd(name, tmp_path, monkeypatch):
     executable = tmp_path / "selected tool"
     executable.symlink_to(sys.executable)
@@ -40,13 +41,14 @@ def test_explicit_command_name_resolves_on_path(tmp_path, monkeypatch):
     assert paths.e9tool() == str(executable)
 
 
-def test_invalid_override_does_not_fall_back(tmp_path, monkeypatch):
-    not_executable = tmp_path / "e9tool"
+@pytest.mark.parametrize("name", ["e9tool", "e9compile", "e9patch"])
+def test_invalid_override_does_not_fall_back(name, tmp_path, monkeypatch):
+    not_executable = tmp_path / name
     not_executable.write_text("not an executable")
-    monkeypatch.setenv("E9TOOL", str(not_executable))
+    monkeypatch.setenv(name.upper(), str(not_executable))
     monkeypatch.setattr(paths.subprocess, "check_output", no_guix)
     with pytest.raises(FileNotFoundError):
-        paths.e9tool()
+        getattr(paths, name)()
 
 
 def test_guix_lookup_does_not_freeze_environment_overrides(tmp_path, monkeypatch):
@@ -91,6 +93,34 @@ def test_failed_guix_lookup_can_be_retried(tmp_path, monkeypatch):
     executable.symlink_to(sys.executable)
     monkeypatch.setattr(paths.subprocess, "check_output", lambda *a, **kw: f"{store}\n")
     assert paths.e9compile() == str(executable)
+
+
+@pytest.mark.parametrize("backend_present", [True, False])
+def test_backend_follows_real_frontend_not_ambient_path(tmp_path, monkeypatch, backend_present):
+    selected = tmp_path / "selected"
+    ambient = tmp_path / "ambient"
+    selected.mkdir()
+    ambient.mkdir()
+    frontend = selected / "e9tool"
+    frontend.write_text("#!/bin/sh\nexit 0\n")
+    frontend.chmod(0o755)
+    alias = tmp_path / "frontend alias"
+    alias.symlink_to(frontend)
+    backend = selected / "e9patch"
+    if backend_present:
+        backend.write_text("#!/bin/sh\nexit 0\n")
+        backend.chmod(0o755)
+    other_backend = ambient / "e9patch"
+    other_backend.write_text("#!/bin/sh\nexit 0\n")
+    other_backend.chmod(0o755)
+    monkeypatch.setenv("E9TOOL", str(alias))
+    monkeypatch.setenv("PATH", str(ambient))
+    monkeypatch.setattr(paths.subprocess, "check_output", no_guix)
+    if backend_present:
+        assert paths.e9patch() == str(backend)
+    else:
+        with pytest.raises(FileNotFoundError, match="E9PATCH"):
+            paths.e9patch()
 
 
 def test_missing_store_executable_does_not_use_path(tmp_path, monkeypatch):

@@ -50,6 +50,16 @@ def runtime_artifact(tmp_path_factory, request):
 struct item { struct item *next; uint32_t value; };
 unsigned char guarded_page[8192] __attribute__((aligned(4096)));
 extern void observe(struct item *);
+extern void *tail_malloc(size_t), *tail_adjust(size_t), *tail_calloc(size_t, size_t);
+extern void *tail_realloc(void *, size_t), *mixed_tail(void *, size_t);
+extern void tail_free(void *), free_pop(void *);
+__attribute__((noinline)) static void *recursive_malloc(size_t size, unsigned depth) {
+    if (depth) {
+        void *inner = recursive_malloc(8, depth - 1);
+        tail_free(inner);
+    }
+    return tail_malloc(size);
+}
 int main(int argc, char **argv) {
     struct item *root = malloc(sizeof(*root));
     struct item *leaf = calloc(1, sizeof(*leaf));
@@ -70,8 +80,41 @@ int main(int argc, char **argv) {
         if (!root) return 3;
         *root = local;
     }
-    if (mode == 'd') {
-        root = (struct item *)strdup("abcdefghijklmnop");
+    if (mode == 't' || mode == 'w' || mode == 'k' || mode == 'r' || mode == 'a') {
+        if (mode == 't') root = tail_malloc(sizeof(*root));
+        if (mode == 'w') root = tail_adjust(sizeof(*root) - 8);
+        if (mode == 'k') {
+            void *(*volatile allocate)(size_t) = tail_malloc;
+            root = allocate(sizeof(*root));
+        }
+        if (mode == 'r') root = recursive_malloc(sizeof(*root), 3);
+        if (mode == 'a') root = tail_calloc(2, sizeof(*root) / 2);
+        if (!root) return 3;
+        *root = local;
+    }
+    if (mode == 'z' && tail_malloc(0)) return 5;
+    if (mode == 'e' || mode == 'h') {
+        root = tail_realloc(root, mode == 'e' ? 24 : 8);
+        if (!root) return 3;
+    }
+    if (mode == 'm') {
+        root = mixed_tail(NULL, 24);
+        if (!root) return 3;
+        *root = local;
+    }
+    if (mode == 'g') mixed_tail(leaf, 0);
+    if (mode == 'j') {
+        void (*volatile deallocate)(void *) = tail_free;
+        deallocate(leaf);
+    }
+    if (mode == 'v') tail_free(leaf);
+    if (mode == 'c') free_pop(leaf);
+    if (mode == 'd' || mode == 'b') {
+        if (mode == 'd') root = (struct item *)strdup("abcdefghijklmnop");
+        else {
+            char *(*volatile duplicate)(const char *) = strdup;
+            root = (struct item *)duplicate("abcdefghijklmnop");
+        }
         if (!root) return 3;
         *root = local;
     }
@@ -79,7 +122,16 @@ int main(int argc, char **argv) {
     return 0;
 }
 __asm__(".text\n.globl observe,patch_site\nobserve:\npatch_site:\n"
-        "mov $0,%eax\nret\n");
+        "mov $0,%eax\nret\n"
+        ".globl tail_malloc,tail_adjust,tail_calloc,tail_realloc,tail_free\n"
+        "tail_malloc:\ntest %rdi,%rdi\nje 1f\njmp malloc@PLT\n1: xor %eax,%eax\nret\n"
+        "tail_adjust:\nadd $8,%rdi\njmp tail_malloc\n"
+        "tail_calloc:\njmp calloc@PLT\ntail_realloc:\njmp realloc@PLT\n"
+        "tail_free:\njmp free@PLT\n"
+        ".globl free_pop\nfree_pop:\nsub $24,%rsp\npush %rdi\npush %rsi\n"
+        "call tail_free\npop %rax\npop %rdx\nadd $24,%rsp\nret\n"
+        ".globl mixed_tail\nmixed_tail:\ntest %rsi,%rsi\nje free@PLT\n"
+        "mov %rsi,%rdi\njmp malloc@PLT\n");
 ''')
     original = work / "fixture.orig"
     relocation = ["-fPIE", "-pie"] if request.param else ["-fno-pie", "-no-pie"]
@@ -90,6 +142,9 @@ __asm__(".text\n.globl observe,patch_site\nobserve:\npatch_site:\n"
         fields = line.split()
         if len(fields) == 3:
             symbols[fields[2]] = int(fields[0], 16)
+    # Real libtiff retains allocator PLT names, but not its tail-wrapper names.
+    subprocess.run(["strip", "--strip-all", str(original)], check=True,
+                   capture_output=True, timeout=5)
     plan = {
         "schema_version": 1, "analysis_status": "ok",
         "artifact_orig_sha256": hashlib.sha256(original.read_bytes()).hexdigest(),
@@ -108,7 +163,8 @@ __asm__(".text\n.globl observe,patch_site\nobserve:\npatch_site:\n"
     (work / "patch-location").write_text(f"{symbols['patch_site']:x}\n")
     shutil.copyfile(paths.BRPATCH_SOURCE, work / "brpatch.c")
     env = {"BINARY": "fixture", "PATCH_LOC": hex(symbols["patch_site"]),
-           "TEST_CMD": "@@", "BRCACHE_STACK_SIZE": "128"}
+           "TEST_CMD": "@@", "BRCACHE_STACK_SIZE": "128",
+           "INDIRECT_MALLOC_VIA_PLT": "0" if request.param else "1"}
     descriptor = "AV1>o1p0"
     (work / "predicates").write_text(descriptor + "\n")
     selected = predicates.SetupPredicates(predicates.PredicateFamily.GENERIC_ERM, None,
@@ -180,11 +236,40 @@ def _capture(tmp_path, runtime_artifact, engine, mode="l", descriptor="p0"):
     ("s", ((0, 0, 2), (7, 42, 0))),
     ("i", ((0, 0, 2), (7, 42, 0))),
     ("d", ((0, 0, 2), (7, 42, 0))),
+    ("b", ((0, 0, 2), (7, 42, 0))),
+    ("t", ((0, 0, 0), (7, 42, 16))),
+    ("w", ((0, 0, 0), (7, 42, 16))),
+    ("k", ((0, 0, 0), (7, 42, 16))),
+    ("r", ((0, 0, 0), (7, 42, 16))),
+    ("a", ((0, 0, 0), (7, 42, 16))),
+    ("z", ((0, 0, 0), (7, 42, 16))),
+    ("e", ((0, 0, 0), (7, 42, 24))),
+    ("h", ((0, 0, 0), (7, 42, 8))),
+    ("v", ((0, 3, 0), (7, 0, 16))),
+    ("m", ((0, 0, 0), (7, 42, 24))),
+    ("g", ((0, 3, 0), (7, 0, 16))),
+    ("j", ((0, 3, 0), (7, 0, 16))),
 ])
 def test_real_capture_is_equal_across_engines(tmp_path, runtime_artifact, engine, mode, expected):
+    # Non-PIE takes malloc's main PLT address; PIE's GOT function pointer
+    # resolves directly to libc and does not pass an instrumented main entry.
+    if mode == "i" and runtime_artifact[1]["INDIRECT_MALLOC_VIA_PLT"] == "1":
+        expected = ((0, 0, 0), (7, 42, 16))
     captured = _capture(tmp_path, runtime_artifact, engine, mode)
     assert captured.observation_status == expected[0]
     assert captured.observation_values == expected[1]
+    assert captured.branch == 0
+
+
+@pytest.mark.parametrize("engine", ["native", "tracer", "qasan"])
+def test_real_free_pop_return_keeps_lifetime_tracking(tmp_path, runtime_artifact, engine):
+    # The real libtiff blockers placed B0/SIGILL hooks on the one-byte POP
+    # following a proved free tail call. Free must retire at its actual entry
+    # without needing a result hook at this cleanup boundary. Keep the real
+    # stripped artifact and require every engine to reach the observation.
+    captured = _capture(tmp_path, runtime_artifact, engine, "c")
+    assert captured.observation_status == (0, 3, 0)
+    assert captured.observation_values == (7, 0, 16)
     assert captured.branch == 0
 
 

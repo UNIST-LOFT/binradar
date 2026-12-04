@@ -230,27 +230,84 @@ def _elf_regions(original: Path) -> tuple[list[tuple[int, int]], list[tuple[int,
         return executable, writable
 
 
-def _allocator_calls(original: Path) -> list[tuple[int, int, int]]:
-    """Prove direct main-image allocator call/return PCs from disassembly.
+def _allocator_routes(original: Path) -> tuple[list[tuple[int, int]], list[tuple[int, int, int]]]:
+    """Find allocator entries and the main return boundaries they can reach.
 
-    Never invent the return PC from a presumed five-byte CALL. Indirect calls
-    and unrecognized wrappers do not satisfy a requested allocator-site root.
+    Observe arguments at the actual allocator entry, not at a wrapper's caller:
+    wrappers may transform sizes or tail-jump without creating a new frame.
+    Reverse intraprocedural control flow proves direct callers of tail routes;
+    indirect CALL boundaries are also hooked, but never assumed to allocate.
+    A sparse main CALL arm authenticates the origin of an actual entry using
+    the guest stack pointer; its matching return alone completes that frame.
+    Uniquely proved free routes require only actual-entry retirement, no frame.
     """
     output = subprocess.check_output([paths.OBJDUMP_BIN, "-d", "--wide", "--", str(original)],
                                      text=True, timeout=20)
-    found = []
+    instructions, entries = {}, {}
     for line in output.splitlines():
-        match = re.match(r"^\s*([0-9a-fA-F]+):\s+((?:[0-9a-fA-F]{2}\s+)+)\s*(callq?)\s+([0-9a-fA-F]+)\s+<([^>]+)>\s*$", line)
-        if not match:
-            continue
-        name = match[5].split("@", 1)[0]
-        if name not in _ALLOCATORS:
-            continue
-        pc = int(match[1], 16)
-        found.append((pc, pc + len(match[2].split()), _ALLOCATORS[name]))
+        label = re.match(r"^([0-9a-fA-F]+) <([^>]+)>:$", line)
+        if label and label[2].split("@", 1)[0] in _ALLOCATORS:
+            entries[int(label[1], 16)] = _ALLOCATORS[label[2].split("@", 1)[0]]
+        match = re.match(r"^\s*([0-9a-fA-F]+):\s+((?:[0-9a-fA-F]{2}\s+)+)\s*(\S+)\s*(.*)$", line)
+        if match:
+            pc = int(match[1], 16)
+            mnemonic, operand = match[3], match[4]
+            # CET/MPX PLTs use prefixed control transfers. A BND JMP is
+            # terminal, not fallthrough into the next allocator's PLT slot.
+            while mnemonic in ("bnd", "notrack", "rep", "repz", "repnz", "data16"):
+                fields = operand.split(None, 1)
+                mnemonic, operand = fields[0], fields[1] if len(fields) > 1 else ""
+            instructions[pc] = (pc + len(match[2].split()), mnemonic, operand)
+    if not entries:
+        return [], []
+    predecessors = {}
+    calls = []
+    for pc, (ret, mnemonic, operand) in instructions.items():
+        target = re.match(r"([0-9a-fA-F]+)\s+<", operand)
+        target = int(target[1], 16) if target else None
+        if mnemonic in ("call", "callq"):
+            calls.append((pc, ret, target))
+        successors = []
+        if mnemonic.startswith("j") or mnemonic.startswith("loop"):
+            if target is not None:
+                successors.append(target)
+            if mnemonic not in ("jmp", "jmpq"):
+                successors.append(ret)
+        elif not mnemonic.startswith(("ret", "iret")) and mnemonic not in ("ud2", "hlt"):
+            successors.append(ret)
+        for successor in successors:
+            if successor in instructions:
+                predecessors.setdefault(successor, []).append(pc)
+    reachable = {pc: 1 << kind for pc, kind in entries.items()}
+    pending = list(entries)
+    while pending:
+        target = pending.pop()
+        for pc in predecessors.get(target, ()):
+            kinds = reachable.get(pc, 0) | reachable[target]
+            if kinds != reachable.get(pc, 0):
+                reachable[pc] = kinds
+                pending.append(pc)
+    found = []
+    for pc, ret, target in calls:
+        if target in reachable:
+            kinds = reachable[target]
+            kind = kinds.bit_length() - 1 if not kinds & (kinds - 1) else -1
+            # Free has no allocation result: its actual entry already
+            # retires the pointer, including through a tail wrapper. Avoid
+            # unnecessary arms/return hooks (which can require B0 traps on
+            # one-byte caller cleanup instructions). Mixed routes stay -1.
+            if kind != _ALLOCATORS["free"]:
+                found.append((pc, ret, kind))
+        elif target is None:
+            found.append((pc, ret, -1))
     if len(found) > 4096:
         raise ValueError("observation allocator call-site capacity exceeded")
-    return sorted(set(found))
+    return sorted(entries.items()), sorted(found)
+
+
+def _allocator_calls(original: Path) -> list[tuple[int, int, int]]:
+    """Return allocation-capable CALL boundaries; proved free needs entry only."""
+    return _allocator_routes(original)[1]
 
 
 def prepare_observation_plan(workdir: Path, original: Path, patch_location: int,
@@ -281,8 +338,9 @@ def prepare_observation_plan(workdir: Path, original: Path, patch_location: int,
     needs_allocator = any(slot["kind"] in ("deref_chain", "heap_meta") for slot in slots)
     calls = _allocator_calls(original) if needs_allocator else []
     # Tracer alloc_pc/site_pc names the return boundary, not the CALL.
-    # Only alloc_site roots need a proved site; other paths can safely probe
-    # objects allocated through wrappers, indirect calls or shared libraries.
+    # Only alloc_site roots need a proved return hook. Allocator-entry frames
+    # also track tail wrappers and indirect calls that reach these entries;
+    # unrelated DSO allocations still have no proved requested bounds.
     sites = {ret: index for index, (_, ret, _) in enumerate(calls)}
     rows = []
     for slot in slots:
@@ -325,7 +383,7 @@ def prepare_observation_plan(workdir: Path, original: Path, patch_location: int,
               "static const struct brobs_slot brobs_slots[BROBS_COUNT ? BROBS_COUNT : 1] = {\n"
               + ("".join(rows) if rows else "    {0},\n") + "};\n"
               "static const uint64_t brobs_alloc_sites[BROBS_ALLOC_SITE_COUNT ? BROBS_ALLOC_SITE_COUNT : 1] = {"
-              + (",".join(f"0x{pc:x}ull" for pc, _, _ in calls) if calls else "0") + "};\n")
+              + (",".join(f"0x{ret:x}ull" for _, ret, _ in calls) if calls else "0") + "};\n")
     (workdir / "brobs_plan.inc").write_text(header, encoding="ascii")
     shutil.copyfile(paths.BR_OBSERVATION_SOURCE, workdir / "br-observation.h")
     return binding
@@ -341,11 +399,13 @@ def observation_instrumentation(workdir: Path, original: Path, spec, plugin_name
     slots = _validate_plan(plan)
     if not any(slot["kind"] in ("deref_chain", "heap_meta") for slot in slots):
         return spec
-    entries = []
-    for index, (pc, ret, kind) in enumerate(_allocator_calls(Path(original))):
-        entries.append((hex(pc), f"brobs_alloc_enter({index},{kind},rdi,rsi,rsp)@{plugin_name}"))
+    allocators, calls = _allocator_routes(Path(original))
+    entries = [(hex(pc), f"brobs_alloc_entry({kind},rdi,rsi,rsp)@{plugin_name}")
+               for pc, kind in allocators]
+    for index, (pc, ret, _) in enumerate(calls):
+        entries.append((hex(pc), f"brobs_alloc_arm({index},rsp)@{plugin_name}"))
         entries.append((hex(ret), f"brobs_alloc_leave({index},rax,rsp)@{plugin_name}"))
-    return InstrumentationSpec(tuple([*entries, *spec.entries]), o0=True)
+    return InstrumentationSpec(tuple([*entries, *spec.entries]), o0=True, plt=True)
 
 
 def _probe_pc(artifact: Path) -> int:

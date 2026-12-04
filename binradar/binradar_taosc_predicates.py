@@ -569,6 +569,7 @@ class InstrumentationSpec:
     """
     entries: Tuple[Tuple[str, str], ...]
     o0: bool = False
+    plt: bool = False
 
 
 def build_instrumentation_spec(allocator: AllocatorTrace, patch_loc: str,
@@ -605,6 +606,8 @@ def e9tool_command(spec: InstrumentationSpec, out_path: Path,
     cmd.append("-100")
     if spec.o0:
         cmd.append("-O0")
+    if spec.plt:
+        cmd.append("--plt")
     for address, action in spec.entries:
         cmd += ["-M", f"addr={address}", "-P", action]
     cmd += ["-o", str(out_path), str(original_binary)]

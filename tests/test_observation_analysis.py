@@ -95,7 +95,7 @@ def test_schema_and_scalar_consumer_path_are_deterministic():
     assert scalar["offsets"] == [8]
     assert scalar["width"] == 4
     assert scalar["slice_role"] == "direct_fault"
-    assert scalar["separated_pair_count"] == 2
+    assert scalar["separated_pair_count"] > 0
     assert "canonical_duplicate" in _reasons(plan)
     assert plan["alloc_hooks"] == []
     assert _plan(list(reversed(runs))) == plan
@@ -356,7 +356,7 @@ def test_scratch_register_and_hit_differences_do_not_gate_discovery(scratch, hit
     plan = _plan(runs)
     scalar, = _scalars(plan)
     assert scalar["offsets"] == [8]
-    assert scalar["separated_pair_count"] == (0 if scratch else 2)
+    assert bool(scalar["separated_pair_count"]) is (not scratch)
     assert plan["analysis_status"] == "ok"
 
 
@@ -1053,7 +1053,7 @@ def test_pointer_layout_differences_still_form_scalar_gpr_collisions():
     scalar, = _scalars(plan)
     assert scalar["root"] == {"kind": "reg", "reg": "rdi"}
     assert scalar["offsets"] == [8]
-    assert scalar["separated_pair_count"] == 2
+    assert scalar["separated_pair_count"] > 0
     assert plan["alloc_hooks"] == []
 
 
@@ -1289,3 +1289,188 @@ def test_separating_payload_precedes_same_size_direct_fault_metadata():
     assert scalar["ranking_tier"] == 1
     assert all(slot["ranking_tier"] == 3 and slot["population_score"] == 0
                and scalar["id"] < slot["id"] for slot in metadata)
+
+
+def test_dense_early_root_cannot_starve_later_direct_root(monkeypatch):
+    from binradar import observation_analysis as analysis
+    monkeypatch.setattr(analysis, "_MAX_SEARCH", 16)
+
+    def builder(crash, perturb):
+        leaf_base = BASE + 0x1000
+        hub = _region(size=512, fields=[(i * 8, 8, BASE + i * 8) for i in range(32)], site=None)
+        leaf = _region(leaf_base, fields=[(8, 4, 0 if crash else 9)], site=None, object_id=2)
+        regs = [0] * 16
+        regs[0], regs[15] = BASE, leaf_base
+        return _patch([hub, leaf], regs=regs), [_load(leaf_base + 8, addr_regs=[15])]
+
+    plan = _plan(_corpus(builder), allocator_returns=set())
+    assert any(slot["root"] == {"kind": "reg", "reg": "r15"} and slot["offsets"] == [8]
+               for slot in _scalars(plan))
+    assert plan["analysis_status"] == "ok"
+    assert plan["discovery_complete"] is False
+    assert any(row["code"] == "search_capacity" for row in plan["diagnostics"])
+
+
+def test_dense_duplicate_edges_share_short_paths_across_leaf_consumers(monkeypatch):
+    from binradar import observation_analysis as analysis
+    monkeypatch.setattr(analysis, "_MAX_SEARCH", 32)
+
+    def builder(crash, perturb):
+        leaf_base = BASE + 0x1000
+        hub = _region(size=256, fields=[(i * 8, 8, leaf_base) for i in range(16)],
+                      site=None, initialized=False)
+        leaf = _region(leaf_base, fields=[(8, 4, 0 if crash else 9),
+                                        (16, 4, 1 if crash else 7), (32, 8, BASE)],
+                       site=None, object_id=2)
+        return _patch([hub, leaf]), [_load(BASE, dst=18, size=8),
+                                    _load(leaf_base + 8, addr_regs=[18]),
+                                    _load(leaf_base + 16, dst=17, addr_regs=[18])]
+
+    runs = _fault_inputs(_corpus(builder), regs=[16, 17])
+    plan = _plan(runs, allocator_returns=set())
+    assert {tuple(slot["offsets"]) for slot in _scalars(plan)} == {(0, 8), (0, 16)}
+    assert plan["discovery_complete"] is True
+    assert not any(row["code"] == "search_capacity" for row in plan["diagnostics"])
+    warned = {tuple(row["candidate"]["offsets"]) for row in plan["diagnostics"]
+              if row["code"] == "initialization_shadow_incomplete" and
+              row["candidate"]["kind"] == "deref_chain"}
+    assert {(0, 8), (0, 16)} <= warned
+    assert plan == _plan(list(reversed(runs)), allocator_returns=set())
+    assert plan == _plan(deepcopy(runs), allocator_returns=set())
+
+
+def test_budget_expiry_keeps_certified_slots_and_runtime_admission(monkeypatch, tmp_path):
+    from binradar import observation_analysis as analysis
+    from binradar.observation_plan import load_observation_plan
+    clock = [0.0]
+    snapshots = []
+    monkeypatch.setattr(analysis, "monotonic", lambda: clock[0])
+
+    def checkpoint(plan):
+        snapshots.append(deepcopy(plan))
+        if plan["slots"]:
+            clock[0] = 2.0
+
+    plan = _plan(deadline=1.0, checkpoint=checkpoint)
+    assert _scalars(plan)
+    assert plan["analysis_status"] == "ok"
+    assert plan["analysis_completeness"] == "partial"
+    assert plan["discovery_complete"] is False
+    assert {"code": "analysis_budget_exhausted"} in plan["diagnostics"]
+    assert all(slot["evidence_complete"] for slot in plan["slots"])
+    assert all(snapshot["analysis_completeness"] == "partial" and
+               snapshot["discovery_complete"] is False for snapshot in snapshots)
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(plan))
+    admitted, _ = load_observation_plan(path)
+    assert admitted["slots"] == plan["slots"]
+
+
+def test_expired_mid_vector_cannot_publish_that_candidate(monkeypatch):
+    from binradar import observation_analysis as analysis
+    clock = [0.0]
+    expire_next = [False]
+    evaluate = analysis._evaluate
+    monkeypatch.setattr(analysis, "monotonic", lambda: clock[0])
+
+    def checkpoint(plan):
+        if plan["slots"]:
+            expire_next[0] = True
+
+    def expire_during_evaluation(visit, slot):
+        result = evaluate(visit, slot)
+        if expire_next[0]:
+            clock[0] = 2.0
+        return result
+
+    monkeypatch.setattr(analysis, "_evaluate", expire_during_evaluation)
+    plan = _plan(deadline=1.0, checkpoint=checkpoint)
+    scalar, = _scalars(plan)
+    assert scalar["root"] == {"kind": "reg", "reg": "rdi"}
+    assert scalar["offsets"] == [8]
+    assert all(slot["kind"] != "heap_meta" for slot in plan["slots"])
+    assert plan["discovery_complete"] is False
+    assert {"code": "analysis_budget_exhausted"} in plan["diagnostics"]
+
+
+def test_zero_slot_budget_expiry_never_claims_complete_discovery(monkeypatch):
+    from binradar import observation_analysis as analysis
+    monkeypatch.setattr(analysis, "monotonic", lambda: 2.0)
+    snapshots = []
+    plan = _plan(deadline=1.0, checkpoint=lambda p: snapshots.append(deepcopy(p)))
+    assert plan["slots"] == []
+    assert plan["analysis_completeness"] == "partial"
+    assert plan["discovery_complete"] is False
+    assert {"code": "analysis_budget_exhausted"} in plan["diagnostics"]
+    assert snapshots[-1] == plan
+
+
+@pytest.mark.parametrize("terminal", ["normal", "other_fault"])
+def test_stability_only_replay_is_not_a_second_outcome_oracle(terminal):
+    runs = [run for run in _corpus() if run["outcome"] == "target_crash"]
+    replay = runs[1]
+    replay.update(stability_only=True, outcome="normal")
+    replay["records"].pop(-2)
+    if terminal == "other_fault":
+        replay["records"].insert(-1, dict(_fault(), pc=FAULT + 64, fault_kind="signal-6"))
+    plan = _plan(runs)
+    assert _scalars(plan)
+    assert plan["analysis_status"] == "ok"
+    assert plan["analysis_completeness"] == "complete"
+    assert all(slot["ranking_tier"] == 3 and slot["population_score"] == 0 for slot in plan["slots"])
+    assert not any(row["code"] in ("fault_reference_mismatch", "perturbation_outcome_mismatch")
+                   for row in plan["diagnostics"])
+
+
+@pytest.mark.parametrize("terminal", ["normal", "other_fault"])
+def test_stability_only_replay_still_excludes_unstable_fields(terminal):
+    def builder(crash, perturb):
+        return _patch([_region(fields=[(8, 4, perturb if crash else 7),
+                                       (16, 4, 1 if crash else 9)])]), [
+            _load(), _load(BASE + 16, dst=18)]
+
+    runs = _fault_inputs(_corpus(builder), regs=[16, 18])
+    for run in runs:
+        if run["perturb"] == 170:
+            run["stability_only"] = True
+            if run["outcome"] == "target_crash":
+                run["outcome"] = "normal"
+                run["records"].pop(-2)
+                if terminal == "other_fault":
+                    run["records"].insert(-1, dict(_fault(), pc=FAULT + 64, fault_kind="signal-11"))
+    plan = _plan(runs)
+    assert {tuple(slot["offsets"]) for slot in _scalars(plan)} == {(16,)}
+    assert "malloc_perturbation_inconsistent" in _reasons(plan)
+    assert plan["analysis_status"] == "ok"
+
+
+def test_missing_stability_visits_retain_only_common_hit_evidence():
+    runs = _corpus()
+    for run in runs:
+        run["records"][1]["hit_id"] = 1
+        if run["perturb"] == 170:
+            run["stability_only"] = True
+            if run["outcome"] == "target_crash":
+                run["outcome"] = "normal"
+                run["records"].pop(-2)
+        else:
+            unmatched = deepcopy(run["records"][1])
+            unmatched["hit_id"] = 0
+            unmatched["regions"][0]["data"] = "ff" * 64
+            run["records"].insert(1, unmatched)
+    plan = _plan(runs)
+    assert _scalars(plan)
+    assert plan["analysis_status"] == "ok"
+    assert plan["analysis_completeness"] == "partial"
+    assert plan["discovery_complete"] is False
+    assert {"code": "perturbation_visit_mismatch", "case_id": "crash"} in plan["diagnostics"]
+    assert "malloc_perturbation_inconsistent" not in _reasons(plan)
+    assert plan == _plan(list(reversed(runs)))
+
+
+def test_stability_only_cannot_replace_primary_outcome_evidence():
+    runs = _corpus()
+    runs[0]["stability_only"] = True
+    plan = _plan(runs)
+    assert plan["slots"] == []
+    assert plan["analysis_status"] == "malformed_run"

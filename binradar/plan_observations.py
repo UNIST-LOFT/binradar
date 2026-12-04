@@ -244,7 +244,7 @@ class _WorkerPool:
     def __enter__(self):
         return self
 
-    def __exit__(self, *_):
+    def stop(self):
         with self.lock:
             self.stopped = True
             for process in self.processes:
@@ -252,6 +252,9 @@ class _WorkerPool:
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+    def __exit__(self, *_):
+        self.stop()
         self.executor.shutdown(wait=True, cancel_futures=True)
 
 
@@ -259,6 +262,7 @@ class _TraceBudget:
     def __init__(self, scratches: list[Path]):
         self.scratches = scratches
         self.retained = 0
+        self.exhausted = False
         self.lock = threading.Lock()
 
     def retain(self, source: Path, destination: Path):
@@ -266,10 +270,13 @@ class _TraceBudget:
             if source.is_file() and not source.is_symlink():
                 size = source.stat().st_size
                 if self.retained + size > _MAX_TRACE_BYTES:
-                    raise _SharedFailure("analysis trace byte budget exceeded")
+                    self.exhausted = True
+                    source.unlink()
+                    return False
                 shutil.copyfile(source, destination)
                 self.retained += size
                 source.unlink()
+            return True
 
     def check(self):
         with self.lock:
@@ -280,20 +287,27 @@ class _TraceBudget:
                 except FileNotFoundError:
                     pass
             if size > _MAX_TRACE_BYTES:
-                raise _SharedFailure("analysis trace byte budget exceeded")
+                self.exhausted = True
+            return not self.exhausted
 
 
-def _await_workers(futures, budget: _Budget, traces: _TraceBudget):
+def _await_workers(futures, budget: _Budget, traces: _TraceBudget, pool: _WorkerPool):
     pending = set(futures)
     while pending:
         budget.remaining()
-        traces.check()
+        if not traces.check():
+            pool.stop()
+            for future in pending:
+                future.cancel()
         done, pending = wait(pending, timeout=min(.02, budget.remaining()), return_when=FIRST_COMPLETED)
         for future in done:
-            # Propagate shared identity/storage errors immediately, cancelling
-            # active siblings through the pool context rather than waiting out
-            # their full replay allowance.
-            yield future.result()
+            if future.cancelled():
+                continue
+            # Keep completed results after capacity cancellation. Real shared
+            # identity/storage errors still invalidate the invocation.
+            result = future.result()
+            if result is not None:
+                yield result
 
 
 def _run_worker(command: list[str], scratch: Path, environment: dict[str, str],
@@ -472,32 +486,48 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
             plt = scratch / "plt_info.txt"
             plt.write_bytes(plt_bytes)
             environment = _environment(scratch, perturb)
+            stability_only = reference is not None and perturb == 170
+            mode = "oracle" if reference is None else "snapshot" if stability_only or case["outcome"] == "normal" else "full"
             environment.update(BINRADAR_OBS_PATCH_LOC=hex(args.patch_location),
                                BINRADAR_OBS_TRACE_FILE=str(scratch / "trace.jsonl"),
                                BINRADAR_OBS_MAX_EVENTS=str(args.max_events),
-                               BINRADAR_OBS_MODE="snapshot" if case["outcome"] == "normal" else "full",
-                               # Keep initial guest stack layout independent of mode.
-                               BINRADAR_OBS_PADDING="" if case["outcome"] == "normal" else "0000",
+                               BINRADAR_OBS_MODE=mode,
+                               # Equal byte lengths preserve the initial guest stack layout.
+                               BINRADAR_OBS_PADDING="0" * (8 - len(mode)),
                                PLT_INFO_FILE=str(plt))
             if reference is not None:
                 environment["BINRADAR_OBS_FAULT_PC"] = hex(reference)
             result = None
+            started = time.monotonic()
+            attempt["started_seconds"] = started - (budget.expires - budget.seconds)
+            attempt["allowance_seconds"] = allowance
             try:
                 result = _run_worker([tracer, "-d", "page", "subject.orig", *arguments],
                                      scratch, environment, allowance, prefix)
                 attempt["returncode"] = result
             finally:
-                trace_budget.retain(scratch / "trace.jsonl", prefix.with_suffix(".jsonl"))
+                attempt["elapsed_seconds"] = time.monotonic() - started
+                retained = trace_budget.retain(scratch / "trace.jsonl", prefix.with_suffix(".jsonl"))
                 if (_sha256(scratch / "subject.orig") != digest
                         or _sha256(scratch / "input") != case["sha256"]):
                     raise _SharedFailure("guest modified original/input during analysis")
+                if not retained:
+                    raise AnalysisError("aggregate trace capacity exhausted; attempt trace not retained")
             records, _ = _read_trace(prefix.with_suffix(".jsonl"), _MAX_TRACE_BYTES)
             status = records[-1].get("status")
             if status != "ok":
                 attempt["capture_status"] = str(status or "incomplete_capture")
                 raise AnalysisError(f"native capture is incomplete: {attempt['capture_status']}")
             fault = _replay_fault(records, result, args.patch_location)
-            if reference is None:
+            attempt["fault_reference"] = hex(fault["pc"]) if fault is not None else None
+            attempt["fault_kind"] = fault["fault_kind"] if fault is not None else None
+            attempt["stability_only"] = stability_only
+            if stability_only:
+                # A perturbation checks patch-site value stability, not a second
+                # fault oracle. Preserve its real exit/fault above and raw trace;
+                # never promote an unrelated signal to normal evidence.
+                pass
+            elif reference is None:
                 if fault is None or not any(start <= fault["pc"] < end for start, end in executable_ranges):
                     raise AnalysisError("representative PoC lacks post-patch native main-image fault identity")
             elif fault is not None and fault["fault_kind"].startswith("signal-") and fault["pc"] != reference:
@@ -512,7 +542,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
             # receives only the authoritative signal/target fault, never ignored
             # deferred findings on an otherwise normal execution.
             records = [record for record in records if record.get("kind") != "fault" or
-                       (case["outcome"] == "target_crash" and record is fault)]
+                       (not stability_only and case["outcome"] == "target_crash" and record is fault)]
             attempt["status"] = "complete"
             return records, fault
 
@@ -540,9 +570,9 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                 return None
 
         with _WorkerPool(workers, scratches) as pool:
-            probed = next(_await_workers([pool.submit(probe_worker)], budget, trace_budget))
+            probed = next(_await_workers([pool.submit(probe_worker)], budget, trace_budget, pool), None)
             if probed is None:
-                plan["analysis_status"] = probe.get("capture_status", "no_contrastive_pairs")
+                plan["analysis_status"] = probe.get("capture_status", "native_reference_unavailable")
                 collection["status"] = "native_reference_unavailable"
                 plan["diagnostics"].append({"code": "native_reference_unavailable", **probe})
                 if _sha256(original) != digest:
@@ -559,17 +589,25 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                                             "supplied": hex(args.fault_reference), "native": hex(reference),
                                             "case_id": representative["case_id"]})
             budget.phase = "collection"
-            # Share the remaining collection allowance fairly across waves of
-            # cases. Both seeds share this per-case deadline; seed 170 is never
-            # attempted after an unsuccessful seed 85.
-            case_allowance = (args.case_timeout if args.case_timeout is not None else
-                              budget.collection_remaining() / math.ceil(len(selected) / workers))
+            # The total deadline is authoritative. Dividing it by corpus size
+            # made a successful representative impossible to replay twice in a
+            # small diagnostic budget. Only an explicit option adds a case cap.
+            # Seed 170 is never attempted after an unsuccessful seed 85.
 
             def case_worker(scratch, index):
                 case, state = selected[index], states[index]
-                deadline = min(time.monotonic() + case_allowance, budget.expires - budget.analysis_reserve)
+                started = time.monotonic()
+                deadline = budget.expires - budget.analysis_reserve
+                if args.case_timeout is not None:
+                    deadline = min(deadline, started + args.case_timeout)
+                state["started_seconds"] = started - (budget.expires - budget.seconds)
                 case_runs, diagnostics = [], []
                 for perturb in (85, 170):
+                    if trace_budget.exhausted:
+                        state["status"] = "excluded"
+                        diagnostics.append({"code": "trace_capacity_exhausted", "case_id": case["case_id"],
+                                            "perturb": perturb})
+                        break
                     allowance = deadline - time.monotonic()
                     if allowance <= 0:
                         state["status"] = "excluded"
@@ -582,10 +620,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                     try:
                         records, _ = replay(scratch, case, perturb, traces / f"{index:04d}-{perturb:03d}",
                                             attempt, allowance, reference)
-                        if case_runs:
-                            visits = lambda rows: [row.get("hit_id") for row in rows if row.get("kind") == "patch"]
-                            if visits(case_runs[0]["records"]) != visits(records):
-                                raise AnalysisError("perturbation_visit_mismatch")
+
                     except _SharedFailure:
                         raise
                     except (ValueError, subprocess.TimeoutExpired) as error:
@@ -595,20 +630,31 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                                             "case_id": case["case_id"], "perturb": perturb, "detail": str(error)})
                         break
                     case_runs.append({"case_id": case["case_id"], "outcome": case["outcome"],
-                                      "perturb": perturb, "records": records})
+                                      "perturb": perturb, "stability_only": perturb == 170,
+                                      "records": records})
+                state["elapsed_seconds"] = time.monotonic() - started
                 if len(case_runs) == 2:
                     state["status"] = "complete"
                 return index, case_runs if len(case_runs) == 2 else [], diagnostics
 
-            completed = list(_await_workers([pool.submit(case_worker, index) for index in range(len(selected))],
-                                             budget, trace_budget))
-            for index, case_runs, diagnostics in sorted(completed):
+            futures = [pool.submit(case_worker, index) for index in range(len(selected))]
+            for index, case_runs, diagnostics in _await_workers(futures, budget, trace_budget, pool):
                 runs.extend(case_runs)
                 counts["completed"] += bool(case_runs)
                 plan["diagnostics"].extend(diagnostics)
                 capture_failures.extend(attempt["capture_status"] for attempt in states[index]["attempts"]
                                         if "capture_status" in attempt)
-            collection["status"] = "budget_exhausted" if budget.collection_remaining() <= 0 else "complete"
+            if trace_budget.exhausted:
+                collection["status"] = "trace_capacity_exhausted"
+                for state in states:
+                    if state["status"] == "pending":
+                        state.update(status="excluded", reason="trace_capacity_exhausted")
+                plan["diagnostics"].append({"code": "collection_trace_capacity_exhausted",
+                                            "completed_cases": counts["completed"],
+                                            "retained_bytes": trace_budget.retained,
+                                            "limit_bytes": _MAX_TRACE_BYTES})
+            else:
+                collection["status"] = "budget_exhausted" if budget.collection_remaining() <= 0 else "complete"
     if collection["status"] == "budget_exhausted":
         plan["diagnostics"].append({"code": "collection_budget_exhausted", "phase": "collection",
                                     "completed_cases": counts["completed"]})
@@ -625,11 +671,24 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
         from .observation_plan import _allocator_calls
 
         allocator_returns = {ret for _, ret, kind in _allocator_calls(frozen) if kind != 3}
+        diagnostics = plan["diagnostics"]
+        collection["analysis_started_seconds"] = time.monotonic() - (budget.expires - budget.seconds)
+
+        def checkpoint(analysis):
+            # The analyzer publishes only complete candidate-value checks. A
+            # later hard deadline must not erase these already useful slots.
+            plan.update({key: list(value) if isinstance(value, list) else value
+                         for key, value in analysis.items()},
+                        diagnostics=diagnostics + analysis["diagnostics"])
+            if collection["status"] == "trace_capacity_exhausted":
+                plan.update(analysis_completeness="partial", discovery_complete=False)
+
         analysis = plan_observations(runs, artifact_orig_sha256=digest,
                                      patch_location=args.patch_location, fault_reference=reference,
-                                     max_slots=args.max_slots, allocator_returns=allocator_returns)
-        analysis["diagnostics"] = plan["diagnostics"] + analysis["diagnostics"]
-        plan.update(analysis)
+                                     max_slots=args.max_slots, allocator_returns=allocator_returns,
+                                     deadline=budget.expires - min(.1, budget.seconds / 100),
+                                     checkpoint=checkpoint)
+        checkpoint(analysis)
     budget.remaining()
 
 
@@ -651,7 +710,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="parallel replay workers (default: up to 4 CPUs)")
     parser.add_argument("--case-timeout", type=float,
                         help="seconds per input shared by both seeds, within the total budget; "
-                             "default divides collection time across worker waves; "
+                             "default uses the shared remaining collection budget; "
                              "an explicit value also bounds the representative probe")
     parser.add_argument("--max-events", type=int, default=2000000)
     parser.add_argument("--max-slots", type=int, default=64)
@@ -688,8 +747,11 @@ def main(argv: list[str] | None = None) -> int:
             _collect(args, output, plan, budget)
     except (PlanningTimeout, subprocess.TimeoutExpired) as error:
         plan["collection"]["status"] = "total_budget_exhausted"
-        plan.update(analysis_status="timeout", unobservable_reason=None,
-                    alloc_hooks=[], slots=[], cooccurrence_groups=[])
+        if budget.phase == "analysis" and plan["analysis_status"] in ("ok", "no_additional_separating_slot"):
+            plan.update(analysis_completeness="partial", discovery_complete=False)
+        else:
+            plan.update(analysis_status="timeout", unobservable_reason=None,
+                        alloc_hooks=[], slots=[], cooccurrence_groups=[])
         plan["diagnostics"].append({"code": "planning_timeout", "phase": budget.phase, "detail": str(error)})
     except (OSError, ValueError, TypeError, KeyError, ELFError, subprocess.SubprocessError) as error:
         failed = True
@@ -704,6 +766,9 @@ def main(argv: list[str] | None = None) -> int:
                 if attempt["status"] == "running":
                     attempt["status"] = "interrupted"
     plan["collection"]["elapsed_seconds"] = time.monotonic() - (budget.expires - budget.seconds)
+    if "analysis_started_seconds" in plan["collection"]:
+        plan["collection"]["analysis_elapsed_seconds"] = (plan["collection"]["elapsed_seconds"]
+                                                        - plan["collection"]["analysis_started_seconds"])
     temporary = output / "observation-plan.json.part"
     temporary.write_text(json.dumps(plan, sort_keys=True, indent=2) + "\n")
     temporary.replace(output / "observation-plan.json")

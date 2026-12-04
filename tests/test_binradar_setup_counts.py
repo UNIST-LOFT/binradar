@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """PATCH_TYPE / TAOSC_TOTAL_PATCHES / FILTER_TOTAL_PATCHES in binradar.env."""
 
+import json
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,14 +17,20 @@ from binradar import binradar_taosc_predicates
 def _e9_executables(monkeypatch):
     monkeypatch.setenv("E9TOOL", "/bin/true")
     monkeypatch.setenv("E9COMPILE", "/bin/false")
+    monkeypatch.setenv("E9PATCH", "/bin/echo")
 
 
 def _fake_run(calls):
     def fake_run(cmd, cwd=None, **kwargs):
         calls.append(list(cmd))
         if cmd[0] == "/bin/true":
-            Path(cmd[cmd.index("-o") + 1]).write_bytes(
-                b"\x7fELF" + b"\0" * 100)
+            Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps({
+                "jsonrpc": "2.0", "method": "emit", "id": 1,
+                "params": {"filename": "a.out", "format": "binary"},
+            }) + "\n")
+        elif cmd[0] == "/bin/echo":
+            message = json.loads(Path(cmd[cmd.index("--input") + 1]).read_text())
+            Path(message["params"]["filename"]).write_bytes(b"\x7fELF" + b"\0" * 100)
         return subprocess.CompletedProcess(cmd, 0)
     return fake_run
 

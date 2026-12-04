@@ -444,7 +444,8 @@ int main(int argc, char **argv) {
 __asm__(
 ".text\n"
 ".globl capture, patch_site, prefix_site, non_target_site, target_deferred, fault_site\n"
-"capture: cmp $3,%esi; je patch_site\n"
+"capture: cmp $5,%esi; je 6f\n"
+"cmp $3,%esi; je patch_site\n"
 "prefix_site: mov 32(%rdi),%ecx\n"
 "patch_site: nop\n"
 "cmp $3,%esi; je 9f\n"
@@ -453,6 +454,10 @@ __asm__(
 "test %esi,%esi; jnz 4f\n"
 "target_deferred: mov 36(%rdi),%ecx\n"
 "jmp 9f\n"
+"6: mov $2048,%r12d\n"
+".globl patch_oracle\n"
+"patch_oracle: nop\n"
+"dec %r12d; jnz patch_oracle; jmp 4f\n"
 "3: mov $4096,%r12d\n"
 "2: add $1,%r10; dec %r12d; jnz 2b\n"
 "4: mov $42,%eax; xor %ecx,%ecx; xor %edx,%edx\n"
@@ -573,6 +578,39 @@ def test_snapshot_mode_bounds_branches_without_window_overflow(tmp_path, observa
     assert {r["kind"] for r in records} == {"header", "patch", "branch", "fault", "end"}
     assert len([r for r in records if r["kind"] == "branch"]) == 1024
     assert next(r for r in records if r["kind"] == "fault")["pc"] == observation_p0_guest[2]["fault_site"]
+
+
+def test_oracle_mode_reaches_fault_without_event_or_visit_capacity(tmp_path, observation_p0_guest):
+    result, records, _ = run_capture(tmp_path, observation_p0_guest, ("5",),
+                                    patch_symbol="patch_oracle", mode="oracle", cap=1)
+    assert result.returncode == 136, result.stderr
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    patch, = [row for row in records if row["kind"] == "patch"]
+    fault, = [row for row in records if row["kind"] == "fault"]
+    assert patch["pc"] == observation_p0_guest[2]["patch_oracle"]
+    assert fault["pc"] == observation_p0_guest[2]["fault_site"]
+    assert fault["fault_kind"] == "signal-8"
+    assert {row["kind"] for row in records} == {"header", "patch", "fault", "end"}
+    assert "regions" not in patch  # Oracle evidence cannot masquerade as slice input.
+
+
+@pytest.mark.parametrize("case,site", [("0", "target_deferred"), ("1", "fault_site")])
+def test_oracle_keeps_target_filter_and_signal_precedence(tmp_path, observation_p0_guest, case, site):
+    _, records, _ = run_capture(tmp_path, observation_p0_guest, (case,),
+                               mode="oracle", cap=1, fault_symbol=site)
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    fault, = [row for row in records if row["kind"] == "fault"]
+    assert fault["pc"] == observation_p0_guest[2][site]
+
+
+@pytest.mark.parametrize("case,signal,site", [("1", 11, "segv_return"), ("2", 6, "abort_return")])
+def test_oracle_dso_signal_preserves_caller_identity(tmp_path, observation_calls_guest, case, signal, site):
+    result, records, _ = run_capture(tmp_path, observation_calls_guest, (case,), mode="oracle", cap=1)
+    fault, = [row for row in records if row["kind"] == "fault"]
+    assert result.returncode == 128 + signal, result.stderr
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    assert fault["pc"] == observation_calls_guest[2][site]
+    assert fault["actual_pc"] != fault["pc"]
 
 
 def test_zero_size_realloc_releases_pending_bitmap(tmp_path, observation_p0_guest):

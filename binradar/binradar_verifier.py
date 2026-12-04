@@ -422,16 +422,14 @@ def addr_in_e9_ranges(addr: int, exclude_ranges: str) -> bool:
     """True if addr lies inside one of the canonical half-open
     0x<start>-0x<end> E9 exclude ranges (trampoline/reserve/loader pages).
     Shared by the verifier and binradar-test.py's qasan probes."""
+    address = binradar_utils.e9_relative_address(addr)
     for part in exclude_ranges.split(","):
-        part = part.strip()
-        if not part or "-" not in part:
-            continue
-        start_s, end_s = part.split("-", 1)
         try:
-            if int(start_s, 16) <= addr < int(end_s, 16):
-                return True
+            ranges = binradar_utils.parse_e9_relative_ranges(part.strip())
         except ValueError:
             continue
+        if any(start <= address < end for start, end in ranges):
+            return True
     return False
 
 
@@ -1157,13 +1155,7 @@ class BinRadarQemuRunner:
             ranges, _ = self.e9_metadata_for_binary(binary)
             if not ranges:
                 raise ValueError("artifact E9 ranges missing")
-            for interval in ranges.split(","):
-                bounds = interval.strip().split("-")
-                if len(bounds) != 2:
-                    raise ValueError("malformed artifact E9 ranges")
-                start, end = (int(bound, 16) for bound in bounds)
-                if not 0 <= start < end <= 0x10000000000000000:
-                    raise ValueError("invalid artifact E9 ranges")
+            relative_ranges = binradar_utils.parse_e9_relative_ranges(ranges)
             for entry in entries:
                 if not isinstance(entry, dict) or set(entry) != {"relocated", "original"}:
                     raise ValueError("malformed instruction identity")
@@ -1171,8 +1163,10 @@ class BinRadarQemuRunner:
                 if any(type(pc) is not int or not 0 <= pc <= 0xffffffffffffffff
                        for pc in (relocated, original)):
                     raise ValueError("instruction PCs must be uint64 integers")
-                if (not addr_in_e9_ranges(relocated, ranges)
-                        or addr_in_e9_ranges(original, ranges)
+                relative_relocated = binradar_utils.e9_relative_address(relocated)
+                relative_original = binradar_utils.e9_relative_address(original)
+                if (not any(start <= relative_relocated < end for start, end in relative_ranges)
+                        or any(start <= relative_original < end for start, end in relative_ranges)
                         or not any(start <= original < end for start, end in native_ranges)):
                     raise ValueError("instruction identity disagrees with artifact E9 ranges")
                 if relocated in mapping:
@@ -1192,7 +1186,8 @@ class BinRadarQemuRunner:
         if not binary.endswith((".brpatched", ".brcached")):
             return ""
         return ",".join(f"{raw:x}:{original:x}" for raw, original in
-                        sorted(self.load_instruction_map(binary).items()))
+                        sorted(self.load_instruction_map(binary).items(),
+                               key=lambda pair: binradar_utils.e9_relative_address(pair[0])))
 
     def tracer_original_entrypoint(self, binary: str) -> str:
         """Bind the signal root to the original ELF, not E9's loader entry.
@@ -1220,6 +1215,8 @@ class BinRadarQemuRunner:
         if not binary.endswith((".brpatched", ".brcached")):
             return fault_addr, "native"
         mapping = self.load_instruction_map(binary)
+        if fault_addr < 0:
+            fault_addr = binradar_utils.e9_encoded_address(fault_addr)
         if fault_addr in mapping:
             return mapping[fault_addr], "relocated"
         ranges, _ = self.e9_metadata_for_binary(binary)

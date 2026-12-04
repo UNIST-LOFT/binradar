@@ -78,6 +78,18 @@ def e9tool() -> str:
     return _e9_executable("e9tool")
 
 
+def e9patch() -> str:
+    """Use E9PATCH, or the backend beside the selected real e9tool binary."""
+    if os.environ.get("E9PATCH"):
+        return _e9_executable("e9patch")
+    executable = Path(e9tool()).resolve().with_name("e9patch")
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        raise FileNotFoundError(
+            f"selected e9tool has no executable sibling backend {executable}; "
+            "set E9PATCH to the matching executable")
+    return str(executable)
+
+
 def e9compile() -> str:
     """Return E9COMPILE's executable, or the absolute Guix e9compile path."""
     return _e9_executable("e9compile")

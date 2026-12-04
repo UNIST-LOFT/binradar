@@ -55,7 +55,7 @@ def _identity_runner(tmp_path, *, entry=0x400100):
             "instructions": [{"relocated": base + 0x20, "original": 0x4585dd},
                              {"relocated": base + 0x10, "original": 0x401000}],
         }))
-        metadata[suffix] = (f"{base:x}-{base + 0x1000:x}", [])
+        metadata[suffix] = (f"{base:#x}-{base + 0x1000:#x}", [])
     return binradar_verifier.BinRadarQemuRunner(
         str(tmp_path), "guest", "@@", "0x401000", e9_metadata=metadata)
 
@@ -433,7 +433,7 @@ def test_signal_root_uses_authenticated_original_entry_not_patch_site(tmp_path):
 
 @pytest.mark.parametrize("entry,extra_ranges", [
     (0, ""), (0x300000, ""), (0x500000, ""),
-    (0x404000, ",404000-405000"),
+    (0x404000, ",0x404000-0x405000"),
 ])
 def test_unusable_original_signal_root_rejects_before_preflight(
         tmp_path, monkeypatch, entry, extra_ranges):

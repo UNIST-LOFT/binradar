@@ -47,7 +47,8 @@ static char *fixture_env[] = {descriptor_env, "PATCH_ID=1", "BRCACHE_STACK_SIZE=
 static void *tracked_malloc(size_t size)
 {
 	char frame;
-	brobs_alloc_enter(0, 0, size, 0, (uintptr_t)&frame);
+	brobs_alloc_arm(0, (uintptr_t)&frame);
+	brobs_alloc_entry(0, size, 0, (uintptr_t)&frame - 8);
 	void *result = malloc(size);
 	brobs_alloc_leave(0, (uintptr_t)result, (uintptr_t)&frame);
 	return result;
@@ -55,7 +56,8 @@ static void *tracked_malloc(size_t size)
 static void *tracked_calloc(size_t n, size_t size)
 {
 	char frame;
-	brobs_alloc_enter(1, 1, n, size, (uintptr_t)&frame);
+	brobs_alloc_arm(1, (uintptr_t)&frame);
+	brobs_alloc_entry(1, n, size, (uintptr_t)&frame - 8);
 	void *result = calloc(n, size);
 	brobs_alloc_leave(1, (uintptr_t)result, (uintptr_t)&frame);
 	return result;
@@ -63,7 +65,8 @@ static void *tracked_calloc(size_t n, size_t size)
 static void *tracked_realloc(void *pointer, size_t size)
 {
 	char frame;
-	brobs_alloc_enter(2, 2, (uintptr_t)pointer, size, (uintptr_t)&frame);
+	brobs_alloc_arm(2, (uintptr_t)&frame);
+	brobs_alloc_entry(2, (uintptr_t)pointer, size, (uintptr_t)&frame - 8);
 	void *result = realloc(pointer, size);
 	brobs_alloc_leave(2, (uintptr_t)result, (uintptr_t)&frame);
 	return result;
@@ -71,9 +74,9 @@ static void *tracked_realloc(void *pointer, size_t size)
 static void tracked_free(void *pointer)
 {
 	char frame;
-	brobs_alloc_enter(3, 3, (uintptr_t)pointer, 0, (uintptr_t)&frame);
+	/* Proved free routes retire at entry; no result/frame join is needed. */
+	brobs_alloc_entry(3, (uintptr_t)pointer, 0, (uintptr_t)&frame - 8);
 	free(pointer);
-	brobs_alloc_leave(3, 0, (uintptr_t)&frame);
 }
 
 static int read_record(int fd, struct fixture_record *record)
@@ -163,7 +166,12 @@ static int check_channel_faults(uint64_t address)
 static void *nested_allocation(unsigned depth)
 {
 	char frame;
-	brobs_alloc_enter(0, 0, 8, 0, (uintptr_t)&frame);
+	brobs_alloc_arm(0, (uintptr_t)&frame);
+	brobs_alloc_entry(0, 8, 0, (uintptr_t)&frame - 8);
+	if (brobs_call_overflow) {
+		brobs_alloc_leave(1, 0, (uintptr_t)&frame - 16);
+		if (!brobs_call_overflow) exit(1);
+	}
 	void *inner = depth ? nested_allocation(depth - 1) : NULL;
 	void *result = malloc(8);
 	brobs_alloc_leave(0, (uintptr_t)result, (uintptr_t)&frame);
@@ -175,9 +183,10 @@ static int check_unmatched_return(void)
 {
 	char frame, other_frame;
 	brobs_alloc_leave(0, 0, (uintptr_t)&frame);
-	brobs_alloc_enter(0, 0, 8, 0, (uintptr_t)&frame);
+	brobs_alloc_arm(0, (uintptr_t)&frame);
+	brobs_alloc_entry(0, 8, 0, (uintptr_t)&frame - 8);
 	brobs_alloc_leave(0, 0, (uintptr_t)&other_frame);
-	brobs_alloc_leave(1, 0, (uintptr_t)&frame);
+	brobs_alloc_leave(BROBS_ALLOC_SITE_COUNT, 0, (uintptr_t)&frame);
 	uint64_t *object = malloc(8);
 	CHECK(object != NULL);
 	brobs_alloc_leave(0, (uintptr_t)object, (uintptr_t)&frame);
@@ -185,6 +194,66 @@ static int check_unmatched_return(void)
 	uint64_t value = 0;
 	CHECK(brobs_hop(&(const struct STATE){0}, 0, (uintptr_t)object, 0, 8, 1, &value) == BR_OBS_OK && value == 19);
 	tracked_free(object);
+	return 0;
+}
+
+static int check_entry_frames(void)
+{
+	/* PLT entry arguments have already been transformed by a tail wrapper.
+	 * Return site is selected by the matched hook, not by an entry guess. */
+	uint64_t outer = 0x3100000000ULL, inner = outer + 4096, value = 0;
+	struct STATE state = {.rdi = outer + 3};
+	struct brobs_slot slot = {.kind = BROBS_HEAP_META, .root_kind = BROBS_ROOT_REG,
+	                         .root_index = 5, .width = 8, .meta_op = BROBS_OBJ_REMAINING};
+	brobs_alloc_arm(2, 0x1000);
+	brobs_alloc_entry(0, 17, 0, 0x1000 - 8);
+	brobs_alloc_leave(1, 0, 0x1000 - 16); /* branch join in a deeper frame */
+	brobs_alloc_arm(1, 0x1000 - 32);
+	brobs_alloc_entry(1, 3, 8, 0x1000 - 32 - 8);
+	brobs_alloc_leave(0, outer, 0x1000); /* cannot pop the recursive inner frame */
+	brobs_alloc_leave(1, inner, 0x1000 - 32);
+	brobs_alloc_leave(2, outer, 0x1000);
+	CHECK(!brobs_call_depth && !brobs_tracker_failed);
+	CHECK(brobs_last[2] == outer && brobs_last[1] == inner);
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 14);
+	slot.meta_op = BROBS_OBJ_SIZE;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 17);
+	state.rdi = inner;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 24);
+	/* A main indirect call may reach strdup rather than malloc. Its libc
+	 * allocation can enter the canonical main PLT, but returns inside libc:
+	 * that deeper SP must neither consume the arm nor block known objects. */
+	brobs_alloc_arm(0, 0x1000);
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 24);
+	brobs_alloc_entry(0, 4096, 0, 0xf00 - 8);
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 24);
+	brobs_alloc_leave(1, inner, 0x1000); /* same-SP join, wrong call site */
+	brobs_alloc_leave(0, inner, 0x1000); /* no allocator entry: ignore RAX */
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 24);
+	/* The skipped call's arm is gone; an unarmed canonical-PLT entry must
+	 * not reuse it or turn a mapped DSO allocation into proved metadata. */
+	brobs_alloc_entry(0, 4096, 0, 0x1000 - 8);
+	brobs_alloc_leave(0, inner, 0x1000);
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 24);
+	brobs_alloc_arm(3, 0x1000);
+	brobs_alloc_entry(3, outer, 0, 0x1000 - 8);
+	brobs_alloc_leave(3, 0, 0x1000);
+	state.rdi = outer;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_FREED);
+	/* An unobserved DSO realloc cannot leave a false live size. It makes
+	 * only its old object unknown; a later actual free still proves FREED. */
+	brobs_alloc_entry(2, inner, 4096, 0xf00 - 8);
+	state.rdi = inner;
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_UNMAPPED);
+	brobs_alloc_entry(3, inner, 0, 0xf00 - 8);
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_FREED);
+	brobs_alloc_arm(1, 0x1000);
+	brobs_alloc_entry(1, 3, 8, 0x1000 - 8);
+	brobs_alloc_leave(1, inner, 0x1000);
+	CHECK(brobs_slot_value(&state, 0, &slot, &value) == BR_OBS_OK && value == 24);
+	brobs_alloc_arm(3, 0x1000);
+	brobs_alloc_entry(3, inner, 0, 0x1000 - 8);
+	brobs_alloc_leave(3, 0, 0x1000);
 	return 0;
 }
 
@@ -227,7 +296,8 @@ static int check_capacity(void)
 static void allocator_event(unsigned kind, uint64_t first, uint64_t second, uint64_t result)
 {
 	char frame;
-	brobs_alloc_enter(kind, kind, first, second, (uintptr_t)&frame);
+	brobs_alloc_arm(kind, (uintptr_t)&frame);
+	brobs_alloc_entry(kind, first, second, (uintptr_t)&frame - 8);
 	brobs_alloc_leave(kind, result, (uintptr_t)&frame);
 }
 
@@ -563,6 +633,7 @@ int main(void)
 	CHECK(check_untracked_payload() == 0);
 	CHECK(check_realloc_notifications() == 0);
 	CHECK(check_unmatched_return() == 0);
+	CHECK(check_entry_frames() == 0);
 	CHECK(check_nesting() == 0);
 	CHECK(check_churn() == 0);
 	CHECK(check_capacity() == 0);

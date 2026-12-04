@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+from bisect import bisect_right
 import enum
 import hashlib
 import json
@@ -137,6 +138,46 @@ def resolve_poc(configdir: Path, workdir: Path, poc_input: str) -> Optional[Path
     return None
 
 
+def _prepare_e9_backend_command(metadata_path: Path, patched_binary: Path) -> List[str]:
+    """Replay the frontend's complete stream, changing only its final output path.
+
+    E9Tool's JSON mode emits the same backend input as binary mode, but
+    names its final binary ``a.out``. Keep all instruction, trampoline and
+    option messages verbatim; the backend must consume this exact stream
+    instead of recomputing the frontend's potentially expensive matching.
+    """
+    backend = paths.e9patch()
+
+    def unique_fields(pairs):
+        fields = {}
+        for name, value in pairs:
+            if name in fields:
+                raise ValueError(f"duplicate terminal E9 message field: {name}")
+            fields[name] = value
+        return fields
+
+    with metadata_path.open("r+b") as stream:
+        position, final_position, final_line = 0, 0, b""
+        for line in stream:
+            if line.strip():
+                final_position, final_line = position, line
+            position += len(line)
+        try:
+            message = json.loads(final_line, object_pairs_hook=unique_fields)
+        except ValueError as exc:
+            raise ValueError(f"invalid terminal E9 emit message in {metadata_path}: {exc}") from exc
+        params = message.get("params") if isinstance(message, dict) else None
+        if (not isinstance(message, dict) or message.get("jsonrpc") != "2.0"
+                or message.get("method") != "emit" or not isinstance(params, dict)
+                or params.get("format") != "binary" or not isinstance(params.get("filename"), str)):
+            raise ValueError(f"missing terminal binary E9 emit message in {metadata_path}")
+        params["filename"] = str(patched_binary.resolve())
+        stream.seek(final_position)
+        stream.write(json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode() + b"\n")
+        stream.truncate()
+    return [backend, "--input", str(metadata_path.resolve())]
+
+
 def build_cached_binary(
     workdir: Path,
     configdir: Path,
@@ -213,12 +254,13 @@ def build_cached_binary(
             ((patch_loc, "if dest(state)@brpatch-cached goto"),))
     spec = observation_instrumentation(workdir, original_binary, spec, "brpatch-cached")
     for output, fmt in ((metadata, "json"), (brcached, None)):
-        cmd = e9tool_command(spec, output, original_binary, fmt=fmt)
+        cmd = (e9tool_command(spec, output, original_binary, fmt=fmt)
+               if fmt is not None else _prepare_e9_backend_command(metadata, brcached))
         print(" ".join(cmd))
         result = subprocess.run(cmd, cwd=workdir)
         if result.returncode != 0:
             raise RuntimeError(
-                f"e9tool failed with exit code {result.returncode}: "
+                f"{Path(cmd[0]).name} failed with exit code {result.returncode}: "
                 f"cannot create {output.name}")
 
     e9_metadata = extract_e9_runtime_metadata(
@@ -347,7 +389,7 @@ class E9RuntimeMetadata:
 
     def relocated_calls_str(self) -> str:
         return ",".join(
-            f"0x{jump:x}:0x{site:x}:0x{ret:x}"
+            f"0x{binradar_utils.e9_encoded_address(jump):x}:0x{site:x}:0x{ret:x}"
             for jump, site, ret in self.relocated_calls
         )
 
@@ -363,6 +405,8 @@ def normalize_address_ranges(
     """
     validated = []
     for start, end in ranges:
+        start = binradar_utils.e9_relative_address(start)
+        end = binradar_utils.e9_relative_address(end)
         if start >= end:
             raise ValueError(
                 f"invalid E9 address range 0x{start:x}-0x{end:x}: "
@@ -381,32 +425,19 @@ def normalize_address_ranges(
 
 def serialize_exclude_ranges(ranges: Tuple[AddressRange, ...]) -> str:
     """Canonical comma-separated lowercase hex interval list."""
-    return ",".join(f"0x{r.start:x}-0x{r.end:x}" for r in ranges)
+    return ",".join(
+        f"0x{binradar_utils.e9_encoded_address(r.start):x}-"
+        f"0x{binradar_utils.e9_encoded_address(r.end):x}" for r in ranges)
 
 
 def parse_exclude_ranges(value: str) -> Tuple[AddressRange, ...]:
     """Parse a canonical E9_EXCLUDE_RANGES value.
 
-    An empty string is the empty list.  Every non-empty token must match
-    the exact 0x<hex>-0x<hex> grammar with no trailing data and start <
-    end; a malformed non-empty value is a configuration error.
+    Tokens use unsigned uint64 two's-complement hex endpoints. Ordering,
+    overlap and adjacency are evaluated in signed image-relative space,
+    including intervals ending at or crossing zero.
     """
-    if value == "":
-        return ()
-    ranges = []
-    for token in value.split(","):
-        match = re.fullmatch(r"0x([0-9a-fA-F]+)-0x([0-9a-fA-F]+)", token)
-        if match is None:
-            raise ValueError(
-                f"malformed E9 exclude range {token!r}: expected "
-                f"0x<hex>-0x<hex>")
-        start = int(match.group(1), 16)
-        end = int(match.group(2), 16)
-        if start >= end:
-            raise ValueError(
-                f"invalid E9 exclude range {token!r}: start must be < end")
-        ranges.append((start, end))
-    return normalize_address_ranges(ranges)
+    return normalize_address_ranges(binradar_utils.parse_e9_relative_ranges(value))
 
 
 def persist_e9_metadata(workdir: Path, prefix: str,
@@ -424,48 +455,106 @@ def persist_e9_metadata(workdir: Path, prefix: str,
     save_env(env_file, env_path)
 
 
-def _parse_objdump_instructions(data: bytes, address: int) -> List[Tuple[int, bytes, str]]:
-    """Disassemble one E9Patch mapping and return (address, bytes, text)."""
-    with tempfile.NamedTemporaryFile(prefix="e9patch-map-", delete=False) as f:
-        f.write(data)
-        map_path = Path(f.name)
+def _rebase_objdump_text(text: str, delta: int) -> str:
+    """Undo a synthetic disassembly VMA for resolved PC-relative operands.
 
+    Instruction encodings and displacement text are unchanged. Only direct
+    branch/call targets and RIP/EIP-relative comments depend on the VMA;
+    absolute operands and immediates must never be shifted.
+    """
+    mnemonic = _mnemonic(text)
+    if mnemonic == "call" or mnemonic.startswith(("j", "loop")):
+        tokens = list(re.finditer(r"\S+", text))
+        index = 0
+        while index < len(tokens) and _is_prefix_token(tokens[index].group()):
+            index += 1
+        if index + 1 < len(tokens):
+            operand = tokens[index + 1]
+            if re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", operand.group()):
+                target = (int(operand.group(), 16) + delta) & ((1 << 64) - 1)
+                text = text[:operand.start()] + f"0x{target:x}" + text[operand.end():]
+    if "rip" in text or "eip" in text:
+        mask = (1 << (32 if "eip" in text else 64)) - 1
+        text = re.sub(r"(#\s*)(?:0x)?([0-9a-fA-F]+)",
+                      lambda match: f"{match[1]}0x{(int(match[2], 16) + delta) & mask:x}",
+                      text, count=1)
+    return text
+
+
+def _parse_objdump_instruction_windows(windows):
+    """Decode exact-start byte windows in one objdump process.
+
+    Each window is an independent executable section, never concatenated
+    into another instruction stream. Section VMAs are zero to avoid GNU
+    objdump's section-end wrap bug; resolved relative operands are restored
+    by the exact per-window address translation.
+    """
+    if not windows:
+        return []
+    names = bytearray(b"\0")
+    name_offsets = []
+    for index in range(len(windows)):
+        name_offsets.append(len(names))
+        names.extend(f".br{index}\0".encode())
+    strings_name = len(names)
+    names.extend(b".shstrtab\0")
+    strings_offset = 64 + sum(len(data) for data, _ in windows)
+    sections_offset = (strings_offset + len(names) + 7) & ~7
+    sections = bytearray(64 * (len(windows) + 2))
+    offset = 64
+    section_struct = struct.Struct("<IIQQQQIIQQ")
+    for index, (data, _address) in enumerate(windows):
+        section_struct.pack_into(sections, (index + 1) * 64,
+            name_offsets[index], 1, 6, 0, offset, len(data), 0, 0, 1, 0)
+        offset += len(data)
+    section_struct.pack_into(sections, (len(windows) + 1) * 64,
+        strings_name, 3, 0, 0, strings_offset, len(names), 0, 0, 1, 0)
+    header = (b"\x7fELF\x02\x01\x01" + b"\0" * 9
+        + struct.pack("<HHIQQQIHHHHHH", 1, 62, 1, 0, 0, sections_offset,
+                      0, 64, 0, 0, 64, len(windows) + 2, len(windows) + 1))
+    with tempfile.NamedTemporaryFile(prefix="e9patch-map-", delete=False) as stream:
+        map_path = Path(stream.name)
+        stream.write(header)
+        for data, _ in windows:
+            stream.write(data)
+        stream.write(names)
+        stream.write(b"\0" * (sections_offset - strings_offset - len(names)))
+        stream.write(sections)
     try:
-        cmd = [
-            "objdump",
-            "-D",
-            "-b",
-            "binary",
-            "-m",
-            "i386:x86-64",
-            "-Mintel",
-            "--insn-width=16",
-            "-z",
-            f"--adjust-vma=0x{address:x}",
-            str(map_path),
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = subprocess.run([
+            "objdump", "-d", "-m", "i386:x86-64", "-Mintel",
+            "--insn-width=16", "-z", str(map_path),
+        ], capture_output=True, text=True)
         if result.returncode != 0:
             raise RuntimeError(result.stderr.strip() or "objdump failed")
-
-        instructions: List[Tuple[int, bytes, str]] = []
-        line_re = re.compile(
-            r"^\s*([0-9a-fA-F]+):\s+((?:[0-9a-fA-F]{2}\s+)+)(.*)$"
-        )
+        decoded = [[] for _ in windows]
+        line_re = re.compile(r"^\s*([0-9a-fA-F]+):\s+((?:[0-9a-fA-F]{2}\s+)+)(.*)$")
+        section_re = re.compile(r"^Disassembly of section \.br(\d+):$")
+        current = None
         for line in result.stdout.splitlines():
+            section = section_re.match(line)
+            if section is not None:
+                current = int(section[1])
+                continue
+            if current is None:
+                continue
             match = line_re.match(line)
             if match is None:
                 continue
-            insn_address = int(match.group(1), 16)
-            insn_bytes = bytes.fromhex(match.group(2))
-            text = match.group(3).strip()
-            # E9 deliberately prefixes direct transfers with an inert REX
-            # byte (e.g. ``48 e9``). Objdump prints it as a pseudo mnemonic.
-            text = re.sub(r"^rex(?:\.[WRXB]+)?\s+(?=j)", "", text)
-            instructions.append((insn_address, insn_bytes, text))
-        return instructions
+            address = windows[current][1]
+            text = re.sub(r"^rex(?:\.[WRXB]+)?\s+(?=j)", "", match[3].strip())
+            if address:
+                text = _rebase_objdump_text(text, address)
+            decoded[current].append((address + int(match[1], 16),
+                                     bytes.fromhex(match[2]), text))
+        return decoded
     finally:
         map_path.unlink(missing_ok=True)
+
+
+def _parse_objdump_instructions(data: bytes, address: int) -> List[Tuple[int, bytes, str]]:
+    """Disassemble one exact-start window through the shared batch decoder."""
+    return _parse_objdump_instruction_windows(((data, address),))[0]
 
 
 def _parse_e9tool_patch_metadata(path: Path) -> Tuple[List[int], Dict[int, Tuple[int, int]]]:
@@ -574,7 +663,7 @@ def _direct_jump_target(text: str) -> Optional[int]:
     if index + 1 >= len(tokens):
         return None
     match = re.fullmatch(r"(?:0x)?([0-9a-fA-F]+)", tokens[index + 1])
-    return int(match.group(1), 16) if match else None
+    return binradar_utils.e9_relative_address(int(match.group(1), 16)) if match else None
 
 
 def _semantic_tokens(text: str) -> List[str]:
@@ -710,7 +799,8 @@ _TERMINAL_MNEMONICS = frozenset(
      "syscall", "sysenter"))
 
 
-def _relocated_run_length(original_run, insns, index, in_e9) -> Optional[int]:
+def _relocated_run_length(original_run, insns, index, in_e9,
+                          following_at=None) -> Optional[int]:
     """Prove how many leading original instructions a trampoline copy holds.
 
     Returns the number of consecutive matched instructions whose control flow
@@ -742,6 +832,15 @@ def _relocated_run_length(original_run, insns, index, in_e9) -> Optional[int]:
             return None
         continuation = original_run[k][0] + len(original_run[k][1])
         following = insns[j + 1] if j + 1 < len(insns) else None
+        copied_end = insns[j][0] + len(insns[j][1])
+        if (following_at is not None
+                and (following is None or following[0] > copied_end)):
+            # E9 may retain a continuation jump after a terminal copied
+            # instruction. It is structural end-edge evidence, not a CFG
+            # fall-through: inspect only its exact boundary, without making
+            # it (or any later dead copy) reachable. An overlapping decode
+            # still cannot be skipped to manufacture a contiguous run.
+            following = following_at(copied_end)
         if (following is not None and _mnemonic(following[2]) == "jmp"
                 and following[0] == insns[j][0] + len(insns[j][1])
                 and _direct_jump_target(following[2]) == continuation):
@@ -764,8 +863,10 @@ def _relocated_run_length(original_run, insns, index, in_e9) -> Optional[int]:
 
 
 def _original_instruction_run(original_data: bytes, address: int,
-                              limit: int = 8):
-    """Decode the original fall-through run starting at an instruction."""
+                              limit: int = 8, cache=None):
+    """Decode a bounded fall-through run, reusing exact instruction starts."""
+    if cache is None:
+        cache = {}
     run = []
     pc = address
     for _ in range(limit):
@@ -773,13 +874,16 @@ def _original_instruction_run(original_data: bytes, address: int,
         if window is None:
             break
         offset, remaining = window
-        decoded = _parse_objdump_instructions(
-            original_data[offset:offset + min(15, remaining)], pc)
-        if not decoded:
-            break
-        entry = decoded[0]
-        if (entry[0] != pc or "(bad)" in entry[2] or ".byte" in entry[2]
-                or not _mnemonic(entry[2]) or len(entry[1]) > remaining):
+        if pc not in cache:
+            # One decode covers the run, rather than spawning objdump for
+            # every instruction. Adjacent instrumented sites reuse it too.
+            decoded = _parse_objdump_instructions(
+                original_data[offset:offset + min(15 * limit, remaining)], pc)
+            cache.update((entry[0], entry) for entry in decoded
+                         if "(bad)" not in entry[2] and ".byte" not in entry[2]
+                         and _mnemonic(entry[2]))
+        entry = cache.get(pc)
+        if entry is None or len(entry[1]) > remaining:
             break
         run.append(entry)
         if _mnemonic(entry[2]) in _TERMINAL_MNEMONICS:
@@ -806,7 +910,7 @@ def _e9_trap_entries(data: bytes, cfg, mapping_at):
     previous = -1
     for index in range(count):
         source, target = struct.unpack_from("<qq", data, pos + offset + index * 16)
-        if not 0 <= source < cfg["loader_base"] or target < 0 or source <= previous:
+        if not 0 <= source < cfg["loader_base"] or source <= previous:
             raise ValueError("invalid or conflicting E9 trap records")
         previous = source
         mapping = mapping_at(source, E9MapType.REFACTOR)
@@ -882,29 +986,65 @@ def _extract_instruction_relocations(patched_binary: Path, metadata_path: Path,
     cfg = parse_e9patch_config(patched_binary)
     maps = [m for m in cfg["maps"] if m["type"] in
             (E9MapType.TRAMPOLINE, E9MapType.REFACTOR)]
+    map_indexes = {}
     decoded = {}
-    for mapping in maps:
-        start = mapping["file_offset"]
-        data = patched_data[start:start + mapping["size"]]
-        if len(data) != mapping["size"]:
-            raise ValueError("E9 mapping extends past the patched binary")
-        decoded[id(mapping)] = {a: (a, b, t) for a, b, t in
-                                _parse_objdump_instructions(data, mapping["address"])}
+    for kind in (E9MapType.TRAMPOLINE, E9MapType.REFACTOR):
+        ordered = sorted((m for m in maps if m["type"] == kind),
+                         key=lambda m: m["address"])
+        starts, max_ends = [], []
+        end = -(1 << 63)
+        for mapping in ordered:
+            if mapping["file_offset"] + mapping["size"] > len(patched_data):
+                raise ValueError("E9 mapping extends past the patched binary")
+            starts.append(mapping["address"])
+            end = max(end, mapping["address"] + mapping["size"])
+            max_ends.append(end)
+        map_indexes[kind] = (ordered, starts, max_ends)
+        decoded[kind] = {}
 
     def mapping_at(address, kind):
-        matches = [m for m in maps if m["type"] == kind and
-                   m["address"] <= address < m["address"] + m["size"]]
-        return matches[0] if len(matches) == 1 else None
+        ordered, starts, max_ends = map_indexes[kind]
+        index = bisect_right(starts, address) - 1
+        match = None
+        while index >= 0 and max_ends[index] > address:
+            mapping = ordered[index]
+            if address < mapping["address"] + mapping["size"]:
+                if match is not None:
+                    return None
+                match = mapping
+            index -= 1
+        return match
+
+    def mapped_bytes(address, kind, count):
+        # An instruction may straddle virtual neighbors with unrelated file
+        # offsets. Every byte still needs a unique mapping, including where
+        # a new overlapping map begins inside the requested window.
+        pieces = []
+        pc = address
+        stop = address + count
+        starts = map_indexes[kind][1]
+        while pc < stop:
+            part = mapping_at(pc, kind)
+            if part is None:
+                break
+            end = min(part["address"] + part["size"], stop)
+            following = bisect_right(starts, pc)
+            if following < len(starts):
+                end = min(end, starts[following])
+            offset = part["file_offset"] + pc - part["address"]
+            pieces.append(patched_data[offset:offset + end - pc])
+            pc = end
+        return pieces[0] if len(pieces) == 1 else b"".join(pieces)
 
     def instruction_at(address, mapping):
-        insns = decoded[id(mapping)]
+        kind = mapping["type"]
+        insns = decoded[kind]
         if address not in insns:
-            # A branch entry may lie after embedded data. Decode from that
-            # proved entry, not from a searched-for byte sequence.
-            start = mapping["file_offset"] + address - mapping["address"]
-            end = mapping["file_offset"] + mapping["size"]
-            insns.update({a: (a, b, t) for a, b, t in
-                          _parse_objdump_instructions(patched_data[start:end], address)})
+            data = mapped_bytes(address, kind, 526)
+            if data:
+                insns.update((a, (a, b, t)) for a, b, t in
+                             _parse_objdump_instructions(data, address)
+                             if a < address + 512 and "(bad)" not in t and ".byte" not in t)
         return insns.get(address)
 
     ranges = [(m["address"], m["address"] + m["size"])
@@ -913,51 +1053,99 @@ def _extract_instruction_relocations(patched_binary: Path, metadata_path: Path,
     ranges.append((cfg["loader_base"], cfg["loader_base"] + cfg["loader_size"]))
     ranges = normalize_address_ranges(ranges)
 
+    range_starts = [entry.start for entry in ranges]
+
     def in_e9(address: int) -> bool:
-        return any(entry.start <= address < entry.end for entry in ranges)
+        index = bisect_right(range_starts, address) - 1
+        return index >= 0 and address < ranges[index].end
+
+    def following_at(address):
+        mapping = mapping_at(address, E9MapType.TRAMPOLINE)
+        return instruction_at(address, mapping) if mapping is not None else None
 
     traps = _e9_trap_entries(patched_data, cfg, mapping_at)
-    calls, pairs = [], []
-    for offset, address, length in unique.values():
-        raw = original_data[offset:offset + length]
-        if len(raw) != length:
-            raise ValueError("instruction record extends past original binary")
-        if _elf_file_offset(original_data, address, length) != offset:
-            raise ValueError("instruction metadata does not match original ELF address")
-        original = _parse_objdump_instructions(raw, address)
-        if len(original) != 1 or len(original[0][1]) != length or "(bad)" in original[0][2]:
-            raise ValueError("instruction metadata does not describe one original instruction")
-        refactor = mapping_at(address, E9MapType.REFACTOR)
-        if refactor is not None:
-            site = instruction_at(address, refactor)
-            site_start = refactor["file_offset"] + address - refactor["address"]
-            site_insns = _parse_objdump_instructions(
-                patched_data[site_start:site_start + 16], address)
-        else:
-            file_offset = _elf_file_offset(patched_data, address, 5)
-            site_insns = (_parse_objdump_instructions(patched_data[file_offset:file_offset + 15], address)
-                          if file_offset is not None else [])
-            site = site_insns[0] if site_insns else None
+    original_cache, native_sites = {}, {}
 
-        # The site's rewritten copy is the executable entry into the
-        # instrumented trampoline; a two-hop rewrite is followed explicitly.
-        # E9 may keep leading prefix bytes of the original instruction before
-        # its own transfer (decoded as `rex.W` / `es jmp` / ...), so the first
-        # control-flow instruction in the decoded window is the entry.
-        executed_entry = None
+    def prime(jobs):
+        windows = [(data, address) for _cache, data, address, _stop, _original in jobs]
+        for (cache, _data, _address, stop, original), entries in zip(
+                jobs, _parse_objdump_instruction_windows(windows)):
+            cache.update((a, (a, b, t)) for a, b, t in entries
+                         if a < stop and "(bad)" not in t and ".byte" not in t
+                         and (not original or _mnemonic(t)))
+
+    def site_entry(address):
         if address in traps:
-            executed_entry = _trampoline_entry(
-                mapping_at, instruction_at, address, traps)
-        elif site is not None:
-            entry_insn = next(
-                (insn for insn in site_insns
-                 if _mnemonic(insn[2]) != ""), None)
-            if entry_insn is not None and _mnemonic(entry_insn[2]) == "jmp":
-                entry = _direct_jump_target(entry_insn[2])
-                if entry is not None:
-                    executed_entry = _trampoline_entry(
-                        mapping_at, instruction_at, entry, traps)
+            return _trampoline_entry(mapping_at, instruction_at, address, traps)
+        pc = address
+        while pc < address + 15:
+            mapping = mapping_at(pc, E9MapType.REFACTOR)
+            insn = instruction_at(pc, mapping) if mapping is not None else native_sites.get(pc)
+            if insn is None:
+                return None
+            if not _mnemonic(insn[2]):
+                pc += len(insn[1])
+                continue
+            if _mnemonic(insn[2]) == "jmp":
+                target = _direct_jump_target(insn[2])
+                if target is not None:
+                    return _trampoline_entry(mapping_at, instruction_at, target, traps)
+            return None
+        return None
 
+    def prepared_sites():
+        # Thousands of hooks must not mean thousands of process startups.
+        # Prime only bounded original/site windows, then their proved entry
+        # windows. Branch destinations outside these windows remain lazy.
+        sites = list(unique.values())
+        for begin in range(0, len(sites), 128):
+            prepared, jobs = [], []
+            for offset, address, length in sites[begin:begin + 128]:
+                raw = original_data[offset:offset + length]
+                if len(raw) != length:
+                    raise ValueError("instruction record extends past original binary")
+                window = _elf_executable_window(original_data, address)
+                if window is None or window[0] != offset or length > window[1]:
+                    raise ValueError("instruction metadata does not match original ELF address")
+                kind, displacement = _decode_call_site(raw)
+                if address not in original_cache:
+                    count = length if kind != "other" else 120
+                    data = original_data[offset:offset + min(count, window[1])]
+                    jobs.append((original_cache, data, address, address + len(data), True))
+                if address not in traps:
+                    if mapping_at(address, E9MapType.REFACTOR) is not None:
+                        cache = decoded[E9MapType.REFACTOR]
+                        data = mapped_bytes(address, E9MapType.REFACTOR, 30) if address not in cache else b""
+                    else:
+                        cache = native_sites
+                        file_offset = _elf_file_offset(patched_data, address, 5)
+                        data = (patched_data[file_offset:file_offset + 30]
+                                if address not in cache and file_offset is not None else b"")
+                    if data:
+                        jobs.append((cache, data, address, address + 15, False))
+                prepared.append((offset, address, length, raw, kind, displacement))
+            prime(jobs)
+            entries = [site_entry(record[1]) for record in prepared]
+            jobs, requested = [], set()
+            cache = decoded[E9MapType.TRAMPOLINE]
+            for entry in entries:
+                if entry is None or entry in cache or entry in requested:
+                    continue
+                requested.add(entry)
+                data = mapped_bytes(entry, E9MapType.TRAMPOLINE, 526)
+                if data:
+                    jobs.append((cache, data, entry, entry + 512, False))
+            prime(jobs)
+            for record, entry in zip(prepared, entries):
+                yield (*record, entry)
+
+    calls, pairs = [], []
+    for offset, address, length, raw, kind, displacement, executed_entry in prepared_sites():
+        original_run = _original_instruction_run(
+            original_data, address, limit=1 if kind != "other" else 8, cache=original_cache)
+        original = original_run[:1]
+        if not original or original[0][1] != raw:
+            raise ValueError("instruction metadata does not describe one original instruction")
         reachable = {}
         if executed_entry is not None:
             pending = [executed_entry]
@@ -980,11 +1168,10 @@ def _extract_instruction_relocations(patched_binary: Path, metadata_path: Path,
                 if mnemonic not in _TERMINAL_MNEMONICS:
                     pending.append(pc + len(encoded))
 
-        original_run = _original_instruction_run(original_data, address)
-        if not original_run:
-            continue
+        predecessors = {}
+        for insn in reachable.values():
+            predecessors.setdefault(insn[0] + len(insn[1]), []).append(insn)
         ret = address + length
-        kind, displacement = _decode_call_site(raw)
 
         if kind != "other":
             # Relocated call emulation: push the original return address, then
@@ -999,9 +1186,7 @@ def _extract_instruction_relocations(patched_binary: Path, metadata_path: Path,
                 if _mnemonic(insn[2]) != "jmp":
                     continue
                 pushes = []
-                for prev in reachable.values():
-                    if prev[0] + len(prev[1]) != pc:
-                        continue
+                for prev in predecessors.get(pc, ()):
                     if _mnemonic(prev[2]) == "push":
                         operand = prev[2].split()[-1]
                         if re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", operand) \
@@ -1041,44 +1226,24 @@ def _extract_instruction_relocations(patched_binary: Path, metadata_path: Path,
                     f"original call at 0x{address:x}; found {len(matches)}")
             continue
 
-        # Non-call instruction: prove the copied run in every trampoline, then
-        # keep only the executed copy for each original instruction.  When the
-        # executed entry cannot be resolved, no copy is provably this site's
-        # own, so the instruction stays unmapped rather than guessing a
-        # byte-identical dead copy.
+        # Only site-reachable instructions can be identities. Scanning every
+        # decoded map for each non-call site adds no proof: dead copies were
+        # discarded anyway. Keep the same run/end-edge and ambiguity checks
+        # on this site's reachable stream (including cross-map runs).
         candidates: Dict[int, List[int]] = {}
-        for mapping in maps:
-            if mapping["type"] != E9MapType.TRAMPOLINE:
+        ordered = [reachable[key] for key in sorted(reachable)]
+        for index, insn in enumerate(ordered):
+            if not _same_instruction(original_run[0], insn):
                 continue
-            insns = decoded[id(mapping)]
-            ordered = [insns[key] for key in sorted(insns)]
-            for index, (pc, _encoded, _text) in enumerate(ordered):
-                if not _same_instruction(original_run[0], ordered[index]):
-                    continue
-                proved = _relocated_run_length(original_run, ordered, index,
-                                               in_e9)
-                if proved is None:
-                    continue
-                for k in range(proved):
-                    # The k-th original instruction's copy is the k-th
-                    # instruction of this proved run, not the run's start.
-                    candidates.setdefault(
-                        original_run[k][0], []).append(ordered[index + k][0])
+            proved = _relocated_run_length(original_run, ordered, index, in_e9,
+                                           following_at=following_at)
+            if proved is None:
+                continue
+            for k in range(proved):
+                candidates.setdefault(original_run[k][0], []).append(ordered[index + k][0])
         for original_pc, copies in candidates.items():
-            unique_copies = sorted(set(copies))
-            if not reachable:
-                # Without a proved executed entry, no copy is provably the
-                # site's own: a byte-identical copy elsewhere in the
-                # trampoline may be dead code for a different path.  An
-                # identity must be executed, never merely unique.
-                continue
-            executed = [pc for pc in unique_copies if pc in reachable]
-            if len(executed) != 1:
-                # The executed copy either diverged from the original run
-                # (leaving only dead copies) or is ambiguous; both stay
-                # unmapped rather than falling back to a unique copy.
-                continue
-            pairs.append((executed[0], original_pc))
+            if len(copies) == 1:
+                pairs.append((copies[0], original_pc))
     # A copy shared by two byte-identical original instructions is ambiguous;
     # such identities are omitted, never guessed.  Calls are already exact
     # (push-site plus target match), so a non-call conflict cannot invalidate
@@ -1092,7 +1257,10 @@ def _extract_instruction_relocations(patched_binary: Path, metadata_path: Path,
     for relocated in conflicting:
         owners.pop(relocated, None)
     calls = [record for record in calls if record[0] not in conflicting]
-    return sorted(set(calls)), sorted(owners.items())
+    return ([(binradar_utils.e9_encoded_address(pc), original, ret)
+             for pc, original, ret in sorted(set(calls))],
+            [(binradar_utils.e9_encoded_address(pc), original)
+             for pc, original in sorted(owners.items())])
 
 
 def extract_relocated_call_jumps(brpatched_binary: Path, metadata_path: Path,
@@ -1385,7 +1553,7 @@ def prepare_patch(
             exit(1)
         else:
             print(f"Patch metadata dumped successfully")
-        cmd = e9tool_command(spec, brpatched_binary, original_binary)
+        cmd = _prepare_e9_backend_command(metadata_path, brpatched_binary)
         print(" ".join(cmd))
         result = subprocess.run(cmd, cwd=workdir)
         if result.returncode != 0:
@@ -1540,7 +1708,7 @@ def prepare_patch(
         exit(1)
     else:
         print(f"Patch metadata dumped successfully")
-    cmd = e9tool_command(spec, brpatched_binary, original_binary)
+    cmd = _prepare_e9_backend_command(metadata_path, brpatched_binary)
     print(" ".join(cmd))
     result = subprocess.run(cmd, cwd=workdir)
     if result.returncode != 0:
