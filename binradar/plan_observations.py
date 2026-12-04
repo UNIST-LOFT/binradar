@@ -690,7 +690,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                 _discard_trace(source, {**attempt, "detail": str(error),
                                         "status": "timeout" if isinstance(error, subprocess.TimeoutExpired)
                                         else "unavailable"}, records)
-                source.with_suffix(".summary.json").replace(prefix.with_suffix(".summary.json"))
+                shutil.move(source.with_suffix(".summary.json"), prefix.with_suffix(".summary.json"))
                 raise
 
         def failure(attempt, error):

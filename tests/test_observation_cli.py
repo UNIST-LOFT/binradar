@@ -378,8 +378,24 @@ def test_perturb_seed_is_valid_glibc_decimal():
     assert _environment(Path('/tmp'), 170)['MALLOC_PERTURB_'] == '170'
 
 
+@pytest.fixture
+def cross_device_summaries(monkeypatch):
+    import errno
+
+    def reject_summary_rename(operation):
+        def renamed(source, destination, *args, **kwargs):
+            if Path(source).name == "trace.summary.json":
+                raise OSError(errno.EXDEV, "cross-device summary publication")
+            return operation(source, destination, *args, **kwargs)
+        return renamed
+
+    monkeypatch.setattr(os, "rename", reject_summary_rename(os.rename))
+    monkeypatch.setattr(os, "replace", reject_summary_rename(os.replace))
+
+
 @pytest.mark.parametrize("failure", ["timeout", "exit", "incomplete"])
-def test_failed_case_does_not_discard_other_complete_cases(tmp_path, observation_guests, monkeypatch, failure):
+def test_failed_case_does_not_discard_other_complete_cases(
+        tmp_path, observation_guests, monkeypatch, failure, cross_device_summaries):
     from binradar import plan_observations as planner
 
     guest, symbols = observation_guests[False]
@@ -423,6 +439,44 @@ def test_failed_case_does_not_discard_other_complete_cases(tmp_path, observation
     assert len(summaries) == 2
     assert all(path.stat().st_size < 16 * 1024 for path in summaries)
     assert all(json.loads(path.read_text())["attempt"] for path in summaries)
+
+
+def test_summary_storage_error_remains_invocation_failure(
+        tmp_path, observation_guests, monkeypatch, cross_device_summaries):
+    import builtins
+    import errno
+    import io
+    from binradar import plan_observations as planner
+
+    guest, symbols = observation_guests[False]
+    command = _command(tmp_path, guest, symbols)[3:] + ["--workers", "1"]
+    traces = tmp_path / "plan/traces"
+    execute = planner._run_worker
+
+    def worker(command, scratch, environment, timeout, prefix):
+        result = execute(command, scratch, environment, timeout, prefix)
+        if prefix.name == "0001-085":
+            (scratch / "trace.jsonl").write_text('{"kind":"header","schema_version":2}\n')
+        return result
+
+    def fail_summary_write(operation):
+        def opened(file, mode="r", *args, **kwargs):
+            if (isinstance(file, (str, os.PathLike)) and Path(file).parent == traces
+                    and Path(file).name.endswith(".summary.json")
+                    and any(flag in mode for flag in "wax")):
+                raise OSError(errno.EIO, "injected summary storage failure", str(file))
+            return operation(file, mode, *args, **kwargs)
+        return opened
+
+    monkeypatch.setattr(planner, "_run_worker", worker)
+    monkeypatch.setattr(builtins, "open", fail_summary_write(builtins.open))
+    monkeypatch.setattr(io, "open", fail_summary_write(io.open))
+    assert planner.main(command) == 1
+    plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
+    assert plan["analysis_status"] == "execution_error" and not plan["slots"], plan
+    assert plan["collection"]["status"] == "failed"
+    assert plan["diagnostics"][-1]["reason"] == "OSError"
+    assert "injected summary storage failure" in plan["diagnostics"][-1]["detail"]
 
 
 @pytest.mark.parametrize("good_pair", [False, True])
