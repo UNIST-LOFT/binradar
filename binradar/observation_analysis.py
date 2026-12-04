@@ -364,6 +364,15 @@ def _parse_run(run, patch_location, fault_reference, check=lambda: None):
         raise _Reject("incomplete_capture")
     if records[-1].get("status") != "ok":
         raise _Reject(str(records[-1].get("status", "incomplete_capture")))
+    sampling = None
+    if "sampling" in records[-1]:
+        sampling = records[-1]["sampling"]
+        if not isinstance(sampling, dict):
+            raise _Reject("malformed_trace")
+        total = _integer(sampling["total_visits"], 1)
+        retained = _integer(sampling["retained_visits"], 1)
+        if retained >= total:
+            raise _Reject("malformed_trace")
     visits = []
     fault_count = 0
     events = 0
@@ -380,6 +389,8 @@ def _parse_run(run, patch_location, fault_reference, check=lambda: None):
             if fault_count:
                 raise _Reject("malformed_event_order")
             hit = _integer(record["hit_id"])
+            if sampling is not None and hit >= total:
+                raise _Reject("malformed_trace")
             if visits and hit <= visits[-1].hit:
                 raise _Reject("malformed_visit_order")
             if len(visits) >= 1024:
@@ -409,6 +420,9 @@ def _parse_run(run, patch_location, fault_reference, check=lambda: None):
                 fault_count += 1
                 if not stability_only and record["pc"] != fault_reference:
                     raise _Reject("fault_reference_mismatch")
+    if sampling is not None and (len(visits) != retained or
+                                 not visits or visits[-1].hit != total - 1):
+        raise _Reject("malformed_trace")
     if not visits:
         raise _Reject("patch_not_visited")
     if stability_only:
@@ -938,6 +952,8 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
     plans are explicitly partial. Neither callback nor deadline renews a budget.
     stability_only=True is restricted to perturbation 170: its completed patch
     snapshots validate values, never supply fault slices or outcome labels.
+    Sampled captures explicitly limit discovery. Unpaired primary fault windows
+    can discover paths, but only common-hit snapshots validate and rank them.
     """
     _integer(patch_location)
     _integer(fault_reference)
@@ -997,6 +1013,7 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
         return True
 
     visits = []
+    discovery_visits = []
     by_case = defaultdict(dict)
     excluded_cases = {}
     stability_cases = set()
@@ -1013,6 +1030,11 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                 raise _Reject("duplicate_case_perturbation")
             try:
                 parsed = _parse_run(run, patch_location, fault_reference, check)
+                sampling = run["records"][-1].get("sampling")
+                if sampling is not None:
+                    limited("snapshot_sampling", case_id=case, perturb=perturb,
+                            total_visits=sampling["total_visits"],
+                            retained_visits=sampling["retained_visits"])
                 if run.get("stability_only", False):
                     stability_cases.add(case)
             except (_Reject, KeyError, TypeError, ValueError, AttributeError, OverflowError) as error:
@@ -1028,6 +1050,7 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                     reason = "missing_perturbation_run"
                 else:
                     left, right = replays[85], replays[170]
+                    primary_discovery = left
                     stability_only = case in stability_cases
                     if not stability_only and left[-1].outcome != right[-1].outcome:
                         reason = "perturbation_outcome_mismatch"
@@ -1039,6 +1062,11 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                         else:
                             left = replays[85] = [v for v in left if v.hit in common]
                             right = replays[170] = [v for v in right if v.hit in common]
+                            for visit in primary_discovery:
+                                if (visit.hit not in common and visit.events and
+                                        visit.events[-1]["kind"] == "fault"):
+                                    limited("unpaired_fault_discovery", case_id=case,
+                                            perturb=85, hit_id=visit.hit)
                     if stability_only:
                         for visit in right:
                             visit.outcome = left[-1].outcome
@@ -1046,6 +1074,10 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                 excluded_cases[case] = reason
                 limited(reason, case_id=case)
                 continue
+            # Unpaired primary windows may discover paths, but only actual
+            # common-hit snapshots supply stability checks and population votes.
+            discovery_visits.extend(primary_discovery)
+            discovery_visits.extend(right)
             visits.extend(left)
             visits.extend(right)
             outcomes[left[-1].outcome] += 1
@@ -1063,7 +1095,7 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
 
     if not outcomes.get("target_crash"):
         if excluded_cases:
-            return fail(plan["diagnostics"][0]["code"])
+            return fail(next(iter(excluded_cases.values())))
         return fail("missing_target_crash")
     collisions = defaultdict(list)
     normal_indexes = defaultdict(list)
@@ -1075,7 +1107,7 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
     collision_groups = [indexes for indexes in collisions.values()
                         if {visits[i].outcome for i in indexes} == {"target_crash", "normal"}]
     paired_normals = {}
-    for index, visit in enumerate(visits):
+    for index, visit in enumerate(discovery_visits):
         if visit.outcome != "target_crash" or not visit.events or visit.events[-1]["kind"] != "fault":
             continue
         # One nearest normal supplies optional divergence enrichment; discovery
@@ -1231,7 +1263,7 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
             limited(error.code, case_id=visit.case, perturb=visit.perturb, hit_id=visit.hit)
 
     slice_groups = defaultdict(list)
-    for index, visit in enumerate(visits):
+    for index, visit in enumerate(discovery_visits):
         if visit.outcome == "target_crash" and visit.events and visit.events[-1]["kind"] == "fault":
             slice_groups[(visit.case, visit.hit)].append(index)
     try:
@@ -1242,7 +1274,7 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
             # Resolve both discovery windows before borrowing either seed's
             # origins. Other cases need not finish slicing before publication.
             for index in indexes:
-                visit = visits[index]
+                visit = discovery_visits[index]
                 try:
                     check()
                     sliced = _slice(visit, paired_normals[index], check)
@@ -1257,7 +1289,7 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
             if failed:
                 continue
             for index, sliced in slices:
-                visit = visits[index]
+                visit = discovery_visits[index]
                 registers, memory, metadata, origins, _, lifetime_barrier = sliced
                 complete = lambda dep: dep[4] not in incomplete
                 metadata = [(target, dep) for target, dep in metadata if complete(dep) and not lifetime_barrier]

@@ -380,7 +380,11 @@ def test_last_retained_hit_need_not_start_at_zero():
     runs = _corpus()
     for run in runs:
         run["records"][1]["hit_id"] = 27
-    assert _plan(runs)["analysis_status"] == "ok"
+    plan = _plan(runs)
+    assert plan["analysis_status"] == "ok"
+    assert plan["analysis_completeness"] == "complete"
+    assert plan["discovery_complete"] is True
+    assert not any(row["code"] == "snapshot_sampling" for row in plan["diagnostics"])
 
 
 def test_perturbation_rejects_initialized_but_inconsistent_values():
@@ -1474,3 +1478,208 @@ def test_stability_only_cannot_replace_primary_outcome_evidence():
     plan = _plan(runs)
     assert plan["slots"] == []
     assert plan["analysis_status"] == "malformed_run"
+
+
+def _sample_runs(runs, *, hits=(0, 1, 2049), total=2050):
+    for run in runs:
+        records = run["records"]
+        snapshots = []
+        for hit in hits:
+            patch = deepcopy(records[1])
+            patch["hit_id"] = hit
+            snapshots.append(patch)
+        events = records[2:-1] if run["perturb"] == 85 else []
+        run["records"] = [records[0], *snapshots, *events,
+                          {"kind": "end", "status": "ok", "sampling": {
+                              "total_visits": total, "retained_visits": len(hits)}}]
+        if run["perturb"] == 170:
+            run["stability_only"] = True
+    return runs
+
+
+def test_sampled_many_visits_keep_latest_fault_fields_and_actual_hit_ids(tmp_path):
+    from binradar.observation_plan import load_observation_plan
+
+    def builder(crash, perturb):
+        return _patch([_region(fields=[(8, 4, 0 if crash else 9),
+                                       (16, 4, 0 if crash else 9)])]), [_load(BASE + 16)]
+
+    hits = (*range(8), *range(2042, 2050))
+    runs = _sample_runs(_fault_inputs(_corpus(builder), regs=[16, 65000]), hits=hits)
+    for run in runs:
+        for patch in run["records"][1:len(hits)]:
+            data = bytearray.fromhex(patch["regions"][0]["data"])
+            data[16:20] = (7).to_bytes(4, "little")
+            patch["regions"][0]["data"] = data.hex()
+    plan = _plan(runs)
+    scalar, = _scalars(plan)
+    assert scalar["offsets"] == [16]
+    assert scalar["population_score"] > 0
+    assert scalar["evidence_complete"] is True
+    assert {row["hit_id"] for row in plan["unresolved_origins"]} == {2049}
+    assert {row["perturb"] for row in plan["unresolved_origins"]} == {85}
+    assert plan["analysis_status"] == "ok"
+    assert plan["analysis_completeness"] == "partial"
+    assert plan["discovery_complete"] is False
+    sampling = [row for row in plan["diagnostics"] if row["code"] == "snapshot_sampling"]
+    assert sampling == [{"code": "snapshot_sampling", "case_id": case, "perturb": perturb,
+                         "total_visits": 2050, "retained_visits": 16}
+                        for case in ("crash", "normal") for perturb in (85, 170)]
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(plan))
+    admitted, _ = load_observation_plan(path)
+    assert admitted["slots"] == plan["slots"]
+    assert plan == _plan(list(reversed(runs)))
+
+
+@pytest.mark.parametrize("total", [2050, (1 << 64) - 1])
+@pytest.mark.parametrize("prefix", [(), (3, 97)])
+def test_sampled_byte_capacity_may_keep_only_sparse_tail_snapshots(total, prefix):
+    plan = _plan(_sample_runs(_corpus(), hits=(*prefix, total - 1), total=total))
+    scalar, = _scalars(plan)
+    assert scalar["offsets"] == [8]
+    assert plan["analysis_status"] == "ok"
+    assert plan["analysis_completeness"] == "partial"
+    assert plan["discovery_complete"] is False
+    assert all(row["total_visits"] == total and row["retained_visits"] == len(prefix) + 1
+               for row in plan["diagnostics"] if row["code"] == "snapshot_sampling")
+
+
+def _sampled_differing_tails():
+    runs = _corpus()
+    for run in runs:
+        total = 2050 if run["perturb"] == 85 else 2051
+        _sample_runs([run], hits=(0, 1, total - 1), total=total)
+        for patch in run["records"][1:3]:
+            data = bytearray.fromhex(patch["regions"][0]["data"])
+            data[8:12] = (7).to_bytes(4, "little")
+            patch["regions"][0]["data"] = data.hex()
+    return runs
+
+
+@pytest.mark.parametrize("sampled_stability", [False, True])
+def test_sampled_unmatched_fault_tail_discovers_paths_without_value_votes(sampled_stability):
+    runs = _sampled_differing_tails()
+    if not sampled_stability:
+        for run in runs:
+            if run["perturb"] == 170:
+                del run["records"][-1]["sampling"]
+    plan = _plan(runs)
+    scalar, = _scalars(plan)
+    assert scalar["offsets"] == [8]
+    # Only the unmatched tails separate; they must not become population votes
+    # or be compared against a different iteration in the stability replay.
+    assert scalar["ranking_tier"] == 3
+    assert scalar["population_score"] == scalar["separated_pair_count"] == 0
+    assert scalar["availability_discriminating"] is False
+    assert scalar["evidence_complete"] is True
+    assert plan["analysis_status"] == "ok"
+    assert plan["analysis_completeness"] == "partial"
+    assert plan["discovery_complete"] is False
+    assert {"code": "unpaired_fault_discovery", "case_id": "crash", "perturb": 85,
+            "hit_id": 2049} in plan["diagnostics"]
+    assert plan == _plan(list(reversed(runs)))
+
+
+@pytest.mark.parametrize("defect,reason", [
+    ("unstable", "malloc_perturbation_inconsistent"),
+    ("unavailable", "unavailable_all_visits"),
+])
+def test_sampled_unmatched_fault_still_requires_actual_common_hit_values(defect, reason):
+    runs = _sampled_differing_tails()
+    for run in runs:
+        for patch in run["records"][1:3]:
+            region = patch["regions"][0]
+            if defect == "unavailable":
+                region.update(size=8, data=region["data"][:16], init="ff")
+            elif run["perturb"] == 170:
+                data = bytearray.fromhex(region["data"])
+                data[8:12] = (33).to_bytes(4, "little")
+                region["data"] = data.hex()
+    plan = _plan(runs)
+    assert _scalars(plan) == []
+    assert reason in _reasons(plan)
+    assert {"code": "unpaired_fault_discovery", "case_id": "crash", "perturb": 85,
+            "hit_id": 2049} in plan["diagnostics"]
+
+
+def test_sampled_runs_without_common_hits_cannot_invent_stability_evidence():
+    runs = _corpus()
+    for run in runs:
+        total = 2050 if run["perturb"] == 85 else 2051
+        _sample_runs([run], hits=(total - 1,), total=total)
+    plan = _plan(runs)
+    assert plan["slots"] == []
+    assert plan["analysis_status"] == "perturbation_visit_mismatch"
+    assert plan["analysis_completeness"] == "partial"
+    assert plan["discovery_complete"] is False
+
+
+def test_sampled_perturbation_checks_values_at_retained_final_hit():
+    runs = _sample_runs(_corpus())
+    replay = runs[1]
+    region = replay["records"][3]["regions"][0]
+    data = bytearray.fromhex(region["data"])
+    data[8:12] = (33).to_bytes(4, "little")
+    region["data"] = data.hex()
+    plan = _plan(runs)
+    assert _scalars(plan) == []
+    assert "malloc_perturbation_inconsistent" in _reasons(plan)
+    assert plan["analysis_completeness"] == "partial"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("sampling", None), ("sampling", []), ("sampling", {}),
+    ("sampling", {"total_visits": 2050}),
+    ("sampling", {"retained_visits": 3}),
+    ("total_visits", True), ("total_visits", 2050.0),
+    ("total_visits", "2050"), ("total_visits", 0),
+    ("total_visits", -1), ("total_visits", 1 << 64),
+    ("total_visits", 2), ("total_visits", 3),
+    ("retained_visits", True), ("retained_visits", 3.0),
+    ("retained_visits", "3"), ("retained_visits", 0),
+    ("retained_visits", -1), ("retained_visits", 1 << 64),
+    ("retained_visits", 2), ("retained_visits", 4),
+    ("retained_visits", 2050), ("retained_visits", 2051),
+    ("hit_id", 2050), ("hit_id", 2048),
+])
+def test_malformed_sampling_excludes_affected_case_only(field, value):
+    runs = _corpus()
+    malformed = _sample_runs(deepcopy(runs[:2]))
+    for run in malformed:
+        run["case_id"] = "malformed"
+    replay = malformed[1]
+    if field == "sampling":
+        replay["records"][-1]["sampling"] = value
+    elif field == "hit_id":
+        replay["records"][3]["hit_id"] = value
+    else:
+        replay["records"][-1]["sampling"][field] = value
+    plan = _plan(runs + malformed)
+    assert plan["analysis_status"] == "ok"
+    assert plan["slots"] == _plan(runs)["slots"]
+    assert {"code": "malformed_trace", "case_id": "malformed"} in plan["diagnostics"]
+    assert plan["discovery_complete"] is False
+    # A preceding successful sampled seed must not replace the actual failure
+    # reason with snapshot_sampling when this is the only target case.
+    rejected = _plan(malformed)
+    assert rejected["analysis_status"] == "malformed_trace"
+    assert rejected["slots"] == []
+
+
+@pytest.mark.parametrize("memory_fault", [False, True])
+def test_sampled_partial_empty_and_nonempty_plans_remain_runtime_admissible(tmp_path, memory_fault):
+    from binradar.observation_plan import load_observation_plan
+    runs = _corpus()
+    if not memory_fault:
+        _fault_inputs(runs, regs=[0])
+    plan = _plan(_sample_runs(runs))
+    assert bool(plan["slots"]) is memory_fault
+    assert plan["analysis_status"] == ("ok" if memory_fault else "no_additional_separating_slot")
+    assert plan["analysis_completeness"] == "partial"
+    assert plan["discovery_complete"] is False
+    assert all(slot["evidence_complete"] for slot in plan["slots"])
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(plan))
+    admitted, _ = load_observation_plan(path)
+    assert admitted["slots"] == plan["slots"]

@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 
 import pytest
@@ -362,7 +363,7 @@ def test_real_prepatch_mapping_keeps_unrelated_lifetime(tmp_path, observation_ed
     assert (int.from_bytes(bytes.fromhex(glob["init"]), "little") >> offset) & 15 == 15
 
 
-def test_real_scalar_copy_preserves_uninitialized_bytes(tmp_path, observation_edges):
+def test_real_prefix_scalar_copy_records_only_actual_written_bytes(tmp_path, observation_edges):
     result, records, _ = run_capture(tmp_path, observation_edges, ("scalarcopy",), patch_symbol="patch_scalarcopy")
     assert result.returncode == 0, (result.stderr, records[-5:])
     assert records[-1] == {"kind": "end", "status": "ok"}
@@ -370,7 +371,9 @@ def test_real_scalar_copy_preserves_uninitialized_bytes(tmp_path, observation_ed
     obj = next(r for r in patch["regions"] if r["kind"] == "heap" and r["base"] == patch["regs"][7])
     assert obj["size"] == 32
     assert bytes.fromhex(obj["data"])[:8] == bytes.fromhex(obj["data"])[8:16]
-    assert int.from_bytes(bytes.fromhex(obj["init"]), "little") == 0
+    # The untouched source stays unknown; the destination has actual-write
+    # evidence, not a claim that its uninitialized source was bitwise proved.
+    assert int.from_bytes(bytes.fromhex(obj["init"]), "little") == 0xFF00
 
 
 @pytest.mark.parametrize("case", ["returnstore", "timestampstore"])
@@ -383,15 +386,15 @@ def test_real_audited_unknown_scalar_results_are_initialized(tmp_path, observati
     assert int.from_bytes(bytes.fromhex(obj["init"]), "little") == 0xFF
 
 
-@pytest.mark.parametrize("case,mask", [("partialbyte", 1 << 8), ("partialextend", 0xFF << 8)])
-def test_real_partial_register_initialization_preserves_only_defined_bits(tmp_path, observation_edges, case, mask):
+@pytest.mark.parametrize("case", ["partialbyte", "partialextend"])
+def test_real_prefix_partial_register_store_records_actual_written_bytes(tmp_path, observation_edges, case):
     result, records, _ = run_capture(tmp_path, observation_edges, (case,), patch_symbol=f"patch_{case}")
     assert result.returncode == 0, (result.stderr, records[-5:])
     assert records[-1] == {"kind": "end", "status": "ok"}
     patch = next(r for r in records if r["kind"] == "patch")
     obj = next(r for r in patch["regions"] if r["kind"] == "heap" and r["base"] == patch["regs"][7])
     assert bytes.fromhex(obj["data"])[8] == 0
-    assert int.from_bytes(bytes.fromhex(obj["init"]), "little") == mask
+    assert int.from_bytes(bytes.fromhex(obj["init"]), "little") == 0xFF00
 
 
 @pytest.fixture(scope="module")
@@ -832,3 +835,206 @@ def test_faulted_helper_write_attempt_is_not_successful_store(tmp_path, observat
     fault = next(r for r in records if r["kind"] == "fault")
     assert fault["pc"] == observation_p1_guest[2]["bad_return"]
     assert not any(r["kind"] == "unknown" and any(s["addr"] < 512 for s in r["mem"]) for r in records)
+
+
+@pytest.fixture(scope="module")
+def observation_p3_guests(tmp_path_factory):
+    if not Path(paths.TRACER_BIN).is_file():
+        pytest.skip("built tracer required")
+    work = tmp_path_factory.mktemp("observation-p3")
+    source = work / "p3.c"
+    source.write_text(r'''
+unsigned long field, prefix_count, after_count;
+#ifdef LARGE
+unsigned char large_snapshot[3 * 1024 * 1024];
+#endif
+extern void middle(void *), cached(void *), cache_write(void *);
+extern void first_fault(void), first_call(void), first_ret(void);
+extern void visits(void *, unsigned), buffered(void);
+int main(int argc, char **argv) {
+    char mode = argc > 1 ? argv[1][0] : 'm';
+    if (mode == 'm') { middle(&field); return prefix_count != 1 || after_count != 1; }
+    if (mode == 'c') { cache_write(&field); cached(&field); return field != 2; }
+    if (mode == 'f') first_fault();
+    if (mode == 'a') { first_call(); return after_count != 1; }
+    if (mode == 'r') { first_ret(); return 0; }
+    if (mode == 'b') buffered();
+#ifdef LARGE
+    visits(&field, 5);
+#else
+    visits(&field, 1025);
+#endif
+    return 3;
+}
+__asm__(
+".text\n"
+".globl middle, patch_middle, cached, patch_cached, cache_write, cached_store\n"
+"middle: incq prefix_count(%rip)\n"
+"mov $41,%r10d\n"
+"patch_middle: incq after_count(%rip)\n"
+"add $1,%r10d; cmp $42,%r10d; jne bad\n"
+"ret\n"
+"cache_write: mov (%rdi),%rax; add $1,%rax\n"
+"cached_store: mov %rax,(%rdi); ret\n"
+"cached: sub $8,%rsp\n"
+"patch_cached: nop\n"
+"call cache_write; add $8,%rsp; ret\n"
+".globl first_fault, patch_first_fault, first_call, patch_first_call\n"
+".globl first_ret, patch_first_ret\n"
+"first_fault: xor %eax,%eax\n"
+"patch_first_fault: mov (%rax),%ecx; ret\n"
+"first_call: sub $8,%rsp\n"
+"patch_first_call: call callee\n"
+"add $8,%rsp; ret\n"
+"callee: incq after_count(%rip); ret\n"
+"first_ret:\n"
+"patch_first_ret: ret\n"
+".globl visits, patch_many, fault_many, buffered, patch_buffered, fault_buffered\n"
+"visits: mov %esi,%r12d; lea -1(%rsi),%r13d\n"
+"patch_many: mov (%rdi),%ecx\n"
+"incq (%rdi); dec %r12d; jnz patch_many\n"
+"sub %r13d,%ecx; mov $42,%eax; xor %edx,%edx\n"
+"fault_many: div %ecx; ret\n"
+"buffered: mov $1,%r12d\n"
+"patch_buffered: incq after_count(%rip)\n"
+"mov $1,%eax; mov $1,%edi; lea marker(%rip),%rsi; mov $1,%edx; syscall\n"
+"xor %eax,%eax; xor %edi,%edi; sub $8,%rsp; mov %rsp,%rsi; mov $1,%edx; syscall\n"
+"mov $42,%eax; xor %edx,%edx; xor %ecx,%ecx\n"
+"fault_buffered: div %ecx\n"
+"bad: mov $77,%edi; mov $60,%eax; syscall\n"
+".section .rodata\nmarker: .byte 120\n"
+);
+''', encoding="ascii")
+    fixtures = {}
+    for size, flags in (("small", []), ("large", ["-DLARGE"])):
+        guest = work / size
+        subprocess.run(["cc", "-O0", "-fno-pie", "-no-pie", *flags,
+                        str(source), "-o", str(guest)],
+                       check=True, capture_output=True, timeout=20)
+        table = work / f"{size}.plt"
+        table.write_text("", encoding="ascii")
+        output = subprocess.check_output(["nm", "-n", str(guest)], text=True, timeout=5)
+        symbols = {row.split()[2]: int(row.split()[0], 16)
+                   for row in output.splitlines() if len(row.split()) == 3}
+        fixtures[size] = guest, table, symbols
+    return fixtures
+
+
+def test_patch_middle_of_tb_restarts_without_repeated_effects(tmp_path, observation_p3_guests):
+    fixture = observation_p3_guests["small"]
+    result, records, _ = run_capture(tmp_path, fixture, ("m",), patch_symbol="patch_middle")
+    assert result.returncode == 0, result.stderr
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    patch, = [r for r in records if r["kind"] == "patch"]
+    glob = next(r for r in patch["regions"] if r["kind"] == "global")
+    data = bytes.fromhex(glob["data"])
+    for symbol, expected in (("prefix_count", 1), ("after_count", 0)):
+        offset = fixture[2][symbol] - glob["base"]
+        assert int.from_bytes(data[offset:offset + 8], "little") == expected
+    assert any(r["kind"] == "store" and r["addr"] == fixture[2]["after_count"] for r in records)
+    assert not any(r["kind"] == "store" and r["addr"] == fixture[2]["prefix_count"] for r in records)
+
+
+def test_prepatch_cached_tb_is_reinstrumented_after_activation(tmp_path, observation_p3_guests):
+    fixture = observation_p3_guests["small"]
+    result, records, _ = run_capture(tmp_path, fixture, ("c",), patch_symbol="patch_cached")
+    assert result.returncode == 0, result.stderr
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    stores = [r for r in records if r["kind"] == "store" and r["pc"] == fixture[2]["cached_store"]]
+    assert len(stores) == 1
+    assert stores[0]["addr"] == fixture[2]["field"]
+    assert any(r["kind"] == "load" and r["addr"] == fixture[2]["field"] for r in records)
+
+
+@pytest.mark.parametrize("mode,site", [("f", "fault"), ("a", "call"), ("r", "ret")])
+def test_first_patch_instruction_preserves_fault_call_and_ret(tmp_path, observation_p3_guests, mode, site):
+    fixture = observation_p3_guests["small"]
+    symbol = f"patch_first_{site}"
+    result, records, _ = run_capture(tmp_path, fixture, (mode,), patch_symbol=symbol)
+    assert result.returncode == (139 if mode == "f" else 0), result.stderr
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    assert [r["hit_id"] for r in records if r["kind"] == "patch"] == [0]
+    if mode == "f":
+        fault = records[-2]
+        assert fault["kind"] == "fault" and fault["pc"] == fixture[2][symbol]
+        assert fault["fault_kind"] == "signal-11" and fault["mem"] == [{"addr": 0, "size": 4}]
+        assert fault["regs"]
+    elif mode == "r":
+        patch = next(r for r in records if r["kind"] == "patch")
+        assert any(r["kind"] == "load" and r["pc"] == fixture[2][symbol]
+                   and r["addr"] == patch["regs"][4] for r in records)
+    else:
+        assert any(r["kind"] == "store" and r["addr"] == fixture[2]["after_count"] for r in records)
+
+
+@pytest.mark.parametrize("mode", ["full", "snapshot"])
+def test_repeated_patch_visits_keep_first_and_latest_actual_ids(tmp_path, observation_p3_guests, mode):
+    fixture = observation_p3_guests["small"]
+    result, records, _ = run_capture(tmp_path, fixture, ("v",), patch_symbol="patch_many", mode=mode)
+    assert result.returncode == 136, result.stderr
+    patches = [r for r in records if r["kind"] == "patch"]
+    assert [r["hit_id"] for r in patches] == [*range(8), *range(1017, 1025)]
+    assert records[-1] == {"kind": "end", "status": "ok",
+                           "sampling": {"total_visits": 1025, "retained_visits": 16}}
+    for patch in patches:
+        glob = next(r for r in patch["regions"] if r["kind"] == "global")
+        offset = fixture[2]["field"] - glob["base"]
+        assert int.from_bytes(bytes.fromhex(glob["data"])[offset:offset + 8], "little") == patch["hit_id"]
+    fault = records[-2]
+    assert fault["kind"] == "fault" and fault["pc"] == fixture[2]["fault_many"]
+    if mode == "snapshot":
+        assert not {"def", "parallel_def", "load", "store", "summary"} & {r["kind"] for r in records}
+        assert "activated=0" in result.stderr.decode()
+    else:
+        loads = [r for r in records if r["kind"] == "load" and r["addr"] == fixture[2]["field"]]
+        assert len(loads) == 2  # Current visit's explicit load and increment's load.
+        assert "activated=1" in result.stderr.decode()
+
+
+def test_large_repeated_snapshots_evict_without_cumulative_failure(tmp_path, observation_p3_guests):
+    fixture = observation_p3_guests["large"]
+    result, records, _ = run_capture(tmp_path, fixture, ("v",), patch_symbol="patch_many")
+    assert result.returncode == 136, result.stderr
+    patches = [r for r in records if r["kind"] == "patch"]
+    assert [r["hit_id"] for r in patches] == [3, 4]
+    assert records[-1] == {"kind": "end", "status": "ok",
+                           "sampling": {"total_visits": 5, "retained_visits": 2}}
+    assert sum(len(bytes.fromhex(r["data"])) for p in patches for r in p["regions"]) <= 8 * 1024 * 1024
+    assert records[-2]["kind"] == "fault" and records[-2]["pc"] == fixture[2]["fault_many"]
+
+
+def test_snapshot_payload_and_events_remain_in_memory_until_finish(tmp_path, observation_p3_guests):
+    guest, table, symbols = observation_p3_guests["large"]
+    target = tmp_path / "buffered.jsonl"
+    env = {"PATH": os.environ["PATH"], "BINRADAR_FORKSERVER_ENABLE": "0",
+           "BINRADAR_OSPREY_ENABLE": "0", "BINRADAR_TRACE_FILE": "none",
+           "BINRADAR_TRACER_LOG_FILE": str(tmp_path / "tracer.log"),
+           "PLT_INFO_FILE": str(table), "BINRADAR_OBS_ANALYSIS": "1",
+           "BINRADAR_OBS_PATCH_LOC": hex(symbols["patch_buffered"]),
+           "BINRADAR_OBS_TRACE_FILE": str(target)}
+    with subprocess.Popen([paths.TRACER_BIN, "-d", "page", str(guest), "b"],
+                          env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as process:
+        try:
+            assert select.select([process.stdout], [], [], 5)[0], "guest did not reach post-patch handshake"
+            assert os.read(process.stdout.fileno(), 1) == b"x"
+            assert target.read_text() == '{"kind":"header","schema_version":2}\n'
+            _, stderr = process.communicate(b"x", timeout=5)
+            assert process.returncode == 136, stderr
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate(timeout=5)
+    records = [json.loads(line) for line in target.read_text().splitlines()]
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    assert records[-2]["pc"] == symbols["fault_buffered"]
+    assert any(r["kind"] == "store" and r["addr"] == symbols["after_count"] for r in records)
+    assert len(next(r for r in records if r["kind"] == "patch")["regions"][0]["data"]) > 6 * 1024 * 1024
+
+
+def test_no_hit_full_capture_allocates_no_scalar_descriptors(tmp_path, observation_p3_guests):
+    result, records, _ = run_capture(tmp_path, observation_p3_guests["small"], ("m",), patch_symbol="patch_many")
+    assert result.returncode == 0, result.stderr
+    assert records == [{"kind": "header", "schema_version": 2},
+                       {"kind": "end", "status": "patch-not-reached"}]
+    assert "descriptors=0 activated=0" in result.stderr.decode()

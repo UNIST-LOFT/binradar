@@ -127,6 +127,51 @@ def test_real_observation_command(tmp_path, observation_guests, post_read):
     assert len(plan["artifact_orig_sha256"]) == 64
 
 
+@pytest.mark.parametrize("workers", [1, 2])
+def test_repeated_snapshots_keep_target_slots_with_serial_and_parallel_workers(
+        tmp_path, observation_guests, workers):
+    from binradar.observation_plan import load_observation_plan
+
+    original, _ = observation_guests[False]
+    source = tmp_path / "repeated.S"
+    source.write_text(original.with_suffix(".S").read_text().replace(
+        "patch_site:\n    nop\n",
+        "    mov $65, %r13d\npatch_site:\n    nop\n"
+        "    dec %r13d\n    jnz patch_site\n"))
+    guest = tmp_path / "repeated"
+    subprocess.run(["cc", "-nostdlib", "-static", "-no-pie", "-o", str(guest), str(source)],
+                   check=True, capture_output=True, timeout=10)
+    symbols = {parts[2]: int(parts[0], 16)
+               for line in subprocess.check_output(["nm", "-n", str(guest)], text=True).splitlines()
+               if len(parts := line.split()) == 3}
+    command = _command(tmp_path, guest, symbols) + ["--workers", str(workers)]
+    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=10)
+    plan, binding = load_observation_plan(tmp_path / "plan/observation-plan.json")
+    assert result.returncode == 0 and plan["analysis_status"] == "ok", (plan, result.stderr)
+    assert binding["count"] > 0
+    assert any(slot["kind"] == "global" and int(slot["rva"], 16) == symbols["value"]
+               for slot in plan["slots"])
+    assert plan["corpus_counts"]["completed"] == 2
+    assert plan["analysis_completeness"] == "partial" and not plan["discovery_complete"]
+    assert any(row["code"] == "snapshot_sampling" for row in plan["diagnostics"])
+    for path in sorted((tmp_path / "plan/traces").glob("000*-*.jsonl")):
+        records = [json.loads(line) for line in path.read_text().splitlines()]
+        snapshots = [row for row in records if row["kind"] == "patch"]
+        assert 1 <= len(snapshots) <= 16
+        assert snapshots[-1]["hit_id"] == 64
+        assert records[-1]["status"] == "ok"
+        assert records[-1]["sampling"] == {"total_visits": 65,
+                                            "retained_visits": len(snapshots)}
+        if path.name == "0000-085.jsonl":
+            assert records[-2]["kind"] == "fault"
+            assert records[-2]["pc"] == symbols["fault_site"]
+            assert any(row["kind"] == "load" and row["addr"] == symbols["value"]
+                       for row in records)
+        else:
+            assert not any(row["kind"] in ("def", "load", "store", "unknown")
+                           for row in records)
+
+
 def test_representative_poc_resolves_supplied_native_pc_difference(tmp_path, observation_guests):
     guest, symbols = observation_guests[False]
     wrong = {**symbols, "fault_site": symbols["patch_site"]}
