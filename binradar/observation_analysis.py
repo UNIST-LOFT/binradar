@@ -31,6 +31,8 @@ _MAX_CANDIDATES = 8192
 _MAX_SEARCH = 8192
 _MAX_POINTER_CELLS = 256
 _MAX_UNRESOLVED = 1024
+_MAX_SHADOW_DIAGNOSTICS = 32
+_CHECKPOINT_INTERVAL = 2.0
 _ROLE = {"direct_fault": 0, "control_dep": 1, "addr_dep": 2}
 _U64 = (1 << 64) - 1
 _HEX = re.compile(r"[0-9a-fA-F]*")
@@ -503,8 +505,13 @@ def _parse_run(run, patch_location, fault_reference, check=lambda: None, *, reco
             records[0].get("kind") != "header" or
             type(records[0].get("schema_version")) is not int or
             records[0]["schema_version"] != 2 or
-            set(records[0]) - {"kind", "schema_version", "architecture", "excluded_global_ranges"}):
+            set(records[0]) - {"kind", "schema_version", "architecture", "excluded_global_ranges",
+                               "capture_mode"}):
         raise _Reject("unsupported_trace_schema")
+    mode = records[0].get("capture_mode")
+    if (("capture_mode" in records[0] and mode not in ("full", "snapshot")) or
+            (mode == "snapshot" and run["outcome"] == "target_crash" and not stability_only)):
+        raise _Reject("malformed_trace")
     architecture = records[0].get("architecture", {
         "scratch_base": 16, "hidden_base": 528, "saved_base": 1404, "saved_limit": 65536})
     if (not isinstance(architecture, dict) or
@@ -532,7 +539,10 @@ def _parse_run(run, patch_location, fault_reference, check=lambda: None, *, reco
     sampling = None
     if "sampling" in records[-1]:
         sampling = records[-1]["sampling"]
-        if not isinstance(sampling, dict):
+        if (not isinstance(sampling, dict) or
+                set(sampling) - {"total_visits", "retained_visits", "policy"}):
+            raise _Reject("malformed_trace")
+        if "policy" in sampling and (sampling["policy"] != "geometric" or mode != "snapshot"):
             raise _Reject("malformed_trace")
         total = _integer(sampling["total_visits"], 1)
         retained = _integer(sampling["retained_visits"], 1)
@@ -611,8 +621,8 @@ def _parse_run(run, patch_location, fault_reference, check=lambda: None, *, reco
                 fault_count += 1
                 if not stability_only and record["pc"] != fault_reference:
                     raise _Reject("fault_reference_mismatch")
-    if sampling is not None and (len(visits) != retained or
-                                 not visits or visits[-1].hit != total - 1):
+    if sampling is not None and (len(visits) != retained or not visits or
+                                 (sampling.get("policy") != "geometric" and visits[-1].hit != total - 1)):
         raise _Reject("malformed_trace")
     if not visits:
         raise _Reject("patch_not_visited")
@@ -645,6 +655,9 @@ def _slice(visit, normals, check=lambda: None):
 
     for reg in fault["regs"]:
         registers[reg].add(label("direct_fault", "fault", "fault:reg:%d" % reg))
+    for field, role in (("addr_regs", "addr_dep"), ("size_regs", "direct_fault")):
+        for reg in fault.get(field, ()):
+            registers[reg].add(label(role, "fault", "fault:%s:%d" % (field, reg)))
     for index, span in enumerate(fault["mem"]):
         start, end = _interval(span)
         memory.append((start, end, label("direct_fault", "fault", "fault:mem:%d" % index)))
@@ -1218,12 +1231,22 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
             checkpoint(plan)
         return plan
 
+    diagnostic_seen = set()
+    shadow_summary = {"code": "initialization_shadow_incomplete_summary",
+                      "candidate_count": 0, "visit_count": 0,
+                      "detail_count": 0, "omitted_candidate_count": 0}
+
+    def diagnose(code, **context):
+        diagnostic = {"code": code, **context}
+        identity = _canonical(diagnostic)
+        if identity not in diagnostic_seen:
+            diagnostic_seen.add(identity)
+            plan["diagnostics"].append(diagnostic)
+
     def limited(code, **context):
         plan["analysis_completeness"] = "partial"
         plan["discovery_complete"] = False
-        diagnostic = {"code": code, **context}
-        if diagnostic not in plan["diagnostics"]:
-            plan["diagnostics"].append(diagnostic)
+        diagnose(code, **context)
 
     def check():
         if deadline is not None and monotonic() >= deadline:
@@ -1243,8 +1266,7 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
         plan["analysis_completeness"] = "partial"
         if len(plan["unresolved_origins"]) >= _MAX_UNRESOLVED:
             plan["discovery_complete"] = False
-            if {"code": "unresolved_origin_capacity"} not in plan["diagnostics"]:
-                plan["diagnostics"].append({"code": "unresolved_origin_capacity"})
+            diagnose("unresolved_origin_capacity")
             return False
         unresolved_seen.add(identity)
         plan["unresolved_origins"].append({"case_id": visit.case, "perturb": visit.perturb,
@@ -1289,7 +1311,8 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                 if sampling is not None:
                     limited("snapshot_sampling", case_id=case, perturb=perturb,
                             total_visits=sampling["total_visits"],
-                            retained_visits=sampling["retained_visits"])
+                            retained_visits=sampling["retained_visits"],
+                            **({"policy": sampling["policy"]} if "policy" in sampling else {}))
                 if run.get("stability_only", False):
                     stability_cases.add(case)
             except (_Reject, KeyError, TypeError, ValueError, AttributeError, OverflowError) as error:
@@ -1405,6 +1428,7 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
              for case, replays in by_case.items() for v in replays[85]]
     primary_indexes = [i for i, visit in enumerate(visits) if visit.perturb == 85]
     last_checkpoint = None
+    last_publication = None
 
     def evaluate_entry(entry):
         slot = entry["slot"]
@@ -1444,15 +1468,31 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
             separation += score
             availability |= differs
         population_score, population_availability = _separation(visits, values, primary_indexes)
-        entry.update(values=values, separation=separation,
+        # The snapshot vector is immutable after evaluation; do not rebuild
+        # its canonical identity at every synchronous checkpoint.
+        identity = tuple((value[0], value[2]) if value[2] is not None else (value[0],)
+                         for value in values)
+        family = (tuple((status, *canonical[:3]) if canonical is not None else (status,)
+                        for status, _, canonical in values)
+                  if slot.get("meta_op") == "obj_remaining" else None)
+        entry.update(values=values, identity=identity, metadata_family=family,
+                     separation=separation,
                      availability=availability or population_availability,
                      population_score=population_score,
                      tier=1 if separation else 2 if population_score else 3)
         if shadow_gaps:
-            plan["diagnostics"].append({"code": "initialization_shadow_incomplete",
-                                        "candidate": slot, "visit_count": shadow_gaps})
+            shadow_summary["candidate_count"] += 1
+            shadow_summary["visit_count"] += shadow_gaps
+            if shadow_summary["detail_count"] < _MAX_SHADOW_DIAGNOSTICS:
+                diagnose("initialization_shadow_incomplete", candidate=slot, visit_count=shadow_gaps)
+                shadow_summary["detail_count"] += 1
+            else:
+                shadow_summary["omitted_candidate_count"] += 1
+                if shadow_summary["omitted_candidate_count"] == 1:
+                    plan["diagnostics"].append(shadow_summary)
 
     def publish(*, final=False):
+        nonlocal last_publication
         accepted = []
         rejected = []
         for key, entry in sorted(candidates.items()):
@@ -1487,16 +1527,30 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                                     _ROLE[e["role"]], not e["divergence"],
                                     *_path_rank(e["slot"])[:2], -e["slot"]["width"], e["key"]))
         seen = {}
-        selected = []
-        slots = []
+        unique = []
+        remaining_families = set()
         for entry in accepted:
-            identity = tuple((value[0], value[2]) if value[2] is not None else (value[0],)
-                             for value in entry["values"])
+            identity = entry["identity"]
             if identity in seen:
                 seen[identity]["origins"].update(entry["origins"])
                 rejected.append({"candidate": entry["slot"], "reason": "canonical_duplicate"})
                 continue
             seen[identity] = entry
+            strength = (entry["tier"], -entry["separation"], -entry["population_score"],
+                        _ROLE[entry["role"]], not entry["divergence"])
+            family = entry["metadata_family"]
+            marker = strength, family
+            # A second interior remaining-size variant is still distinct
+            # evidence, but cannot crowd out equally strong scalar consumers.
+            entry["diversity_rank"] = int(family is not None and marker in remaining_families)
+            if family is not None:
+                remaining_families.add(marker)
+            unique.append((strength, entry))
+        if len(unique) > max_slots:
+            unique.sort(key=lambda item: (*item[0], item[1]["diversity_rank"]))
+        selected = []
+        slots = []
+        for _, entry in unique:
             if len(selected) >= max_slots:
                 rejected.append({"candidate": entry["slot"], "reason": "slot_cap"})
                 continue
@@ -1522,8 +1576,14 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                     analysis_status="ok" if selected else "no_additional_separating_slot")
         if final:
             if not selected and plan["unresolved_origins"]:
-                plan["diagnostics"].append({"code": "incomplete_dependencies"})
+                diagnose("incomplete_dependencies")
             return finish()
+        publication = (tuple((entry["key"], entry["role"], tuple(sorted(entry["origins"])))
+                             for entry in selected), len(plan["diagnostics"]),
+                       shadow_summary["candidate_count"], len(plan["unresolved_origins"]))
+        if publication == last_publication:
+            return
+        last_publication = publication
         completeness, discovered = plan["analysis_completeness"], plan["discovery_complete"]
         plan.update(analysis_completeness="partial", discovery_complete=False)
         try:
@@ -1535,19 +1595,24 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
         nonlocal last_checkpoint
         check()
         key = _canonical(slot)
-        if key not in candidates and len(candidates) >= _MAX_CANDIDATES:
-            limited("candidate_capacity")
-            return
-        entry = candidates.setdefault(key, {"slot": slot, "labels": set(), "origins": set()})
+        entry = candidates.get(key)
+        if entry is None:
+            if len(candidates) >= _MAX_CANDIDATES:
+                raise _Reject("candidate_capacity")
+            entry = candidates[key] = {"slot": slot, "labels": set(), "origins": set()}
+        changed = label not in entry["labels"] or origin not in entry["origins"]
         entry["labels"].add(label)
         entry["origins"].add(origin)
         if "values" not in entry:
             evaluate_entry(entry)
-            if checkpoint is not None and "reason" not in entry:
-                now = monotonic()
-                if last_checkpoint is None or now - last_checkpoint >= 0.1:
-                    publish()
-                    last_checkpoint = now
+        if changed and checkpoint is not None and "reason" not in entry:
+            if last_checkpoint is None or monotonic() - last_checkpoint >= _CHECKPOINT_INTERVAL:
+                publish()
+                # The synchronous consumer can be expensive. Its elapsed time
+                # must not make the very next admission publish again.
+                last_checkpoint = monotonic()
+        if len(candidates) >= _MAX_CANDIDATES:
+            raise _Reject("candidate_capacity")
         return entry
 
     def paths(visit, *args, **kwargs):
@@ -1557,6 +1622,7 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
         except _Reject as error:
             limited(error.code, case_id=visit.case, perturb=visit.perturb, hit_id=visit.hit)
 
+    metadata_paths = {}
     slice_groups = defaultdict(list)
     for index, visit in enumerate(discovery_visits):
         if visit.outcome == "target_crash" and visit.events and visit.events[-1]["kind"] == "fault":
@@ -1674,24 +1740,43 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                                                     "width": 8, "signed": False}
                                     admit(pointer_slot, label, (visit.case, label[1]))
                         unreachable_targets += not reachable
+                metadata_targets = {}
                 for target, label in metadata:
-                    for slot in paths(visit, target, 8, False, metadata=True):
-                        admit(slot, label, (visit.case, label[1]))
+                    region = visit.region(target)
+                    if region is None or visit.excluded_global(target, 8):
+                        continue
+                    key = id(visit), id(region)
+                    if key not in metadata_targets:
+                        metadata_targets[key] = (target, set())
+                    metadata_targets[key][1].add(label)
+                for key, (target, labels) in metadata_targets.items():
+                    cached = metadata_paths.get(key)
+                    if cached is None:
+                        cached = metadata_paths[key] = []
+                        source = paths(visit, target, 8, False, metadata=True)
+                        discovering = True
+                    else:
+                        source = cached
+                        discovering = False
+                    for slot in source:
+                        if discovering:
+                            cached.append(slot)
+                        for label in sorted(labels):
+                            admit(slot, label, (visit.case, label[1]))
     except _BudgetExpired:
         limited("analysis_budget_exhausted")
     except _Reject as error:
         limited(error.code)
     if unreachable_targets:
-        plan["diagnostics"].append({"code": "unreachable_from_patch_roots",
-                                    "fragment_count": unreachable_targets,
-                                    "max_depth": 4, "max_pointer_cells": _MAX_POINTER_CELLS})
+        diagnose("unreachable_from_patch_roots", fragment_count=unreachable_targets,
+                 max_depth=4, max_pointer_cells=_MAX_POINTER_CELLS)
     if postread:
-        plan["diagnostics"].append({"code": "ORIGIN_POST_PATCH_SYSCALL"})
+        diagnose("ORIGIN_POST_PATCH_SYSCALL")
     if post_io_state:
-        plan["diagnostics"].append({"code": "ORIGIN_POST_PATCH_IO_STATE"})
+        diagnose("ORIGIN_POST_PATCH_IO_STATE")
     if ((postread or post_io_state) and not main_livein and not plan["unresolved_origins"] and
             plan["discovery_complete"]):
-        plan["diagnostics"].append({"code": "post_patch_input_read" if postread else "post_patch_io_state"})
+        diagnose("post_patch_input_read" if postread else "post_patch_io_state")
         plan["unobservable_reason"] = "post-patch-input-read" if postread else "post-patch-io-state"
         # Address-only facts do not make newly read input observable upstream.
         candidates.clear()

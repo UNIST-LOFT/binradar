@@ -38,6 +38,8 @@ _MIN_TRACE_LEASE_BYTES = 4 * _MIN_NATIVE_TRACE_BYTES
 _MAX_INPUT_BYTES = 64 * 1024 * 1024
 _MAX_TELEMETRY_BYTES = 8192
 _MAX_TELEMETRY_LINE_BYTES = 2048
+_FIRST_PASS_SECONDS = 60.0
+_RETRY_PASS_SECONDS = 300.0
 _TELEMETRY_KINDS = frozenset({"start", "patch", "finding_candidate", "finding_admitted",
                               "refusal", "finish", "published"})
 
@@ -394,9 +396,9 @@ def _discard_trace(path: Path, attempt: dict, records=()):
                             for key, value in attempt.items()}, "records": []}
     if path.is_file() and not path.is_symlink():
         summary["raw_bytes"] = path.stat().st_size
-    candidates = [record for record in records if record.get("kind") in
-                  ("header", "fault", "terminal_signal", "end")]
-    candidates.extend(records[-64:])
+    candidates = (record for index, record in enumerate(records)
+                  if index >= len(records) - 64 or record.get("kind") in
+                  ("header", "fault", "terminal_signal", "end"))
     for record in candidates:
         # Snapshots can contain megabytes of hex payload; diagnostics retain
         # record identity/status, never another serialization of that payload.
@@ -716,7 +718,12 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                     if (_sha256(scratch / "subject.orig") != digest
                             or _sha256(scratch / "input") != case["sha256"]):
                         raise _SharedFailure("guest modified original/input during analysis")
-                records, _ = _read_trace(source, trace_allowance)
+                try:
+                    records, _ = _read_trace(source, trace_allowance)
+                except AnalysisError:
+                    if result != 0:
+                        attempt["reason"] = "process_error"
+                    raise
                 status = records[-1].get("status")
                 if status != "ok":
                     if status == "trace-byte-capacity":
@@ -724,7 +731,11 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                     attempt["capture_status"] = str(status or "incomplete_capture")
                     raise AnalysisError(f"native capture is incomplete: {attempt['capture_status']}")
                 records[0]["excluded_global_ranges"] = excluded_global_ranges
-                fault = _replay_fault(records, result, args.patch_location, reference)
+                try:
+                    fault = _replay_fault(records, result, args.patch_location, reference)
+                except AnalysisError:
+                    attempt["reason"] = "process_error"
+                    raise
                 terminal = next((row for row in reversed(records)
                                  if row.get("kind") == "terminal_signal" or
                                  row.get("kind") == "fault" and row.get("fault_kind", "").startswith("signal-")), None)
@@ -738,14 +749,18 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                     pass  # Value stability, never a second fault oracle or normal evidence.
                 elif oracle:
                     if fault is None or not any(start <= fault["pc"] < end for start, end in executable_ranges):
+                        attempt["reason"] = "fault_reference_unavailable"
                         raise AnalysisError("representative PoC lacks post-patch native main-image fault identity")
                 elif fault is not None and fault["fault_kind"].startswith("signal-") and fault["pc"] != reference:
+                    attempt["reason"] = "non_target_signal"
                     raise AnalysisError(f"non-target signal ignored: expected {hex(reference)}, observed {hex(fault['pc'])}")
                 elif case["outcome"] == "target_crash":
                     if fault is None or fault["pc"] != reference:
+                        attempt["reason"] = "fault_reference_mismatch"
                         actual = hex(fault["pc"]) if fault else None
                         raise AnalysisError(f"target input fault reference mismatch: expected {hex(reference)}, observed {actual}")
                 elif fault is not None and fault["pc"] == reference:
+                    attempt["reason"] = "normal_target_fault"
                     raise AnalysisError(f"normal input reproduced target fault {hex(reference)}")
                 lease.retain(source, destination, trace_allowance)
                 attempt["status"] = "complete"
@@ -760,15 +775,25 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
             except BaseException as error:
                 if source.is_file() and not source.is_symlink() and source.stat().st_size > trace_allowance:
                     trace_budget.exhausted = True
-                _discard_trace(source, {**attempt, "detail": str(error),
-                                        "status": "timeout" if isinstance(error, subprocess.TimeoutExpired)
-                                        else "unavailable"}, records)
+                    attempt["reason"] = "trace_capacity_exhausted"
+                failure(attempt, error)
+                _discard_trace(source, attempt, records)
                 shutil.move(source.with_suffix(".summary.json"), prefix.with_suffix(".summary.json"))
                 raise
 
         def failure(attempt, error):
-            attempt.update(status="timeout" if isinstance(error, subprocess.TimeoutExpired) else "unavailable",
-                           detail=str(error))
+            if isinstance(error, subprocess.TimeoutExpired):
+                reason = "timeout"
+            elif isinstance(error, PlanningTimeout):
+                reason = "collection_budget_exhausted"
+            elif isinstance(error, _SharedFailure):
+                reason = "integrity_error"
+            elif isinstance(error, OSError):
+                reason = "storage_error"
+            else:
+                reason = attempt.get("reason", attempt.get("capture_status", "capture_error")).replace("-", "_")
+            attempt.update(status="timeout" if reason == "timeout" else "unavailable",
+                           reason=reason, detail=str(error))
 
         budget.phase = "native_probe"
         representative = groups[0][0]
@@ -781,13 +806,14 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
             try:
                 if lease is None:
                     raise AnalysisError("representative trace capacity exhausted")
+                started = time.monotonic()
                 allowance = budget.collection_remaining()
                 if args.case_timeout is not None:
                     allowance = min(allowance, args.case_timeout)
                 if allowance <= 0:
                     raise subprocess.TimeoutExpired("native representative probe", 0)
                 result = replay(scratch, representative, 85, traces / "probe-085", probe, allowance,
-                                args.fault_reference, lease, oracle=True)
+                                args.fault_reference, lease, oracle=True, deadline=started + allowance)
                 complete = True
                 return result
             except _SharedFailure:
@@ -819,23 +845,22 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                                             "supplied": hex(args.fault_reference), "native": hex(reference),
                                             "case_id": representative["case_id"]})
             budget.phase = "collection"
-            # Admit whole pairs, owning their bytes and (when possible) two
-            # execution slots before either seed starts. Workers never wait for
-            # queued partners. An odd spare slot cannot strand a new pair's mate.
-            pair_width = 2 if workers >= 2 else 1
+            # Targets own two execution slots when available; normal snapshots
+            # use one slot serially. Reserve target capacity instead of allowing
+            # slow normals to occupy every worker. No worker waits for a mate.
             pairs, futures, completed, case_diagnostics = {}, {}, {}, {}
-            next_index = 0
+            fresh, retries = list(range(len(selected))), []
+            pass_number = 1
 
             def seed_worker(scratch, index, perturb):
                 pair, case, state = pairs[index], selected[index], states[index]
                 allowance = pair["deadline"] - time.monotonic()
-                if allowance <= 0:
-                    return None, {"code": "worker_timeout", "case_id": case["case_id"],
-                                  "perturb": perturb, "detail": "case/collection budget exhausted"}
-                attempt = {"perturb": perturb, "status": "running"}
+                attempt = {"perturb": perturb, "pass": pass_number, "status": "running"}
                 state["attempts"].append(attempt)
+                pair["attempts"][perturb] = attempt
+                suffix = "" if pass_number == 1 else "-retry"
                 try:
-                    loader, _ = replay(scratch, case, perturb, traces / f"{index:04d}-{perturb:03d}",
+                    loader, _ = replay(scratch, case, perturb, traces / f"{index:04d}{suffix}-{perturb:03d}",
                                        attempt, allowance, reference, pair["lease"], deadline=pair["deadline"])
                     if time.monotonic() >= pair["deadline"]:
                         raise subprocess.TimeoutExpired("native replay pair", allowance)
@@ -847,48 +872,77 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                 except (ValueError, subprocess.TimeoutExpired) as error:
                     failure(attempt, error)
                     return None, {"code": "worker_timeout" if attempt["status"] == "timeout" else "case_unavailable",
-                                  "case_id": case["case_id"], "perturb": perturb, "detail": str(error)}
+                                  "case_id": case["case_id"], "perturb": perturb, "pass": pass_number,
+                                  "reason": attempt["reason"], "detail": str(error)}
 
             def finish_pair(index, interrupted=False):
                 pair, state = pairs.pop(index), states[index]
                 complete = not interrupted and len(pair["runs"]) == 2
-                state["attempts"].sort(key=lambda attempt: attempt["perturb"])
+                state["attempts"].sort(key=lambda attempt: (attempt["pass"], attempt["perturb"]))
                 if interrupted:
-                    for attempt in state["attempts"]:
+                    for attempt in pair["attempts"].values():
                         if attempt["status"] == "running":
-                            attempt["status"] = "interrupted"
+                            attempt.update(status="interrupted", reason="collection_budget_exhausted")
+                reasons = [attempt["reason"] for _, attempt in sorted(pair["attempts"].items())
+                           if "reason" in attempt]
+                reason = next((reason for reason in reasons if reason != "timeout"),
+                              reasons[0] if reasons else "collection_budget_exhausted")
                 state.update(status="complete" if complete else "excluded",
                              elapsed_seconds=time.monotonic() - pair["started"])
                 try:
                     if complete:
+                        state.pop("reason", None)
                         completed[index] = [pair["runs"][perturb] for perturb in (85, 170)]
                         counts["completed"] += 1
                     else:
-                        # A partner may finish first, or retain just as another
-                        # worker raises a fatal error. Roll back every owned file,
-                        # not merely the results already consumed by the main loop.
-                        attempts = {attempt["perturb"]: attempt for attempt in state["attempts"]}
+                        state["reason"] = reason
+                        state.setdefault("retry_history", []).append({"pass": pass_number, "reason": reason})
+                        if not interrupted and pass_number == 1 and args.case_timeout is None and reason == "timeout":
+                            retries.append(index)
+                        # Roll back even retained files whose futures have not
+                        # been consumed yet. Retry paths never overwrite these.
                         for path, _ in pair["lease"].files:
                             perturb = int(path.stem.rsplit("-", 1)[1])
-                            _discard_trace(path, {**attempts[perturb], "pair_status": "incomplete"})
+                            _discard_trace(path, {**pair["attempts"][perturb], "pair_status": "incomplete"})
                 finally:
                     pair["lease"].close(complete)
 
             try:
-                while next_index < len(selected) or futures:
-                    while next_index < len(selected) and workers - len(futures) >= pair_width:
-                        index = next_index
-                        next_index += 1
+                while fresh or futures or retries:
+                    # Every fresh pair must finish before any timeout retry.
+                    if not fresh and not futures and retries:
+                        fresh, retries = sorted(retries), []
+                        pass_number = 2
+                    while fresh:
+                        available = workers - len(futures)
+                        targets = [index for index in fresh if selected[index]["outcome"] == "target_crash"]
+                        if workers == 1:
+                            index, width = targets[0] if targets else fresh[0], 1
+                        elif targets:
+                            index, width = targets[0], 2
+                            if available < width:
+                                normals = [index for index in fresh if selected[index]["outcome"] == "normal"]
+                                normal_slots = sum(selected[active]["outcome"] == "normal" for active in pairs)
+                                if not normals or normal_slots >= workers - 2:
+                                    break
+                                index, width = normals[0], 1
+                        else:
+                            index, width = fresh[0], 1
+                        if available < width:
+                            break
+                        fresh.remove(index)
                         state, case = states[index], selected[index]
-                        diagnostics = case_diagnostics[index] = []
+                        diagnostics = case_diagnostics.setdefault(index, [])
                         started = time.monotonic()
-                        deadline = budget.expires - budget.analysis_reserve
-                        if args.case_timeout is not None:
-                            deadline = min(deadline, started + args.case_timeout)
+                        cap = args.case_timeout if args.case_timeout is not None else (
+                            _FIRST_PASS_SECONDS if pass_number == 1 else _RETRY_PASS_SECONDS)
+                        deadline = min(budget.expires - budget.analysis_reserve, started + cap)
                         if deadline <= started:
                             state.update(status="excluded", reason="collection_budget_exhausted")
                             diagnostics.append({"code": "worker_timeout", "case_id": case["case_id"],
-                                                "perturb": 85, "detail": "case/collection budget exhausted"})
+                                                "perturb": 85, "pass": pass_number,
+                                                "reason": "collection_budget_exhausted",
+                                                "detail": "case/collection budget exhausted"})
                             continue
                         lease = trace_budget.acquire()
                         if lease is None:
@@ -897,9 +951,9 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                             continue
                         state.update(status="running",
                                      started_seconds=started - (budget.expires - budget.seconds))
-                        pairs[index] = {"started": started, "deadline": deadline,
-                                        "lease": lease, "runs": {}, "pending": pair_width}
-                        for perturb in ((85, 170) if pair_width == 2 else (85,)):
+                        pairs[index] = {"started": started, "deadline": deadline, "width": width,
+                                        "lease": lease, "runs": {}, "attempts": {}, "pending": width}
+                        for perturb in ((85, 170) if width == 2 else (85,)):
                             futures[pool.submit(seed_worker, index, perturb)] = (index, perturb)
                     if not futures:
                         continue
@@ -914,7 +968,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                             pair["runs"][perturb] = captured
                         if diagnostic is not None:
                             case_diagnostics[index].append(diagnostic)
-                        if pair_width == 1 and perturb == 85 and captured is not None:
+                        if pair["width"] == 1 and perturb == 85 and captured is not None:
                             pair["pending"] += 1
                             futures[pool.submit(seed_worker, index, 170)] = (index, 170)
                         if pair["pending"] == 0:
@@ -945,7 +999,8 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
             for index in range(len(selected)):
                 runs.extend(completed.get(index, ()))
                 plan["diagnostics"].extend(sorted(case_diagnostics.get(index, ()),
-                                                   key=lambda diagnostic: diagnostic.get("perturb", 0)))
+                                                   key=lambda diagnostic: (diagnostic.get("pass", 1),
+                                                                           diagnostic.get("perturb", 0))))
                 capture_failures.extend(attempt["capture_status"] for attempt in states[index]["attempts"]
                                         if "capture_status" in attempt)
             completed.clear()
@@ -1009,15 +1064,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--normal-input", type=Path, action="append", default=[])
     parser.add_argument("--test-cmd", help="shell-quoted argv, not a shell command; @@ substitutes the input")
     parser.add_argument("--output-dir", type=Path, default=Path("observation-analysis"), help="new private output directory")
-    parser.add_argument("--timeout", type=float, default=900,
-                        help="total planning wall-time budget in seconds (default: 900; maximum: 3600); "
+    parser.add_argument("--timeout", type=float, default=1800,
+                        help="total planning wall-time budget in seconds (default: 1800; maximum: 3600); "
                              "collection reserves min(60, timeout/4) seconds for analysis")
     parser.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1),
                         help="parallel replay workers (default: up to 4 CPUs)")
     parser.add_argument("--case-timeout", type=float,
-                        help="seconds per input shared by both seeds, within the total budget; "
-                             "default uses the shared remaining collection budget; "
-                             "an explicit value also bounds the representative probe")
+                        help="hard seconds per input shared by both seeds, within the total budget; "
+                             "default: 60-second first pass, timeout-only retries after fresh work "
+                             "with at most 300 seconds of remaining collection budget; "
+                             "explicit values disable retries and also bound the representative probe")
     parser.add_argument("--max-events", type=int, default=2000000)
     parser.add_argument("--max-slots", type=int, default=64)
     args = parser.parse_args(argv)
@@ -1047,7 +1103,9 @@ def main(argv: list[str] | None = None) -> int:
                            "case_timeout_seconds": args.case_timeout, "cases": []}}
     budget = _Budget(args.timeout)
     plan["collection"].update(status="not_started", analysis_reserve_seconds=budget.analysis_reserve,
-                              budget_seconds=args.timeout - budget.analysis_reserve)
+                              budget_seconds=args.timeout - budget.analysis_reserve,
+                              first_pass_seconds=args.case_timeout if args.case_timeout is not None else _FIRST_PASS_SECONDS,
+                              retry_pass_seconds=_RETRY_PASS_SECONDS if args.case_timeout is None else None)
     try:
         with budget:
             _collect(args, output, plan, budget)
@@ -1066,11 +1124,14 @@ def main(argv: list[str] | None = None) -> int:
                     alloc_hooks=[], slots=[], cooccurrence_groups=[])
         plan["diagnostics"].append({"reason": type(error).__name__, "detail": str(error)})
     for state in plan["collection"]["cases"]:
-        if state["status"] == "running":
-            state["status"] = "excluded"
+        if state["status"] in ("running", "pending"):
+            reason = ("execution_error" if failed else "collection_budget_exhausted"
+                      if plan["collection"]["status"] == "total_budget_exhausted"
+                      else plan["collection"].get("representative_probe", {}).get("reason", "capture_error"))
+            state.update(status="excluded", reason=reason)
             for attempt in state["attempts"]:
                 if attempt["status"] == "running":
-                    attempt["status"] = "interrupted"
+                    attempt.update(status="interrupted", reason=reason)
     plan["collection"]["elapsed_seconds"] = time.monotonic() - (budget.expires - budget.seconds)
     if "analysis_started_seconds" in plan["collection"]:
         plan["collection"]["analysis_elapsed_seconds"] = (plan["collection"]["elapsed_seconds"]

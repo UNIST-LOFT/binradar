@@ -304,6 +304,7 @@ def test_native_first_refusal_survives_admitted_cutoff(tmp_path, observation_gue
     assert phases["finding_admitted"]["elapsed_us"] <= refusal["elapsed_us"]
     assert phases["finish"]["finding_admitted"] is True
     assert phases["finish"]["event_count"] == cap + 1
+    assert phases["finish"]["instrumentation_retired"] is True
     assert phases["finish"]["status"] == phases["published"]["status"] == "ok"
 
 
@@ -315,6 +316,7 @@ def test_native_process_transition_after_finding_stays_refused(tmp_path, observa
     assert result.returncode == 1, result.stderr
     assert result.stdout == b"", "no fork or continuation may execute after the hard refusal"
     assert records[-1] == {"kind": "end", "status": "unsupported-process-or-thread-transition"}
+    assert [r["kind"] for r in records] == ["header", "end"]
     phases = _native_diagnostics(tmp_path)
     assert phases["finding_admitted"]["pc"] == observation_guest[2]["deferred_site"]
     assert phases["finish"]["status"] == phases["published"]["status"] == records[-1]["status"]
@@ -1172,15 +1174,20 @@ def test_first_patch_instruction_preserves_fault_call_and_ret(tmp_path, observat
         assert any(r["kind"] == "store" and r["addr"] == fixture[2]["after_count"] for r in records)
 
 
-@pytest.mark.parametrize("mode", ["full", "snapshot"])
-def test_repeated_patch_visits_keep_first_and_latest_actual_ids(tmp_path, observation_p3_guests, mode):
+@pytest.mark.parametrize("mode,perturb", [("full", 85), ("snapshot", 85), ("snapshot", 170)])
+def test_repeated_patch_visits_keep_first_and_latest_actual_ids(tmp_path, observation_p3_guests, mode, perturb):
     fixture = observation_p3_guests["small"]
-    result, records, _ = run_capture(tmp_path, fixture, ("v",), patch_symbol="patch_many", mode=mode)
+    result, records, _ = run_capture(tmp_path, fixture, ("v",), patch_symbol="patch_many", mode=mode,
+                                     perturb=perturb)
     assert result.returncode == 136, result.stderr
     patches = [r for r in records if r["kind"] == "patch"]
-    assert [r["hit_id"] for r in patches] == [*range(8), *range(1017, 1025)]
-    assert records[-1] == {"kind": "end", "status": "ok",
-                           "sampling": {"total_visits": 1025, "retained_visits": 16}}
+    expected = [*range(8), *range(8, 1025, 128)] if mode == "snapshot" else [*range(8), *range(1017, 1025)]
+    assert [r["hit_id"] for r in patches] == expected
+    sampling = {"total_visits": 1025, "retained_visits": len(expected)}
+    if mode == "snapshot":
+        sampling["policy"] = "geometric"
+    assert records[-1] == {"kind": "end", "status": "ok", "sampling": sampling}
+    assert records[0]["capture_mode"] == mode
     for patch in patches:
         glob = next(r for r in patch["regions"] if r["kind"] == "global")
         offset = fixture[2]["field"] - glob["base"]
@@ -1194,7 +1201,10 @@ def test_repeated_patch_visits_keep_first_and_latest_actual_ids(tmp_path, observ
     if mode == "snapshot":
         assert not {"def", "parallel_def", "load", "store", "summary"} & {r["kind"] for r in records}
         assert "activated=0" in result.stderr.decode()
+        assert not any(r["kind"] == "branch" for r in records), "unsampled final visits have no borrowed branch window"
+        assert phases["finish"]["snapshot_encodes"] < 80
     else:
+        assert phases["finish"]["snapshot_encodes"] == 1025
         loads = [r for r in records if r["kind"] == "load" and r["addr"] == fixture[2]["field"]]
         assert len(loads) == 2  # Current visit's explicit load and increment's load.
         assert "activated=1" in result.stderr.decode()
@@ -1350,7 +1360,9 @@ def test_compressed_trace_ceiling_includes_snapshots_and_terminal(tmp_path, obse
                                          byte_cap=32768)
     assert result.returncode == 136, result.stderr
     assert 0 < target.stat().st_size <= 32768
-    assert records[-1]["status"] == "trace-byte-capacity"
+    assert records[-1]["status"] == ("window_overflow" if kind == "events" else "trace-byte-capacity")
+    assert [r["kind"] for r in records] == ["header", "terminal_signal", "end"]
+    assert target.stat().st_size < 2048
     assert records == [json.loads(line) for line in gzip.decompress(target.read_bytes()).splitlines()]
 
 
@@ -1390,6 +1402,41 @@ int main(int argc, char **argv) {
     char mode = argc > 1 ? argv[1][0] : 'g';
     if (mode == 'c') { resource_constants(); return 2; }
     void *crossing = 0;
+    if (mode == 'H') crossing = resource_malloc(453ul << 20);
+    if (mode == 'j') {
+        unsigned char *src = malloc(8192), *dst = calloc(1, 8192);
+        if (!src || !dst) return 2;
+        for (unsigned i = 0; i < 8192; i += 2) src[i] = 7;
+        memcpy(dst, src, 8192);
+        memmove(dst + 1, dst, 8191);
+        src = realloc(src, 3072);
+        if (!src) return 2;
+        src = realloc(src, 6144);
+        if (!src) return 2;
+        resource_objects[0] = src; resource_objects[1] = dst;
+        crossing = src;
+    }
+    if (mode == 'q') {
+        for (unsigned i = 0; i < 2200; ++i) {
+            unsigned char *p = malloc(1024);
+            if (!p) return 2;
+            for (unsigned j = 0; j < 16; ++j) p[j * 64] = 7;
+            if (i & 1) memset(p, 0, 1024);
+            free(p);
+        }
+        crossing = resource_malloc(32);
+    }
+    if (mode == 'M') {
+        unsigned char **items = malloc(4096 * sizeof(*items));
+        if (!items) return 2;
+        for (unsigned i = 0; i < 4096; ++i) {
+            items[i] = malloc(64);
+            if (!items[i]) return 2;
+            for (unsigned j = 0; j < 7; ++j) items[i][j * 8] = 7;
+        }
+        resource_objects[0] = items;
+        crossing = items;
+    }
     if (mode == 'h' || mode == 'p' || mode == 'n') crossing = resource_malloc(9ul << 20);
     if (mode == 'p') independent_value = 0;
     if (mode == 'i') {
@@ -1544,8 +1591,8 @@ def test_native_unreadable_object_page_is_an_explicit_gap(tmp_path, observation_
     assert records[-1] == {"kind": "end", "status": "ok"}
 
 
-@pytest.mark.parametrize("case,size", [("b", (64 << 20) + 8), ("a", 32 << 20)],
-                         ids=["untouched-large", "aggregate-logical-size"])
+@pytest.mark.parametrize("case,size", [("b", (64 << 20) + 8), ("a", 32 << 20), ("H", 453 << 20)],
+                         ids=["untouched-large", "aggregate-logical-size", "untouched-huge-extent"])
 def test_native_large_allocations_use_lazy_shadow(tmp_path, observation_resource_guests, case, size):
     result, records, _ = run_capture(tmp_path, observation_resource_guests["small"], (case,),
                                      perturb=0)
@@ -1639,3 +1686,304 @@ def test_native_sparse_capture_plans_independent_field_across_perturbations(
     assert plan["analysis_completeness"] == "partial" and plan["discovery_complete"] is False
     assert any(row["code"] == "snapshot_byte_sampling" for row in plan["diagnostics"])
     assert all(slot["evidence_complete"] is True for slot in plan["slots"])
+
+
+def test_native_strided_pages_overlap_and_realloc_prefix(tmp_path, observation_resource_guests):
+    result, records, _ = run_capture(tmp_path, observation_resource_guests["small"], ("j",),
+                                     mode="snapshot", perturb=0)
+    assert result.returncode == 0, result.stderr
+    patch, = [r for r in records if r["kind"] == "patch"]
+    objects = {r["size"]: r for r in patch["regions"] if r.get("state") == "live"}
+    src, dst = objects[6144], objects[8192]
+    expected_src = sum(1 << i for i in range(0, 3072, 2))
+    expected_dst = 1 | sum(1 << i for i in range(1, 8192, 2))
+    assert int.from_bytes(bytes.fromhex(src["init"]), "little") == expected_src
+    assert int.from_bytes(bytes.fromhex(dst["init"]), "little") == expected_dst
+    assert records[-1] == {"kind": "end", "status": "ok"}
+
+
+def test_native_fragmented_shadow_full_fill_and_free_reclaim(tmp_path, observation_resource_guests):
+    result, records, _ = run_capture(tmp_path, observation_resource_guests["small"], ("q",),
+                                     mode="snapshot", perturb=0)
+    assert result.returncode == 0, result.stderr
+    patch, = [r for r in records if r["kind"] == "patch"]
+    retired = [r for r in patch["regions"] if r.get("state") == "freed"]
+    assert len(retired) == 2048
+    assert all(r["data"] == r["init"] == "" for r in retired)
+    assert _native_diagnostics(tmp_path)["finish"]["shadow_bytes"] < 512 * 1024
+    assert records[-1] == {"kind": "end", "status": "ok"}
+
+
+def test_native_many_small_fragmented_objects_fit_shadow_budget(tmp_path, observation_resource_guests):
+    result, records, _ = run_capture(tmp_path, observation_resource_guests["small"], ("M",),
+                                     mode="snapshot", perturb=0)
+    assert result.returncode == 0, result.stderr
+    patch, = [r for r in records if r["kind"] == "patch"]
+    objects = [r for r in patch["regions"] if r.get("state") == "live" and r["size"] == 64]
+    assert len(objects) == 4096
+    expected = sum(1 << (i * 8) for i in range(7))
+    assert all(int.from_bytes(bytes.fromhex(r["init"]), "little") == expected for r in objects)
+    assert _native_diagnostics(tmp_path)["finish"]["shadow_bytes"] < 1024 * 1024
+    assert records[-1] == {"kind": "end", "status": "ok"}
+
+
+@pytest.fixture(scope="module")
+def observation_recovery_guest(tmp_path_factory):
+    if not Path(paths.TRACER_BIN).is_file():
+        pytest.skip("built tracer required")
+    work = tmp_path_factory.mktemp("observation-recovery")
+    source = work / "recovery.c"
+    source.write_text(r'''
+#include <stdlib.h>
+unsigned long patch_effects, continuation_effects, loop_effects;
+void *recovery_objects[3];
+extern void recover(void *, int, int), pinned(void *, int), bulk(void *);
+extern void bulk_copy(void *, void *, unsigned);
+int main(int argc, char **argv) {
+    char mode = argc > 1 ? argv[1][0] : 'r';
+    void *p = malloc(32);
+    recovery_objects[0] = p;
+    recovery_objects[1] = malloc(16);
+    if (!p || !recovery_objects[1]) return 2;
+    if (mode == 'b') bulk(p);
+    if (mode == 'x' || mode == 'u' || mode == 'y') {
+        void *dst = malloc(128);
+        if (!dst) return 2;
+        if (mode == 'y') free(p);
+        bulk_copy(p, dst, mode == 'x' ? 64 : mode == 'y' ? 24 : 16);
+    }
+    if (mode == 'p' || mode == 's') pinned(p, mode == 's');
+    recover(p, mode == 'f' ? 0 : mode == 'w' ? 2 : 1, mode == 't');
+    return 3;
+}
+__asm__(
+".text\n"
+".globl recover, patch_recover\n"
+"recover: push %r12; push %r13; push %r14\n"
+"mov %rdi,%r13; mov %esi,%r14d; mov %edx,%r15d; xor %r12d,%r12d\n"
+"patch_recover: incq patch_effects(%rip)\n"
+"test %r12d,%r12d; jnz 2f\n"
+"mov $8192,%ecx\n"
+"1: add $1,%r10; dec %ecx; jnz 1b\n"
+"incq continuation_effects(%rip)\n"
+"cmp $2,%r14d; jne 4f\n"
+".globl overflow_finding\noverflow_finding: mov 32(%r13),%eax\n"
+"mov $1,%r14d\n"
+"4:\n"
+/* These committed effects occur after refusal, before the next real patch. */
+"mov recovery_objects+8(%rip),%rax; movb $7,3(%rax)\n"
+"mov $32,%edi; call calloc_one\n"
+"mov %rax,recovery_objects+16(%rip)\n"
+"mov %r13,%rdi; call free@PLT\n"
+"mov recovery_objects+16(%rip),%r13; movb $9,1(%r13)\n"
+"inc %r12d; test %r14d,%r14d; jnz patch_recover\n"
+"2: cmpq $1,continuation_effects(%rip); jne recovery_bad\n"
+"lea 1(%r14),%eax; cmp %rax,patch_effects(%rip); jne recovery_bad\n"
+"test %r15d,%r15d; jz recovery_done\n"
+".globl recovered_finding\nrecovered_finding: mov 32(%r13),%eax\n"
+"jmp recovery_done\n"
+"calloc_one: mov %rdi,%rsi; mov $1,%edi; sub $8,%rsp\n"
+"call calloc@PLT; add $8,%rsp; ret\n"
+".globl pinned, patch_pinned, pinned_finding, pinned_signal\n"
+"pinned: mov %esi,%r12d\n"
+"patch_pinned: incq patch_effects(%rip)\n"
+/* A local scalar metadata fixture, not an external subject reproduction. */
+"pinned_finding: mov 32(%rdi),%eax\n"
+"mov $8192,%ecx\n"
+"3: incq loop_effects(%rip); dec %ecx; jnz 3b\n"
+"incq continuation_effects(%rip)\n"
+"cmpq $8192,loop_effects(%rip); jne recovery_bad\n"
+"cmpq $1,patch_effects(%rip); jne recovery_bad\n"
+"cmpq $1,continuation_effects(%rip); jne recovery_bad\n"
+"test %r12d,%r12d; jz recovery_done\n"
+"mov $42,%eax; xor %edx,%edx; xor %ecx,%ecx\n"
+"pinned_signal: div %ecx\n"
+".globl bulk_copy, patch_bulk_copy, bulk_copy_return, post_model_scalar\n"
+"bulk_copy: sub $8,%rsp; mov %rdi,%r13; mov %rdx,%r14\n"
+"mov %rsi,%rdi; mov %r13,%rsi\n"
+"patch_bulk_copy: nop\n"
+"call memcpy@PLT\n"
+"bulk_copy_return: add $8,%rsp\n"
+"cmp $16,%r14d; jne recovery_done\n"
+"post_model_scalar: mov 32(%r13),%eax; jmp recovery_done\n"
+".globl bulk, patch_bulk, bulk_request\n"
+"bulk:\npatch_bulk: nop\n"
+/* QEMU validates the unmapped span before the fd and returns EFAULT.
+ * The invalid fd also prevents any host-kernel payload output. */
+"mov %rdi,%rsi; mov $-1,%edi; mov $16777216,%edx; mov $1,%eax\n"
+"bulk_request: syscall\n"
+"cmp $-14,%rax; jne recovery_bad\n"
+"recovery_done: mov $1,%eax; mov $1,%edi\n"
+"lea recovery_marker(%rip),%rsi; mov $1,%edx; syscall\n"
+"xor %edi,%edi; mov $60,%eax; syscall\n"
+"recovery_bad: mov $77,%edi; mov $60,%eax; syscall\n"
+".section .rodata\nrecovery_marker: .byte 120\n"
+);
+''', encoding="ascii")
+    guest = work / "recovery"
+    subprocess.run(["cc", "-O0", "-fno-pie", "-no-pie", "-fno-builtin", str(source), "-o", str(guest)],
+                   check=True, capture_output=True, timeout=20)
+    table = work / "models.plt"
+    subprocess.run(paths.find_models_command(str(guest), str(table)),
+                   check=True, capture_output=True, timeout=20)
+    output = subprocess.check_output(["nm", "-n", str(guest)], text=True, timeout=5)
+    symbols = {row.split()[2]: int(row.split()[0], 16)
+               for row in output.splitlines() if len(row.split()) == 3}
+    return guest, table, symbols
+
+
+@pytest.mark.parametrize("compressed", [False, True], ids=["event-limit", "compressed-buffer"])
+def test_native_overflow_recovers_only_at_next_patch(tmp_path, observation_recovery_guest, compressed):
+    result, records, _ = run_capture(tmp_path, observation_recovery_guest, ("r",),
+                                     patch_symbol="patch_recover", cap=None if compressed else 128,
+                                     byte_cap=32768 if compressed else None, perturb=0)
+    assert result.returncode == 0 and result.stdout == b"x", result.stderr
+    patches = [r for r in records if r["kind"] == "patch"]
+    assert [r["hit_id"] for r in patches] == [0, 1]
+    latest = patches[-1]
+    heaps = [r for r in latest["regions"] if r["kind"] == "heap"]
+    retired, = [r for r in heaps if r["state"] == "freed"]
+    assert retired["size"] == 32 and retired["data"] == retired["init"] == ""
+    fresh, = [r for r in heaps if r["state"] == "live" and r["size"] == 32]
+    persistent, = [r for r in heaps if r["state"] == "live" and r["size"] == 16]
+    assert int.from_bytes(bytes.fromhex(fresh["init"]), "little") == (1 << 32) - 1
+    assert int.from_bytes(bytes.fromhex(persistent["init"]), "little") == 1 << 3
+    assert all(r["lifetime_known"] for r in heaps)
+    phases = _native_diagnostics(tmp_path)
+    assert phases["refusal"]["reason"] == "window_overflow"
+    assert phases["refusal"]["detail"] == ("event-buffer" if compressed else "event-limit")
+    assert phases["finish"]["instrumentation_retired"] is False
+    assert records[-1] == {"kind": "end", "status": "ok"}
+
+
+@pytest.mark.parametrize("compressed", [False, True], ids=["event-limit", "compressed-buffer"])
+def test_native_overflow_same_window_stays_compact_and_refused(tmp_path, observation_recovery_guest, compressed):
+    result, records, target = run_capture(tmp_path, observation_recovery_guest, ("f",),
+                                          patch_symbol="patch_recover", cap=None if compressed else 128,
+                                          byte_cap=32768 if compressed else None, perturb=0)
+    assert result.returncode == 0 and result.stdout == b"x", result.stderr
+    assert [r["kind"] for r in records] == ["header", "end"]
+    assert records[-1]["status"] == "window_overflow"
+    assert target.stat().st_size < 2048
+
+
+@pytest.mark.parametrize("compressed", [False, True], ids=["event-limit", "compressed-buffer"])
+def test_native_recovered_window_retains_later_target_finding(tmp_path, observation_recovery_guest, compressed):
+    result, records, _ = run_capture(tmp_path, observation_recovery_guest, ("t",),
+                                     patch_symbol="patch_recover", fault_symbol="recovered_finding",
+                                     cap=None if compressed else 128,
+                                     byte_cap=32768 if compressed else None, perturb=0)
+    assert result.returncode == 0 and result.stdout == b"x", result.stderr
+    assert [r["hit_id"] for r in records if r["kind"] == "patch"] == [0, 1]
+    fault, = [r for r in records if r["kind"] == "fault"]
+    assert fault["pc"] == observation_recovery_guest[2]["recovered_finding"]
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    phases = _native_diagnostics(tmp_path)
+    assert phases["refusal"]["finding_admitted"] is False
+    assert phases["finding_admitted"]["pc"] == fault["pc"]
+
+
+@pytest.mark.parametrize("compressed", [False, True], ids=["event-limit", "compressed-buffer"])
+def test_native_fault_in_overflow_window_cannot_be_replaced_by_later_patch(
+        tmp_path, observation_recovery_guest, compressed):
+    result, records, target = run_capture(tmp_path, observation_recovery_guest, ("w",),
+                                          patch_symbol="patch_recover", fault_symbol="overflow_finding",
+                                          cap=None if compressed else 128,
+                                          byte_cap=32768 if compressed else None, perturb=0)
+    assert result.returncode == 0 and result.stdout == b"x", result.stderr
+    assert [r["kind"] for r in records] == ["header", "end"]
+    assert records[-1]["status"] == "window_overflow" and target.stat().st_size < 2048
+    phases = _native_diagnostics(tmp_path)
+    assert phases["finding_candidate"]["pc"] == observation_recovery_guest[2]["overflow_finding"]
+    assert "finding_admitted" not in phases
+    assert phases["finish"]["instrumentation_retired"] is True
+
+
+def test_native_finding_reservation_at_event_limit_is_sticky(tmp_path, observation_guest):
+    baseline, limited = tmp_path / "baseline", tmp_path / "limited"
+    baseline.mkdir()
+    limited.mkdir()
+    args = ("normal", "deferred", "continue", "exit")
+    original, _, _ = run_capture(baseline, observation_guest, args)
+    cap = _native_diagnostics(baseline)["finding_admitted"]["event_count"] - 1
+    result, records, _ = run_capture(limited, observation_guest, args, cap=cap)
+    assert original.returncode == result.returncode == 0
+    assert original.stdout == result.stdout == b"x"
+    assert records[-1] == {"kind": "end", "status": "window_overflow"}
+    assert [r["kind"] for r in records] == ["header", "end"]
+    phases = _native_diagnostics(limited)
+    assert phases["refusal"]["event_count"] == cap + 1
+    assert "finding_admitted" not in phases
+    assert phases["finish"]["instrumentation_retired"] is True
+
+
+@pytest.mark.parametrize("signal,filtered", [(False, False), (True, False), (True, True)],
+                         ids=["saved-finding", "later-signal", "exact-target-plus-signal"])
+def test_native_pinned_overflow_retires_without_repeated_effects(
+        tmp_path, observation_recovery_guest, signal, filtered):
+    result, records, _ = run_capture(tmp_path, observation_recovery_guest, ("s" if signal else "p",),
+                                     patch_symbol="patch_pinned", cap=128,
+                                     fault_symbol="pinned_finding" if filtered else None, perturb=0)
+    assert result.returncode == (136 if signal else 0), result.stderr
+    phases = _native_diagnostics(tmp_path)
+    assert phases["finding_admitted"]["pc"] == observation_recovery_guest[2]["pinned_finding"]
+    assert phases["refusal"]["reason"] == "window_overflow"
+    assert phases["finish"]["instrumentation_retired"] is True
+    if signal and not filtered:
+        assert [r["kind"] for r in records] == ["header", "terminal_signal", "end"]
+        assert records[-1]["status"] == "window_overflow"
+    else:
+        fault, = [r for r in records if r["kind"] == "fault"]
+        assert fault["pc"] == observation_recovery_guest[2]["pinned_finding"]
+        assert records[-1] == {"kind": "end", "status": "ok"}
+    if signal:
+        terminal, = [r for r in records if r["kind"] == "terminal_signal"]
+        assert terminal["pc"] == observation_recovery_guest[2]["pinned_signal"]
+        assert terminal["fault_kind"] == "signal-8"
+    else:
+        assert result.stdout == b"x", "all post-refusal guest effects execute exactly once"
+
+
+def test_native_bulk_request_finding_is_metadata_only(tmp_path, observation_recovery_guest):
+    result, records, target = run_capture(tmp_path, observation_recovery_guest, ("b",),
+                                          patch_symbol="patch_bulk", fault_symbol="bulk_request", perturb=0)
+    assert result.returncode == 0 and result.stdout == b"x", result.stderr
+    fault, = [r for r in records if r["kind"] == "fault"]
+    assert fault["fault_kind"] == "syscall-request"
+    assert fault["access_width"] == 16 << 20 and fault["requested_size"] == 32
+    assert fault["access_addr"] == fault["object_base"]
+    assert fault["object_id"] > 0 and fault["generation"] > 0
+    assert fault["mem"] == [] and fault["addr_regs"] == [6] and fault["size_regs"] == [2]
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    assert target.stat().st_size < 32768
+
+
+@pytest.mark.parametrize("case,width,kind", [("x", 64, "heap-buffer-overflow"),
+                                            ("y", 24, "heap-use-after-free")])
+def test_native_bulk_model_preflight_keeps_saved_address_and_count(
+        tmp_path, observation_recovery_guest, case, width, kind):
+    result, records, _ = run_capture(tmp_path, observation_recovery_guest, (case,),
+                                     patch_symbol="patch_bulk_copy", perturb=0)
+    assert result.returncode == 0 and result.stdout == b"x", result.stderr
+    fault, = [r for r in records if r["kind"] == "fault"]
+    assert fault["fault_kind"] == kind and fault["access_width"] == width
+    assert fault["requested_size"] == 32 and fault["object_id"] > 0
+    assert fault["access_addr"] == fault["object_base"] and fault["mem"] == []
+    assert len(fault["addr_regs"]) == 2 and len(fault["size_regs"]) == 1
+    definitions = {r["dst"]: r for r in records[:records.index(fault)] if r["kind"] == "def"}
+    assert [definitions[reg]["src"] for reg in fault["addr_regs"]] == [[7], [6]]
+    assert definitions[fault["size_regs"][0]]["src"] == [2]
+    assert records[-1] == {"kind": "end", "status": "ok"}
+
+
+def test_native_model_return_restores_scalar_fault_seed(tmp_path, observation_recovery_guest):
+    result, records, _ = run_capture(tmp_path, observation_recovery_guest, ("u",),
+                                     patch_symbol="patch_bulk_copy", perturb=0)
+    assert result.returncode == 0 and result.stdout == b"x", result.stderr
+    fault, = [r for r in records if r["kind"] == "fault"]
+    assert fault["pc"] == observation_recovery_guest[2]["post_model_scalar"]
+    assert fault["access_width"] == 4 and fault["mem"] == [{"addr": fault["access_addr"], "size": 4}]
+    assert fault["regs"] and fault["addr_regs"] == fault["size_regs"] == []
+    assert not set(fault["regs"]) & set(range(records[0]["architecture"]["saved_base"],
+                                            records[0]["architecture"]["saved_limit"]))
+    assert records[-1] == {"kind": "end", "status": "ok"}

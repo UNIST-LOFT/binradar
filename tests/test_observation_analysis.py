@@ -2492,6 +2492,287 @@ def test_lazy_identity_failure_is_fatal_during_admission_and_slice_reload(failur
         _plan(runs)
 
 
+def _global_span_corpus(count=12, *, initialized=True):
+    def builder(crash, perturb):
+        region = _region(0x2000, size=count * 8, kind="global", initialized=initialized,
+                         fields=[(i * 8, 8, i if crash else i + 100) for i in range(count)])
+        return _patch([region], regs=[0] * 16), []
+    return _fault_inputs(_corpus(builder), regs=[], mem=[{"addr": 0x2000, "size": count * 8}])
+
+
+def test_expensive_synchronous_checkpoint_does_not_trigger_publish_storm(monkeypatch):
+    from binradar import observation_analysis as analysis
+    clock = [0.0]
+    evaluate = analysis._evaluate
+    snapshots = []
+    monkeypatch.setattr(analysis, "monotonic", lambda: clock[0])
+
+    def timed_evaluate(visit, slot):
+        clock[0] += 0.01
+        return evaluate(visit, slot)
+
+    def slow_checkpoint(plan):
+        snapshots.append(deepcopy(plan))
+        clock[0] += 5.0
+
+    monkeypatch.setattr(analysis, "_evaluate", timed_evaluate)
+    plan = _plan(_global_span_corpus(), checkpoint=slow_checkpoint, deadline=20.0)
+    assert len(snapshots) == 2  # First useful evidence and final completion.
+    assert snapshots[-1] == plan
+    assert len(plan["slots"]) == 12
+    assert plan["discovery_complete"] is True
+
+
+def test_canonical_aliases_do_not_republish_unchanged_selected_evidence(monkeypatch):
+    from binradar import observation_analysis as analysis
+    clock = [0.0]
+    evaluate = analysis._evaluate
+    snapshots = []
+    monkeypatch.setattr(analysis, "monotonic", lambda: clock[0])
+
+    def timed_evaluate(visit, slot):
+        clock[0] += 1.0
+        return evaluate(visit, slot)
+
+    monkeypatch.setattr(analysis, "_evaluate", timed_evaluate)
+    plan = _plan(checkpoint=lambda value: snapshots.append(deepcopy(value)))
+    intermediate = [json.dumps({key: snapshot[key] for key in
+                                ("slots", "cooccurrence_groups", "diagnostics")}, sort_keys=True)
+                    for snapshot in snapshots if not snapshot["discovery_complete"]]
+    assert len(intermediate) > 1
+    assert len(intermediate) == len(set(intermediate))
+    assert _scalars(plan)
+    assert "canonical_duplicate" in _reasons(plan)
+    assert plan["discovery_complete"] is True
+
+
+def test_checkpoints_wait_two_seconds_of_analysis_after_completed_callback(monkeypatch):
+    from binradar import observation_analysis as analysis
+    clock = [0.0]
+    evaluate = analysis._evaluate
+    publications = []
+    monkeypatch.setattr(analysis, "monotonic", lambda: clock[0])
+
+    def timed_evaluate(visit, slot):
+        clock[0] += 0.3
+        return evaluate(visit, slot)
+
+    def checkpoint(plan):
+        publications.append((clock[0], len(plan["slots"]), plan["discovery_complete"]))
+        clock[0] += 4.0
+
+    monkeypatch.setattr(analysis, "_evaluate", timed_evaluate)
+    plan = _plan(_global_span_corpus(), checkpoint=checkpoint)
+    intermediate = [time for time, _, complete in publications if not complete]
+    assert len(intermediate) > 1
+    assert all(later - earlier >= 6.0 for earlier, later in zip(intermediate, intermediate[1:]))
+    assert plan["discovery_complete"] is True
+    assert len(plan["slots"]) == 12
+
+
+def test_initialization_diagnostics_bound_details_and_count_unique_candidates(monkeypatch):
+    from binradar import observation_analysis as analysis
+    monkeypatch.setattr(analysis, "_MAX_SHADOW_DIAGNOSTICS", 3)
+    snapshots = []
+    plan = _plan(_global_span_corpus(initialized=False),
+                 checkpoint=lambda value: snapshots.append(deepcopy(value)))
+    details = [row for row in plan["diagnostics"] if row["code"] == "initialization_shadow_incomplete"]
+    summary, = [row for row in plan["diagnostics"]
+                if row["code"] == "initialization_shadow_incomplete_summary"]
+    assert len(details) == len({json.dumps(row["candidate"], sort_keys=True) for row in details}) == 3
+    assert all(row["visit_count"] == 4 for row in details)
+    assert summary == {"code": "initialization_shadow_incomplete_summary", "candidate_count": 12,
+                       "visit_count": 48, "detail_count": 3, "omitted_candidate_count": 9}
+    assert len(plan["slots"]) == 12
+    assert plan["analysis_completeness"] == "complete"
+    assert plan == _plan(list(reversed(_global_span_corpus(initialized=False))))
+
+
+def test_candidate_capacity_stops_path_generation_with_useful_partial_slots(monkeypatch):
+    from binradar import observation_analysis as analysis
+    paths = analysis._paths
+    generated = []
+    monkeypatch.setattr(analysis, "_MAX_CANDIDATES", 3)
+
+    def bounded_paths(*args, **kwargs):
+        for slot in paths(*args, **kwargs):
+            generated.append(slot)
+            assert len(generated) <= 3, "candidate capacity must stop path generation"
+            yield slot
+
+    monkeypatch.setattr(analysis, "_paths", bounded_paths)
+    plan = _plan(_global_span_corpus())
+    assert {slot["rva"] for slot in plan["slots"]} == {"0x2000", "0x2008", "0x2010"}
+    assert plan["analysis_status"] == "ok"
+    assert plan["discovery_complete"] is False
+    assert plan["diagnostics"].count({"code": "candidate_capacity"}) == 1
+
+
+def test_repeated_metadata_targets_share_discovery_without_losing_consumers(monkeypatch):
+    from binradar import observation_analysis as analysis
+    paths = analysis._paths
+    metadata_requests = set()
+
+    def builder(crash, perturb):
+        return _patch([_region(size=128, fields=[(i * 8, 8, i if crash else i + 100)
+                                               for i in range(12)])]), []
+
+    def deduplicated_paths(visit, target, *args, **kwargs):
+        if kwargs.get("metadata"):
+            key = visit.case, visit.perturb, visit.hit, id(visit.region(target))
+            assert key not in metadata_requests, "repeated object metadata must share path discovery"
+            metadata_requests.add(key)
+        yield from paths(visit, target, *args, **kwargs)
+
+    monkeypatch.setattr(analysis, "_paths", deduplicated_paths)
+    runs = _fault_inputs(_corpus(builder), regs=[7],
+                         mem=[{"addr": BASE + i * 8, "size": 8} for i in range(12)],
+                         object_id=1, generation=1)
+    plan = _plan(runs)
+    assert {tuple(slot["offsets"]) for slot in _scalars(plan)} == {(i * 8,) for i in range(12)}
+    assert sum(slot.get("meta_op") == "obj_size" for slot in plan["slots"]) == 1
+    assert any(set(group) == {slot["id"] for slot in plan["slots"]}
+               for group in plan["cooccurrence_groups"])
+    assert plan["discovery_complete"] is True
+
+
+def _interior_remaining_corpus(strength="equal"):
+    def builder(crash, perturb):
+        leaf_base = BASE + 0x1000
+        hub = _region(size=64, site=None,
+                      fields=[(i * 8, 8, leaf_base + i * 8) for i in range(3)],
+                      pointer_offsets=[0, 8, 16])
+        value = 9 if not crash and strength == "weaker_score" else 0
+        leaf = _region(leaf_base, size=96 if crash else 128, site=None, object_id=2,
+                       fields=[(32, 4, value)])
+        return _patch([hub, leaf]), [_load(leaf_base + 32, addr_regs=[])]
+    runs = _corpus(builder)
+    if strength == "equal":
+        return [run for run in runs if run["outcome"] == "target_crash"]
+    if strength == "weaker_score":
+        extra = deepcopy([run for run in runs if run["outcome"] == "normal"])
+        for run in extra:
+            run["case_id"] = "normal_overlap"
+            region = run["records"][1]["regions"][1]
+            data = bytearray.fromhex(region["data"])
+            data[32:36] = bytes(4)
+            region["data"] = data.hex()
+        runs.extend(extra)
+    return runs
+
+
+def test_soft_metadata_diversity_keeps_equally_strong_scalar_at_slot_cap():
+    runs = _interior_remaining_corpus()
+    uncapped = _plan(runs, allocator_returns=set())
+    capped = _plan(runs, max_slots=4, allocator_returns=set())
+    scalar, = _scalars(capped)
+    assert scalar["offsets"] == [0, 32]
+    assert scalar["ranking_tier"] == 3
+    assert sum(slot.get("meta_op") == "obj_remaining" for slot in capped["slots"]) == 1
+    assert sum(slot.get("meta_op") == "obj_remaining" for slot in uncapped["slots"]) == 3
+    assert "slot_cap" in _reasons(capped)
+    assert capped == _plan(list(reversed(runs)), max_slots=4, allocator_returns=set())
+
+
+@pytest.mark.parametrize("strength", ["weaker_tier", "weaker_score"])
+def test_soft_metadata_diversity_never_displaces_stronger_separators(strength):
+    runs = _interior_remaining_corpus(strength)
+    uncapped = _plan(runs, allocator_returns=set())
+    capped = _plan(runs, max_slots=4, allocator_returns=set())
+    assert _scalars(capped) == []
+    assert all(slot["ranking_tier"] == 1 for slot in capped["slots"])
+    assert sum(slot.get("meta_op") == "obj_remaining" for slot in capped["slots"]) == 3
+    scalar, = _scalars(uncapped)
+    if strength == "weaker_tier":
+        assert scalar["ranking_tier"] == 3
+    else:
+        assert scalar["ranking_tier"] == 1
+        assert all(slot["separated_pair_count"] > scalar["separated_pair_count"]
+                   for slot in capped["slots"])
+
+
+def test_bulk_fault_without_payload_keeps_count_and_object_but_not_unread_bytes():
+    def builder(crash, perturb):
+        return _patch([_region(fields=[(8, 4, 4 if crash else 8)])]), [_load(dst=18)]
+    runs = _fault_inputs(_corpus(builder), regs=[], mem=[], size_regs=[18], addr_regs=[7],
+                         object_id=1, generation=1, access_addr=BASE + 128, access_width=1 << 40)
+    plan = _plan(runs)
+    scalar, = _scalars(plan)
+    assert scalar["offsets"] == [8]
+    assert scalar["slice_role"] == "direct_fault"
+    assert any(slot.get("meta_op") == "obj_size" for slot in plan["slots"])
+    assert not any(row["code"] == "unreachable_from_patch_roots" for row in plan["diagnostics"])
+    assert plan["analysis_status"] == "ok"
+
+
+def _geometric_snapshot_runs():
+    runs = _sample_runs(_corpus())
+    for run in runs:
+        records = run["records"]
+        snapshot = run["outcome"] == "normal" or run.get("stability_only", False)
+        records[0]["capture_mode"] = "snapshot" if snapshot else "full"
+        if snapshot:
+            records[-1]["sampling"]["policy"] = "geometric"
+            records[3]["hit_id"] = 1024
+        for patch in records[1:3]:
+            data = bytearray.fromhex(patch["regions"][0]["data"])
+            data[8:12] = (7).to_bytes(4, "little")
+            patch["regions"][0]["data"] = data.hex()
+    return runs
+
+
+def test_geometric_snapshot_tails_allow_omissions_without_inventing_final_values(tmp_path):
+    from binradar.observation_plan import load_observation_plan
+    runs = _geometric_snapshot_runs()
+    plan = _plan(runs)
+    scalar, = _scalars(plan)
+    assert scalar["offsets"] == [8]
+    assert scalar["ranking_tier"] == 3
+    assert scalar["separated_pair_count"] == scalar["population_score"] == 0
+    assert scalar["availability_discriminating"] is False
+    assert plan["analysis_status"] == "ok"
+    assert plan["discovery_complete"] is False
+    assert {"code": "unpaired_fault_discovery", "case_id": "crash", "perturb": 85,
+            "hit_id": 2049} in plan["diagnostics"]
+    assert sum(row.get("policy") == "geometric" for row in plan["diagnostics"]) == 3
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(plan))
+    assert load_observation_plan(path)[0]["slots"] == plan["slots"]
+    assert plan == _plan(list(reversed(runs)))
+
+
+@pytest.mark.parametrize("defect", ["missing_mode", "full_mode", "unknown_mode", "null_mode",
+                                    "unknown_policy", "null_policy", "missing_policy",
+                                    "primary_snapshot", "full_missing_final"])
+def test_geometric_sampling_requires_explicit_snapshot_only_metadata(defect):
+    runs = _geometric_snapshot_runs()
+    replay = runs[1]
+    header, sampling = replay["records"][0], replay["records"][-1]["sampling"]
+    if defect == "missing_mode":
+        del header["capture_mode"]
+    elif defect == "full_mode":
+        header["capture_mode"] = "full"
+    elif defect == "unknown_mode":
+        header["capture_mode"] = "oracle"
+    elif defect == "null_mode":
+        header["capture_mode"] = None
+    elif defect == "unknown_policy":
+        sampling["policy"] = "latest-ish"
+    elif defect == "null_policy":
+        sampling["policy"] = None
+    elif defect == "missing_policy":
+        del sampling["policy"]
+    elif defect == "primary_snapshot":
+        runs[0]["records"][0]["capture_mode"] = "snapshot"
+        runs[0]["records"][-1]["sampling"]["policy"] = "geometric"
+    else:
+        runs[0]["records"][3]["hit_id"] = 2048
+    plan = _plan(runs)
+    assert plan["slots"] == []
+    assert plan["analysis_status"] == "malformed_trace"
+    assert {"code": "malformed_trace", "case_id": "crash"} in plan["diagnostics"]
+
+
 @pytest.mark.parametrize("memory_fault", [False, True])
 def test_sampled_partial_empty_and_nonempty_plans_remain_runtime_admissible(tmp_path, memory_fault):
     from binradar.observation_plan import load_observation_plan
