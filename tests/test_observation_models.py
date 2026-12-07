@@ -67,7 +67,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 64; ++i) b[i] = d[i] = 0;
     a[0] = normal;
     size_t n = 4;
-    if (op == 15) {
+    if (op == 15 || op == 39) {
         a = calloc(1, (1u << 20) + 2);
         if (!a) return 2;
         memset(a, 'a', (1u << 20) + 1);
@@ -145,6 +145,10 @@ __asm__(
 "cmp $34,%ebx; je 49f\n"
 "cmp $35,%ebx; je 50f\n"
 "cmp $36,%ebx; je 26f\n"
+"cmp $37,%ebx; je 51f\n"
+"cmp $38,%ebx; je 52f\n"
+"cmp $39,%ebx; je 10f\n"
+"cmp $40,%ebx; je 53f\n"
 "ud2\n"
 "10: call strlen@PLT; jmp 30f\n"
 "11: mov %r15,%rsi; call strnlen@PLT; jmp 30f\n"
@@ -166,7 +170,9 @@ __asm__(
 "mov $13,%ebx; jmp patch_site\n"
 "28: movzbl 8(%r13),%r15d; jmp 16b\n"
 "29: movzbl (%rax),%eax\n"
-"30: mov %eax,%ecx\n"
+"30: cmp $39,%ebx; je 56f\n"
+"cmp $40,%ebx; je 57f\n"
+"mov %eax,%ecx\n"
 "mov $42,%eax\n"
 "xor %edx,%edx\n"
 "fault_site: div %ecx\n"
@@ -186,6 +192,15 @@ __asm__(
 "call printf@PLT; mov %r12,%rdi; call atoi@PLT; jmp 30b\n"
 "49: mov %r13,%rsi; xor %edx,%edx; call strtol@PLT; jmp 30b\n"
 "50: mov %r13,%rsi; mov $1,%edx; call strtol@PLT; jmp 30b\n"
+"51: mov $1,%edi; mov $2,%esi; xor %edx,%edx; call strncmp@PLT; jmp 30b\n"
+"52: mov $1,%edi; call strlen@PLT; jmp 30b\n"
+"53: mov $1,%edi; mov $2,%esi; xor %edx,%edx; call strncmp@PLT; jmp 30b\n"
+"56: cmp $1048577,%eax; jne 55f; jmp 54f\n"
+"57: test %eax,%eax; jne 55f\n"
+".globl post_scan_scalar\n"
+"54: post_scan_scalar: mov 64(%r13),%eax\n"
+"xor %edi,%edi; mov $60,%eax; syscall\n"
+"55: mov $77,%edi; mov $60,%eax; syscall\n"
 ".section .rodata\n"
 "output_format: .asciz \"abc%n\"\n"
 ".text\n"
@@ -305,6 +320,7 @@ def _capture(work, fixture, op, normal=False, perturb=85):
     args = [str(op), *(["normal"] if normal else [])]
     result = subprocess.run([paths.TRACER_BIN, "-d", "page", str(guest), *args],
                             env=env, capture_output=True, timeout=15, check=False)
+    assert b"[run] [pc " not in result.stderr, result.stderr
     records = _read_trace(target, 256 * 1024 * 1024)[0]
     assert records[0]["kind"] == "header" and records[0]["schema_version"] == 2
     assert records[-1] == {"kind": "end", "status": "ok"}, records[-5:]
@@ -449,8 +465,8 @@ def test_real_scan_budget_keeps_unknown_and_actual_guest_return(tmp_path, model_
     assert not any(r["kind"] == "summary" for r in records)
 
 
-@pytest.mark.parametrize("op", [20, 21, 22, 23],
-                         ids=["strnlen", "memcmp", "memchr", "strncpy"])
+@pytest.mark.parametrize("op", [20, 21, 22, 23, 37],
+                         ids=["strnlen", "memcmp", "memchr", "strncpy", "strncmp"])
 def test_real_zero_bound_never_probes_source(tmp_path, model_guest, op):
     result, records = _capture(tmp_path, model_guest, op)
     assert result.returncode != 0, result.stderr
@@ -707,3 +723,183 @@ def test_ungetc_reuses_argument_without_inventing_kernel_input(tmp_path, stdio_g
         assert any(r["kind"] == "store" and r["size"] == 1 and r["src"]
                    for r in records)
         _assert_complete_model_effects(records)
+
+
+@pytest.fixture(scope="module")
+def model_access_guest(tmp_path_factory):
+    if not Path(paths.TRACER_BIN).is_file():
+        pytest.skip("built tracer required")
+    work = tmp_path_factory.mktemp("observation-model-access")
+    source = work / "access.c"
+    source.write_text(r'''
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+/* Read captured memory after the patch: literal counts are legitimately
+ * dependency-free kills and cannot test saved count-register dependencies. */
+volatile size_t scan_limit = 32, fill_limit = 16;
+__attribute__((noinline)) uintptr_t model_call(unsigned char *a, unsigned char *b,
+                                              unsigned char *d, unsigned op) {
+    switch (op) {
+    case 0: return strlen((char *)a);
+    case 1: return strnlen((char *)a, scan_limit);
+    case 2: return strcmp((char *)a, (char *)b);
+    case 3: return strncmp((char *)a, (char *)b, scan_limit);
+    case 4: return memcmp(a, b, scan_limit);
+    case 5: return (uintptr_t)memchr(a, 1, scan_limit);
+    case 6: return (uintptr_t)strcpy((char *)d, (char *)a);
+    case 7: return (uintptr_t)strncpy((char *)d, (char *)a, scan_limit);
+    default: return (uintptr_t)memset(a, 1, fill_limit);
+    }
+}
+__attribute__((noinline)) uintptr_t capture(unsigned char *a, unsigned char *b,
+                                           unsigned char *d, unsigned op) {
+    __asm__ volatile(".globl patch_site\npatch_site: nop" ::: "memory");
+    return model_call(a, b, d, op);
+}
+extern unsigned post_scalar(void *);
+__asm__(".text\n.globl post_scalar,scalar_fault\npost_scalar:\n"
+        "scalar_fault: mov 64(%rdi),%eax; ret\n");
+static long raw_write(long fd, const char *s, long size) {
+    long result;
+    __asm__ volatile("syscall" : "=a"(result) : "a"(1L), "D"(fd),
+                     "S"(s), "d"(size) : "rcx", "r11", "memory");
+    return result;
+}
+int main(int argc, char **argv) {
+    unsigned op = atoi(argv[1]);
+    unsigned char *a = malloc(64), *b = malloc(64), *d = malloc(64);
+    if (!a || !b || !d) return 2;
+    for (unsigned i = 0; i < 64; ++i) a[i] = b[i] = d[i] = 0;
+    for (unsigned i = 0; i < 15; ++i) a[16 + i] = b[i] = 'a';
+    /* Resolve every real libc target before freeing the local synthetic
+     * object.  Only the allocator's untouched tail is read afterwards;
+     * perturb=0 keeps this harmless metadata fixture deterministic. */
+    for (unsigned i = 0; i < 8; ++i) model_call(a + 16, b, d, i);
+    model_call(a + 32, b, d, 8);
+    if (op == 4) b[15] = 1; /* first mismatch, after fifteen equal bytes */
+    if (op == 5) a[31] = 1; /* first match, before the requested bound */
+    uintptr_t expected = op < 2 ? 15 : op == 4 ? (uintptr_t)-1 :
+                         op == 5 ? (uintptr_t)(a + 31) :
+                         op == 8 ? (uintptr_t)(a + 16) : op >= 6 ? (uintptr_t)d : 0;
+    if (argc == 2) free(a);
+    uintptr_t value = capture(a + 16, b, d, op);
+    if (op == 4 ? (intptr_t)value >= 0 : value != expected) return 77;
+    if ((op == 6 || op == 7) && (d[0] != 'a' || d[15] != 0)) return 78;
+    if (op == 7 && (d[16] != 0 || d[31] != 0)) return 79;
+    if (op == 8 && (a[16] != 1 || a[31] != 1)) return 81;
+    if (argc > 2) post_scalar(a);
+    /* Both writes execute after the finding.  A genuine stderr write and
+     * a real EBADF result must survive observer log suppression. */
+    if (raw_write(2, "guest-stderr\n", 13) != 13 ||
+        raw_write(-1, "x", 1) != -9) return 80;
+    return 0;
+}
+''', encoding="ascii")
+    guest = work / "access"
+    subprocess.run(["cc", "-O0", "-fno-pie", "-no-pie", "-fno-builtin",
+                    str(source), "-o", str(guest)], check=True, capture_output=True, timeout=20)
+    table = work / "access.plt"
+    subprocess.run(paths.find_models_command(str(guest), str(table)),
+                   check=True, capture_output=True, timeout=20)
+    output = subprocess.check_output(["nm", "-n", str(guest)], text=True, timeout=5)
+    symbols = {row.split()[2]: int(row.split()[0], 16)
+               for row in output.splitlines() if len(row.split()) == 3}
+    return guest, table, symbols
+
+
+_MODEL_ACCESS_CASES = [
+    (0, [7], []), (1, [7], [6]), (2, [7, 6], []), (3, [7, 6], [2]),
+    (4, [7, 6], [2]), (5, [7], [2]), (6, [6], []), (7, [6], [2]),
+    (8, [7], [2]),
+]
+_MODEL_ACCESS_NAMES = ["strlen", "strnlen", "strcmp", "strncmp", "memcmp", "memchr",
+                       "strcpy-source", "strncpy-source", "memset"]
+
+
+@pytest.mark.parametrize("op,address_sources,count_sources", _MODEL_ACCESS_CASES,
+                         ids=_MODEL_ACCESS_NAMES)
+def test_real_model_bulk_reads_keep_saved_address_and_count(
+        tmp_path, model_access_guest, op, address_sources, count_sources):
+    result, records = _capture(tmp_path, model_access_guest, op, perturb=0)
+    assert result.returncode == 0, result.stderr
+    assert b"guest-stderr\n" in result.stderr
+    fault, = [r for r in records if r["kind"] == "fault"]
+    assert fault["fault_kind"] == "heap-use-after-free", fault
+    assert fault["access_width"] == 16 and fault["requested_size"] == 64
+    assert fault["access_addr"] == fault["object_base"] + 16 and fault["mem"] == []
+    assert fault["object_id"] > 0 and fault["generation"] > 0
+    definitions = {r["dst"]: r for r in records[:records.index(fault)] if r["kind"] == "def"}
+    assert [definitions[reg]["src"] for reg in fault["addr_regs"]] == [
+        [reg] for reg in address_sources]
+    assert [definitions[reg]["src"] for reg in fault["size_regs"]] == [
+        [reg] for reg in count_sources]
+    architecture = records[0]["architecture"]
+    assert all(architecture["saved_base"] <= reg < architecture["saved_limit"]
+               for reg in fault["addr_regs"] + fault["size_regs"])
+    unknown_counts = [r for r in records if r["kind"] == "unknown" and
+                      r["reason"] == "unsupported-bulk-count-fault-seed"]
+    if count_sources:
+        assert unknown_counts == []
+    else:
+        unknown, = unknown_counts
+        assert unknown["regs"] == fault["regs"] and unknown["regs"]
+        assert not (unknown["all_regs"] or unknown["all_mem"] or unknown["lifetime"])
+
+
+@pytest.mark.parametrize("op", range(9), ids=_MODEL_ACCESS_NAMES)
+def test_real_scan_return_clears_guard_before_scalar_finding(tmp_path, model_access_guest, op):
+    result, records = _capture(tmp_path, model_access_guest, op, normal=True, perturb=0)
+    assert result.returncode == 0, result.stderr
+    assert b"guest-stderr\n" in result.stderr
+    fault, = [r for r in records if r["kind"] == "fault"]
+    assert fault["pc"] == model_access_guest[2]["scalar_fault"]
+    assert fault["access_width"] == 4
+    assert fault["mem"] == [{"addr": fault["access_addr"], "size": 4}]
+    assert fault["addr_regs"] == fault["size_regs"] == []
+    assert fault["regs"] and all(reg < records[0]["architecture"]["saved_base"]
+                                 for reg in fault["regs"])
+    assert not any(r["kind"] == "unknown" and
+                   r["reason"] == "unsupported-bulk-count-fault-seed" for r in records)
+    _assert_complete_model_effects(records)
+
+
+def test_real_failed_scan_preserves_guest_fault_without_bulk_guard(tmp_path, model_guest):
+    result, records = _capture(tmp_path, model_guest, 38)
+    assert result.returncode != 0, result.stderr
+    fault, = [r for r in records if r["kind"] == "fault"]
+    assert fault["fault_kind"] == "signal-11"
+    assert any(r["kind"] == "unknown" and r["reason"] == "libc-scan-incomplete"
+               for r in records)
+    assert not any(r["kind"] == "summary" or
+                   (r["kind"] == "unknown" and
+                    r["reason"] == "unsupported-bulk-count-fault-seed") for r in records)
+
+
+@pytest.mark.parametrize("op", [39, 40], ids=["scan-budget", "zero-bound"])
+def test_declined_or_zero_scan_keeps_subsequent_scalar_fault_seed(tmp_path, model_guest, op):
+    result, records = _capture(tmp_path, model_guest, op)
+    assert result.returncode == 0, result.stderr
+    fault, = [r for r in records if r["kind"] == "fault"]
+    assert fault["pc"] == model_guest[2]["post_scan_scalar"]
+    assert fault["access_width"] == 4
+    assert fault["addr_regs"] == fault["size_regs"] == []
+    assert fault["mem"] == [{"addr": fault["access_addr"], "size": 4}]
+    assert fault["regs"] and all(reg < records[0]["architecture"]["saved_base"]
+                                 for reg in fault["regs"])
+    assert any(r["kind"] == "unknown" and r["reason"] == "libc-scan-incomplete"
+               for r in records) == (op == 39)
+    assert not any(r["kind"] == "unknown" and
+                   r["reason"] == "unsupported-bulk-count-fault-seed" for r in records)
+
+
+def test_ordinary_dispatch_logging_preserves_real_stderr_and_syscall_results(tmp_path, model_access_guest):
+    guest, table, _ = model_access_guest
+    env = {"PATH": os.environ["PATH"], "BINRADAR_FORKSERVER_ENABLE": "0",
+           "BINRADAR_OSPREY_ENABLE": "0", "BINRADAR_MEMCHECK_ENABLE": "0",
+           "BINRADAR_TRACE_FILE": "none", "PLT_INFO_FILE": str(table),
+           "BINRADAR_TRACER_LOG_FILE": str(tmp_path / "tracer.log"), "MALLOC_PERTURB_": "0"}
+    result = subprocess.run([paths.TRACER_BIN, "-d", "page", str(guest), "0", "normal"],
+                            env=env, capture_output=True, timeout=15, check=False)
+    assert result.returncode == 0, result.stderr
+    assert b"[run] [pc " in result.stderr and b"guest-stderr\n" in result.stderr

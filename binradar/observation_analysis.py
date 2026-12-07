@@ -19,6 +19,9 @@ _REGS = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
 _WIDTHS = (8, 4, 2, 1)
 _MAX_EVENTS = 2_000_000
 _MAX_BYTES = 16 * 1024 * 1024
+_MAX_SNAPSHOT_PAYLOADS = 4096
+_TRACE_HEADER_FIELDS = {"kind", "schema_version", "architecture", "excluded_global_ranges",
+                        "capture_mode"}
 _MAX_SEGMENTS = 65536
 _MAX_SNAPSHOT_SEGMENTS = 4096
 _MAX_SPARSE_REGIONS = 65536 + 2
@@ -73,6 +76,123 @@ def _interval(record, key="addr"):
 
 def _canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def resolve_snapshot_payloads(records, check=lambda: None) -> list[dict]:
+    """Normalize schema-2 dense payload references without copying event bodies.
+
+    Legacy/normalized lists are returned unchanged. Extended lists retain their
+    event dictionaries and immutable hex strings; only the header and referenced
+    patch/region metadata are copied. Malformed extensions raise _Reject; callers
+    reading native captures may convert that exception, never filesystem errors.
+    Definition storage and logical snapshot bytes have independent existing
+    byte limits, so sharing cannot bypass the decoded snapshot budget.
+    """
+    if not isinstance(records, list):
+        raise _Reject("malformed_trace")
+    header = records[0] if records else None
+    extended = isinstance(header, dict) and "snapshot_payloads" in header
+    if extended and (type(header["snapshot_payloads"]) is not int or
+                     header["snapshot_payloads"] != 1):
+        raise _Reject("malformed_trace")
+    if extended and (header.get("kind") != "header" or
+                     type(header.get("schema_version")) is not int or
+                     header["schema_version"] != 2 or
+                     set(header) - _TRACE_HEADER_FIELDS - {"snapshot_payloads"}):
+        raise _Reject("unsupported_trace_schema")
+    if extended and len(records) > _MAX_EVENTS + 1026 + _MAX_SNAPSHOT_PAYLOADS:
+        raise _Reject("window_overflow")
+    payloads = {}
+    definition_bytes = logical_bytes = 0
+    seen_patch = False
+    normalized = None
+    if extended:
+        clean_header = dict(header)
+        del clean_header["snapshot_payloads"]
+        normalized = [clean_header]
+    for index in range(1, len(records)):
+        if index % 256 == 1:
+            check()
+        record = records[index]
+        if not isinstance(record, dict):
+            if extended:
+                raise _Reject("malformed_trace")
+            continue
+        if record.get("kind") == "snapshot_payload":
+            if not extended or seen_patch:
+                raise _Reject("malformed_trace")
+            if set(record) != {"kind", "id", "size", "data", "init"}:
+                raise _Reject("malformed_trace")
+            payload_id = _integer(record["id"], 1)
+            if payload_id in payloads:
+                raise _Reject("malformed_trace")
+            if len(payloads) >= _MAX_SNAPSHOT_PAYLOADS:
+                raise _Reject("snapshot_capacity")
+            size = _integer(record["size"], 1, _MAX_BYTES)
+            definition_bytes += size
+            if definition_bytes > _MAX_BYTES:
+                raise _Reject("snapshot_capacity")
+            data, init = record["data"], record["init"]
+            if not isinstance(data, str) or not isinstance(init, str):
+                raise _Reject("malformed_trace")
+            if len(data) != size * 2 or len(init) != ((size + 7) // 8) * 2:
+                raise _Reject("incomplete_snapshot")
+            if _HEX.fullmatch(data) is None or _HEX.fullmatch(init) is None:
+                raise _Reject("malformed_trace")
+            payloads[payload_id] = record
+            continue
+        replacement = record
+        if record.get("kind") == "patch":
+            seen_patch = True
+            regions = record.get("regions")
+            if extended and (not isinstance(regions, list) or len(regions) > _MAX_REGIONS):
+                raise _Reject("snapshot_capacity" if isinstance(regions, list) else "malformed_trace")
+            copied_regions = None
+            for region_index, region in enumerate(regions if isinstance(regions, list) else ()):
+                if region_index % 256 == 0:
+                    check()
+                if not isinstance(region, dict):
+                    if extended:
+                        raise _Reject("malformed_trace")
+                    continue
+                if "payload_id" in region:
+                    if (not extended or region.get("state", "live") != "live" or
+                            region.get("kind") not in ("heap", "global", "stack") or
+                            {"data", "init", "segments"}.intersection(region)):
+                        raise _Reject("malformed_trace")
+                    payload_id = _integer(region["payload_id"], 1)
+                    payload = payloads.get(payload_id)
+                    size = _integer(region.get("size"), 1, _MAX_BYTES)
+                    if payload is None or payload["size"] != size:
+                        raise _Reject("malformed_trace")
+                    if copied_regions is None:
+                        copied_regions = list(regions)
+                    resolved = dict(region)
+                    del resolved["payload_id"]
+                    resolved.update(data=payload["data"], init=payload["init"])
+                    copied_regions[region_index] = resolved
+                    logical_bytes += size
+                elif extended:
+                    if "segments" in region:
+                        segments = region["segments"]
+                        if not isinstance(segments, list) or len(segments) > _MAX_SEGMENTS:
+                            raise _Reject("malformed_trace")
+                        for segment_index, segment in enumerate(segments):
+                            if segment_index % 256 == 0:
+                                check()
+                            if not isinstance(segment, dict) or not isinstance(segment.get("data"), str):
+                                raise _Reject("malformed_trace")
+                            logical_bytes += len(segment["data"]) // 2
+                    elif not (region.get("state", "live") == "freed" and
+                              region.get("data") == "" and region.get("init") == ""):
+                        logical_bytes += _integer(region.get("size"))
+                if logical_bytes > _MAX_BYTES:
+                    raise _Reject("snapshot_capacity")
+            if copied_regions is not None:
+                replacement = dict(record, regions=copied_regions)
+        if normalized is not None:
+            normalized.append(replacement)
+    return records if normalized is None else normalized
 
 
 @dataclass
@@ -291,6 +411,8 @@ def _parse_regions(records, check=lambda: None, *, captured_bytes=0,
     for index, record in enumerate(records):
         if index % 256 == 0:
             check()
+        if "payload_id" in record:
+            raise _Reject("malformed_trace")
         kind = record["kind"]
         if kind not in ("heap", "global", "stack"):
             raise _Reject("unsupported_region")
@@ -499,14 +621,19 @@ def _parse_run(run, patch_location, fault_reference, check=lambda: None, *, reco
         raise _Reject("malformed_run")
     if records is None:
         records = run["records"]
-    if not isinstance(records, list) or len(records) > _MAX_EVENTS + 1026:
+    if not isinstance(records, list):
+        raise _Reject("window_overflow")
+    # Reader-normalized and legacy records need no second payload scan. The
+    # ordinary event/region validators reject unmarked definitions/references.
+    if records and isinstance(records[0], dict) and "snapshot_payloads" in records[0]:
+        records = resolve_snapshot_payloads(records, check)
+    if len(records) > _MAX_EVENTS + 1026:
         raise _Reject("window_overflow")
     if (not records or not isinstance(records[0], dict) or
             records[0].get("kind") != "header" or
             type(records[0].get("schema_version")) is not int or
             records[0]["schema_version"] != 2 or
-            set(records[0]) - {"kind", "schema_version", "architecture", "excluded_global_ranges",
-                               "capture_mode"}):
+            set(records[0]) - _TRACE_HEADER_FIELDS):
         raise _Reject("unsupported_trace_schema")
     mode = records[0].get("capture_mode")
     if (("capture_mode" in records[0] and mode not in ("full", "snapshot")) or
@@ -1201,7 +1328,8 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
     Sampled captures explicitly limit discovery. Unpaired primary fault windows
     can discover paths, but only common-hit snapshots validate and rank them.
     A run may replace records with records_loader, a zero-argument callable
-    returning fresh, normalized records from an authenticated immutable capture.
+    returning fresh records from an authenticated immutable capture. Raw payload
+    extensions and already normalized records are both accepted.
     Lazy runs retain snapshots/normal branches, reload each target once for
     slicing, then release its raw event objects. Loader failures propagate.
     Sparse regions preserve full extents with bounded captured segments. Partial
@@ -1636,6 +1764,8 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
         records = visit.records_loader()
         if not isinstance(records, list):
             raise _Reject("malformed_trace")
+        if records and isinstance(records[0], dict) and "snapshot_payloads" in records[0]:
+            records = resolve_snapshot_payloads(records, check)
         window = []
         collecting = False
         for index in range(1, len(records) - 1):

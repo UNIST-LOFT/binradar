@@ -102,7 +102,7 @@ __asm__(
 
 def run_capture(tmp_path, fixture, args=(), *, enabled=True, input_bytes=b"", cap=None,
                 patch_symbol="patch_site", mode=None, fault_symbol=None, byte_cap=None,
-                perturb=85):
+                perturb=85, stop_at_finding=None, required_hit=None):
     guest, table, symbols = fixture
     target = tmp_path / "observation.jsonl"
     env = {"PATH": os.environ["PATH"], "BINRADAR_FORKSERVER_ENABLE": "0",
@@ -122,6 +122,10 @@ def run_capture(tmp_path, fixture, args=(), *, enabled=True, input_bytes=b"", ca
         env["BINRADAR_OBS_MODE"] = mode
     if fault_symbol is not None:
         env["BINRADAR_OBS_FAULT_PC"] = hex(symbols[fault_symbol])
+    if stop_at_finding is not None:
+        env["BINRADAR_OBS_STOP_AT_FINDING"] = "1" if stop_at_finding else "0"
+    if required_hit is not None:
+        env["BINRADAR_OBS_REQUIRED_HIT"] = f"{required_hit:020d}"
     result = subprocess.run([paths.TRACER_BIN, "-d", "page", str(guest), *args],
                             env=env, input=input_bytes, capture_output=True,
                             timeout=10, check=False)
@@ -309,10 +313,12 @@ def test_native_first_refusal_survives_admitted_cutoff(tmp_path, observation_gue
 
 
 @pytest.mark.parametrize("mode", ["full", "snapshot", "oracle"])
-def test_native_process_transition_after_finding_stays_refused(tmp_path, observation_guest, mode):
+@pytest.mark.parametrize("stop_at_finding", [False, True])
+def test_native_process_transition_after_finding_stays_refused(
+        tmp_path, observation_guest, mode, stop_at_finding):
     result, records, _ = run_capture(tmp_path, observation_guest,
                                      ("normal", "deferred", "continue", "exit", "transition"),
-                                     mode=mode, fault_symbol="deferred_site")
+                                     mode=mode, fault_symbol="deferred_site", stop_at_finding=stop_at_finding)
     assert result.returncode == 1, result.stderr
     assert result.stdout == b"", "no fork or continuation may execute after the hard refusal"
     assert records[-1] == {"kind": "end", "status": "unsupported-process-or-thread-transition"}
@@ -1252,7 +1258,7 @@ def test_snapshot_payload_and_events_remain_in_memory_until_finish(tmp_path, obs
     records = _read_trace(target, 256 * 1024 * 1024)[0]
     encoded = target.read_bytes()
     decoded = gzip.decompress(encoded)
-    assert records == [json.loads(line) for line in decoded.splitlines()]
+    assert json.loads(decoded.splitlines()[0]) == live_header
     assert len(encoded) < len(decoded) // 4
     assert records[-1] == {"kind": "end", "status": "ok"}
     assert records[-2]["pc"] == symbols["fault_buffered"]
@@ -1363,7 +1369,9 @@ def test_compressed_trace_ceiling_includes_snapshots_and_terminal(tmp_path, obse
     assert records[-1]["status"] == ("window_overflow" if kind == "events" else "trace-byte-capacity")
     assert [r["kind"] for r in records] == ["header", "terminal_signal", "end"]
     assert target.stat().st_size < 2048
-    assert records == [json.loads(line) for line in gzip.decompress(target.read_bytes()).splitlines()]
+    raw = [json.loads(line) for line in gzip.decompress(target.read_bytes()).splitlines()]
+    assert raw[0].pop("snapshot_payloads") == 1
+    assert records == raw
 
 
 def test_no_hit_full_capture_allocates_no_scalar_descriptors(tmp_path, observation_p3_guests):
@@ -1728,6 +1736,118 @@ def test_native_many_small_fragmented_objects_fit_shadow_budget(tmp_path, observ
 
 
 @pytest.fixture(scope="module")
+def observation_payload_guest(tmp_path_factory):
+    if not Path(paths.TRACER_BIN).is_file():
+        pytest.skip("built tracer required")
+    work = tmp_path_factory.mktemp("observation-payloads")
+    source = work / "payloads.c"
+    source.write_text(r'''
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/mman.h>
+unsigned char payload_source[16384];
+void *unknown_page;
+extern void payload_capture(void *, void *, int);
+void payload_change_init(void *p) { memcpy(p, unknown_page, 1); }
+void *payload_replace(void *p) {
+    free(p);
+    p = malloc(sizeof(payload_source));
+    if (!p) _Exit(2);
+    memcpy(p, payload_source, sizeof(payload_source));
+    return p;
+}
+int main(int argc, char **argv) {
+    uint32_t x = 0x12345678;
+    for (unsigned i = 0; i < sizeof(payload_source); i++) {
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        payload_source[i] = x;
+    }
+    payload_source[0] = 0;
+    unknown_page = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    unsigned char *p = malloc(sizeof(payload_source)), *q = malloc(sizeof(payload_source));
+    if (unknown_page == MAP_FAILED || !p || !q) return 2;
+    memcpy(p, payload_source, sizeof(payload_source));
+    memcpy(q, payload_source, sizeof(payload_source));
+    payload_capture(p, q, argc > 1 ? argv[1][0] : 's');
+    return 3;
+}
+__asm__(
+".text\n.globl payload_capture, payload_patch\n"
+"payload_capture: sub $8,%rsp; mov %rdi,%r12; mov %rsi,%r13; mov %edx,%r15d; mov $40,%r14d\n"
+"payload_patch: nop\n"
+"cmp $20,%r14d; jne 1f\n"
+"cmp $109,%r15d; jne 2f\n"
+"xorb $1,(%r12); jmp 1f\n"
+"2: cmp $105,%r15d; jne 3f\n"
+"mov %r12,%rdi; call payload_change_init; jmp 1f\n"
+"3: cmp $103,%r15d; jne 1f\n"
+"mov %r12,%rdi; call payload_replace; mov %rax,%r12\n"
+"1: dec %r14d; jnz payload_patch\n"
+"mov $1,%eax; mov $1,%edi; lea payload_marker(%rip),%rsi; mov $1,%edx; syscall\n"
+"xor %edi,%edi; mov $60,%eax; syscall\n"
+".section .rodata\npayload_marker: .byte 120\n"
+);
+''')
+    guest = work / "payloads"
+    subprocess.run(["cc", "-O0", "-fno-pie", "-no-pie", "-fno-builtin", str(source), "-o", str(guest)],
+                   check=True, capture_output=True, timeout=20)
+    table = work / "models.plt"
+    subprocess.run(paths.find_models_command(str(guest), str(table)), check=True, capture_output=True, timeout=20)
+    output = subprocess.check_output(["nm", "-n", str(guest)], text=True, timeout=5)
+    symbols = {row.split()[2]: int(row.split()[0], 16)
+               for row in output.splitlines() if len(row.split()) == 3}
+    return guest, table, symbols
+
+
+@pytest.mark.parametrize("mode", ["s", "m", "i", "g"],
+                         ids=["unchanged", "changed-bytes", "changed-init", "new-lifetime"])
+def test_native_payload_references_preserve_bytes_init_and_lifetime(tmp_path, observation_payload_guest, mode):
+    result, records, target = run_capture(tmp_path, observation_payload_guest, (mode,),
+                                          patch_symbol="payload_patch", perturb=0)
+    assert result.returncode == 0 and result.stdout == b"x", result.stderr
+    assert records[-1]["status"] == "ok"
+    with gzip.open(target, "rt") as stream:
+        raw = [json.loads(line) for line in stream]
+    assert raw[0]["snapshot_payloads"] == 1
+    definitions = {r["id"]: r for r in raw if r["kind"] == "snapshot_payload"}
+    patches = [r for r in raw if r["kind"] == "patch"]
+    payload_ids = {region["payload_id"] for p in patches for region in p["regions"] if "payload_id" in region}
+    assert payload_ids == definitions.keys(), "evicted owners must leave neither dangling nor orphan definitions"
+    assert max(i for i, r in enumerate(raw) if r["kind"] == "snapshot_payload") < next(
+        i for i, r in enumerate(raw) if r["kind"] == "patch")
+    for p in patches:
+        for region in p["regions"]:
+            if "payload_id" in region:
+                assert not {"data", "init", "segments"} & region.keys()
+                assert region.get("state", "live") == "live"
+                assert definitions[region["payload_id"]]["size"] == region["size"]
+    normalized = [r for r in records if r["kind"] == "patch"]
+    roots = [next(r for r in p["regions"] if r.get("state") == "live" and r["base"] == p["regs"][12])
+             for p in normalized]
+    twins = [next(r for r in p["regions"] if r.get("state") == "live" and r["base"] == p["regs"][13])
+             for p in normalized]
+    before, after = roots[0], roots[-1]
+    before_bytes, after_bytes = bytes.fromhex(before["data"]), bytes.fromhex(after["data"])
+    assert len(before_bytes) == len(after_bytes) == 16384
+    assert all(t["data"] == before["data"] for t in twins)
+    if mode == "m":
+        assert before_bytes[0] == 0 and after_bytes[0] == 1 and before_bytes[1:] == after_bytes[1:]
+    else:
+        assert before_bytes == after_bytes
+    assert int.from_bytes(bytes.fromhex(before["init"]), "little") == (1 << 16384) - 1
+    expected_init = ((1 << 16384) - 1) ^ (1 if mode == "i" else 0)
+    assert int.from_bytes(bytes.fromhex(after["init"]), "little") == expected_init
+    identities = {(r["object_id"], r["generation"]) for r in roots}
+    assert len(identities) == (2 if mode == "g" else 1)
+    heap_payloads = {r["payload_id"] for p in patches for r in p["regions"]
+                     if r["kind"] == "heap" and r.get("state") == "live" and r["size"] == 16384}
+    assert len(heap_payloads) == (2 if mode in ("m", "i") else 1)
+    assert _native_diagnostics(tmp_path)["finish"]["retained_payloads"] == len(definitions)
+
+
+@pytest.fixture(scope="module")
 def observation_recovery_guest(tmp_path_factory):
     if not Path(paths.TRACER_BIN).is_file():
         pytest.skip("built tracer required")
@@ -1737,7 +1857,7 @@ def observation_recovery_guest(tmp_path_factory):
 #include <stdlib.h>
 unsigned long patch_effects, continuation_effects, loop_effects;
 void *recovery_objects[3];
-extern void recover(void *, int, int), pinned(void *, int), bulk(void *);
+extern void recover(void *, int, int), pinned(void *, int), bulk(void *), same_pc(void *);
 extern void bulk_copy(void *, void *, unsigned);
 int main(int argc, char **argv) {
     char mode = argc > 1 ? argv[1][0] : 'r';
@@ -1746,6 +1866,7 @@ int main(int argc, char **argv) {
     recovery_objects[1] = malloc(16);
     if (!p || !recovery_objects[1]) return 2;
     if (mode == 'b') bulk(p);
+    if (mode == 'e') same_pc(p);
     if (mode == 'x' || mode == 'u' || mode == 'y') {
         void *dst = malloc(128);
         if (!dst) return 2;
@@ -1806,6 +1927,12 @@ __asm__(
 "bulk_copy_return: add $8,%rsp\n"
 "cmp $16,%r14d; jne recovery_done\n"
 "post_model_scalar: mov 32(%r13),%eax; jmp recovery_done\n"
+".globl same_pc, patch_same_pc, same_pc_access\n"
+"same_pc: mov %rdi,%r13; xor %r14d,%r14d\n"
+"patch_same_pc: nop\n"
+"same_pc_access: mov 32(%r13),%eax\n"
+"test %r14d,%r14d; jnz recovery_bad\n"
+"inc %r14d; xor %r13d,%r13d; jmp same_pc_access\n"
 ".globl bulk, patch_bulk, bulk_request\n"
 "bulk:\npatch_bulk: nop\n"
 /* QEMU validates the unmapped span before the fd and returns EFAULT.
@@ -1974,6 +2101,79 @@ def test_native_bulk_model_preflight_keeps_saved_address_and_count(
     assert [definitions[reg]["src"] for reg in fault["addr_regs"]] == [[7], [6]]
     assert definitions[fault["size_regs"][0]]["src"] == [2]
     assert records[-1] == {"kind": "end", "status": "ok"}
+
+
+@pytest.mark.parametrize("signal", [False, True])
+def test_exact_finding_retires_without_recording_discarded_continuation(
+        tmp_path, observation_recovery_guest, signal):
+    result, records, _ = run_capture(tmp_path, observation_recovery_guest,
+                                     ("s" if signal else "p",), patch_symbol="patch_pinned",
+                                     fault_symbol="pinned_finding", cap=128, perturb=0,
+                                     stop_at_finding=True)
+    assert result.returncode == (136 if signal else 0), result.stderr
+    phases = _native_diagnostics(tmp_path)
+    assert "refusal" not in phases
+    assert phases["finish"]["instrumentation_retired"] is True
+    assert phases["finish"]["event_count"] == phases["finding_admitted"]["event_count"] < 128
+    fault, = [r for r in records if r["kind"] == "fault"]
+    assert fault["pc"] == observation_recovery_guest[2]["pinned_finding"]
+    assert fault["hit_id"] == 0 and fault["fault_kind"] == "heap-buffer-overflow"
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    if signal:
+        terminal, = [r for r in records if r["kind"] == "terminal_signal"]
+        assert terminal["pc"] == observation_recovery_guest[2]["pinned_signal"]
+    else:
+        assert result.stdout == b"x", "retirement must preserve every guest continuation effect"
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_same_pc_real_signal_requires_its_own_continuation_window(
+        tmp_path, observation_recovery_guest, stop):
+    result, records, _ = run_capture(tmp_path, observation_recovery_guest, ("e",),
+                                     patch_symbol="patch_same_pc", fault_symbol="same_pc_access",
+                                     cap=128, perturb=0, stop_at_finding=stop)
+    assert result.returncode == 139, result.stderr
+    phases = _native_diagnostics(tmp_path)
+    assert phases["finding_admitted"]["pc"] == observation_recovery_guest[2]["same_pc_access"]
+    if stop:
+        assert phases["finish"]["instrumentation_retired"] is True
+        assert [r["kind"] for r in records] == ["header", "terminal_signal", "end"]
+        assert records[-1]["status"] == "continuation-signal-window"
+        assert records[-2]["pc"] == observation_recovery_guest[2]["same_pc_access"]
+    else:
+        fault, = [r for r in records if r["kind"] == "fault"]
+        assert fault["fault_kind"] == "signal-11" and fault["hit_id"] == 0
+        assert records[-1] == {"kind": "end", "status": "ok"}
+
+
+@pytest.mark.parametrize("required", [9, 1024])
+def test_snapshot_requested_hit_is_actual_and_survives_geometric_eviction(
+        tmp_path, observation_p3_guests, required):
+    fixture = observation_p3_guests["small"]
+    result, records, _ = run_capture(tmp_path, fixture, ("v",), patch_symbol="patch_many",
+                                     mode="snapshot", perturb=170, required_hit=required)
+    assert result.returncode == 136, result.stderr
+    patches = [r for r in records if r["kind"] == "patch"]
+    assert len(patches) <= 16
+    ids = [r["hit_id"] for r in patches]
+    assert ids == sorted(set(ids)) and required in ids
+    requested = next(r for r in patches if r["hit_id"] == required)
+    glob = next(r for r in requested["regions"] if r["kind"] == "global")
+    offset = fixture[2]["field"] - glob["base"]
+    assert int.from_bytes(bytes.fromhex(glob["data"])[offset:offset + 8], "little") == required
+    assert records[-1] == {"kind": "end", "status": "ok", "sampling": {
+        "total_visits": 1025, "retained_visits": len(patches), "policy": "geometric"}}
+    assert _native_diagnostics(tmp_path)["finish"]["snapshot_encodes"] < 81
+
+
+def test_snapshot_requested_hit_survives_raw_byte_eviction(tmp_path, observation_p3_guests):
+    result, records, _ = run_capture(tmp_path, observation_p3_guests["large"], ("v",),
+                                     patch_symbol="patch_many", mode="snapshot", required_hit=0)
+    assert result.returncode == 136, result.stderr
+    patches = [r for r in records if r["kind"] == "patch"]
+    assert [r["hit_id"] for r in patches] == [0, 4]
+    assert records[-1]["status"] == "ok"
+    assert sum(len(bytes.fromhex(r["data"])) for p in patches for r in p["regions"]) <= 8 * 1024 * 1024
 
 
 def test_native_model_return_restores_scalar_fault_seed(tmp_path, observation_recovery_guest):

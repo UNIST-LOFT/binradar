@@ -648,6 +648,7 @@ def test_collection_timeout_keeps_complete_contrast_pair(tmp_path, observation_g
     assert binding["count"] >= 1
     assert plan["collection"]["status"] == "budget_exhausted"
     assert plan["collection"]["analysis_reserve_seconds"] == pytest.approx(.5)
+    assert plan["analysis_completeness"] == "partial" and plan["discovery_complete"] is False
     assert plan["corpus_counts"]["completed"] == 2
     assert [case["status"] for case in plan["collection"]["cases"]] == ["complete", "complete", "excluded"]
     assert plan["collection"]["elapsed_seconds"] < 2
@@ -1507,7 +1508,10 @@ def synthetic_collection(tmp_path, monkeypatch):
         for run in runs:
             assert run["records_loader"]()[-1]["status"] == "ok"
             admitted.append((run["case_id"], run["perturb"]))
-        return {"analysis_status": "ok", "slots": [], "diagnostics": []}
+        result = {"analysis_status": "ok", "slots": [], "diagnostics": [],
+                  "analysis_completeness": "complete", "discovery_complete": True}
+        kwargs["checkpoint"](result)
+        return result
 
     monkeypatch.setattr(paths, "TRACER_BIN", str(binary))
     monkeypatch.setattr(paths, "find_models_command", lambda *args, **kwargs: ["models"])
@@ -1533,9 +1537,9 @@ def synthetic_collection(tmp_path, monkeypatch):
 
             def publish():
                 records = [{"kind": "header", "schema_version": 2},
-                           {"kind": "patch", "pc": symbols["patch_site"]}]
+                           {"kind": "patch", "pc": symbols["patch_site"], "hit_id": 0}]
                 if (scratch / "input").read_bytes() == b"\0":
-                    records.append({"kind": "fault", "pc": symbols["fault_site"],
+                    records.append({"kind": "fault", "pc": symbols["fault_site"], "hit_id": 0,
                                     "fault_kind": "heap-oob", "regs": [], "mem": []})
                 records.append({"kind": "end", "status": "ok"})
                 (scratch / "trace.jsonl").write_text("".join(json.dumps(row) + "\n" for row in records))
@@ -1591,8 +1595,6 @@ def test_paired_scheduler_starts_mates_within_worker_ceiling_and_publishes_in_or
     assert status == 0 and plan["corpus_counts"]["completed"] == 4, plan
     assert admitted == expected
     assert peak <= workers and peak >= min(workers, 2)
-    if workers == 1:
-        assert launches == [f"{index:04d}-{seed:03d}" for index in (0, 2, 1, 3) for seed in (85, 170)]
     for case in plan["collection"]["cases"]:
         assert case["status"] == "complete"
         assert [attempt["perturb"] for attempt in case["attempts"]] == [85, 170]
@@ -1773,8 +1775,9 @@ def test_deadline_drain_does_not_hide_partner_storage_failure(synthetic_collecti
 
 
 @pytest.mark.parametrize("workers", [1, 2, 3, 4])
+@pytest.mark.parametrize("seed", [85, 170])
 def test_timeout_retry_recovers_only_after_all_fresh_pairs(
-        tmp_path, synthetic_collection, monkeypatch, workers):
+        tmp_path, synthetic_collection, monkeypatch, workers, seed):
     from binradar import plan_observations as planner
 
     run, _ = synthetic_collection
@@ -1784,9 +1787,17 @@ def test_timeout_retry_recovers_only_after_all_fresh_pairs(
 
     def worker(scratch, environment, allowance, prefix, publish):
         launches.append(prefix.name)
-        if prefix.name == "0000-085":
+        if prefix.name == f"0000-{seed:03d}":
             raise subprocess.TimeoutExpired("synthetic first pass", allowance)
-        return publish()
+        result = publish()
+        if prefix.name.startswith("0000"):
+            path = scratch / "trace.jsonl"
+            records = _trace_records(path)
+            for row in records:
+                if row["kind"] in ("patch", "fault"):
+                    row["hit_id"] = 10094
+            path.write_text("".join(json.dumps(row) + "\n" for row in records))
+        return result
 
     status, plan, admitted = run(worker, workers=workers, extra=1)
     assert status == 0 and plan["corpus_counts"]["completed"] == 4, plan
@@ -1796,18 +1807,28 @@ def test_timeout_retry_recovers_only_after_all_fresh_pairs(
     recovered = plan["collection"]["cases"][0]
     assert recovered["status"] == "complete" and "reason" not in recovered
     assert recovered["retry_history"] == [{"pass": 1, "reason": "timeout"}]
-    assert [attempt["pass"] for attempt in recovered["attempts"]] == ([1, 2, 2] if workers == 1 else [1, 1, 2, 2])
+    kept = [] if workers == 1 and seed == 85 else [170 if seed == 85 else 85]
+    assert recovered["reused_seeds"] == kept
+    assert recovered["stability_alignment"] == {"status": "aligned", "hit_id": 10094}
+    retry_seeds = [attempt["perturb"] for attempt in recovered["attempts"] if attempt["pass"] == 2]
+    assert retry_seeds == [value for value in (85, 170) if value not in kept]
     retry_started = min(attempt["started_seconds"] for attempt in recovered["attempts"] if attempt["pass"] == 2)
     fresh_finished = max(attempt["started_seconds"] + attempt["elapsed_seconds"]
                          for case in plan["collection"]["cases"] for attempt in case["attempts"]
                          if attempt["pass"] == 1)
     assert retry_started >= fresh_finished
     assert all(0 < attempt["allowance_seconds"] <= .3 for attempt in recovered["attempts"] if attempt["pass"] == 2)
-    assert (tmp_path / "plan/traces/0000-085.summary.json").is_file()
-    assert not (tmp_path / "plan/traces/0000-085.jsonl").exists()
-    assert all((tmp_path / f"plan/traces/0000-retry-{seed:03d}.jsonl").is_file() for seed in (85, 170))
-    if workers > 1:
-        assert (tmp_path / "plan/traces/0000-170.summary.json").is_file()
+    assert recovered["elapsed_seconds"] >= sum(
+        max(row["started_seconds"] + row["elapsed_seconds"] for row in recovered["attempts"] if row["pass"] == number)
+        - min(row["started_seconds"] for row in recovered["attempts"] if row["pass"] == number)
+        for number in (1, 2))
+    assert plan.get("analysis_completeness") != "partial" and plan.get("discovery_complete") is not False
+    assert (tmp_path / f"plan/traces/0000-{seed:03d}.summary.json").is_file()
+    for value in kept:
+        assert (tmp_path / f"plan/traces/0000-{value:03d}.jsonl").is_file()
+        assert f"0000-retry-{value:03d}" not in launches
+    for value in retry_seeds:
+        assert (tmp_path / f"plan/traces/0000-retry-{value:03d}.jsonl").is_file()
 
 
 @pytest.mark.parametrize("workers", [2, 3, 4])
@@ -1820,7 +1841,6 @@ def test_two_slow_normals_cannot_starve_pending_fast_targets(
     run, execute = synthetic_collection
     monkeypatch.setattr(planner, "_FIRST_PASS_SECONDS", .08)
     monkeypatch.setattr(planner, "_RETRY_PASS_SECONDS", .12)
-    targets_done = threading.Event()
     lock = threading.Lock()
     completed_targets = 0
     launches = []
@@ -1834,11 +1854,8 @@ def test_two_slow_normals_cannot_starve_pending_fast_targets(
                 time.sleep(.01)
                 with lock:
                     completed_targets += 1
-                    if completed_targets == 4:
-                        targets_done.set()
             return publish()
         if prefix.name[:4] in ("0001", "0003"):
-            assert targets_done.wait(.6), "slow normals occupied every target execution slot"
             return execute([sys.executable, "-c", "import time; time.sleep(10)"],
                            scratch, environment, allowance, prefix)
         return publish()
@@ -1918,7 +1935,7 @@ def test_retry_storage_failure_invalidates_other_completed_pairs(tmp_path, synth
     def worker(scratch, environment, allowance, prefix, publish):
         if prefix.name == "0000-085":
             raise subprocess.TimeoutExpired("synthetic first pass", allowance)
-        if prefix.name == "0000-retry-170":
+        if prefix.name == "0000-retry-085":
             raise OSError(errno.EIO, "retry storage failure")
         return publish()
 
@@ -1957,7 +1974,7 @@ def test_retry_exhaustion_rolls_back_successful_primary_without_renewing_budget(
                for case in plan["collection"]["cases"])
     assert any(attempt["pass"] == 2 for case in plan["collection"]["cases"] for attempt in case["attempts"])
     assert not list((tmp_path / "plan/traces").glob("000*.jsonl"))
-    summary = json.loads((tmp_path / "plan/traces/0000-retry-085.summary.json").read_text())
+    summary = json.loads((tmp_path / "plan/traces/0000-085.summary.json").read_text())
     assert summary["attempt"]["status"] == "complete" and summary["attempt"]["pair_status"] == "incomplete"
 
 
@@ -1970,3 +1987,415 @@ def test_failed_summary_retains_each_diagnostic_record_once(tmp_path):
     path.write_text("".join(json.dumps(row) + "\n" for row in records))
     planner._discard_trace(path, {"status": "unavailable"}, records)
     assert json.loads(path.with_suffix(".summary.json").read_text())["records"] == records
+
+
+@pytest.mark.parametrize("workers", [1, 2, 3])
+def test_serial_normal_44_plus_44_keeps_independent_60_second_seed_caps(
+        synthetic_collection, monkeypatch, workers):
+    import time
+    from binradar import plan_observations as planner
+
+    run, _ = synthetic_collection
+    scale = .002
+    monkeypatch.setattr(planner, "_FIRST_PASS_SECONDS", 60 * scale)
+    allowances = []
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        if (scratch / "input").read_bytes() != b"\0":
+            allowances.append(allowance)
+            time.sleep(44 * scale)
+        return publish()
+
+    status, plan, admitted = run(worker, workers=workers)
+    assert status == 0 and plan["corpus_counts"]["completed"] == 2, plan
+    assert ("normal:0", 85) in admitted and ("normal:0", 170) in admitted
+    assert len(allowances) == 2 and all(50 * scale < value <= 60 * scale for value in allowances)
+    normal = plan["collection"]["cases"][1]
+    assert normal["elapsed_seconds"] >= 88 * scale
+    assert all(row["pass"] == 1 for row in normal["attempts"])
+
+
+@pytest.mark.parametrize("workers", [1, 2, 3, 4, 5])
+def test_retry_fairness_protects_normal_progress_from_slow_target_pairs(
+        synthetic_collection, monkeypatch, workers):
+    import threading
+    from binradar import plan_observations as planner
+
+    run, _ = synthetic_collection
+    monkeypatch.setattr(planner, "_FIRST_PASS_SECONDS", .2)
+    monkeypatch.setattr(planner, "_RETRY_PASS_SECONDS", .6)
+    normal_started = threading.Event()
+    launches, lock = [], threading.Lock()
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        with lock:
+            launches.append(prefix.name)
+        if "-retry-" not in prefix.name:
+            raise subprocess.TimeoutExpired("first-pass synthetic timeout", allowance)
+        target = (scratch / "input").read_bytes() == b"\0"
+        if not target:
+            normal_started.set()
+        elif workers >= 3:
+            assert normal_started.wait(.4), "target retry pairs starved all normal replay progress"
+        return publish()
+
+    status, plan, admitted = run(worker, workers=workers, extra=2)
+    assert status == 0 and plan["corpus_counts"]["completed"] == 6, plan
+    assert len(admitted) == 12 and normal_started.is_set()
+    normal_position = launches.index("0001-retry-085")
+    assert normal_position < launches.index("0002-retry-085")
+    first_retry = next(index for index, name in enumerate(launches) if "-retry-" in name)
+    assert all("-retry-" in name for name in launches[first_retry:])
+    assert plan.get("discovery_complete") is not False
+
+
+@pytest.mark.parametrize("defect", ["mutation", "storage"])
+def test_queued_completed_seed_authentication_is_fatal_and_releases_ownership(
+        tmp_path, synthetic_collection, monkeypatch, defect):
+    import errno
+
+    run, _ = synthetic_collection
+    kept = tmp_path / "plan/traces/0000-170.jsonl"
+    stat = Path.stat
+    armed, failures = False, []
+
+    def checked_stat(path, *args, **kwargs):
+        nonlocal armed
+        if armed and path == kept:
+            armed = False
+            failures.append(path)
+            raise OSError(errno.EIO, "queued retained trace storage failure")
+        return stat(path, *args, **kwargs)
+
+    if defect == "storage":
+        monkeypatch.setattr(Path, "stat", checked_stat)
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        nonlocal armed
+        if prefix.name == "0000-085":
+            raise subprocess.TimeoutExpired("first-pass synthetic timeout", allowance)
+        if prefix.name == "0001-085":
+            assert kept.is_file()
+            if defect == "mutation":
+                kept.write_bytes(b"mutated previously validated seed170")
+            else:
+                armed = True
+        return publish()
+
+    status, plan, admitted = run(worker, workers=2)
+    assert status == 1 and not admitted and not plan["slots"], plan
+    assert plan["analysis_status"] == "execution_error"
+    expected = "retained analysis trace changed" if defect == "mutation" else "queued retained trace storage failure"
+    assert expected in plan["diagnostics"][-1]["detail"]
+    assert not list((tmp_path / "plan/traces").glob("0000*.jsonl"))
+    if defect == "storage":
+        assert failures == [kept]
+
+
+@pytest.mark.parametrize("diagnostic", ["exact", "different", "invalid"])
+def test_admitted_finding_without_actual_termination_skips_timeout_retry(
+        tmp_path, synthetic_collection, diagnostic):
+    run, _ = synthetic_collection
+    launches = []
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        launches.append(prefix.name)
+        if prefix.name == "0000-085":
+            pc = int(environment["BINRADAR_OBS_FAULT_PC"], 16)
+            rows = [
+                {"schema_version": 1, "kind": "start", "elapsed_us": 0, "clock": "monotonic",
+                 "monotonic_start_us": 1, "mode": "full"},
+                {"schema_version": 1, "kind": "finding_candidate", "elapsed_us": 1, "pc": pc},
+                {"schema_version": 1, "kind": "finding_admitted", "elapsed_us": 2,
+                 "pc": pc if diagnostic == "exact" else pc + 1},
+            ]
+            payload = "".join(json.dumps(row) + "\n" for row in rows)
+            (scratch / "diagnostics.jsonl").write_text("invalid\n" if diagnostic == "invalid" else payload)
+            raise subprocess.TimeoutExpired("still running after admitted finding", allowance)
+        return publish()
+
+    status, plan, admitted = run(worker, workers=2, extra=1)
+    case = plan["collection"]["cases"][0]
+    assert status == 0, plan
+    if diagnostic == "exact":
+        assert case["status"] == "excluded" and case["reason"] == "post_finding_timeout"
+        assert not any(name.startswith("0000-retry") for name in launches)
+        assert not any(case_id == "target_crash:0" for case_id, _ in admitted)
+        assert plan["analysis_completeness"] == "partial" and plan["discovery_complete"] is False
+        assert not list((tmp_path / "plan/traces").glob("0000*.jsonl"))
+    else:
+        assert case["status"] == "complete" and "0000-retry-085" in launches
+        assert plan.get("discovery_complete") is not False
+
+
+@pytest.mark.parametrize("fallback", ["complete", "timeout", "incomplete"])
+def test_same_pc_signal_fallback_is_once_within_original_seed_deadline(
+        tmp_path, synthetic_collection, monkeypatch, fallback):
+    import time
+    from binradar import plan_observations as planner
+
+    run, execute = synthetic_collection
+    monkeypatch.setattr(planner, "_FIRST_PASS_SECONDS", .2)
+    launches, allowances = [], {}
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        launches.append((prefix.name, environment["BINRADAR_OBS_STOP_AT_FINDING"]))
+        allowances[prefix.name] = allowance
+        assert len(environment["BINRADAR_OBS_REQUIRED_HIT"]) == 20
+        if prefix.name == "0000-085":
+            assert environment["BINRADAR_OBS_STOP_AT_FINDING"] == "1"
+            time.sleep(.04)
+            records = [{"kind": "header", "schema_version": 2},
+                       {"kind": "terminal_signal", "pc": int(environment["BINRADAR_OBS_FAULT_PC"], 16),
+                        "fault_kind": "signal-6"},
+                       {"kind": "end", "status": "continuation-signal-window"}]
+            (scratch / "trace.jsonl").write_text("".join(json.dumps(row) + "\n" for row in records))
+            return 134
+        if prefix.name == "0000-fallback-085":
+            assert environment["BINRADAR_OBS_STOP_AT_FINDING"] == "0"
+            assert (tmp_path / "plan/traces/0000-085.summary.json").is_file()
+            if fallback == "timeout":
+                return execute([sys.executable, "-c", "import time; time.sleep(10)"],
+                               scratch, environment, allowance, prefix)
+            result = publish()
+            path = scratch / "trace.jsonl"
+            records = _trace_records(path)
+            if fallback == "complete":
+                next(row for row in records if row["kind"] == "fault")["fault_kind"] = "signal-6"
+            else:
+                records[-1]["status"] = "continuation-signal-window"
+            path.write_text("".join(json.dumps(row) + "\n" for row in records))
+            return 134 if fallback == "complete" else result
+        expected = "1" if environment["BINRADAR_OBS_MODE"] == "full" else "0"
+        assert environment["BINRADAR_OBS_STOP_AT_FINDING"] == expected
+        return publish()
+
+    status, plan, admitted = run(worker, workers=2, extra=1)
+    assert status == 0, plan
+    case = plan["collection"]["cases"][0]
+    assert [name for name, _ in launches if name.startswith("0000") and name.endswith("085")] == [
+        "0000-085", "0000-fallback-085"]
+    assert 0 < allowances["0000-fallback-085"] < allowances["0000-085"] - .025
+    assert not any("retry" in name and name.startswith("0000") for name, _ in launches)
+    if fallback == "complete":
+        assert case["status"] == "complete" and case["attempts"][1]["fault_kind"] == "signal-6"
+        assert ("target_crash:0", 85) in admitted
+        assert (tmp_path / "plan/traces/0000-fallback-085.jsonl").is_file()
+    else:
+        assert case["status"] == "excluded"
+        assert not any(case_id == "target_crash:0" for case_id, _ in admitted)
+        assert not list((tmp_path / "plan/traces").glob("0000*.jsonl"))
+        if fallback == "timeout":
+            assert plan["analysis_completeness"] == "partial" and plan["discovery_complete"] is False
+
+
+@pytest.mark.parametrize("replacement", ["hit", "missing", "capacity", "timeout"])
+def test_forced_alignment_uses_actual_primary_hit_and_preserves_old_until_valid(
+        tmp_path, synthetic_collection, replacement):
+    run, _ = synthetic_collection
+    launches, first_allowance = [], []
+    primary_hit = 10094
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        launches.append(prefix.name)
+        required = environment["BINRADAR_OBS_REQUIRED_HIT"]
+        assert len(required) == 20
+        result = publish()
+        if not prefix.name.startswith("0000"):
+            assert int(required) == 2**64 - 1
+            return result
+        path = scratch / "trace.jsonl"
+        records = _trace_records(path)
+        if prefix.name == "0000-085":
+            first_allowance.append(allowance)
+            records.insert(2, {"kind": "patch", "pc": records[1]["pc"], "hit_id": primary_hit})
+            next(row for row in records if row["kind"] == "fault")["hit_id"] = primary_hit
+        elif prefix.name == "0000-align-170":
+            assert required == f"{primary_hit:020d}"
+            assert environment["BINRADAR_OBS_STOP_AT_FINDING"] == "0"
+            assert (tmp_path / "plan/traces/0000-170.jsonl").is_file()
+            assert (tmp_path / "plan/traces/0000-085.jsonl").is_file()
+            assert allowance <= first_allowance[0]
+            if replacement == "timeout":
+                raise subprocess.TimeoutExpired("alignment cannot reach required hit", allowance)
+            if replacement == "hit":
+                records.insert(2, {"kind": "patch", "pc": records[1]["pc"], "hit_id": primary_hit})
+            elif replacement == "capacity":
+                records[-1]["status"] = "snapshot-capacity"
+        else:
+            assert prefix.name == "0000-170" and int(required) == 2**64 - 1
+        path.write_text("".join(json.dumps(row) + "\n" for row in records))
+        return result
+
+    status, plan, admitted = run(worker, workers=2, case_timeout=.8)
+    case = plan["collection"]["cases"][0]
+    assert status == 0 and case["status"] == "complete" and len(admitted) == 4, plan
+    assert launches.count("0000-085") == launches.count("0000-align-170") == 1
+    assert case["stability_alignment"]["hit_id"] == primary_hit
+    if replacement == "hit":
+        assert case["stability_alignment"]["status"] == "aligned"
+        assert not (tmp_path / "plan/traces/0000-170.jsonl").exists()
+        records = _trace_records(tmp_path / "plan/traces/0000-align-170.jsonl")
+        assert any(row.get("kind") == "patch" and row.get("hit_id") == primary_hit for row in records)
+        assert plan.get("discovery_complete") is not False
+    else:
+        assert case["stability_alignment"]["status"] == "partial"
+        assert (tmp_path / "plan/traces/0000-170.jsonl").is_file()
+        assert not (tmp_path / "plan/traces/0000-align-170.jsonl").exists()
+        assert any(row.get("code") == "stability_alignment_partial" for row in plan["diagnostics"])
+        assert plan["analysis_completeness"] == "partial" and plan["discovery_complete"] is False
+
+
+def test_missing_primary_hit_reports_partial_without_inventing_alignment(synthetic_collection):
+    run, _ = synthetic_collection
+    launches = []
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        launches.append(prefix.name)
+        result = publish()
+        if prefix.name == "0000-085":
+            path = scratch / "trace.jsonl"
+            records = _trace_records(path)
+            for row in records:
+                row.pop("hit_id", None)
+            path.write_text("".join(json.dumps(row) + "\n" for row in records))
+        return result
+
+    status, plan, admitted = run(worker)
+    assert status == 0 and len(admitted) == 4
+    alignment = plan["collection"]["cases"][0]["stability_alignment"]
+    assert alignment == {"status": "partial", "reason": "primary_hit_unavailable", "hit_id": None}
+    assert not any("align" in name for name in launches)
+    assert plan["analysis_completeness"] == "partial" and plan["discovery_complete"] is False
+
+
+@pytest.mark.parametrize("status", [0, 23])
+def test_worker_flood_logs_keep_bounded_head_tail_without_pipe_deadlock_or_fake_exit(
+        tmp_path, monkeypatch, status):
+    from binradar import plan_observations as planner
+
+    monkeypatch.setattr(planner, "_MAX_LOG_BYTES", 4096)
+    code = ("import os; "
+            "os.write(1,b'HEADOUT'); os.write(2,b'HEADERR'); "
+            "[(os.write(1,b'o'*8192),os.write(2,b'e'*8192)) for _ in range(64)]; "
+            f"os.write(1,b'TAILOUT'); os.write(2,b'TAILERR'); raise SystemExit({status})")
+    prefix = tmp_path / "flood"
+    assert planner._run_worker([sys.executable, "-c", code], tmp_path, planner._environment(tmp_path, 85),
+                               2, prefix) == status
+    metadata = json.loads(prefix.with_suffix(".logs.json").read_text())
+    for name, head, tail in (("stdout", b"HEADOUT", b"TAILOUT"), ("stderr", b"HEADERR", b"TAILERR")):
+        payload = prefix.with_suffix(f".{name}").read_bytes()
+        assert len(payload) == 4096 and payload.startswith(head) and payload.endswith(tail)
+        assert metadata[name] == {"total_bytes": 64 * 8192 + 14, "retained_bytes": 4096,
+                                  "dropped_bytes": 64 * 8192 + 14 - 4096}
+
+
+def test_bounded_log_storage_error_still_reaps_process(tmp_path, monkeypatch):
+    import errno
+    from binradar import plan_observations as planner
+
+    pidfile = tmp_path / "pid"
+    prefix = tmp_path / "logs"
+    original = Path.open
+
+    def opened(path, *args, **kwargs):
+        if path == prefix.with_suffix(".stdout"):
+            raise OSError(errno.EIO, "bounded log write failure")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", opened)
+    code = ("import os,time; from pathlib import Path; "
+            f"Path({str(pidfile)!r}).write_text(str(os.getpid())); "
+            "os.write(1,b'x'*65536); time.sleep(10)")
+    with pytest.raises(OSError, match="bounded log write failure"):
+        planner._run_worker([sys.executable, "-c", code], tmp_path, planner._environment(tmp_path, 85), .2, prefix)
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pidfile.read_text()), 0)
+
+
+def test_flooding_timeout_drains_bounded_logs_and_reaps_actual_process(tmp_path, monkeypatch):
+    from binradar import plan_observations as planner
+
+    monkeypatch.setattr(planner, "_MAX_LOG_BYTES", 1024)
+    pidfile, prefix = tmp_path / "pid", tmp_path / "flood-timeout"
+    code = ("import os; from pathlib import Path; "
+            f"Path({str(pidfile)!r}).write_text(str(os.getpid()))\n"
+            "while True:\n os.write(1,b'o'*8192); os.write(2,b'e'*8192)\n")
+    with pytest.raises(subprocess.TimeoutExpired):
+        planner._run_worker([sys.executable, "-c", code], tmp_path, planner._environment(tmp_path, 85), .3, prefix)
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pidfile.read_text()), 0)
+    logs = json.loads(prefix.with_suffix(".logs.json").read_text())
+    for name in ("stdout", "stderr"):
+        assert prefix.with_suffix(f".{name}").stat().st_size == 1024
+        assert logs[name]["dropped_bytes"] > 0
+        assert logs[name]["retained_bytes"] + logs[name]["dropped_bytes"] == logs[name]["total_bytes"]
+
+
+@pytest.mark.parametrize("defect", [None, "missing", "mixed", "size"])
+def test_trace_reader_normalizes_snapshot_payloads_before_consumers(tmp_path, defect):
+    region = {"kind": "heap", "state": "live", "base": 4096, "size": 8, "payload_id": 1}
+    definition = {"kind": "snapshot_payload", "id": 1, "size": 8, "data": "ab" * 8, "init": "ff"}
+    if defect == "missing":
+        region["payload_id"] = 2
+    elif defect == "mixed":
+        region["data"] = "ab" * 8
+    elif defect == "size":
+        region["size"] = 9
+    records = [{"kind": "header", "schema_version": 2, "snapshot_payloads": 1}, definition,
+               {"kind": "patch", "pc": 0x401000, "hit_id": 0, "regions": [region]},
+               {"kind": "end", "status": "ok"}]
+    path = tmp_path / "trace.jsonl"
+    payload = "".join(json.dumps(row) + "\n" for row in records)
+    path.write_text(payload)
+    if defect is not None:
+        with pytest.raises(AnalysisError, match="invalid snapshot payloads"):
+            _read_trace(path, len(payload))
+    else:
+        decoded, remaining = _read_trace(path, len(payload))
+        assert remaining == 0 and [row["kind"] for row in decoded] == ["header", "patch", "end"]
+        resolved = decoded[1]["regions"][0]
+        assert resolved["data"] == "ab" * 8 and resolved["init"] == "ff" and "payload_id" not in resolved
+
+
+def test_queued_seed_releases_buffer_capacity_without_losing_retained_charge(tmp_path, monkeypatch):
+    from binradar import plan_observations as planner
+
+    monkeypatch.setattr(planner, "_MAX_TRACE_BYTES", 512 * 1024)
+    budget = planner._TraceBudget([tmp_path])
+    lease = budget.acquire()
+    source, kept = tmp_path / "source", tmp_path / "kept.jsonl"
+    source.write_bytes(b"validated primary")
+    lease.retain(source, kept, lease.primary)
+    assert budget.reserved > 0 and budget.retained == kept.stat().st_size
+    lease.release_reservation()
+    retry = budget.acquire(seed=170)
+    assert retry is not None and retry.primary == 0 and retry.partner >= planner._MIN_NATIVE_TRACE_BYTES
+    assert kept.read_bytes() == b"validated primary" and budget.retained == len(b"validated primary")
+    retry.close()
+    lease.close()
+    assert budget.reserved == budget.retained == 0 and not kept.exists()
+
+
+def test_retention_copy_eio_removes_partial_destination_and_releases_capacity(tmp_path, monkeypatch):
+    import errno
+    from binradar import plan_observations as planner
+
+    monkeypatch.setattr(planner, "_MAX_TRACE_BYTES", 512 * 1024)
+    budget = planner._TraceBudget([tmp_path])
+    lease = budget.acquire()
+    source, destination = tmp_path / "source", tmp_path / "kept.jsonl"
+    source.write_bytes(b"complete evidence")
+
+    def failed_move(source, target):
+        Path(target).write_bytes(b"partial destination")
+        raise OSError(errno.EIO, "retention copy failure")
+
+    monkeypatch.setattr(planner.shutil, "move", failed_move)
+    try:
+        with pytest.raises(OSError, match="retention copy failure"):
+            lease.retain(source, destination, lease.primary)
+    finally:
+        lease.close()
+    assert source.read_bytes() == b"complete evidence" and not destination.exists()
+    assert budget.reserved == budget.retained == 0

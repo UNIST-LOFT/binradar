@@ -73,6 +73,342 @@ def _plan(runs=None, **kwargs):
                              fault_reference=FAULT, **kwargs)
 
 
+def _intern_records(records):
+    records = deepcopy(records)
+    records[0]["snapshot_payloads"] = 1
+    definitions, payloads = [], {}
+    for patch in records:
+        if patch["kind"] != "patch":
+            continue
+        for region in patch["regions"]:
+            if region.get("state", "live") != "live" or "segments" in region:
+                continue
+            key = region["size"], region.pop("data"), region.pop("init")
+            if key not in payloads:
+                payloads[key] = len(payloads) + 1
+                definitions.append({"kind": "snapshot_payload", "id": payloads[key],
+                                    "size": key[0], "data": key[1], "init": key[2]})
+            region["payload_id"] = payloads[key]
+    return [records[0], *definitions, *records[1:]]
+
+
+def _payload_records(size=8):
+    return _intern_records(_run("normal", "normal", 85,
+                                _patch([_region(size=size)]), [])["records"])
+
+
+def test_snapshot_payload_normalization_shares_strings_and_events_without_mutation():
+    from binradar.observation_analysis import resolve_snapshot_payloads
+
+    records = _intern_records(_corpus()[0]["records"])
+    before = deepcopy(records)
+    normalized = resolve_snapshot_payloads(records)
+    assert records == before
+    assert normalized[0] == {"kind": "header", "schema_version": 2}
+    assert normalized[0] is not records[0]
+    definition, raw_patch = records[1:3]
+    region = normalized[1]["regions"][0]
+    assert region["data"] is definition["data"]
+    assert region["init"] is definition["init"]
+    assert "payload_id" not in region
+    assert normalized[1] is not raw_patch
+    assert normalized[1]["regs"] is raw_patch["regs"]
+    assert all(row is source for row, source in zip(normalized[2:], records[3:]))
+    assert resolve_snapshot_payloads(normalized) is normalized
+
+
+@pytest.mark.parametrize("change", ["bytes", "init", "generation", "free"])
+def test_snapshot_payload_paired_plans_preserve_values_slots_and_lifetime(change):
+    from binradar.observation_analysis import _parse_run
+
+    def builder(crash, perturb):
+        return _patch([_region(size=4096, fields=[(8, 4, 0 if crash else 9)])]), [_load()]
+
+    inline = _corpus(builder)
+    for run in inline:
+        current = run["records"][1]
+        current["hit_id"] = 1
+        previous = deepcopy(current)
+        previous["hit_id"] = 0
+        region = previous["regions"][0]
+        if change == "bytes":
+            region["data"] = region["data"][:16] + "01" + region["data"][18:]
+        elif change == "init":
+            region["init"] = region["init"][:2] + "fe" + region["init"][4:]
+        elif change == "generation":
+            current["regions"][0].update(object_id=2, generation=2)
+        else:
+            previous["regions"].append(_region(size=4096, state="freed", generation=0))
+        run["records"].insert(1, previous)
+    extended = [{**run, "records": _intern_records(run["records"])} for run in inline]
+    expected = _plan(inline)
+    assert _scalars(expected)
+    assert _plan(extended) == expected
+    for plain, interned in zip(inline, extended):
+        left = _parse_run(plain, PATCH, FAULT)
+        right = _parse_run(interned, PATCH, FAULT)
+        assert [visit.read(BASE + 8, 4) for visit in right] == [visit.read(BASE + 8, 4) for visit in left]
+        assert [visit.regions[0].read(8, 4) for visit in right] == [
+            visit.regions[0].read(8, 4) for visit in left]
+        assert [[(r.object_id, r.generation, r.state) for r in visit.regions] for visit in right] == [
+            [(r.object_id, r.generation, r.state) for r in visit.regions] for visit in left]
+        definitions = [row for row in interned["records"] if row["kind"] == "snapshot_payload"]
+        assert len(definitions) == (2 if change in ("bytes", "init") else 1)
+
+
+def test_snapshot_payload_content_does_not_merge_region_identity_or_availability():
+    from binradar.observation_analysis import _parse_run
+
+    live = [_region(BASE + offset, size=8, object_id=index + 1, generation=index + 4)
+            for index, offset in enumerate((0, 16))]
+    retired = _region(BASE + 32, size=8, object_id=3, generation=1, state="freed")
+    run = _run("normal", "normal", 85, _patch([*live, retired]), [])
+    run["records"] = _intern_records(run["records"])
+    visit, = _parse_run(run, PATCH, FAULT)
+    assert [(r.object_id, r.generation, r.state) for r in visit.regions] == [
+        (1, 4, "live"), (2, 5, "live"), (3, 1, "freed")]
+    assert len([row for row in run["records"] if row["kind"] == "snapshot_payload"]) == 1
+    assert visit.read(BASE + 16, 8)[0] == "OK"
+    assert visit.read(BASE + 32, 8)[0] == "FREED"
+
+
+@pytest.mark.parametrize("marker", [True, False, 0, 2, 1.0, "1", None])
+def test_snapshot_payload_header_marker_requires_exact_integer_one(marker):
+    from binradar.observation_analysis import _Reject, resolve_snapshot_payloads
+
+    records = _payload_records()
+    records[0]["snapshot_payloads"] = marker
+    with pytest.raises(_Reject) as error:
+        resolve_snapshot_payloads(records)
+    assert error.value.code == "malformed_trace"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("id", 0), ("id", -1), ("id", True), ("id", 1 << 64), ("id", "1"),
+    ("size", 0), ("size", -1), ("size", True), ("size", "8"),
+    ("size", 16 * 1024 * 1024 + 1),
+    ("data", None), ("data", "00"), ("data", "00" * 9), ("data", "0" * 15),
+    ("data", "gg" * 8), ("data", " 0" * 8),
+    ("init", None), ("init", ""), ("init", "ffff"), ("init", "gg"), ("init", " f"),
+])
+def test_snapshot_payload_definitions_validate_ids_sizes_hex_and_initialization(field, value):
+    from binradar.observation_analysis import _Reject, resolve_snapshot_payloads
+
+    records = _payload_records()
+    records[1][field] = value
+    with pytest.raises(_Reject):
+        resolve_snapshot_payloads(records)
+
+
+@pytest.mark.parametrize("defect", [
+    "missing_marker", "unmarked_reference", "missing_definition", "forward_reference",
+    "duplicate", "redefined", "late_definition", "missing_field", "extra_field", "cyclic",
+    "mixed_data", "mixed_init", "mixed_segments", "freed", "size_mismatch",
+    "zero_reference", "negative_reference", "bool_reference", "large_reference", "string_reference",
+    "unknown_header", "wrong_schema", "wrong_header_kind",
+])
+def test_snapshot_payload_malformed_references_and_shapes_fail_closed(defect):
+    from binradar.observation_analysis import _Reject, resolve_snapshot_payloads
+
+    records = _payload_records()
+    definition, patch = records[1:3]
+    region = patch["regions"][0]
+    if defect == "missing_marker":
+        del records[0]["snapshot_payloads"]
+    elif defect == "unmarked_reference":
+        del records[0]["snapshot_payloads"]
+        records.remove(definition)
+    elif defect == "missing_definition":
+        region["payload_id"] = 2
+    elif defect == "forward_reference":
+        records[1:3] = [patch, definition]
+    elif defect in ("duplicate", "redefined", "late_definition"):
+        duplicate = dict(definition)
+        if defect == "redefined":
+            duplicate["data"] = "01" * 8
+        records.insert(3 if defect == "late_definition" else 2, duplicate)
+    elif defect == "missing_field":
+        del definition["init"]
+    elif defect == "extra_field":
+        definition["segments"] = []
+    elif defect == "cyclic":
+        definition["payload_id"] = 1
+    elif defect.startswith("mixed_"):
+        region[defect.removeprefix("mixed_")] = [] if defect == "mixed_segments" else ""
+    elif defect == "freed":
+        region["state"] = "freed"
+    elif defect == "size_mismatch":
+        region["size"] = 7
+    elif defect.endswith("_reference"):
+        region["payload_id"] = {"zero_reference": 0, "negative_reference": -1,
+                                "bool_reference": True, "large_reference": 1 << 64,
+                                "string_reference": "1"}[defect]
+    elif defect == "unknown_header":
+        records[0]["payload_version"] = 1
+    elif defect == "wrong_schema":
+        records[0]["schema_version"] = 1
+    else:
+        records[0]["kind"] = "snapshot_payload"
+    with pytest.raises(_Reject):
+        resolve_snapshot_payloads(records)
+
+
+def test_snapshot_payload_definitions_allow_exact_count_cap_and_reject_one_more():
+    from binradar.observation_analysis import _Reject, _parse_run, resolve_snapshot_payloads
+
+    records = _payload_records(size=1)
+    template = records[1]
+    definitions = [dict(template, id=index) for index in range(1, 4097)]
+    records[1:2] = definitions
+    normalized = resolve_snapshot_payloads(records)
+    assert len(normalized) == 3
+    run = {"case_id": "normal", "outcome": "normal", "perturb": 85, "records": records}
+    assert _parse_run(run, PATCH, FAULT)[0].read(BASE, 1)[0] == "OK"
+    records.insert(4097, dict(template, id=4097))
+    with pytest.raises(_Reject) as error:
+        resolve_snapshot_payloads(records)
+    assert error.value.code == "snapshot_capacity"
+
+
+@pytest.mark.parametrize("storage", ["definitions", "references", "inline", "sparse"])
+def test_snapshot_payload_byte_caps_include_definitions_and_logical_volume(monkeypatch, storage):
+    from binradar import observation_analysis as analysis
+
+    monkeypatch.setattr(analysis, "_MAX_BYTES", 128)
+    records = _payload_records(size=64)
+    if storage == "definitions":
+        records.insert(2, dict(records[1], id=2))
+        extra = dict(records[1], id=3)
+        insertion = 3
+    else:
+        if storage == "references":
+            second = deepcopy(records[2])
+        elif storage == "inline":
+            second = _patch([_region(size=64)])
+        else:
+            second = _sparse_patch([_sparse_region(segments=[_segment(0, bytes(64))])])
+        second["hit_id"] = 1
+        records.insert(3, second)
+        extra = deepcopy(second)
+        extra["hit_id"] = 2
+        insertion = 4
+    analysis.resolve_snapshot_payloads(records)
+    records.insert(insertion, extra)
+    with pytest.raises(analysis._Reject) as error:
+        analysis.resolve_snapshot_payloads(records)
+    assert error.value.code == "snapshot_capacity"
+
+
+def test_snapshot_payload_reference_accepts_maximum_unsigned_identifier():
+    from binradar.observation_analysis import resolve_snapshot_payloads
+
+    records = _payload_records()
+    records[1]["id"] = (1 << 64) - 1
+    records[2]["regions"][0]["payload_id"] = (1 << 64) - 1
+    assert resolve_snapshot_payloads(records)[1]["regions"][0]["data"] == "00" * 8
+
+
+def test_snapshot_payload_malformed_direct_runs_are_excluded_not_admitted():
+    runs = _corpus()
+    for run in runs:
+        run["records"] = _intern_records(run["records"])
+        if run["case_id"] == "crash":
+            run["records"][2]["regions"][0]["payload_id"] = 2
+    plan = _plan(runs)
+    assert plan["analysis_status"] == "malformed_trace"
+    assert plan["slots"] == []
+
+
+def test_snapshot_payload_unused_definitions_are_still_strictly_validated():
+    from binradar.observation_analysis import _Reject, resolve_snapshot_payloads
+
+    records = _payload_records()
+    records.insert(2, dict(records[1], id=(1 << 64) - 1))
+    resolve_snapshot_payloads(records)
+    records[2]["init"] = "xx"
+    with pytest.raises(_Reject):
+        resolve_snapshot_payloads(records)
+
+
+@pytest.mark.parametrize("extension", [False, True])
+def test_snapshot_payload_sparse_inline_and_legacy_records_remain_compatible(extension):
+    from binradar.observation_analysis import resolve_snapshot_payloads
+
+    def builder(crash, perturb):
+        data = (0 if crash else 9).to_bytes(4, "little")
+        return _sparse_patch([_sparse_region(segments=[_segment(8, data)])]), [_load()]
+
+    legacy = _corpus(builder)
+    runs = deepcopy(legacy)
+    for run in runs:
+        records = run["records"]
+        if extension:
+            records[0]["snapshot_payloads"] = 1
+        normalized = resolve_snapshot_payloads(records)
+        assert (normalized is records) is not extension
+        assert normalized[1] is records[1]
+    assert _plan(runs) == _plan(legacy)
+
+
+@pytest.mark.parametrize("reader_normalized", [False, True])
+def test_snapshot_payload_lazy_raw_and_reader_normalized_loaders_match_direct_callers(reader_normalized):
+    from binradar.observation_analysis import resolve_snapshot_payloads
+
+    inline = _sample_runs(_corpus())
+    expected = _plan(inline)
+    raw = [{**run, "records": _intern_records(run["records"])} for run in inline]
+    assert _plan(raw) == expected
+    lazy, calls = [], {}
+    for run in raw:
+        encoded = json.dumps(run["records"])
+        key = run["case_id"], run["perturb"]
+
+        def load(encoded=encoded, key=key):
+            calls[key] = calls.get(key, 0) + 1
+            records = json.loads(encoded)
+            return resolve_snapshot_payloads(records) if reader_normalized else records
+
+        lazy.append({**{key: value for key, value in run.items() if key != "records"},
+                     "records_loader": load})
+    assert _plan(lazy) == expected
+    assert calls == {("crash", 85): 2, ("crash", 170): 1,
+                     ("normal", 85): 1, ("normal", 170): 1}
+
+
+def test_snapshot_payload_raw_lazy_decode_errors_do_not_hide_filesystem_failures():
+    runs = _corpus()
+    encoded = json.dumps(_intern_records(runs[0].pop("records")))
+    calls = 0
+
+    def load():
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("retained payload read failed")
+        return json.loads(encoded)
+
+    runs[0]["records_loader"] = load
+    with pytest.raises(OSError, match="retained payload read failed"):
+        _plan(runs)
+
+
+def test_snapshot_payload_decode_honors_cancellation_without_mutating_input():
+    from binradar.observation_analysis import resolve_snapshot_payloads
+
+    class Cancelled(Exception):
+        pass
+
+    records = _payload_records()
+    before = deepcopy(records)
+
+    def cancel():
+        raise Cancelled
+
+    with pytest.raises(Cancelled):
+        resolve_snapshot_payloads(records, cancel)
+    assert records == before
+
+
 def _scalars(plan):
     return [slot for slot in plan["slots"] if slot["kind"] != "heap_meta"]
 
@@ -2739,6 +3075,21 @@ def test_geometric_snapshot_tails_allow_omissions_without_inventing_final_values
     path.write_text(json.dumps(plan))
     assert load_observation_plan(path)[0]["slots"] == plan["slots"]
     assert plan == _plan(list(reversed(runs)))
+
+
+def test_geometric_sampling_accepts_actual_requested_off_grid_fault_hit():
+    runs = _geometric_snapshot_runs()
+    for run in runs:
+        if run["records"][0]["capture_mode"] == "snapshot":
+            run["records"][3]["hit_id"] = 2049
+    plan = _plan(runs)
+    scalar, = _scalars(plan)
+    assert scalar["offsets"] == [8]
+    assert scalar["population_score"] > 0
+    assert scalar["ranking_tier"] < 3
+    assert scalar["evidence_complete"] is True
+    assert not any(row["code"] == "unpaired_fault_discovery" for row in plan["diagnostics"])
+    assert plan["discovery_complete"] is False
 
 
 @pytest.mark.parametrize("defect", ["missing_mode", "full_mode", "unknown_mode", "null_mode",
