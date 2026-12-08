@@ -24,13 +24,25 @@ taosc-prebuilt workdir="workdir":
 
 selected_patch_workdir := "workdir-0.3.0-alpha.1-init-patch"
 
+# Single-first selection: pinned upstream native tools, BinRadar Python environment.
+# The selector protects the fresh output and never changes init or corpus inputs.
+[positional-arguments]
+binradar-select-patch workdir="workdir-0.3.0-alpha.1-init" concrete_run=(workdir + "/out/br-gen-con") *args:
+    #!/usr/bin/env bash
+    set -eu
+    work=$1; concrete=$2; shift 2
+    exec guix shell -L {{quote(FUZZOLIC_ROOT + "/utils/loftix")}} taosc -- \
+        uv run --project {{quote(FUZZOLIC_ROOT)}} binradar-select-patch \
+        --subject "$PWD" --workdir "$work" --concrete-run "$concrete" "$@"
+
+# This recipe still routes through taosc-llm-run; direct planner selection input is not implemented.
 # Plan once after Single-first selection; never alter the selected artifacts.
 binradar-plan-observations workdir=selected_patch_workdir output=(workdir + "/out/observations") observation_timeout=env("TAOSC_LLM_OBSERVATION_TIMEOUT", "1800"):
     uv run --project {{quote(FUZZOLIC_ROOT + "/utils/taosc-llm")}} taosc-llm-run \
         --workdir {{quote(workdir)}} --stop-after observations --output {{quote(output)}} \
         --observation-timeout {{quote(observation_timeout)}}
 
-taosc-llm workdir="workdir" observation_plan="": (_run-synthesis "provider" workdir observation_plan)
+taosc-llm workdir="workdir" observation_plan="": (_run-synthesis "llm" workdir observation_plan)
 
 taosc-llm-no-llm workdir="workdir" observation_plan="": (_run-synthesis "no-llm" workdir observation_plan)
 
@@ -42,8 +54,8 @@ post-patch stage workdir=selected_patch_workdir plan_run=(workdir + "/out/observ
     [[ -f "$work/patch-selection.json" ]] || { echo "Missing selection: $work/patch-selection.json" >&2; exit 1; }
     case "$stage" in
         plan) exec just binradar-plan-observations "$work" "$plan_run" ;;
-        no-llm|provider) exec just _run-synthesis "$stage" "$work" "$plan_run/observation-analysis/observation-plan.json" "post-patch-$stage" ;;
-        *) echo 'Expected stage: plan, no-llm or provider' >&2; exit 2 ;;
+        no-llm|llm) exec just _run-synthesis "$stage" "$work" "$plan_run/observation-analysis/observation-plan.json" "post-patch-$stage" ;;
+        *) echo 'Expected stage: plan, no-llm or llm' >&2; exit 2 ;;
     esac
 
 _run-synthesis mode workdir observation_plan run_prefix="":
@@ -57,7 +69,7 @@ _run-synthesis mode workdir observation_plan run_prefix="":
     elif [[ ! -e "$work/patch-selection.json" ]]; then args+=(--concrete-run "$work/out/br-gen-con"); fi
     prefix={{quote(run_prefix)}}
     if [[ -n "$prefix" ]]; then args+=(--run-prefix "$prefix"); fi
-    if [[ {{mode}} == provider ]]; then args+=(--rea /gnu/store/mwqz9kghrpy1jh2ny7xj2p3yw5m4slsj-taosc-llm-rea-6.8.0/bin/rea --session-feedback --provider-env "$project/.env" --pi-sdk-root "$project/thirdparty/pi"); fi
+    if [[ {{mode}} == llm ]]; then args+=(--rea /gnu/store/mwqz9kghrpy1jh2ny7xj2p3yw5m4slsj-taosc-llm-rea-6.8.0/bin/rea --session-feedback --provider-env "$project/.env" --pi-sdk-root "$project/thirdparty/pi"); fi
     exec uv run --project "$project" taosc-llm-run "${args[@]}"
 
 

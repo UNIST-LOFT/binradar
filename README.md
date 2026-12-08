@@ -1,260 +1,192 @@
-# BinRadar: Patch Verification for Binary Patching Tools
-```shell
+# BinRadar
+
+Binary-only patch verification, test generation, Single-first patch selection,
+and extended observation planning for binary patching tools.
+
+> **Evidence boundary:** Candidate generation, Single-first selection, and
+> observation planning are diagnostic or preparation stages—not proof of repair.
+> Only a completed BinRadar `FINAL` verification run evaluates patch candidates
+> against concrete and mutation tests.
+
+---
+
+## Quick Setup
+
+### Prerequisites
+- Linux x86-64 (Ubuntu 22.04 Docker recommended; see `docker/fuzzolic-runner/Dockerfile.Ubuntu2204v2`)
+- [`uv`](https://docs.astral.sh/uv/) (Python 3.10+), [`just`](https://github.com/casey/just), GNU `parallel` (for batch runs)
+- [GNU Guix](https://guix.gnu.org/manual/en/html_node/Installation.html) configured with `utils/channels.scm` (`guix pull --channels=utils/channels.scm`)
+
+### Clone and install
+```sh
 git clone https://github.com/UNIST-LOFT/binradar.git
 cd binradar
-git checkout fuzzer-only
 git submodule update --init --recursive
-docker build --build-arg UID=$(id -u) --build-arg GID=$(id -g) -t fuzzolic:2204 -f docker/fuzzolic-runner/Dockerfile.Ubuntu2204v2 .
-```
-
-## Prerequisites
-First, install guix and add the necessary channels. (Check [guix installation guide](https://guix.gnu.org/manual/en/html_node/Installation.html) for more details.)
-Necessary channels are provided in `utils/channels.scm`. You can copy it to `~/.config/guix/channels.scm` or specify it with `--channels-file` option when you run `guix pull`.
-```shell
-guix pull
-guix build taosc
-```
-
-Then, install [just](https://github.com/casey/just).
-
-Now you can run `just taosc` in the target benchmark directory to generate patches with TAOSC.
-
-[More instructions to run TAOSC](./docs/PATCHGEN.md)
-
-
-## Python package and commands
-
-From the repository root:
-
-```shell
 uv sync --locked
+```
+
+Verify the CLI installation:
+```sh
 uv run binradar --help
-uv run binradar-setup setup -w /path/to/workdir
-# Equivalent main entrypoints:
-uv run python -m binradar --help
-uv run binradar.py --help
+uv run binradar-select-patch --help
+uv run binradar-plan-observations --help
 ```
 
-The root scripts are thin CLI wrappers; implementations live in the `binradar`
-package. Import reusable code through that namespace:
-
-```python
-from binradar import binradar_verifier
-from binradar.binradar_evidence import read_binradar
-from binradar.binradar_feedback_bundle import load_bundle
+*(Optional)* Build the runner Docker image:
+```sh
+docker build --build-arg UID=$(id -u) --build-arg GID=$(id -g) \
+  -t fuzzolic:2204 -f docker/fuzzolic-runner/Dockerfile.Ubuntu2204v2 .
 ```
 
-Do not execute `binradar/cli.py` directly or put `binradar/` on
-`PYTHONPATH`. From another directory, use the installed commands or
-`uv run --project /path/to/checkout binradar ...`. The Python wheel does not
-bundle native tools or benchmark templates. Their checkout-relative defaults
-are centralized in `binradar/paths.py` for Guix store-path substitution; E9 uses
-`E9TOOL`/`E9COMPILE` overrides or lazy Guix lookup. See the
-[native deployment contract](agent-docs/BINRADAR.md#native-tool-and-resource-paths)
-and [CLI entrypoints](agent-docs/BINRADAR.md#python-package-and-cli-entrypoints). Rebuild existing Docker images for the new root wrappers.
+---
 
-Offline observation discovery is a separate opt-in command:
-`uv run binradar-plan-observations --help`. It produces `observation-plan.json`
-without changing normal execution or the runtime observation ABI; see the
-[analysis command contract](agent-docs/memo/extended-observation/1_TRACER_ANALYSIS.md#implemented-command).
+## Experiment Workflows
 
-## Usage
-```shell
+### Workflow 1: Single-First Selection + ERM Synthesis (Recommended)
+
+This is the synthesizer-independent pipeline. BinRadar owns corpus generation,
+Single-first selection, observation planning, and final verification; any ERM
+synthesizer (such as [`utils/taosc-llm`](utils/taosc-llm/README.md)) consumes
+the published `patch-selection.json` and `observation-plan.json`.
+
+```text
+1. taosc-init                 -> init workdir (patch location, weakness, destinations)
+2. br-gen-con                 -> original-only concrete corpus (out/br-gen-con)
+3. binradar-select-patch      -> fresh <workdir>-patch with patch-selection.json
+   ├─ Single accepted         -> run BinRadar FINAL verification
+   └─ ERM selected            -> 4. plan observations (observation-plan.json, BRCH v3)
+                              -> 5. synthesize predicate (no-llm / llm / other)
+                              -> 6. run BinRadar FINAL & collect results
+```
+
+#### Single subject (`benchmarks/loftix/<project>/<cve>`)
+```sh
+cd benchmarks/loftix/binutils/CVE-2017-14745
+
+# 1. Initialize upstream artifacts (rejects existing workdir)
+just taosc-init workdir-0.3.0-alpha.1-init
+
+# 2. Generate original-only concrete test corpus
+just br-gen-con workdir-0.3.0-alpha.1-init
+
+# 3. Run Single-first selection -> creates workdir-0.3.0-alpha.1-init-patch
+just binradar-select-patch workdir-0.3.0-alpha.1-init
+
+# 4. For selected ERM: plan extended observations once (reusable by all synthesizers)
+w=workdir-0.3.0-alpha.1-init-patch
+just post-patch plan "$w"
+
+# 5. Synthesize ERM predicates with taosc-llm (see utils/taosc-llm/README.md)
+just post-patch no-llm "$w"
+just post-patch llm "$w"
+```
+
+#### Batch cohort (`benchmarks/loftix`)
+Edit `exp.list` to choose target subjects (one `<project>/<cve>` per line), then run each stage:
+```sh
+cd benchmarks/loftix
+
+# Run Single-first selection across exp.list (creates <workdir>-patch per subject)
+just binradar-select-patch workdir-0.3.0-alpha.1-init exp.list 4
+
+# Inspect how many subjects selected ERM vs Single
+just post-patch-list workdir-0.3.0-alpha.1-init-patch exp.list
+
+# Run post-selection stages for the selected ERM cohort
+just post-patch plan   workdir-0.3.0-alpha.1-init-patch exp.list 4
+just post-patch no-llm workdir-0.3.0-alpha.1-init-patch exp.list 4
+just post-patch llm    workdir-0.3.0-alpha.1-init-patch exp.list 2
+```
+
+Batch logs are written under `benchmarks/loftix/logs/`. To aggregate synthesis
+results, see [`utils/taosc-llm/README.md`](utils/taosc-llm/README.md#result-collection).
+
+---
+
+### Workflow 2: Classic Taosc Patch Generation + BinRadar Verification
+
+Use this workflow when you already have candidate patches (e.g., from `taosc-fix`)
+and want to filter and verify them with BinRadar.
+
+#### Single subject
+```sh
 cd benchmarks/loftix/binutils/CVE-2017-14940
-# Run `just --list` for available commands
-just build
-# guix build binutils@2.29 # build buggy program
-just taosc
-# guix shell taosc -- taosc-fix 1 workdir input/poc "$(guix build binutils@2.29)/bin/nm" -l @@
-just setup
-# uv run /path/to/binradar/binradar-setup.py setup -w workdir
-just binradar-fo
-# ABS_WORKDIR=$(cd "workdir" && pwd); docker run -v $ABS_WORKDIR:/workdir -v /gnu/store:/gnu/store:ro -v /var/guix:/var/guix:ro --rm fuzzolic:2204 uv run /workspace/fuzzolic/binradar.py -w /workdir --run-prefix br-fo --less-strict --target-patches all --fuzzer-only
+
+just build          # build vulnerable binary via Guix
+just taosc          # run taosc-fix into workdir/
+just setup          # classify, build .brpatched/.brcached, run POC filter -> binradar.env
+just br             # run BinRadar directly (or `just binradar` via Docker)
+# Variants: `just br-all` (all survivors), `just br-fo` (fuzzer-only, less strict)
 ```
 
-For batch execution, you can run these commands in `benchmarks/loftix` directory:
-```shell
-# sudo apt install -y parallel
+#### Batch cohort (`benchmarks/loftix`)
+```sh
 cd benchmarks/loftix
 just build-all
-just list exp.list # You can edit exp.list to select benchmarks to run.
-just run taosc workdir exp.list 1       # taosc consumes multiple CPU cores
-just run setup workdir exp.list 20      # setup includes the POC behavioral filter
-just run binradar-fo workdir exp.list 20    # docker runner; use `just run br-fo workdir exp.list 20` to run without docker
-uv run ../../binradar-collect-results.py binradar --run-prefix br-fo --format tsv
-# Check the collected results in the `benchmarks/loftix/logs` directory.
+just run taosc workdir exp.list 1      # taosc uses multiple cores per subject
+just run setup workdir exp.list 20     # build artifacts + POC behavioral filter
+just run br-fo workdir exp.list 20     # local runner (or `binradar-fo` for Docker)
+
+# Collect verification results into benchmarks/loftix/logs/
+uv run binradar-collect-results binradar --exp exp.list --workdir workdir \
+  --run-prefix br-fo --format tsv
 ```
 
-### Configuration
-Binradar requires `binradar.env` file in work directory.
-```
-POC_INPUT="input/poc/nullderef"
-POC_DIR="input/poc"
-BINARY="nm"
-TEST_CMD="-l @@"
-PATCH_LOC="0x4585dd"
-TOTAL_PATCHES="10"
-PATCH_TYPE="generic-erm"
-TAOSC_TOTAL_PATCHES="30"
-FILTER_TOTAL_PATCHES="10"
-BRPATCHED_E9_EXCLUDE_RANGES="0x54b000-0x54c000,0x2cc7000-0x2cc9000,0x70000000-0x70006000,0x20e9e9000-0x20e9ea000"
-BRPATCHED_E9_RELOCATED_CALL_JUMPS="0x54b091:0x4d60a5:0x4d60aa,..."
-BRCACHED_E9_EXCLUDE_RANGES="0x54b000-0x54c000,0x2cc7000-0x2cc9000,0x70000000-0x70006000,0x20e9e9000-0x20e9ea000"
-BRCACHED_E9_RELOCATED_CALL_JUMPS="0x54b091:0x4d60a5:0x4d60aa,..."
-```
-This will be generated by `binradar-setup.py setup` (via `just setup`).
+---
 
-If you want to add more configuration, 
-you need to provide `config.env` file.
-For example, `benchmarks/loftix/binutils/CVE-2017-14940/config.env` contains:
-```
-POC_INPUT="input/poc/nullderef"
-POC_DIR="input/poc"
-BINARY="nm"
-TEST_CMD="-l @@"
-GUIX_SPEC="binutils@2.29"
-```
+## CLI Commands
 
-The configuration you should provide in `config.env` includes:
-- POC_INPUT: a test case that triggers the vulnerability (e.g., a crashing input)
-- POC_DIR: a directory containing poc inputs.
-- BINARY: the target binary to be patched and verified. Patched binary should be named as `nm.brpatched` in the same directory.
-- TEST_CMD: the command to run the test case with the binary. Use `@@` as a placeholder for the test case file path.
-- GUIX_SPEC: the guix package spec for the target binary (e.g., `binutils@2.29`). This is used for binradar to find the buggy binary in guix store. 
-If `GUIX_SPEC` is not given, then it uses `BINARY`. In that case, you should provide buggy program at `benchmarks/loftix/binutils/CVE-2017-14940/nm`.
+All implementations live in the `binradar` package; root `*.py` scripts are thin
+wrappers with identical behavior. From another directory, use `uv run --project /path/to/binradar <cmd>`.
 
-The following configurations should be provided for `binradar.env` (will be automatically generated by `binradar-setup.py setup`):
-- PATCH_LOC: the location of the patch (e.g., the address of the instruction to be patched)
-- TOTAL_PATCHES: the number of candidates compiled into `.brpatched` and executable by default. Patch id 0 is the original program; ids 1, 2, … are candidate patches. An empty `predicates` file yields `TOTAL_PATCHES=0`; the artifacts are still built and `binradar.py` handles the no-patch case.
-- FILTER_TOTAL_PATCHES: the number of candidates remaining after setup executes the POC behavioral filter. This can exceed `TOTAL_PATCHES` when `.brpatched` is capped; `--target-patches all` uses the full count only when `.brcached` and `brpatches.json` cover it.
-- `<PREFIX>_E9_EXCLUDE_RANGES` / `<PREFIX>_E9_RELOCATED_CALL_JUMPS`: the E9 runtime metadata of one artifact, stored under the artifact's prefix (`BRPATCHED_*` for `.brpatched`, `BRCACHED_*` for `.brcached`). `E9_EXCLUDE_RANGES` is the exact union of the E9 loader interval and every `RESERVE`/`TRAMPOLINE` map (never `REFACTOR` maps), serialized as canonical half-open `0x<start>-0x<end>` intervals. `E9_RELOCATED_CALL_JUMPS` is the comma-separated `jump:call-site:return` record list for every instrumented original call. The tracer process environment receives the unprefixed names; the orchestrator selects the prefixed pair of the artifact being executed and translates it.
+| Command | Purpose |
+|---|---|
+| `binradar` (`binradar.py`) | Run verification (`PROBE` -> `FUZZOLIC`/`DIRECTED`/`FUZZER`/`BINRADAR` + streaming `MINIMIZER`/`VERIFIER` -> `FINAL`) or corpus generation (`--generate-concrete`, `--generate-binradar`). |
+| `binradar-setup` (`binradar-setup.py`) | Classify patch family, build `.brpatched`/`.brcached` + E9 metadata, run POC behavioral filter, write `binradar.env`. |
+| `binradar-select-patch` (`binradar-select-patch.py`) | Synthesizer-independent Single-first selector: consumes `taosc-init` + `br-gen-con` and publishes fresh `*-patch` with schema-4 `patch-selection.json`. |
+| `binradar-plan-observations` (`binradar-plan-observations.py`) | Offline fault-to-patch tracer analysis producing `observation-plan.json` (registers, globals, deref chains, heap metadata). |
+| `binradar-collect-results` (`binradar-collect-results.py`) | Aggregate `binradar` or external-fuzzer (`sdfuzz`) evaluation runs across `exp.list` (`log`/`csv`/`tsv`). |
+| `binradar-evaluation` (`binradar-evaluation.py`) | Evaluate filtered patches against an external fuzzer's `queue/` and `crashes/`. |
+| `binradar-test` (`binradar-test.py`) | Run QASAN baseline sanity checks (`qasan` subcommand) across `exp.list`. |
+| `binradar-evidence-to-text` | Render structured SBSV verification evidence as human-readable text. |
+| `osprey-evaluation` | Experimental in-process OSPREY type-analysis evaluation. |
 
-All paths in the configuration should be relative to the working directory.
+### Output directories
+- By default, `binradar` writes numbered runs to `<workdir>/out/<run-prefix>-<run-id:05d>` and logs history in `<workdir>/out/progress.sbsv`.
+- Passing `-o DIR` / `--output DIR` writes directly into `DIR` (**replacing** any existing directory at `DIR`; stop processes using it first). Final verdicts are recorded in `<run_dir>/final.sbsv`.
+- Execution options: `--timeout SECONDS` (default `3600`), `--seq` (run producer phases sequentially), `--run-single-phase <phase>`, `--target-patches all`.
 
-### Output
-```shell
-cd benchmarks/loftix/binutils/CVE-2017-14940
-just binradar
-# docker run -v /path/to/benchmarks/loftix/binutils/CVE-2017-14940/workdir:/workdir -v /gnu/store:/gnu/store:ro -v /var/guix:/var/guix:ro --rm fuzzolic:2204 uv run /workspace/fuzzolic/binradar.py -w /workdir
-```
-Entrypoint is `binradar.py`. It will read the `binradar.env` file in the specified working directory and run the verification process. You can also specify other options as needed.
-Timeout can be given as `-t` or `--timeout` option (default: 3600 seconds).
+---
 
-Without `--output`, runs keep the existing `<workdir>/out/<run-prefix>-<run-id:05d>` layout
-and `<workdir>/out/progress.sbsv` progress history.
+## Subject Configuration
 
-`-o DIR` / `--output DIR` instead selects the **exact run directory**. An existing
-directory is deleted and recreated; `--run-prefix` and `--run-id` are ignored,
-with no numbered child directory appended. Relative paths use the invocation cwd.
-Stop processes using the old directory before replacement; this option is never
-a resume request. Workdir itself and its ancestors are rejected to protect inputs.
+Each benchmark subject provides a `config.env` (paths relative to the subject directory):
 
 ```sh
-uv run binradar -w benchmarks/loftix/jq/CVE-2023-50246/workdir-0.1.24 \
-  --generate-binradar --replay-server \
-  --output benchmarks/loftix/jq/CVE-2023-50246/workdir-0.1.24/out/br-gen-bin-00000
+POC_INPUT="input/poc/nullderef"
+POC_DIR="input/poc"
+BINARY="nm"
+TEST_CMD="-l @@"        # @@ is replaced with the input file path
+GUIX_SPEC="binutils@2.29"   # optional; omit if <BINARY> is provided directly
 ```
 
-With explicit output, `progress.sbsv`, `plt_info.txt`, logs and phase results are
-written directly into `DIR`. The progress records use identity `run/0`. 
-`[final] [done] [prefix {run_prefix}] [id {run_id}] [remaining_patches {remaining_patches}] [binradar_remaining_patches {binradar_remaining_patches}]` indicates the final result of the verification process, which is also written to `<run_dir>/final.sbsv`.
+`binradar-setup` reads `config.env` together with Taosc artifacts and generates
+`<workdir>/binradar.env` (patch location, patch counts, family type, and E9 runtime metadata).
 
-`minimizer.sbsv` is streamed: the minimizer appends each row holding `fcntl.flock(LOCK_EX)` across write+flush, and the verifier reads new rows with the same lock, so partial rows are never observed. The `[minimizer] [done] [time N]` row signals the end of the stream. While the producer phases run, the minimizer consumes atomically published testcase files (`.binradar-part` names are ignored) and logs `[minimizer] [done]` only after every producer has ended; a producer failure or a verifier failure leaves the stream without the done marker.
+---
 
-## Running scripts
-`binradar-setup.py` is the setup entry point (run via `just setup` in the working directory, or `uv run binradar-setup.py setup -w <workdir>`). One invocation classifies the patch family, builds bootstrap `.brpatched`/`.brcached` artifacts, probes the original binary with the POC, behaviorally filters every candidate, and rebuilds ERM artifacts from the compact survivor set. An empty `predicates` file remains valid and produces `TOTAL_PATCHES=0`.
+## Repository Layout & Documentation
 
-Multi-candidate generic/CWE-805 ERM filtering uses `.brcached` representatives and complete captured branch vectors; singleton/direct/specialized candidates use `.brpatched`. `filter.sbsv` records source ids, pass/fail decisions, and compact survivor ids and is regenerated on every setup invocation. `.brpatched` contains at most the top 30 survivors; multi-candidate ERM sets also retain every survivor in `.brcached` and `brpatches.json` for `--target-patches all`. `binradar.py` starts at PROBE and has no separate FILTER phase.
+- `binradar/` — Python orchestrator, verifier, setup, Single-first selector, observation planner, and result collectors. Import via `from binradar import ...` (do not put `binradar/` on `PYTHONPATH`).
+- `tracer/` — Modified QEMU 4.1.1 with symbolic execution, snapshot/forkserver, memcheck/provenance, observation analysis, and in-process OSPREY.
+- `solver/` — Path-constraint solver producing concrete test cases for `fuzzolic` and `directed`.
+- `LibAFL/` — `qemu_stacktrace` (concrete probe/minimizer/verifier) and `qemu_targeted_simple` (targeted coverage fuzzer).
+- `utils/taosc-llm/` — Prepared-evidence ERM predicate synthesizer (`no-llm`, `llm`, `manual`) and experiment runner.
 
-### binradar-collect-results.py
-The root `binradar-collect-results.py` wrapper collects results for the subjects in `exp.list` (one subject dir per line). Its implementation is `binradar/binradar_collect_results.py`, importable as `from binradar import binradar_collect_results`. After `uv sync --locked`, use the installed `binradar-collect-results` command or `python -m binradar.binradar_collect_results`. The old `benchmarks/scripts/` entrypoint is removed. It uses subcommands:
-- `binradar` (default; omitting the subcommand also works): collects binradar results from `<workdir>/out` (progress.sbsv + verifier.sbsv), plus the patch filter context from `<workdir>/filter.sbsv` (predicates evaluated/survived; a missing `[filter] [done]` marker is reported). Options: `--exp` (default `exp.list`), `--workdir` (default `workdir`), `--run-prefix` (default `run`), `--format log|csv|tsv` (default `log`), `--output <file>`.
-- `sdfuzz`: collects external-fuzzer evaluation results from `<workdir>/<fuzzer>` (output of `binradar-evaluation.py`): `final.sbsv` remaining patches and per-patch verdicts, `evaluation.log` testcase counts/errors, and the `<workdir>/filter.sbsv` context. Options: same shared options plus `--fuzzer` (default `sdfuzz`).
-
-Both subcommands share `-n`/`--no-subject-id` to omit the subject id column in csv/tsv output. Output goes to `benchmarks/loftix/logs/<cmd>-<timestamp>.<ext>` (or `--output <file>`); log uses full subject paths, csv/tsv use paths relative to the exp file directory.
-
-### binradar-evaluation.py
-`binradar-evaluation.py` evaluates binradar patches using test cases produced by an external fuzzer (e.g. sdfuzz). It is designed for a single subject; run it in parallel across subjects with `just eval-all` (or `just eval` for a single subject):
-
-```shell
-uv run binradar-evaluation.py --fuzzer sdfuzz --fuzz-out /path/to/work-sdfuzz/out --workdir /path/to/loftix/workdir
-```
-
-Options: `--fuzzer <name>` (output dir name under workdir, default `sdfuzz`), `--fuzz-out <dir>` (external fuzzer output dir containing `queue/` and `crashes/`), `--workdir <dir>` (binradar workdir with `binradar.env`, `<binary>.orig`, `<binary>.brpatched`), `--queue-dir`/`--crashes-dir` (defaults `queue`/`crashes`), `--probe-results <file>` (reuse a specific probe result; by default reuses the latest `workdir/out/*/probe-results.sbsv`, otherwise runs the probe), `--filter-results <file>` (reuse a specific filter result; by default reuses the latest `workdir/out/*/filter.sbsv`, otherwise runs the filter).
-
-Flow: probe (reused when possible) -> filter (patched binary + POC, keeps only patches that do not crash at the original fault address; reused when possible) -> minimizer on `<fuzz-out>/queue` + `<fuzz-out>/crashes` -> concrete verifier on the filtered patch candidates only -> final remaining-patches analysis.
-
-Outputs (relative to `--workdir`):
-- `<workdir>/<fuzzer>/minimizer/` — minimizer run dir (`minimized/` testcases, `minimizer.sbsv`)
-- `<workdir>/<fuzzer>/verified.sbsv` — concrete verifier result (only filtered patches)
-- `<workdir>/<fuzzer>/final.sbsv` — final result with `[final] [done] ... [remaining_patches ...] [binradar_remaining_patches ...]`
-- `<workdir>/<fuzzer>/probe-results.sbsv`, `filter.sbsv`, `evaluation.log`
-
-### binradar-test.py
-`binradar-test.py` runs tests on the benchmark subjects in `exp.list` (one subject dir per line, resolved relative to the exp file directory). It uses subcommands so it can be extended for other tests:
-
-```shell
-cd benchmarks/loftix
-python ../../binradar-test.py qasan [options]
-```
-
-Subcommand `qasan` runs the probe-style QASAN execution (`afl-qemu-trace --asan host`, `AFL_USE_QASAN=1`) against both `<binary>.orig` and `<binary>.brpatched` (with `PATCH_ID=0`, i.e. original behavior) for each subject and checks that QASAN detects the same crash (same fault address) on both binaries.
-
-Options: `--exp` (default `exp.list`), `--workdir` (default `workdir`), `--timeout` (default 180s per probe run), `--format log|csv|tsv` (default `log`), `--output <file>` (default `logs/qasan-<timestamp>.<ext>`), `--jobs N` (parallel subjects), `-n`/`--no-subject-id` (omit the subject id column in csv/tsv), `--verbose` (only with `--format=log`; adds a single-line reproduction command per probe: `cd <workdir> && ENV=...; <command>`).
-
-Verdicts:
-- PASS: same crash (same fault address) detected on both .orig and .brpatched
-- FAIL: patched binary does not crash, crashes at a different fault address, or the probe on .brpatched fails (timeout / no crash detected)
-- BASELINE-FAIL: the probe on .orig does not reproduce the crash; subject cannot be tested
-- SKIP: workdir / binary / poc input files missing
-
-## Structure
-### Orchestrator
-- `binradar.py`: thin CLI entry point for the verification process.
-- `binradar/cli.py`: CLI implementation and phase orchestration.
-- `binradar/binradar_verifier.py`: implementation of the verification logic.
-- `tracer/linux-user/osprey-{facts,relations,graph,rules,infer,decode,runtime}.c`: experimental in-process OSPREY path.
-
-These are main phases:
-1. PROBE: run the test cases with original binary to confirm the crash and collect information about the crash (e.g., fault address, patch function entrypoint, patch function hit count, etc.)
-2. FILTER: filter out patches that does not fix the crash.
-3. FUZZOLIC: run fuzzolic (concolic execution) with the original binary and the test cases to collect more concrete test cases.
-4. DIRECTED: run modified fuzzolic with the original binary and the test cases to collect more directed test cases.
-5. FUZZER: run simple binary-only fuzzer with the original binary and the test cases to collect more fuzzed test cases.
-6. MINIMIZER: remove redundant or non-reachable concrete test cases. Kept immutable testcase snapshots are copied into `minimized/` and recorded as `[testcase] [result]` rows in `minimizer.sbsv`; the final `[minimizer] [done] [time N]` row marks completion.
-7. VERIFIER: run patched binary with the collected test cases to check if the patch is correct. Hard failures reject the patch; a non-crashing execution whose branch vector differs from the original is retained as negative confidence evidence instead. It runs concurrently with the minimizer, streaming `[testcase] [result]` rows from `minimizer.sbsv` as they appear; a patch is rejected by the first hard failure and verified when none occurs before the minimizer ends.
-8. BINRADAR: binradar - directly mutate the memory state and check if the patch is correct.
-9. FINAL: finalize the verification process and save the results.
-
-Among these phases, `FUZZOLIC`, `DIRECTED`, `FUZZER` and `BINRADAR` are run in parallel by default, and `MINIMIZER`/`VERIFIER` run concurrently with each other — and concurrently with the testcase producers: the verifier consumes the minimizer's test cases as they are produced instead of waiting for the minimizer to finish first, and the minimizer discovers testcase files incrementally while `FUZZOLIC`/`DIRECTED`/`FUZZER` are still running instead of waiting for them to finish. Testcase writers publish atomically: the solver and AFL++ write `<final>.binradar-part`, close it, and rename/link it to the final name, and the minimizer ignores partial names; it also executes and stores the immutable bytes it captured at discovery time. The minimizer writes its `[minimizer] [done]` marker only after every producer phase has ended and a final scan has consumed every published testcase. Producer failures (tracer timeout, solver timeout/nonzero exit, unexpected early AFL++ exit; reaching the configured AFL++ phase deadline is normal) abort the minimizer and the verifier instead of silently verifying a truncated testcase set, and a verifier failure cooperatively cancels the minimizer. You can run the phases sequentially by specifying `--seq` option (minimizer and verifier remain concurrent with each other, and the minimizer uses snapshot mode since the producers have already finished). Also, you can specify which phases to run by using `--run-single-phase` option (`minimizer` and `verifier` are valid; `verifier` as a single phase replays a completed `minimizer.sbsv` and requires its done marker).
-
-### tracer
-Used for concolic execution (`fuzzolic`, `directed`) and `binradar`. Based on QEMU `4.1.1` with modifications for symbolic execution, memcheck/provenance, and type inference.
-
-Main modified files:
-- `tracer/linux-user/snapshot.c, h` — snapshot, forkserver, memory-region tracking (heap/stack/global), memcheck, syscall hooks, binradar patch manager
-- `tracer/linux-user/provenance.c, h` — runtime pointer-provenance shadow (register tags, memory shadow, object table, deferred fault)
-- `tracer/linux-user/e9-ranges.c, h` — strict `E9_EXCLUDE_RANGES` parser and membership checks
-- `tracer/linux-user/elfload.c` — main-binary text range, global registration, E9 metadata loading
-- `tracer/tcg/symbolic/symbolic.c, h` — symbolic engine: `Expr` pool, query queue, TB instrumentation, memcheck TB instrumentation, PLT model dispatch
-- `tracer/tcg/symbolic/symbolic-i386.c` — x86-64 instruction helpers (load/store/branch/cc/XMM/div)
-- `tracer/tcg/symbolic/models.c` — libc function models (`strcmp`, `strlen`, `memchr`, `memcmp`, allocators, `atoi`/`strtol` families)
-- `tracer/tcg/symbolic/symbolic-struct.h` — `Expr`, `Query`, shared-memory layout, mutation IPC
-- `tracer/tcg/symbolic/config.h` — `SymbolicConfig` (input injection mode, shm keys, PLT stubs, coverage tracer)
-- `tracer/tcg/symbolic/syscall.c` — per-syscall output-buffer sizes for symbolic memory tracking
-- `tracer/target/i386/translate.c` — provenance helper emission (`gen_prov_*`), call/ret instrumentation
-- `tracer/tcg/tcg.c` — `enable_symbolic_mode()`; `parse_translation_block` (symbolic) / `memcheck_instrument_tb` (memcheck-only)
-- `tracer/linux-user/syscall.c` — `snapshot_syscall` + `qemu_syscall_helper` on every syscall
-- `tracer/linux-user/osprey-{facts,relations,graph,rules,infer,decode,runtime}.c` — experimental in-process OSPREY path;
-
-- Forkserver: implemented (`snapshot_forkserver` in `snapshot.c`)
-- Type analyzer: OSPREY-style in-process type inference (`tracer/linux-user/osprey-*.c`, `BINRADAR_OSPREY_ENABLE=1`, BinRadar-only; the external Python analyzer and the analysis trace artifact were removed with the protocol v2/v3 cutover)
-- Memory modification: implemented in `tracer/tcg`
-
-### solver
-Used for solving path constraints and producing concrete test cases in `fuzzolic` and `directed`.
-
-### LibAFL
-`LibAFL/fuzzers/binary_only/qemu_stacktrace`: Used for `probe`, `minimizer`, and `verifier` phases. Run original or patched binary with the concrete test cases and get the results.
-
-`LibAFL/fuzzers/binary_only/qemu_targeted_simple`: Used for fuzzing in `fuzzer` phase. Collect test cases that can reach the patch location. Fuzzing is done using simple coverage-based fuzzing strategies.
+### Detailed References
+- [BinRadar orchestrator, setup & selector contract](agent-docs/BINRADAR.md) (see also [Single-first patch selection](agent-docs/BINRADAR.md#single-first-patch-selection) and [native deployment paths](agent-docs/BINRADAR.md#native-tool-and-resource-paths))
+- [Experiment scripts & cohort recipes](agent-docs/info/EXPERIMENT_SCRIPTS.md)
+- [Taosc generation & Loftix recipes](agent-docs/TAOSC.md) / [Patch families & handoff](agent-docs/PATCHGEN.md)
+- [Tracer, solver & OSPREY internals](agent-docs/TRACER.md)
+- [Observation analysis command contract](agent-docs/memo/extended-observation/1_TRACER_ANALYSIS.md#implemented-command)
+- [Taosc-LLM synthesizer guide](utils/taosc-llm/README.md)

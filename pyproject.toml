@@ -1,6 +1,6 @@
 [project]
 name = "binradar"
-version = "0.2.0"
+version = "0.4.0"
 description = "BinRadar verification pipeline and reusable analysis tools"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -19,6 +19,7 @@ binradar-evidence-to-text = "binradar.binradar_evidence_to_text:main"
 binradar-test = "binradar.binradar_test:main"
 osprey-evaluation = "binradar.osprey_evaluation:main"
 binradar-plan-observations = "binradar.plan_observations:main"
+binradar-select-patch = "binradar.patch_selection:main"
 
 [build-system]
 requires = ["setuptools>=68"]

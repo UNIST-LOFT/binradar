@@ -71,6 +71,20 @@ resume cmd workdir="workdir" argfile="exp.list" jobs="50":
 
 selected_patch_workdir := "workdir-0.3.0-alpha.1-init-patch"
 
+# Forward selector options unchanged to each subject; each output must be fresh.
+[positional-arguments]
+binradar-select-patch workdir="workdir-0.3.0-alpha.1-init" argfile="exp.list" jobs="1" concrete_run=(workdir + "/out/br-gen-con") *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    work=$1; subjects=$2; jobs=$3; concrete=$4; shift 4
+    [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { echo 'jobs must be a positive integer' >&2; exit 2; }
+    log="logs/binradar-select-patch"
+    mkdir -p "${log}-results"
+    parallel --tag -k -j "$jobs" --joblog "$log.tsv" \
+        --results "${log}-results/{= s!/!_!g =}" --quote \
+        just --justfile '{}/Justfile' binradar-select-patch "$work" "$concrete" "$@" \
+        :::: "$subjects"
+
 # Inventory only: each runner authenticates the selection, corpus and supplied plan.
 [positional-arguments]
 post-patch-list workdir=selected_patch_workdir argfile="exp.list":
@@ -104,12 +118,12 @@ post-patch-list workdir=selected_patch_workdir argfile="exp.list":
         sys.exit('No selected ERM subjects to run')
     print(*eligible, sep='\n')
 
-# Run one stage for the selected ERM cohort. Provider calls require the explicit provider stage.
+# Run one stage for the selected ERM cohort. Provider calls require the explicit llm stage.
 post-patch stage workdir=selected_patch_workdir argfile="exp.list" jobs="1" plan_run=(workdir + "/out/observations"):
     #!/usr/bin/env bash
     set -euo pipefail
     stage={{quote(stage)}}; work={{quote(workdir)}}; plan_run={{quote(plan_run)}}; jobs={{quote(jobs)}}
-    case "$stage" in plan|no-llm|provider) ;; *) echo 'Expected stage: plan, no-llm or provider' >&2; exit 2 ;; esac
+    case "$stage" in plan|no-llm|llm) ;; *) echo 'Expected stage: plan, no-llm or llm' >&2; exit 2 ;; esac
     [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { echo 'jobs must be a positive integer' >&2; exit 2; }
     case "/$plan_run/" in //*|*/../*) echo 'plan_run must be relative to each subject' >&2; exit 2 ;; esac
     subjects=$(just post-patch-list "$work" {{quote(argfile)}})
