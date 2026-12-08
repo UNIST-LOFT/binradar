@@ -1515,7 +1515,7 @@ def synthetic_collection(tmp_path, monkeypatch):
 
     monkeypatch.setattr(paths, "TRACER_BIN", str(binary))
     monkeypatch.setattr(paths, "find_models_command", lambda *args, **kwargs: ["models"])
-    monkeypatch.setattr(observation_plan, "_allocator_calls", lambda *args: [])
+    monkeypatch.setattr(observation_plan, "_allocator_routes", lambda *args, **kwargs: ([], []))
     monkeypatch.setattr(planner, "plan_observations", analyze)
     monkeypatch.setattr(planner, "_TraceBudget", TrackedBudget)
     monkeypatch.setattr(planner, "_MAX_TRACE_BYTES", 1024 * 1024)

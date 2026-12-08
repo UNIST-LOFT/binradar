@@ -1083,6 +1083,19 @@ def resident_audit_guest(tmp_path):
     return run
 
 
+def test_real_resident_unsupported_syscall_flood_logs_only_first(resident_audit_guest):
+    text = resident_audit_guest(
+        "", "mov $4096, %r15\naudit_flood:\n" +
+        _audit_guest_syscall(39) +
+        "dec %r15\njnz audit_flood\n")
+    violations = _audit_log_events(text, "replay", "unsupported-syscall")
+    assert len(violations) == 1, text
+    assert int(violations[0]["nr"]) == 39
+    assert violations[0]["diagnostics"] == "first-only"
+    assert _audit_log_events(text, "replay", "coverage") == [
+        {"retained": "0", "status": "unavailable", "reason": "no-retained-mutations"}]
+
+
 def _audit_open(path, flags=0):
     return (_audit_guest_syscall(2, f"${path}", f"${flags}", "$384") +
             "test %rax, %rax\njs audit_fail\nmov %rax, %r12\n")
@@ -1225,10 +1238,11 @@ def test_real_resident_audit_rejects_changed_input_capability(
     audits = _audit_log_events(text, "replay", "audit")
     assert len(audits) == 1 and audits[0]["unsupported"] == "false", text
     violations = _audit_log_events(text, "replay", "unsupported-syscall")
-    reads = [row for row in violations if int(row["nr"]) == 0]
-    assert len(reads) == 1, text
-    assert int(reads[0]["ret"]) == expected_read
-    assert int(reads[0]["errno"]) == 0
+    # The capability-changing operation is already unsupported; later read
+    # diagnostics are suppressed, but its real result is asserted by the guest.
+    assert len(violations) == 1, text
+    assert int(violations[0]["nr"]) == (72 if change == "flags" else 33)
+    assert violations[0]["diagnostics"] == "first-only"
 
 
 @pytest.mark.parametrize("kind,number,expected", [
@@ -1356,13 +1370,15 @@ def test_real_resident_protocol_reports_ready_after_finish(
 
 
 @pytest.mark.parametrize("failure", [
-    "unsupported-external-state", "timeout", "predicate-trap",
+    "missing-oracle", "unsupported-external-state", "timeout", "predicate-trap",
     "predicate-trap-timeout", "predicate-trap-unsupported", "corrupt-predicate-trap",
     "corrupt-text-predicate-trap",
 ])
 def test_real_resident_ignored_observations_never_admit_capture_or_cache(tmp_path, failure):
-    """A harmless instrumented normal guest retains a real global mutation.
+    """A harmless instrumented guest retains a real global mutation.
 
+    Normal baseline explicitly tests missing-oracle no-fork; other cases use
+    an intentional benign UD2 as the independent artifact-baseline oracle.
     The trap variants emit the actual constant-division descriptor's br=2 in
     both channels, optionally followed by a deadline, unsupported operation or
     corrupt trailing capture. No provider, solver or vulnerability is involved.
@@ -1432,7 +1448,7 @@ __asm__(
     "replay_emit:\n"
 #elif defined(REPLAY_TIMEOUT)
     "cmpl $0,(%r14)\njne replay_spin\n"
-#else
+#elif !defined(REPLAY_NO_ORACLE)
     "mov $39,%eax\nsyscall\n" /* real unsupported external-state observation */
 #endif
     "mov 4(%r14),%eax\nadd $48,%al\nmov %al,patch_row+25(%rip)\n"
@@ -1454,7 +1470,13 @@ __asm__(
 #endif
     "replay_exit:\n"
 #endif
+#ifndef REPLAY_NO_ORACLE
+    /* Intentional benign UD2 supplies the independent artifact-baseline
+     * oracle; no original-PROBE fault or vulnerable subject is involved. */
+    "ud2\n"
+#else
     "xor %edi,%edi\nmov $60,%eax\nsyscall\n"
+#endif
     "replay_spin:\njmp replay_spin\n"
     "replay_fail:\nmov $92,%edi\nmov $60,%eax\nsyscall\n"
     ".data\npatch_row: .ascii \"[patch] [id 0] [br 0] [v 0]\\n\"\n"
@@ -1465,6 +1487,8 @@ __asm__(
     guest = tmp_path / "ignored-replay"
     command = ["cc", "-nostdlib", "-static", "-no-pie", "-fno-stack-protector",
                "-fno-builtin", "-O0", "-o", str(guest), str(source)]
+    if failure == "missing-oracle":
+        command.insert(1, "-DREPLAY_NO_ORACLE")
     if failure == "timeout":
         command.insert(1, "-DREPLAY_TIMEOUT")
     if "predicate-trap" in failure:
@@ -1488,7 +1512,8 @@ __asm__(
     env = {
         "PATH": os.environ["PATH"], "NO_EXTERNAL_SOLVER": "1",
         "BINRADAR_FORKSERVER_ENABLE": "1", "BINRADAR_ENTRYPOINT": entrypoint,
-        "BINRADAR_FORKSERVER_CHILD_TIMEOUT": "1", "BINRADAR_OSPREY_ENABLE": "0",
+        "BINRADAR_FORKSERVER_CHILD_TIMEOUT": "3", "BINRADAR_OSPREY_ENABLE": "0",
+        "BINRADAR_REPLAY_CHILD_TIMEOUT": "1",
         "BINRADAR_MEMCHECK_ENABLE": "1",
         "BINRADAR_TRACE_FILE": "none", "BINRADAR_TRACER_LOG_FILE": str(log),
         "SYMBOLIC_INJECT_INPUT_MODE": "FROM_FILE", "SYMBOLIC_TESTCASE_NAME": "/dev/null",
@@ -1505,35 +1530,46 @@ __asm__(
         executor = session.start_tracer(
             mode="binradar", env=env, workdir=str(tmp_path), rundir=str(tmp_path),
             binary=str(guest), test_cmd="", testcase="/dev/null", replay_mode=True)
+        generation_runs = 0
         for _ in range(8):
             summary = executor.run()
+            generation_runs += summary.representative_runs
             if summary.retained_mutations:
                 break
             assert not summary.terminal, log.read_text()
         info = executor.finish_generation()
         assert info["mutation_ids"], log.read_text()
+        assert info["retained_mutations"] == len(info["mutation_ids"]) == summary.retained_mutations
         before = set(replay_dir.iterdir()) if replay_dir.exists() else set()
         trapping = failure.startswith("predicate-trap")
         corrupt = failure.startswith("corrupt-")
         descriptor = "/p1p0" if trapping or corrupt else "p1"
-        # An unsupported operation permanently retires the plan's execution
-        # capability; the first authenticated trap still wins over that audit.
-        repeats = 1 if failure == "predicate-trap-unsupported" else 2
-        for _ in range(repeats):
-            result = executor.request_replay_case(info["mutation_ids"][0], descriptor, 5)
+        # Exact diagnostic negatives never advertise admitted cache results.
+        # Previously authenticated traps survive a later external-state audit.
+        requests = ([(mutation, candidate) for mutation in info["mutation_ids"]
+                     for candidate in ("p1", "/p1p0", "Ap0/p1p0")]
+                    if failure == "missing-oracle" else
+                    [(info["mutation_ids"][0], descriptor)] * 2)
+        if failure == "timeout":
+            # Boolean-equivalent is not full-vector evidence when the first
+            # capture was incomplete. Only the exact descriptor may skip fork.
+            requests += [(info["mutation_ids"][0], "Op1p0")] * 2
+        for mutation, candidate in requests:
+            result = executor.request_replay_case(mutation, candidate, 5)
             assert result.outcome == (binradar_runtime.ReplayOutcome.UNAVAILABLE
-                                      if trapping or corrupt else binradar_runtime.ReplayOutcome.IGNORED)
+                                      if trapping or corrupt or failure == "missing-oracle"
+                                      else binradar_runtime.ReplayOutcome.IGNORED)
             expected_reason = ("predicate-trap" if trapping else
-                               "incomplete-observation" if corrupt else failure)
+                               "incomplete-observation" if corrupt or failure == "missing-oracle"
+                               else failure)
             assert binradar_runtime.protocol_enum_name(result.reason) == expected_reason
             assert result.source == "executed" and result.capture is None
         if failure in ("predicate-trap", "predicate-trap-timeout"):
             guarded = executor.request_replay_case(info["mutation_ids"][0], "Ap0/p1p0", 5)
-            # This harmless baseline has no target-crash oracle: a normal
-            # guarded run is unavailable, never a fabricated repair verdict.
-            expected = "timeout" if failure.endswith("timeout") else "incomplete-observation"
-            assert binradar_runtime.protocol_enum_name(guarded.reason) == expected
-            assert guarded.capture is None
+            # This independently guarded zero vector reuses the complete
+            # generation representative, never the failed candidate prefix.
+            assert guarded.outcome == binradar_runtime.ReplayOutcome.TARGET_CRASH
+            assert guarded.source == "cache" and guarded.capture is not None
         assert (set(replay_dir.iterdir()) if replay_dir.exists() else set()) == before
         executor.shutdown_replay()
         executor.process.wait(timeout=10)
@@ -1541,8 +1577,12 @@ __asm__(
     if failure in ("unsupported-external-state", "predicate-trap-unsupported"):
         assert _audit_log_events(log.read_text(), "replay", "unsupported-syscall")
     elif failure in ("timeout", "predicate-trap-timeout"):
-        assert len(_audit_log_events(log.read_text(), "forkserver", "child-timeout")) == (
-            3 if failure == "predicate-trap-timeout" else 2)
+        replay_runs = 2 if failure == "timeout" else 1
+        assert len(_audit_log_events(log.read_text(), "forkserver", "child-timeout")) == replay_runs
+        assert len(_audit_log_events(log.read_text(), "forkserver", "wait-child")) == generation_runs + replay_runs
+    if failure == "missing-oracle":
+        assert len(_audit_log_events(log.read_text(), "forkserver", "wait-child")) == generation_runs
+        assert not _audit_log_events(log.read_text(), "replay", "unsupported-syscall")
 
 
 def make_resident_executor(tmp_path, monkeypatch, fake_script, mode="resident"):

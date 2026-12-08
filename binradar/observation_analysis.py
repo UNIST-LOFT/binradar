@@ -1314,12 +1314,16 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
 
     Both perturbations are required per case. Scalar-GPR collisions and
     case-weighted population separation rank paths, never gate slicing.
-    Direct-fault paths remain fallback ingredients without measured separation;
-    without normals, other resolved fault-slice paths remain available too.
+    Direct-fault bounds and varying direct values remain fallback ingredients
+    without measured separation. Constant scalar/global paths with complete
+    normal-contrast discovery are excluded; incomplete discovery or absent
+    normals preserves direct-fault fallback without inventing separation votes.
     Initialization shadow gaps warn locally; empirical perturbation differences
     and unresolved dependencies exclude only affected candidates/origins.
-    allocator_returns, when supplied, limits allocator-site roots to hookable
-    return PCs; other roots do not depend on allocator-site proof.
+    allocator_returns, when supplied, certifies main allocator-entry visibility:
+    allocator-site roots and every sampled heap_meta object must use these exact
+    return PCs. Payload roots need no allocator-site proof. Metadata preserves
+    its allocator_ret_pcs for setup; DSO/unproved routes are explicit rejections.
     deadline is an absolute time.monotonic() deadline. checkpoint synchronously
     consumes a borrowed plan containing only fully evaluated slots; intermediate
     plans are explicitly partial. Neither callback nor deadline renews a budget.
@@ -1589,6 +1593,15 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
         if reason:
             entry.update(reason=reason, values=values)
             return
+        if slot["kind"] == "heap_meta":
+            sites = {value[2][1] for value in values
+                     if value[2] is not None and value[2][0] == "heap"}
+            if allocator_returns is not None and not sites <= allocator_returns:
+                entry.update(reason="unsupported_runtime_allocator", values=values)
+                return
+            # Exact original return boundaries, not runtime heap addresses or
+            # a claim that every allocation in this process is visible.
+            entry["allocator_ret_pcs"] = [hex(site) for site in sorted(sites - {None})]
         separation = 0
         availability = False
         for indexes in collision_groups:
@@ -1634,8 +1647,22 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                         for label in sorted(entry["labels"]):
                             record_unresolved(visit, label[4], reason, fault_reference)
             role = min((label[0] for label in entry["labels"]), key=_ROLE.__getitem__)
-            if reason is None and entry["tier"] == 3 and outcomes.get("normal") and role != "direct_fault":
-                reason = "non_separating_populations"
+            if reason is None and entry["tier"] == 3 and outcomes.get("normal"):
+                # Bounds metadata is meaningful direct-fault context even at
+                # one invariant requested size. Constant scalar/global paths
+                # with complete normal contrasts add no separation. Missing
+                # visits/discovery coverage cannot establish that exclusion:
+                # preserve proved direct-fault ingredients without inventing
+                # value votes for an unmatched or omitted fault snapshot.
+                direct_bounds = role == "direct_fault" and entry["slot"]["kind"] == "heap_meta"
+                varying_direct = role == "direct_fault" and len({
+                    value[:2] for value in entry["values"]}) > 1
+                unmeasured_direct = role == "direct_fault" and not plan["discovery_complete"]
+                if not direct_bounds and not varying_direct and not unmeasured_direct:
+                    reason = "non_separating_populations"
+            if reason == "unsupported_runtime_allocator":
+                diagnose("unsupported_runtime_allocator", candidate=entry["slot"],
+                         limitation="DSO-internal or otherwise unhooked allocations lack runtime heap metadata")
             if reason:
                 rejected.append({"candidate": entry["slot"], "reason": reason})
                 continue
@@ -1684,6 +1711,8 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                 continue
             slots.append(dict(entry["slot"], id=len(selected), slice_role=entry["role"],
                               evidence_complete=True,
+                              **({"allocator_ret_pcs": entry["allocator_ret_pcs"]}
+                                 if entry["slot"]["kind"] == "heap_meta" else {}),
                               semantic_kind="size_or_index" if entry["slot"]["kind"] == "heap_meta" else "scalar",
                               nullable_observed=any(v[0] == "NULL" for v in entry["values"]),
                               availability_discriminating=entry["availability"],

@@ -52,12 +52,12 @@ _run-synthesis mode workdir observation_plan run_prefix="":
     work={{quote(workdir)}}
     plan={{quote(observation_plan)}}
     project={{quote(FUZZOLIC_ROOT + "/utils/taosc-llm")}}
-    args=(--subject "$PWD" --workdir "$work" --mode {{mode}} --rea /gnu/store/mwqz9kghrpy1jh2ny7xj2p3yw5m4slsj-taosc-llm-rea-6.8.0/bin/rea)
+    args=(--subject "$PWD" --workdir "$work" --mode {{mode}})
     if [[ -n "$plan" ]]; then args+=(--observation-plan "$plan");
     elif [[ ! -e "$work/patch-selection.json" ]]; then args+=(--concrete-run "$work/out/br-gen-con"); fi
     prefix={{quote(run_prefix)}}
     if [[ -n "$prefix" ]]; then args+=(--run-prefix "$prefix"); fi
-    if [[ {{mode}} == provider ]]; then args+=(--session-feedback --provider-env "$project/.env" --pi-sdk-root "$project/thirdparty/pi"); fi
+    if [[ {{mode}} == provider ]]; then args+=(--rea /gnu/store/mwqz9kghrpy1jh2ny7xj2p3yw5m4slsj-taosc-llm-rea-6.8.0/bin/rea --session-feedback --provider-env "$project/.env" --pi-sdk-root "$project/thirdparty/pi"); fi
     exec uv run --project "$project" taosc-llm-run "${args[@]}"
 
 

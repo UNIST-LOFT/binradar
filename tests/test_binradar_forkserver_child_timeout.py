@@ -99,6 +99,47 @@ def test_fuzzolic_mode_does_not_enable_forkserver(tmp_path):
     assert "BINRADAR_FORKSERVER_CHILD_TIMEOUT" not in env
 
 
+@pytest.mark.parametrize("value", ["0", "-1", "2.5", "nan", "inf", "invalid", "2147483648"])
+def test_replay_cap_rejects_invalid_values_before_preparation(tmp_path, value):
+    env = {
+        "BINRADAR_OUTDIR": str(tmp_path / "out"),
+        "BINRADAR_TIMEOUT": "3600", "BINARY": "bin", "POC_INPUT": "poc",
+        "TEST_CMD": "@@", "PATCH_LOC": "0x1234", "TOTAL_PATCHES": "1",
+        "BINRADAR_REPLAY_CHILD_TIMEOUT": value,
+    }
+    with pytest.raises(ValueError, match="BINRADAR_REPLAY_CHILD_TIMEOUT"):
+        binradar_config.RunConfig.from_environment(str(tmp_path), env)
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("value,expected", [(None, "60"), ("2", "2"), ("2147483647", "2147483647")])
+def test_replay_cap_is_resolved_separately_from_generation(tmp_path, value, expected):
+    env = {
+        "BINRADAR_OUTDIR": str(tmp_path / "out"),
+        "BINRADAR_TIMEOUT": "3600", "BINARY": "bin", "POC_INPUT": "poc",
+        "TEST_CMD": "@@", "PATCH_LOC": "0x1234", "TOTAL_PATCHES": "1",
+        "BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP": "900",
+    }
+    if value is not None:
+        env["BINRADAR_REPLAY_CHILD_TIMEOUT"] = value
+    config = binradar_config.RunConfig.from_environment(str(tmp_path), env)
+    base = binradar_config.build_base_environment(config, "unused-plt")
+    phase = binradar_config.PhaseEnvironmentConfig(
+        timeout=3600, forkserver_child_timeout=900,
+        reverse_directed=False, active_patch_count=1)
+    for mode in ("binradar", "directed", "fuzzolic"):
+        resolved = binradar_config.build_phase_environment(
+            mode, str(tmp_path), base, phase,
+            inherited_environment={"BINRADAR_REPLAY_CHILD_TIMEOUT": "999"})
+        if mode == "binradar":
+            assert resolved["BINRADAR_REPLAY_CHILD_TIMEOUT"] == expected
+            assert resolved["BINRADAR_FORKSERVER_CHILD_TIMEOUT"] == "900"
+        else:
+            assert "BINRADAR_REPLAY_CHILD_TIMEOUT" not in resolved
+    worker = binradar_config.build_worker_environment(config, base)
+    assert "BINRADAR_REPLAY_CHILD_TIMEOUT" not in worker
+
+
 def test_from_env_reads_the_cap_env_key(tmp_path):
     env = {
         "BINRADAR_OUTDIR": str(tmp_path),

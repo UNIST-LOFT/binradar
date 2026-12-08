@@ -199,7 +199,9 @@ void brobs_alloc_entry(uint32_t kind, uint64_t rdi, uint64_t rsi,
 	brobs_lock();
 	/* A canonical non-PIE PLT address can also be called from inside libc.
 	 * Only a matching armed main CALL has an observable return boundary.
-	 * Never adopt a DSO-internal entry or reinterpret its caller's RAX. */
+	 * Setup arms proved direct/wrapper routes and exact required indirect
+	 * returns, not every indirect CALL. An unarmed entry is not dead-object
+	 * evidence: never adopt a DSO-internal entry or its caller's RAX. */
 	if (kind == 3) brobs_retire(rdi);
 	if (stack_pointer > UINT64_MAX - 8 || brobs_call_overflow || !brobs_call_depth) {
 		if (kind == 2) brobs_forget_realloc(rdi);

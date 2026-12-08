@@ -264,7 +264,7 @@ def build_cached_binary(
                 f"cannot create {output.name}")
 
     e9_metadata = extract_e9_runtime_metadata(
-        brcached, metadata, original_binary, int(patch_loc, 0))
+        brcached, metadata, original_binary, int(patch_loc, 0), require_qemu_compatible=True)
     publish_artifact_observations(brcached, original_binary)
     if persist_metadata:
         persist_e9_metadata(workdir, "brcached", e9_metadata)
@@ -1347,6 +1347,7 @@ def parse_e9patch_config(path: Path) -> Dict:
         "loader_base": base,
         "loader_size": loader_size,
         "entry": entry,
+        "num_traps": num_traps,
         "maps": [],
         "reserves": [],
         "trampolines": [],
@@ -1409,6 +1410,8 @@ def extract_e9_runtime_metadata(
     metadata_path: Optional[Path] = None,
     original_binary: Optional[Path] = None,
     patch_addr: Optional[int] = None,
+    *,
+    require_qemu_compatible: bool = False,
 ) -> E9RuntimeMetadata:
     """Extract the exact E9 runtime metadata of one patched artifact.
 
@@ -1417,12 +1420,21 @@ def extract_e9_runtime_metadata(
     maps execute relocated original instructions at original virtual
     addresses and are never excluded.  An excluded map with the absolute
     flag set is rejected: the current setup only emits relative mappings,
-    and applying load_bias to an absolute address would be wrong.
+    and applying load_bias to an absolute address would be wrong. Builders set
+    require_qemu_compatible before publishing authority: current QEMU loaders
+    cannot execute any B0 trap's required seccomp filter. Identity-only decoding
+    may still inspect those artifacts without authorizing their execution.
     """
     # Invalidate first: malformed or stale producer evidence must never
     # leave an earlier sidecar available to a consumer.
     Path(str(patched_binary) + ".e9map.json").unlink(missing_ok=True)
     cfg = parse_e9patch_config(patched_binary)
+    if require_qemu_compatible and cfg["num_traps"]:
+        Path(str(patched_binary) + ".brobs.json").unlink(missing_ok=True)
+        raise ValueError(
+            f"QEMU-incompatible E9 artifact {patched_binary.name}: "
+            f"num_patched_B0={cfg['num_traps']} requires loader seccomp support; "
+            "required hooks were not dropped; regenerate a trap-free artifact")
     loader_base = cfg["loader_base"]
     loader_size = cfg["loader_size"]
     ranges: List[Tuple[int, int]] = [
@@ -1567,6 +1579,7 @@ def prepare_patch(
             metadata_path,
             original_binary,
             int(patch_addr, 0),
+            require_qemu_compatible=True,
         )
         binradar_utils.set_e9_metadata(
             binradar_env, "brpatched",
@@ -1592,6 +1605,7 @@ def prepare_patch(
                 metadata_path if metadata_path.exists() else None,
                 original_binary,
                 patch_addr,
+                require_qemu_compatible=True,
             )
             binradar_utils.set_e9_metadata(
                 binradar_env, "brpatched",
@@ -1722,6 +1736,7 @@ def prepare_patch(
         metadata_path,
         original_binary,
         int(patch_addr, 0),
+        require_qemu_compatible=True,
     )
     binradar_utils.set_e9_metadata(
         binradar_env, "brpatched",
@@ -1739,14 +1754,19 @@ def _validate_setup_timeouts(env: Dict[str, str]) -> None:
                  "BINRADAR_PROBE_TRACER_TIMEOUT"):
         if name in env:
             binradar_utils.parse_positive_timeout(name, env[name])
-    child_cap_key = "BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP"
-    if child_cap_key in env:
+    for name in ("BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP", "BINRADAR_REPLAY_CHILD_TIMEOUT"):
+        if name not in env:
+            continue
+        value = env[name]
+        replay = name == "BINRADAR_REPLAY_CHILD_TIMEOUT"
         try:
-            child_cap = int(env[child_cap_key])
+            seconds = int(value)
         except ValueError as exc:
-            raise ValueError(f"{child_cap_key} must be a positive integer in seconds") from exc
-        if child_cap <= 0:
-            raise ValueError(f"{child_cap_key} must be a positive integer in seconds")
+            raise ValueError(f"{name} must be a positive integer in seconds") from exc
+        if seconds <= 0 or (replay and (not re.fullmatch(r"[0-9]+", value)
+                                       or seconds > (1 << 31) - 1)):
+            raise ValueError(f"{name} must be a positive integer in seconds"
+                             + (" <= 2147483647 (decimal)" if replay else ""))
 
 
 def _copy_missing_poc(source: str, destination: str) -> str:

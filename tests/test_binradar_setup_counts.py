@@ -305,7 +305,7 @@ def test_setup_persists_new_env_keys(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("name", [
     "BINRADAR_QEMU_EXEC_TIMEOUT", "BINRADAR_PROBE_TRACER_TIMEOUT",
-    "BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP"])
+    "BINRADAR_REPLAY_CHILD_TIMEOUT", "BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP"])
 @pytest.mark.parametrize("value", ["nan", "inf", "0", "-1", "malformed"])
 def test_setup_rejects_invalid_duration_before_artifact_work(tmp_path, name, value):
     workdir, _ = _prepare_workdir(tmp_path, "")
@@ -315,6 +315,15 @@ def test_setup_rejects_invalid_duration_before_artifact_work(tmp_path, name, val
     with pytest.raises(ValueError, match=name):
         binradar_setup.create_binradar_env(tmp_path, config, workdir)
     assert not (workdir / "imginfo.brpatched").exists()
+
+
+@pytest.mark.parametrize("value", ["2.5", "2147483648", "+2", " 2"])
+def test_setup_rejects_non_native_replay_child_timeout(tmp_path, value):
+    workdir, _ = _prepare_workdir(tmp_path, "")
+    config = tmp_path / "config.env"
+    config.write_text(f'BINRADAR_REPLAY_CHILD_TIMEOUT="{value}"\n')
+    with pytest.raises(ValueError, match="BINRADAR_REPLAY_CHILD_TIMEOUT"):
+        binradar_setup.create_binradar_env(tmp_path, config, workdir)
 
 
 def test_setup_rejects_fractional_forkserver_child_cap(tmp_path):
@@ -426,6 +435,7 @@ def _concrete_subject(tmp_path):
         'TEST_CMD="@@"\nBINRADAR_QEMU_EXEC_TIMEOUT="2.5"\n'
         'BINRADAR_PROBE_TRACER_TIMEOUT="11"\n'
         'BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP="9"\n'
+        'BINRADAR_REPLAY_CHILD_TIMEOUT="3"\n'
         'BINRADAR_AFL_EXEC_TIMEOUT="1200+"\n'
         'BINRADAR_SYMBOLIC_SCHEDULE="existing"\n')
     (configdir / "patch-location").write_text("401000\n")
@@ -482,6 +492,7 @@ def test_generate_concrete_cli_isolated_environment(tmp_path, monkeypatch):
         "BINRADAR_SYMBOLIC_SCHEDULE": "existing", "BINRADAR_QEMU_EXEC_TIMEOUT": "2.5",
         "BINRADAR_PROBE_TRACER_TIMEOUT": "11", "BINRADAR_AFL_EXEC_TIMEOUT": "1200+",
         "BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP": "9",
+        "BINRADAR_REPLAY_CHILD_TIMEOUT": "3",
     }
     assert expected.items() <= saved.items()
     assert not {"PATCH_TYPE", "BINRADAR_PATCH_KIND", "TAOSC_TOTAL_PATCHES",

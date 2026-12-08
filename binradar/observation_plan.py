@@ -164,6 +164,16 @@ def _validate_plan(plan: dict) -> list[dict]:
             raise ValueError("dereference slot requires a leaf offset")
         if kind == "heap_meta" and (slot.get("meta_op") not in _META or slot["width"] != 8 or slot["signed"]):
             raise ValueError("invalid heap metadata operation/type")
+        if kind == "heap_meta":
+            evidence = slot.get("allocator_ret_pcs")
+            if "allocator_ret_pcs" not in slot and root_kind == "alloc_site":
+                continue
+            if not isinstance(evidence, list) or not evidence or len(evidence) > 4096:
+                raise ValueError("observation heap metadata lacks runtime allocator visibility proof; "
+                                 "rerun binradar-plan-observations (DSO-internal allocations are unsupported)")
+            returns = [_address(site) for site in evidence]
+            if len(set(returns)) != len(returns):
+                raise ValueError("duplicate observation allocator visibility evidence")
     groups = plan.get("cooccurrence_groups", [])
     if not isinstance(groups, list):
         raise ValueError("invalid observation cooccurrence groups")
@@ -230,13 +240,15 @@ def _elf_regions(original: Path) -> tuple[list[tuple[int, int]], list[tuple[int,
         return executable, writable
 
 
-def _allocator_routes(original: Path) -> tuple[list[tuple[int, int]], list[tuple[int, int, int]]]:
+def _allocator_routes(original: Path, *, required_returns: set[int] | None = None
+                      ) -> tuple[list[tuple[int, int]], list[tuple[int, int, int]]]:
     """Find allocator entries and the main return boundaries they can reach.
 
     Observe arguments at the actual allocator entry, not at a wrapper's caller:
     wrappers may transform sizes or tail-jump without creating a new frame.
     Reverse intraprocedural control flow proves direct callers of tail routes;
-    indirect CALL boundaries are also hooked, but never assumed to allocate.
+    indirect CALL boundaries are candidates during discovery, but runtime
+    instrumentation retains only exact required_returns from selected slots.
     A sparse main CALL arm authenticates the origin of an actual entry using
     the guest stack pointer; its matching return alone completes that frame.
     Uniquely proved free routes require only actual-entry retirement, no frame.
@@ -298,7 +310,7 @@ def _allocator_routes(original: Path) -> tuple[list[tuple[int, int]], list[tuple
             # one-byte caller cleanup instructions). Mixed routes stay -1.
             if kind != _ALLOCATORS["free"]:
                 found.append((pc, ret, kind))
-        elif target is None:
+        elif target is None and (required_returns is None or ret in required_returns):
             found.append((pc, ret, -1))
     if len(found) > 4096:
         raise ValueError("observation allocator call-site capacity exceeded")
@@ -308,6 +320,22 @@ def _allocator_routes(original: Path) -> tuple[list[tuple[int, int]], list[tuple
 def _allocator_calls(original: Path) -> list[tuple[int, int, int]]:
     """Return allocation-capable CALL boundaries; proved free needs entry only."""
     return _allocator_routes(original)[1]
+
+
+def _runtime_allocator_routes(original: Path, slots: list[dict]):
+    required = set()
+    for slot in slots:
+        root = slot.get("root", {})
+        if root.get("kind") == "alloc_site":
+            required.add(_address(root["site_pc"]))
+        if slot["kind"] == "heap_meta":
+            required.update(_address(site) for site in slot.get("allocator_ret_pcs", ()))
+    allocators, calls = _allocator_routes(original, required_returns=required)
+    available = {ret for _, ret, _ in calls}
+    if not required <= available:
+        raise ValueError("observation allocator visibility evidence lacks a supported main-image hook; "
+                         "rerun binradar-plan-observations (DSO-internal allocations are unsupported)")
+    return allocators, calls
 
 
 def prepare_observation_plan(workdir: Path, original: Path, patch_location: int,
@@ -336,11 +364,12 @@ def prepare_observation_plan(workdir: Path, original: Path, patch_location: int,
     if slots and not any(lo <= patch_location < hi for lo, hi in executable):
         raise ValueError("observation patch site is outside main executable text")
     needs_allocator = any(slot["kind"] in ("deref_chain", "heap_meta") for slot in slots)
-    calls = _allocator_calls(original) if needs_allocator else []
+    calls = _runtime_allocator_routes(original, slots)[1] if needs_allocator else []
     # Tracer alloc_pc/site_pc names the return boundary, not the CALL.
-    # Only alloc_site roots need a proved return hook. Allocator-entry frames
-    # also track tail wrappers and indirect calls that reach these entries;
-    # unrelated DSO allocations still have no proved requested bounds.
+    # Alloc_site roots and heap metadata visibility name exact return hooks.
+    # Other indirect calls need no arm/leave pair. Allocator-entry frames still
+    # capture transformed wrapper arguments; unrelated DSO allocations have no
+    # proved requested bounds, and saved plans are never silently rewritten.
     sites = {ret: index for index, (_, ret, _) in enumerate(calls)}
     rows = []
     for slot in slots:
@@ -399,7 +428,7 @@ def observation_instrumentation(workdir: Path, original: Path, spec, plugin_name
     slots = _validate_plan(plan)
     if not any(slot["kind"] in ("deref_chain", "heap_meta") for slot in slots):
         return spec
-    allocators, calls = _allocator_routes(Path(original))
+    allocators, calls = _runtime_allocator_routes(Path(original), slots)
     entries = [(hex(pc), f"brobs_alloc_entry({kind},rdi,rsi,rsp)@{plugin_name}")
                for pc, kind in allocators]
     for index, (pc, ret, _) in enumerate(calls):

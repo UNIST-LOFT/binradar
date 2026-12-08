@@ -1241,9 +1241,13 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
         plan["analysis_status"] = capture_failures[0] if capture_failures else "missing_target_crash"
         plan["diagnostics"].append({"code": "insufficient_complete_cases"})
     else:
-        from .observation_plan import _allocator_calls
+        from .observation_plan import _allocator_routes
 
-        allocator_returns = {ret for _, ret, kind in _allocator_calls(frozen) if kind != 3}
+        # An arbitrary indirect CALL may resolve directly into a DSO, bypassing
+        # every instrumented main-image entry. Only proved direct/tail-wrapper
+        # routes certify automatic heap metadata; payload probing is separate.
+        allocator_returns = {ret for _, ret, _ in _allocator_routes(
+            frozen, required_returns=set())[1]}
         diagnostics = plan["diagnostics"]
         collection["analysis_started_seconds"] = time.monotonic() - (budget.expires - budget.seconds)
 

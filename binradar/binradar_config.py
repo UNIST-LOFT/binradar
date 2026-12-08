@@ -229,6 +229,7 @@ class RunConfig:
     generate_concrete: bool = False
     generate_binradar: bool = False
     replay_server: bool = False
+    replay_child_timeout: int = 60
 
     def __post_init__(self) -> None:
         if self.replay_server and not self.generate_binradar:
@@ -269,6 +270,12 @@ class RunConfig:
         if child_timeout <= 0:
             raise ValueError(
                 "BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP must be positive")
+
+        replay_timeout = parse_bounded_unsigned_decimal(
+            "BINRADAR_REPLAY_CHILD_TIMEOUT",
+            env.get("BINRADAR_REPLAY_CHILD_TIMEOUT", 60), 2 ** 31 - 1)
+        if replay_timeout == 0:
+            raise ValueError("BINRADAR_REPLAY_CHILD_TIMEOUT must be positive")
 
         prefix = "brpatched" if generate_concrete else env.get("E9_METADATA_PREFIX", "brpatched")
         # Validate the name before any executor preparation starts.
@@ -337,6 +344,7 @@ class RunConfig:
             generate_binradar=generate_binradar,
             replay_server=env.get("BINRADAR_REPLAY_SERVER", "0") == "1",
             forkserver_child_timeout=child_timeout,
+            replay_child_timeout=replay_timeout,
             qemu_exec_timeout=binradar_utils.parse_positive_timeout(
                 "BINRADAR_QEMU_EXEC_TIMEOUT", env.get(
                     "BINRADAR_QEMU_EXEC_TIMEOUT",
@@ -377,6 +385,7 @@ def build_base_environment(config: RunConfig, plt_info_file: str) -> dict[str, s
         "BINRADAR_TIMEOUT": str(config.timeout),
         "BINRADAR_QEMU_EXEC_TIMEOUT": f"{config.qemu_exec_timeout:g}",
         "BINRADAR_PROBE_TRACER_TIMEOUT": f"{config.probe_tracer_timeout:g}",
+        "BINRADAR_REPLAY_CHILD_TIMEOUT": str(config.replay_child_timeout),
         "SYMBOLIC_INJECT_INPUT_MODE": "FROM_FILE",
         "BINRADAR_SYMBOLIC_MUTATION_MODE": config.symbolic_mutation_mode,
         "BINRADAR_SYMBOLIC_SCHEDULE": config.symbolic_schedule,
@@ -408,6 +417,7 @@ def build_worker_environment(
         config: RunConfig, dynamic_environment: Mapping[str, str]) -> dict[str, str]:
     """Build the config consumed by verifier, minimizer, and fuzzer workers."""
     environment = dict(dynamic_environment)
+    environment.pop("BINRADAR_REPLAY_CHILD_TIMEOUT", None)
     environment.update({
         "BINRADAR_OUTDIR": config.outdir,
         "BINRADAR_TIMEOUT": str(config.timeout),
@@ -462,6 +472,11 @@ def build_phase_environment(
     environment["BINRADAR_REPLAY_SERVER"] = "0"
     environment.pop("BINRADAR_REPLAY_CANCEL_FD", None)
     environment.pop("BINRADAR_REPLAY_DIR", None)
+    if mode == "binradar":
+        environment["BINRADAR_REPLAY_CHILD_TIMEOUT"] = base_environment.get(
+            "BINRADAR_REPLAY_CHILD_TIMEOUT", "60")
+    else:
+        environment.pop("BINRADAR_REPLAY_CHILD_TIMEOUT", None)
     environment["BINRADAR_OSPREY_ENABLE"] = (
         "1" if mode == "binradar" else "0")
 

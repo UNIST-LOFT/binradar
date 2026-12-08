@@ -105,6 +105,32 @@ def _write_synthetic_e9_binary(path, *, loader_base, loader_size, maps,
 # P0-1: exact interval union, not a min..max envelope
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("suffix", ["brpatched", "brcached"])
+@pytest.mark.parametrize("trap_count", [0, 1, 17])
+def test_qemu_artifacts_reject_b0_before_publishing_authority(tmp_path, suffix, trap_count):
+    artifact = tmp_path / f"benign.{suffix}"
+    _write_synthetic_e9_binary(artifact, loader_base=0x70000000, loader_size=PAGE, maps=[])
+    data = bytearray(artifact.read_bytes())
+    fields = list(binradar_setup.E9_CONFIG_STRUCT.unpack_from(data))
+    fields[20] = trap_count
+    binradar_setup.E9_CONFIG_STRUCT.pack_into(data, 0, *fields)
+    artifact.write_bytes(data)
+    map_sidecar = Path(str(artifact) + ".e9map.json")
+    probe_sidecar = Path(str(artifact) + ".brobs.json")
+    map_sidecar.write_text("stale instruction authority")
+    probe_sidecar.write_text("stale probe authority")
+    if trap_count:
+        with pytest.raises(ValueError, match=f"num_patched_B0={trap_count}.*seccomp"):
+            binradar_setup.extract_e9_runtime_metadata(artifact, require_qemu_compatible=True)
+        assert not map_sidecar.exists() and not probe_sidecar.exists()
+        # The rejected binary is retained as diagnostic evidence, not patched
+        # again after silently deleting a required hook.
+        assert artifact.read_bytes() == data
+    else:
+        metadata = binradar_setup.extract_e9_runtime_metadata(artifact, require_qemu_compatible=True)
+        assert metadata.exclude_ranges == (binradar_setup.AddressRange(0x70000000, 0x70001000),)
+
+
 def test_disjoint_trampoline_maps_are_not_enveloped(tmp_path):
     """Three separated trampoline maps keep their exact intervals.
 

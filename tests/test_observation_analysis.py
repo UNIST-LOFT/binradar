@@ -73,6 +73,80 @@ def _plan(runs=None, **kwargs):
                              fault_reference=FAULT, **kwargs)
 
 
+@pytest.mark.parametrize("unsupported", ["all", "target", "normal"])
+def test_unhooked_dso_metadata_is_rejected_without_losing_payload(unsupported):
+    def builder(crash, perturb):
+        invisible = unsupported == "all" or (unsupported == "target") == crash
+        region = _region(fields=[(8, 4, 0 if crash else 9)],
+                         site=0x900000 if invisible else 0x403000)
+        return _patch([region]), [_load()]
+    plan = _plan(_corpus(builder), allocator_returns={0x403000})
+    payloads = [slot for slot in _scalars(plan)
+                if slot.get("root") == {"kind": "reg", "reg": "rdi"} and slot["offsets"] == [8]]
+    assert payloads and any(slot["population_score"] > 0 for slot in payloads)
+    metadata = [slot for slot in plan["slots"] if slot["kind"] == "heap_meta"]
+    if unsupported == "normal":
+        # The supported target allocation has no same-site normal counterpart.
+        # Its explicit alloc_site root is genuinely absent on normal runs;
+        # this never requests metadata for the normal's unhooked DSO object.
+        assert metadata
+        assert all(slot["root"] == {"kind": "alloc_site", "site_pc": "0x403000", "selection": "last"}
+                   and slot["allocator_ret_pcs"] == ["0x403000"]
+                   and slot["availability_discriminating"] for slot in metadata)
+    else:
+        assert metadata == []
+    assert any(row["reason"] == "unsupported_runtime_allocator"
+               and row["candidate"]["kind"] == "heap_meta"
+               and row["candidate"]["root"] == {"kind": "reg", "reg": "rdi"}
+               for row in plan["rejected_candidates"])
+    assert any(row["code"] == "unsupported_runtime_allocator" for row in plan["diagnostics"])
+    assert not any(slot["availability_discriminating"] for slot in payloads)
+
+
+def test_varying_direct_fault_scalar_survives_without_population_separation():
+    def builder(crash, perturb):
+        return _patch([_region(0x2000, kind="global", fields=[(8, 4, 7)])], regs=[0] * 16), [
+            _load(0x2008, addr_regs=[])]
+    runs = _corpus(builder)
+    for run in runs:
+        first = deepcopy(run["records"][1])
+        first["regions"][0] = _region(0x2000, kind="global", fields=[(8, 4, 5)])
+        run["records"][1]["hit_id"] = 1
+        run["records"].insert(1, first)
+    scalar, = _scalars(_plan(runs, allocator_returns=set()))
+    assert scalar["slice_role"] == "direct_fault"
+    assert scalar["ranking_tier"] == 3
+    assert scalar["population_score"] == scalar["separated_pair_count"] == 0
+
+
+def test_supported_metadata_preserves_exact_return_pc_visibility_evidence():
+    plan = _plan(allocator_returns={0x403000})
+    metadata = [slot for slot in plan["slots"] if slot["kind"] == "heap_meta"]
+    assert metadata and all(slot["allocator_ret_pcs"] == ["0x403000"] for slot in metadata)
+
+
+@pytest.mark.parametrize("normals", [False, True])
+def test_constant_tier_three_globals_need_contrast_or_contrast_free_fault_proof(normals):
+    def builder(crash, perturb):
+        region = _region(0x2000, kind="global", fields=[(8, 4, 5)])
+        return _patch([region], regs=[0] * 16), [_load(0x2008, addr_regs=[])]
+    runs = _corpus(builder)
+    if not normals:
+        runs = [run for run in runs if run["outcome"] == "target_crash"]
+    plan = _plan(runs, allocator_returns=set())
+    if normals:
+        assert plan["analysis_status"] == "no_additional_separating_slot"
+        assert plan["slots"] == []
+        assert "non_separating_populations" in _reasons(plan)
+        # K=0 remains a valid diagnostic handoff; no synthetic repair evidence.
+        assert plan["analysis_completeness"] == "complete"
+        assert plan["discovery_complete"] is True
+    else:
+        scalar, = _scalars(plan)
+        assert scalar["kind"] == "global" and scalar["slice_role"] == "direct_fault"
+        assert scalar["ranking_tier"] == 3
+
+
 def _intern_records(records):
     records = deepcopy(records)
     records[0]["snapshot_payloads"] = 1
@@ -1216,15 +1290,16 @@ def test_slots_cap_and_expression_cooccurrence_are_deterministic():
     assert capped == _plan(list(reversed(runs)), max_slots=1)
 
 
-def test_direct_fault_fallback_survives_nonseparating_populations():
+def test_direct_fault_bounds_survive_but_constant_scalar_has_no_contrast_value():
     runs = _corpus(lambda crash, perturb: (_patch([_region(fields=[(8, 4, 5)])]), [_load()]))
     plan = _plan(runs)
-    scalar, = _scalars(plan)
-    assert scalar["offsets"] == [8]
+    assert _scalars(plan) == []
     assert plan["analysis_status"] == "ok"
+    assert plan["slots"] and all(slot["kind"] == "heap_meta" for slot in plan["slots"])
     assert all(slot["ranking_tier"] == 3 and slot["population_score"] == 0
                and slot["separated_pair_count"] == 0 for slot in plan["slots"])
     assert all(slot["slice_role"] == "direct_fault" for slot in plan["slots"])
+    assert "non_separating_populations" in _reasons(plan)
 
 
 def test_no_pointer_root_or_allocator_site_reports_unreachable():
@@ -2580,7 +2655,9 @@ def test_heap_metadata_aliases_share_object_ops_but_preserve_remaining_offset(in
         regs = [0] * 16
         regs[7], regs[6] = BASE, BASE + interior
         return _patch([_region(site=None)], regs=regs), []
-    plan = _plan(_fault_inputs(_corpus(builder), regs=[6, 7]), allocator_returns=set())
+    # Offline identity rules do not certify these site-less synthetic objects
+    # for runtime; the separate visibility regressions supply that boundary.
+    plan = _plan(_fault_inputs(_corpus(builder), regs=[6, 7]))
     metadata = plan["slots"]
     assert all(slot["kind"] == "heap_meta" for slot in metadata)
     assert sum(slot["meta_op"] == "obj_size" for slot in metadata) == 1
@@ -2601,10 +2678,10 @@ def test_heap_metadata_alias_dedup_checks_object_identity_at_every_visit():
         run["records"][1]["hit_id"] = 1
         first["regs"][6] = BASE + 0x1000
         run["records"].insert(1, first)
-    plan = _plan(runs, allocator_returns=set())
+    plan = _plan(runs)
     sizes = [slot for slot in plan["slots"] if slot.get("meta_op") == "obj_size"]
     assert {slot["root"]["reg"] for slot in sizes} == {"rsi", "rdi"}
-    assert plan == _plan(list(reversed(runs)), allocator_returns=set())
+    assert plan == _plan(list(reversed(runs)))
 
 
 def test_freed_metadata_aliases_preserve_distinct_object_evidence():
@@ -2614,7 +2691,7 @@ def test_freed_metadata_aliases_preserve_distinct_object_evidence():
         regions = [_region(site=None, state="freed" if crash else "live"),
                    _region(BASE + 0x1000, site=None, object_id=2, state="freed")]
         return _patch(regions, regs=regs), []
-    plan = _plan(_fault_inputs(_corpus(builder), regs=[6, 7]), allocator_returns=set())
+    plan = _plan(_fault_inputs(_corpus(builder), regs=[6, 7]))
     sizes = [slot for slot in plan["slots"] if slot.get("meta_op") == "obj_size"]
     assert {slot["root"]["reg"] for slot in sizes} == {"rsi", "rdi"}
     assert all(slot["availability_discriminating"] for slot in sizes)
@@ -2634,7 +2711,7 @@ def test_heap_metadata_distinct_null_and_freed_status_vectors_are_not_aliases():
             first["regs"][7] = 0
             first["regs"][6] = BASE + 0x1000
         run["records"].insert(1, first)
-    plan = _plan(runs, allocator_returns=set())
+    plan = _plan(runs)
     sizes = [slot for slot in plan["slots"] if slot.get("meta_op") == "obj_size"]
     assert {slot["root"]["reg"] for slot in sizes} == {"rsi", "rdi"}
     assert all(slot["availability_discriminating"] for slot in sizes)
@@ -2999,29 +3076,30 @@ def _interior_remaining_corpus(strength="equal"):
 
 def test_soft_metadata_diversity_keeps_equally_strong_scalar_at_slot_cap():
     runs = _interior_remaining_corpus()
-    uncapped = _plan(runs, allocator_returns=set())
-    capped = _plan(runs, max_slots=4, allocator_returns=set())
+    uncapped = _plan(runs)
+    capped = _plan(runs, max_slots=4)
     scalar, = _scalars(capped)
     assert scalar["offsets"] == [0, 32]
     assert scalar["ranking_tier"] == 3
     assert sum(slot.get("meta_op") == "obj_remaining" for slot in capped["slots"]) == 1
     assert sum(slot.get("meta_op") == "obj_remaining" for slot in uncapped["slots"]) == 3
     assert "slot_cap" in _reasons(capped)
-    assert capped == _plan(list(reversed(runs)), max_slots=4, allocator_returns=set())
+    assert capped == _plan(list(reversed(runs)), max_slots=4)
 
 
 @pytest.mark.parametrize("strength", ["weaker_tier", "weaker_score"])
 def test_soft_metadata_diversity_never_displaces_stronger_separators(strength):
     runs = _interior_remaining_corpus(strength)
-    uncapped = _plan(runs, allocator_returns=set())
-    capped = _plan(runs, max_slots=4, allocator_returns=set())
+    uncapped = _plan(runs)
+    capped = _plan(runs, max_slots=4)
     assert _scalars(capped) == []
     assert all(slot["ranking_tier"] == 1 for slot in capped["slots"])
     assert sum(slot.get("meta_op") == "obj_remaining" for slot in capped["slots"]) == 3
-    scalar, = _scalars(uncapped)
     if strength == "weaker_tier":
-        assert scalar["ranking_tier"] == 3
+        assert _scalars(uncapped) == []
+        assert "non_separating_populations" in _reasons(uncapped)
     else:
+        scalar, = _scalars(uncapped)
         assert scalar["ranking_tier"] == 1
         assert all(slot["separated_pair_count"] > scalar["separated_pair_count"]
                    for slot in capped["slots"])

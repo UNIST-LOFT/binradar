@@ -21,6 +21,86 @@ from binradar.observation_plan import (
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.fixture
+def allocator_route_disassembly(monkeypatch):
+    from binradar import observation_plan
+
+    # No subject execution: exact instruction boundaries include unrelated
+    # indirect calls and a one-byte free cleanup, both B0-prone if overhooked.
+    text = '''
+0000000000001000 <malloc@plt>:
+ 1000: ff 25 00 00 00 00 jmp *0x0(%rip)
+0000000000001010 <free@plt>:
+ 1010: ff 25 00 00 00 00 jmp *0x0(%rip)
+ 2000: e8 fb ef ff ff call 1000 <malloc@plt>
+ 2005: c3 ret
+ 2010: e8 eb 0f 00 00 call 3000 <tail_adjust>
+ 2015: c3 ret
+ 2020: e8 eb 0f 00 00 call 3010 <tail_free>
+ 2025: 58 pop %rax
+ 2026: c3 ret
+ 2030: ff d0 call *%rax
+ 2032: 58 pop %rax
+ 2033: c3 ret
+ 2040: ff d3 call *%rbx
+ 2042: 58 pop %rax
+ 2043: c3 ret
+ 2050: e8 cb 0f 00 00 call 3020 <mixed>
+ 2055: c3 ret
+ 3000: 48 83 c7 08 add $8,%rdi
+ 3004: e9 f7 df ff ff jmp 1000 <malloc@plt>
+ 3010: e9 fb df ff ff jmp 1010 <free@plt>
+ 3020: 48 85 ff test %rdi,%rdi
+ 3023: 0f 84 e7 df ff ff je 1010 <free@plt>
+ 3029: e9 d2 df ff ff jmp 1000 <malloc@plt>
+'''
+    monkeypatch.setattr(observation_plan.subprocess, "check_output", lambda *args, **kwargs: text)
+    return observation_plan
+
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_only_required_indirect_allocator_returns_are_instrumented(tmp_path, allocator_route_disassembly, selected):
+    planner = allocator_route_disassembly
+    root = {"kind": "alloc_site", "site_pc": "0x2032", "selection": "last"} if selected else {
+        "kind": "reg", "reg": "rdi"}
+    slots = [{"id": 0, "kind": "deref_chain", "root": root,
+              "offsets": [0], "width": 4, "signed": False}]
+    _, calls = planner._runtime_allocator_routes(tmp_path / "fixture.orig", slots)
+    assert calls == [(0x2000, 0x2005, 0), (0x2010, 0x2015, 0),
+                     *([(0x2030, 0x2032, -1)] if selected else []), (0x2050, 0x2055, -1)]
+    # An unrelated indirect/free return never becomes a required B0 site.
+    assert not {0x2025, 0x2042} & {ret for _, ret, _ in calls}
+
+
+@pytest.mark.parametrize("evidence", [None, [], ["0x900000"], ["0x2032"]])
+def test_saved_heap_metadata_requires_runtime_visibility_proof(tmp_path, monkeypatch,
+                                                             allocator_route_disassembly, evidence):
+    planner = allocator_route_disassembly
+    original = tmp_path / "fixture.orig"
+    original.write_bytes(b"benign ELF stand-in; regions supplied below")
+    monkeypatch.setattr(planner, "_elf_regions", lambda path: ([(0x1000, 0x4000)], []))
+    slot = {"id": 0, "kind": "heap_meta", "root": {"kind": "reg", "reg": "rdi"},
+            "offsets": [], "meta_op": "is_live", "width": 8, "signed": False}
+    if evidence is not None:
+        slot["allocator_ret_pcs"] = evidence
+    plan = {"schema_version": 1, "analysis_status": "ok", "slots": [slot],
+            "artifact_orig_sha256": hashlib.sha256(original.read_bytes()).hexdigest(),
+            "patch_location": "0x2005"}
+    plan_path = tmp_path / "observation-plan.json"
+    saved = json.dumps(plan)
+    plan_path.write_text(saved)
+    if evidence == ["0x2032"]:
+        binding = planner.prepare_observation_plan(tmp_path, original, 0x2005)
+        assert binding["count"] == 1
+        _, calls = planner._runtime_allocator_routes(original, [slot])
+        assert (0x2030, 0x2032, -1) in calls
+    else:
+        with pytest.raises(ValueError, match="allocator visibility"):
+            planner.prepare_observation_plan(tmp_path, original, 0x2005)
+        assert not (tmp_path / "brobs_plan.inc").exists()
+    assert plan_path.read_text() == saved
+
+
 @pytest.mark.parametrize("cwe", [False, True])
 def test_shared_guest_capture_contract(tmp_path, cwe):
     binary = tmp_path / "runtime-contract"
@@ -157,6 +237,11 @@ __asm__(".text\n.globl observe,patch_site\nobserve:\npatch_site:\n"
              "offsets": [], "meta_op": "obj_size", "width": 8, "signed": False},
         ],
     }
+    # This manual fixture deliberately requests every allocator-capable
+    # route, including the indirect malloc/tail-wrapper cases below. Ordinary
+    # analyzed plans name only return PCs actually supplying their metadata.
+    from binradar.observation_plan import _allocator_calls
+    plan["slots"][2]["allocator_ret_pcs"] = [hex(ret) for _, ret, _ in _allocator_calls(original)]
     (work / "observation-plan.json").write_text(json.dumps(plan))
     (work / "stack-size").write_text("128\n")
     (work / "patch-destination").write_text("0\n")
