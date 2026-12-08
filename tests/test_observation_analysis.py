@@ -103,6 +103,42 @@ def test_unhooked_dso_metadata_is_rejected_without_losing_payload(unsupported):
     assert not any(slot["availability_discriminating"] for slot in payloads)
 
 
+@pytest.mark.parametrize("dso_state", ["freed", "live"])
+def test_main_heap_metadata_with_oob_pointer_into_dso_chunk(dso_state):
+    from binradar.observation_analysis import _evaluate, _parse_run
+
+    def builder(crash, perturb):
+        main = _region(site=0x403000)
+        adjacent = _region(BASE + 64, site=0x4000A982B7, object_id=2, state=dso_state)
+        patch = _patch([main, adjacent])
+        patch["regs"][7] = BASE + (72 if crash else 8)
+        return patch, []
+
+    runs = _fault_inputs(_corpus(builder), regs=[7], object_id=1, generation=1)
+    plan = _plan(runs, allocator_returns={0x403000})
+    metadata = [slot for slot in plan["slots"] if slot["kind"] == "heap_meta"
+                and slot["root"] == {"kind": "reg", "reg": "rdi"}]
+    if dso_state == "live":
+        assert not metadata
+        assert any(row["reason"] == "unsupported_runtime_allocator"
+                   and row["candidate"]["kind"] == "heap_meta"
+                   and row["candidate"]["root"] == {"kind": "reg", "reg": "rdi"}
+                   for row in plan["rejected_candidates"])
+    else:
+        assert {slot["meta_op"] for slot in metadata} == {"is_live", "obj_size", "obj_remaining"}
+        for slot in metadata:
+            assert slot["allocator_ret_pcs"] == ["0x403000"]
+            assert slot["availability_discriminating"] and slot["population_score"] > 0
+            for run in runs:
+                visit, = _parse_run(run, PATCH, FAULT)
+                status, value, _ = _evaluate(visit, slot)
+                if run["outcome"] == "target_crash":
+                    assert (status, value) == ("FREED", None)
+                else:
+                    assert (status, value) == ("OK", {"is_live": 1, "obj_size": 64,
+                                                      "obj_remaining": 56}[slot["meta_op"]])
+
+
 def test_varying_direct_fault_scalar_survives_without_population_separation():
     def builder(crash, perturb):
         return _patch([_region(0x2000, kind="global", fields=[(8, 4, 7)])], regs=[0] * 16), [

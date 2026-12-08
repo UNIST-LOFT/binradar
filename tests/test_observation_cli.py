@@ -1520,15 +1520,42 @@ def synthetic_collection(tmp_path, monkeypatch):
     monkeypatch.setattr(planner, "_TraceBudget", TrackedBudget)
     monkeypatch.setattr(planner, "_MAX_TRACE_BYTES", 1024 * 1024)
 
-    def run(hook, *, workers=2, case_timeout=None, timeout=3, extra=0, probe=None):
+    def run(hook, *, workers=2, case_timeout=None, timeout=3, extra=0, probe=None, concrete=False):
         command = _command(tmp_path, binary, symbols)[3:]
         command[-1] = str(timeout)
         command += ["--workers", str(workers)]
         if case_timeout is not None:
             command += ["--case-timeout", str(case_timeout)]
-        for _ in range(extra):
-            command += ["--crash-input", str(tmp_path / "crash"),
-                        "--normal-input", str(tmp_path / "normal")]
+        if concrete:
+            from binradar import binradar_verifier as verifier
+
+            corpus = tmp_path / "corpus"
+            (corpus / "minimized").mkdir(parents=True)
+            rows = ["[minimizer] [baseline] [version 1] [baseline original]\n"]
+            for index in range(2 * (extra + 1)):
+                crash = index % 2 == 0
+                source = corpus / "minimized" / str(index)
+                source.write_bytes(b"\0" if crash else b"\1")
+                observation = verifier.BinRadarProbeResult(
+                    entry, entry, [], "crash" if crash else "ok", 1, 1,
+                    symbols["fault_site"] if crash else 0, [],
+                    concrete_oracle=verifier.CONCRETE_ORACLE, concrete_fault_valid=crash,
+                    concrete_fault_source="native" if crash else "unavailable")
+                rows.append(f"[testcase] [original-result] [id {index}] [file {index}] "
+                            f"[input-sha256 {planner._sha256(source)}] {observation.serialize()} [time 0]\n")
+            (corpus / "minimizer.sbsv").write_text("".join(rows) + "[minimizer] [done]\n")
+            (corpus / "original-identity.json").write_text(json.dumps({
+                "schema_version": 1, "kind": "original-only-minimizer",
+                "original_sha256": planner._sha256(binary), "patch_location": hex(entry),
+                "invocation": ["@@"], "poc": {"sha256": planner._sha256(corpus / "minimized/0")}}))
+            for option in ("--crash-input", "--normal-input"):
+                index = command.index(option)
+                del command[index:index + 2]
+            command += ["--concrete-run", str(corpus)]
+        else:
+            for _ in range(extra):
+                command += ["--crash-input", str(tmp_path / "crash"),
+                            "--normal-input", str(tmp_path / "normal")]
 
         def worker(command, scratch, environment, allowance, prefix):
             if "BINRADAR_OBS_MODE" not in environment:
@@ -1772,6 +1799,45 @@ def test_deadline_drain_does_not_hide_partner_storage_failure(synthetic_collecti
     assert status == 1 and not admitted
     assert plan["analysis_status"] == "execution_error"
     assert "storage failure during deadline drain" in plan["diagnostics"][-1]["detail"]
+
+
+@pytest.mark.parametrize("seed", [85, 170])
+@pytest.mark.parametrize("changed_file", [None, "original-identity.json", "minimizer.sbsv"])
+def test_concrete_retry_preserves_source_identity(
+        tmp_path, synthetic_collection, seed, changed_file):
+    run, _ = synthetic_collection
+    launches = []
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        launches.append(prefix.name)
+        if prefix.name == f"0000-{seed:03d}":
+            raise subprocess.TimeoutExpired("synthetic first pass", allowance)
+        if changed_file is not None and prefix.name == f"0000-retry-{seed:03d}":
+            with (tmp_path / "corpus" / changed_file).open("a") as stream:
+                stream.write("\n")
+        return publish()
+
+    status, plan, admitted = run(worker, concrete=True)
+    recovered = plan["collection"]["cases"][0]
+    kept = 170 if seed == 85 else 85
+    assert recovered["status"] == "complete" and recovered["reused_seeds"] == [kept]
+    assert recovered["retry_history"] == [{"pass": 1, "reason": "timeout"}]
+    assert launches.count(f"0000-{kept:03d}") == 1
+    assert f"0000-retry-{kept:03d}" not in launches
+    assert launches.count(f"0000-retry-{seed:03d}") == 1
+    kept_attempt, = [attempt for attempt in recovered["attempts"] if attempt["perturb"] == kept]
+    assert kept_attempt["reused_in_pass"] == 2
+    assert plan["corpus_counts"]["completed"] == 2
+    if changed_file is None:
+        from binradar.plan_observations import _concrete_source
+
+        assert status == 0 and plan["analysis_status"] == "ok", plan
+        assert plan["concrete_source"] == _concrete_source(tmp_path / "corpus")
+        assert admitted == [(f"corpus:{case}", perturb) for case in (0, 1) for perturb in (85, 170)]
+    else:
+        assert status == 1 and plan["analysis_status"] == "execution_error", plan
+        assert not admitted and not plan["slots"]
+        assert "concrete producer changed during observation planning" in plan["diagnostics"][-1]["detail"]
 
 
 @pytest.mark.parametrize("workers", [1, 2, 3, 4])

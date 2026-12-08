@@ -666,10 +666,10 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                    for pc in (args.patch_location, args.fault_reference)):
             raise AnalysisError("patch/fault reference must belong to original main executable text")
     if args.concrete_run:
-        run = args.concrete_run.absolute()
-        source_identity = _concrete_source(run)
+        concrete_run = args.concrete_run.absolute()
+        source_identity = _concrete_source(concrete_run)
         plan["concrete_source"] = source_identity
-        cases, invocation = _corpus(run, digest, args.patch_location)
+        cases, invocation = _corpus(concrete_run, digest, args.patch_location)
         if args.test_cmd is not None and shlex.split(args.test_cmd) != invocation:
             raise AnalysisError("command disagrees with concrete producer invocation")
     else:
@@ -926,7 +926,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                 plan["diagnostics"].append({"code": "native_reference_unavailable", **probe})
                 if _sha256(original) != digest:
                     raise AnalysisError("original artifact changed during analysis")
-                if args.concrete_run and _concrete_source(run) != source_identity:
+                if args.concrete_run and _concrete_source(concrete_run) != source_identity:
                     raise AnalysisError("concrete producer changed during observation planning")
                 return
             reference = probed[1]["pc"]
@@ -1145,8 +1145,8 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                         if old:
                             pair["attempts"] = {seed: run["attempt"] for seed, run in pair["runs"].items()}
                             state["reused_seeds"] = sorted(pair["runs"])
-                            for run in pair["runs"].values():
-                                run["attempt"]["reused_in_pass"] = pass_number
+                            for captured in pair["runs"].values():
+                                captured["attempt"]["reused_in_pass"] = pass_number
                         state["status"] = "running"
                         state.setdefault("started_seconds", started - (budget.expires - budget.seconds))
                         pairs[index] = pair
@@ -1234,7 +1234,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
     budget.phase = "identity"
     if _sha256(original) != digest:
         raise AnalysisError("original artifact changed during analysis")
-    if args.concrete_run and _concrete_source(run) != source_identity:
+    if args.concrete_run and _concrete_source(concrete_run) != source_identity:
         raise AnalysisError("concrete producer changed during observation planning")
     budget.phase = "analysis"
     if not any(run["outcome"] == "target_crash" for run in runs):

@@ -1594,8 +1594,10 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
             entry.update(reason=reason, values=values)
             return
         if slot["kind"] == "heap_meta":
+            # Untracked freed objects are unavailable at runtime too; only
+            # available values require a hookable allocation return site.
             sites = {value[2][1] for value in values
-                     if value[2] is not None and value[2][0] == "heap"}
+                     if value[0] == "OK" and value[2] is not None and value[2][0] == "heap"}
             if allocator_returns is not None and not sites <= allocator_returns:
                 entry.update(reason="unsupported_runtime_allocator", values=values)
                 return
