@@ -64,21 +64,20 @@ the published `patch-selection.json` and `observation-plan.json`.
 cd benchmarks/loftix/binutils/CVE-2017-14745
 
 # 1. Initialize upstream artifacts (rejects existing workdir)
-just taosc-init workdir-0.3.0-alpha.1-init
+just taosc-init workdir
 
 # 2. Generate original-only concrete test corpus
-just br-gen-con workdir-0.3.0-alpha.1-init
+just br-gen-con workdir
 
-# 3. Run Single-first selection -> creates workdir-0.3.0-alpha.1-init-patch
-just binradar-select-patch workdir-0.3.0-alpha.1-init
+# 3. Run Single-first selection -> creates workdir-patch
+just binradar-select-patch workdir
 
 # 4. For selected ERM: plan extended observations once (reusable by all synthesizers)
-w=workdir-0.3.0-alpha.1-init-patch
-just post-patch plan "$w"
+just post-patch plan workdir-patch
 
 # 5. Synthesize ERM predicates with taosc-llm (see utils/taosc-llm/README.md)
-just post-patch no-llm "$w"
-just post-patch llm "$w"
+just post-patch no-llm workdir-patch
+just post-patch llm workdir-patch
 ```
 
 #### Batch cohort (`benchmarks/loftix`)
@@ -86,16 +85,22 @@ Edit `exp.list` to choose target subjects (one `<project>/<cve>` per line), then
 ```sh
 cd benchmarks/loftix
 
+# Initialize workdir (patch-location, patch-destination)
+just run taosc-init workdir
+
+# Generate concrete inputs that reaches patch location
+just run br-gen-con workdir
+
 # Run Single-first selection across exp.list (creates <workdir>-patch per subject)
-just binradar-select-patch workdir-0.3.0-alpha.1-init exp.list 4
+just binradar-select-patch workdir exp.list 4
 
 # Inspect how many subjects selected ERM vs Single
-just post-patch-list workdir-0.3.0-alpha.1-init-patch exp.list
+just post-patch-list workdir-patch exp.list
 
 # Run post-selection stages for the selected ERM cohort
-just post-patch plan   workdir-0.3.0-alpha.1-init-patch exp.list 4
-just post-patch no-llm workdir-0.3.0-alpha.1-init-patch exp.list 4
-just post-patch llm    workdir-0.3.0-alpha.1-init-patch exp.list 2
+just post-patch plan   workdir-patch exp.list 4
+just post-patch no-llm workdir-patch exp.list 4
+just post-patch llm    workdir-patch exp.list 2
 ```
 
 Batch logs are written under `benchmarks/loftix/logs/`. To aggregate synthesis
@@ -175,18 +180,10 @@ GUIX_SPEC="binutils@2.29"   # optional; omit if <BINARY> is provided directly
 
 ---
 
-## Repository Layout & Documentation
+## Repository Layout
 
 - `binradar/` — Python orchestrator, verifier, setup, Single-first selector, observation planner, and result collectors. Import via `from binradar import ...` (do not put `binradar/` on `PYTHONPATH`).
 - `tracer/` — Modified QEMU 4.1.1 with symbolic execution, snapshot/forkserver, memcheck/provenance, observation analysis, and in-process OSPREY.
 - `solver/` — Path-constraint solver producing concrete test cases for `fuzzolic` and `directed`.
 - `LibAFL/` — `qemu_stacktrace` (concrete probe/minimizer/verifier) and `qemu_targeted_simple` (targeted coverage fuzzer).
-- `utils/taosc-llm/` — Prepared-evidence ERM predicate synthesizer (`no-llm`, `llm`, `manual`) and experiment runner.
-
-### Detailed References
-- [BinRadar orchestrator, setup & selector contract](agent-docs/BINRADAR.md) (see also [Single-first patch selection](agent-docs/BINRADAR.md#single-first-patch-selection) and [native deployment paths](agent-docs/BINRADAR.md#native-tool-and-resource-paths))
-- [Experiment scripts & cohort recipes](agent-docs/info/EXPERIMENT_SCRIPTS.md)
-- [Taosc generation & Loftix recipes](agent-docs/TAOSC.md) / [Patch families & handoff](agent-docs/PATCHGEN.md)
-- [Tracer, solver & OSPREY internals](agent-docs/TRACER.md)
-- [Observation analysis command contract](agent-docs/memo/extended-observation/1_TRACER_ANALYSIS.md#implemented-command)
-- [Taosc-LLM synthesizer guide](utils/taosc-llm/README.md)
+- `utils/taosc-llm/` — Prepared-evidence ERM predicate synthesizer (`no-llm`, `llm`, `manual`) and experiment runner (see [`utils/taosc-llm/README.md`](utils/taosc-llm/README.md)).

@@ -24,14 +24,14 @@ taosc-prebuilt workdir="workdir":
 
 selected_patch_workdir := "workdir-0.3.0-alpha.1-init-patch"
 
-# Single-first selection: pinned upstream native tools, BinRadar Python environment.
+# Single-first selection: active-channel Taosc native tools, BinRadar Python environment.
 # The selector protects the fresh output and never changes init or corpus inputs.
 [positional-arguments]
 binradar-select-patch workdir="workdir-0.3.0-alpha.1-init" concrete_run=(workdir + "/out/br-gen-con") *args:
     #!/usr/bin/env bash
     set -eu
     work=$1; concrete=$2; shift 2
-    exec guix shell -L {{quote(FUZZOLIC_ROOT + "/utils/loftix")}} taosc -- \
+    exec guix shell taosc -- \
         uv run --project {{quote(FUZZOLIC_ROOT)}} binradar-select-patch \
         --subject "$PWD" --workdir "$work" --concrete-run "$concrete" "$@"
 
