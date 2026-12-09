@@ -22,18 +22,24 @@ taosc workdir="workdir":
 taosc-prebuilt workdir="workdir":
     uv run {{BENCHMARK_PATH}}/scripts/taosc-prebuilt.py -w {{workdir}} --substitute-urls=http://10.20.26.21:2425
 
-selected_patch_workdir := "workdir-0.3.0-alpha.1-init-patch"
+taosc-init workdir="workdir":
+    rm -rf {{workdir}}
+    OMP_NUM_THREADS=8 \
+    BINARY_PATH=$(uv run "{{BENCHMARK_PATH}}/scripts/binradar_get_binary.py") \
+    guix shell taosc -- taosc-init 10 "{{workdir}}" "{{poc_dir}}" "$BINARY_PATH" {{test_cmd}}
 
 # Single-first selection: active-channel Taosc native tools, BinRadar Python environment.
 # The selector protects the fresh output and never changes init or corpus inputs.
 [positional-arguments]
-binradar-select-patch workdir="workdir-0.3.0-alpha.1-init" concrete_run=(workdir + "/out/br-gen-con") *args:
+binradar-select-patch workdir="workdir" concrete_run=(workdir + "/out/br-gen-con") *args:
     #!/usr/bin/env bash
     set -eu
     work=$1; concrete=$2; shift 2
     exec guix shell taosc -- \
         uv run --project {{quote(FUZZOLIC_ROOT)}} binradar-select-patch \
         --subject "$PWD" --workdir "$work" --concrete-run "$concrete" "$@"
+
+selected_patch_workdir := "workdir-patch"
 
 # This recipe still routes through taosc-llm-run; direct planner selection input is not implemented.
 # Plan once after Single-first selection; never alter the selected artifacts.
