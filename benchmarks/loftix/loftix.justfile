@@ -27,6 +27,10 @@ taosc-init workdir="workdir":
     BINARY_PATH=$(uv run "{{BENCHMARK_PATH}}/scripts/binradar_get_binary.py") && \
     OMP_NUM_THREADS=8 guix shell taosc -- taosc-init 10 "{{workdir}}" "{{poc_dir}}" "$BINARY_PATH" {{test_cmd}}
 
+br-gen-con workdir="workdir":
+    uv run {{FUZZOLIC_ROOT}}/binradar-setup.py -w {{workdir}} --generate-concrete
+    uv run {{FUZZOLIC_ROOT}}/binradar.py -w {{workdir}} --timeout 7200 --output {{workdir}}/out/br-gen-con --feedback false --target-patches all --generate-concrete
+
 # Single-first selection: active-channel Taosc native tools, BinRadar Python environment.
 # The selector protects the fresh output and never changes init or corpus inputs.
 [positional-arguments]
