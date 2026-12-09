@@ -24,9 +24,8 @@ taosc-prebuilt workdir="workdir":
 
 taosc-init workdir="workdir":
     rm -rf {{workdir}}
-    OMP_NUM_THREADS=8 \
-    BINARY_PATH=$(uv run "{{BENCHMARK_PATH}}/scripts/binradar_get_binary.py") \
-    guix shell taosc -- taosc-init 10 "{{workdir}}" "{{poc_dir}}" "$BINARY_PATH" {{test_cmd}}
+    BINARY_PATH=$(uv run "{{BENCHMARK_PATH}}/scripts/binradar_get_binary.py") && \
+    OMP_NUM_THREADS=8 guix shell taosc -- taosc-init 10 "{{workdir}}" "{{poc_dir}}" "$BINARY_PATH" {{test_cmd}}
 
 # Single-first selection: active-channel Taosc native tools, BinRadar Python environment.
 # The selector protects the fresh output and never changes init or corpus inputs.
