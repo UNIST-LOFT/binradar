@@ -22,14 +22,51 @@ taosc workdir="workdir":
 taosc-prebuilt workdir="workdir":
     uv run {{BENCHMARK_PATH}}/scripts/taosc-prebuilt.py -w {{workdir}} --substitute-urls=http://10.20.26.21:2425
 
-taosc-init workdir="workdir":
-    rm -rf {{workdir}}
-    BINARY_PATH=$(uv run "{{BENCHMARK_PATH}}/scripts/binradar_get_binary.py") && \
-    OMP_NUM_THREADS=8 guix shell taosc -- taosc-init 10 "{{workdir}}" "{{poc_dir}}" "$BINARY_PATH" {{test_cmd}}
+taosc-init workdir="workdir" timeout=env("TAOSC_INIT_TIMEOUT", ""):
+    #!/usr/bin/env bash
+    set -euo pipefail
+    work={{quote(workdir)}}
+    while [[ "$work" == */ && "$work" != / ]]; do work=${work%/}; done
+    timeout=$(uv run --project {{quote(FUZZOLIC_ROOT)}} python -c '
+    import math, os, sys
+    def seconds(value):
+        try:
+            result = float(value)
+        except ValueError:
+            sys.exit("init timeouts must be positive finite seconds")
+        if not math.isfinite(result) or result <= 0:
+            sys.exit("init timeouts must be positive finite seconds")
+        return result
+    subject = os.environ.get("BINRADAR_QEMU_EXEC_TIMEOUT", "")
+    cap = seconds(subject) if subject else 60
+    print(str(seconds(sys.argv[1]) if sys.argv[1] else max(60, cap)).removesuffix(".0"))
+    ' {{quote(timeout)}})
+    if [[ -e "$work" || -L "$work" ]]; then
+        [[ "${BINRADAR_TAOSC_INIT_RETRY_PARTIAL:-}" == 1 && -d "$work" && ! -L "$work" ]] || { echo "Init workdir already exists: $work" >&2; exit 1; }
+        complete=1
+        for name in args poc weakness patch-location destinations patch-format trace/qasan.log; do
+            if [[ ! -s "$work/$name" || -L "$work/$name" ]]; then complete=0; fi
+        done
+        [[ "$complete" == 0 ]] || { echo "Init workdir already exists and is complete: $work" >&2; exit 1; }
+        for name in out corpus patch-selection.json original-identity.json binradar.env; do
+            [[ ! -e "$work/$name" && ! -L "$work/$name" ]] || { echo "Init workdir contains saved output: $work/$name" >&2; exit 1; }
+        done
+        archive=$(mktemp -d -- "${work}.failed-XXXXXXXX")
+        mv -T -- "$work" "$archive"
+        echo "Archived partial taosc-init: $archive" >&2
+    fi
+    BINARY_PATH=$(uv run {{quote(BENCHMARK_PATH + "/scripts/binradar_get_binary.py")}})
+    exec env OMP_NUM_THREADS=8 guix shell taosc -- taosc-init "$timeout" "$work" {{quote(poc_dir)}} "$BINARY_PATH" {{test_cmd}}
 
 br-gen-con workdir="workdir":
-    uv run {{FUZZOLIC_ROOT}}/binradar-setup.py -w {{workdir}} --generate-concrete
-    uv run {{FUZZOLIC_ROOT}}/binradar.py -w {{workdir}} --timeout 7200 --output {{workdir}}/out/br-gen-con --feedback false --target-patches all --generate-concrete
+    #!/usr/bin/env bash
+    set -euo pipefail
+    work={{quote(workdir)}}
+    for name in args poc weakness patch-location destinations patch-format trace/qasan.log; do
+        [[ -s "$work/$name" && ! -L "$work/$name" ]] || { echo "Incomplete taosc-init: $work/$name" >&2; exit 1; }
+    done
+    uv run {{quote(FUZZOLIC_ROOT + "/binradar-setup.py")}} -w "$work" --generate-concrete
+    exec uv run {{quote(FUZZOLIC_ROOT + "/binradar.py")}} -w "$work" --timeout 7200 --output "$work/out/br-gen-con" --feedback false --target-patches all --generate-concrete
 
 # Single-first selection: active-channel Taosc native tools, BinRadar Python environment.
 # The selector protects the fresh output and never changes init or corpus inputs.

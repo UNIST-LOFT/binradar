@@ -1031,7 +1031,7 @@ def test_stop_row_reports_effective_budgets_and_forkserver_margin(
     assert "[advisor-digest unknown]" in row
 
 
-def _host_stderr_executor(tmp_path, *, forkserver, source):
+def _host_stderr_executor(tmp_path, *, forkserver, source, replay=False):
     import sys
 
     workdir = tmp_path / "work"
@@ -1043,7 +1043,7 @@ def _host_stderr_executor(tmp_path, *, forkserver, source):
         {"BINRADAR_FORKSERVER_ENABLE": "1" if forkserver else "0"},
         str(workdir), str(rundir), "guest", "", "poc",
         binradar_runtime.Deadline.from_timeout(5),
-        registry=binradar_runtime.ProcessRegistry())
+        registry=binradar_runtime.ProcessRegistry(), replay_mode=replay)
     executor.command = [sys.executable, "-c", source]
     return executor
 
@@ -1076,15 +1076,343 @@ def test_real_tracer_stderr_survives_host_abort(tmp_path, forkserver):
             executor.start()
             executor.run()
             assert executor.run_result.exit_code == -signal.SIGABRT
-        assert executor.process.wait(timeout=1) == -signal.SIGABRT
+        if forkserver:
+            assert executor.process is None
+        else:
+            assert executor.process.wait(timeout=1) == -signal.SIGABRT
+            assert executor.process.stderr is None
         diagnostic = Path(executor.stderr_path)
         assert diagnostic.parent == tmp_path / "run"
         assert diagnostic.read_bytes() == b'x' * (256 * 1024) + assertion.encode()
-        assert executor.process.stderr is None
     finally:
         executor.stop()
     assert not executor.registry.snapshot()
     assert not list((tmp_path / "work").glob("*stderr*"))
+
+
+@pytest.mark.parametrize("forkserver", [False, True])
+def test_guest_stderr_seek_cannot_move_host_log(tmp_path, forkserver):
+    from pathlib import Path
+
+    source = (
+        "import errno, os\n"
+        "os.write(2, b'HEAD\\n')\n"
+        "try: os.lseek(2, 1 << 38, os.SEEK_SET)\n"
+        "except OSError as error:\n"
+        " assert error.errno == errno.ESPIPE\n"
+        " os.write(2, b'ESPIPE\\n')\n"
+        "else: raise AssertionError('stderr must be a pipe')\n"
+        "os.write(2, b'TAIL\\n')\n")
+    executor = _host_stderr_executor(tmp_path, forkserver=forkserver, source=source)
+    try:
+        if forkserver:
+            with pytest.raises(EOFError, match="TAIL"):
+                executor.start()
+        else:
+            executor.start()
+            executor.run()
+            assert executor.run_result.exit_code == 0
+    finally:
+        executor.stop()
+    log = Path(executor.stderr_path)
+    assert log.read_bytes() == b"HEAD\nESPIPE\nTAIL\n"
+    assert log.stat().st_size == 17
+
+
+@pytest.mark.parametrize("forkserver,replay", [(False, False), (True, False), (True, True)])
+def test_tracer_stderr_flood_retains_bounded_head_and_error_tail(
+        tmp_path, monkeypatch, forkserver, replay):
+    from pathlib import Path
+
+    monkeypatch.setattr(binradar_runtime._BoundedStderr, "retained_bytes", 8192)
+    payload = b"START\n" + b"h" * 8192 + b"m" * (256 * 1024) + b"t" * 8192 + b"ERROR-END\n"
+    source = (
+        "import os\n"
+        "data = b'START\\n' + b'h' * 8192 + b'm' * (256 * 1024) + b't' * 8192 + b'ERROR-END\\n'\n"
+        "while data:\n"
+        " data = data[os.write(2, data):]\n"
+        "raise SystemExit(7)\n")
+    executor = _host_stderr_executor(
+        tmp_path, forkserver=forkserver, replay=replay, source=source)
+    before = set(os.listdir("/proc/self/fd"))
+    try:
+        if forkserver:
+            with pytest.raises(EOFError, match="ERROR-END"):
+                executor.start()
+        else:
+            executor.start()
+            executor.run()
+            assert executor.run_result.exit_code == 7
+    finally:
+        executor.stop()
+    capture = executor._stderr_log
+    assert not capture._thread.is_alive()
+    assert len(capture._head) + capture._tail_bytes <= capture.retained_bytes
+    assert set(os.listdir("/proc/self/fd")) == before
+    expected = payload[:4096] + capture.marker + payload[-4096:]
+    assert Path(executor.stderr_path).read_bytes() == expected
+    assert capture.diagnostics()[0] == expected[-8192:]
+
+
+@pytest.mark.parametrize("interrupt", [False, True], ids=["timeout", "cancellation"])
+def test_tracer_startup_interruption_closes_drain_and_descendants(
+        tmp_path, monkeypatch, interrupt):
+    from pathlib import Path
+
+    source = (
+        "import os, signal, time\n"
+        "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+        "if os.fork() == 0:\n"
+        " os.write(2, b'DESCENDANT-READY\\n')\n"
+        " time.sleep(60)\n"
+        "else:\n"
+        " os.write(2, b'STARTUP-PARTIAL\\n')\n"
+        " time.sleep(60)\n")
+    executor = _host_stderr_executor(tmp_path, forkserver=True, source=source)
+    executor.forkserver_init_timeout = 0.1
+    if interrupt:
+        original = binradar_runtime.ForkserverTransport.read_u32
+
+        def cancelled(transport, timeout):
+            try:
+                return original(transport, timeout)
+            except TimeoutError:
+                raise KeyboardInterrupt from None
+
+        monkeypatch.setattr(binradar_runtime.ForkserverTransport, "read_u32", cancelled)
+    before = set(os.listdir("/proc/self/fd"))
+    error = KeyboardInterrupt if interrupt else TimeoutError
+    with pytest.raises(error):
+        executor.start()
+    assert executor.process is None and executor.transport is None
+    assert not executor.registry.snapshot()
+    assert not executor._stderr_log._thread.is_alive()
+    assert set(os.listdir("/proc/self/fd")) == before
+    data = Path(executor.stderr_path).read_bytes()
+    assert b"STARTUP-PARTIAL" in data and b"DESCENDANT-READY" in data
+    executor.stop()
+
+
+class _StderrFileProbe:
+    def __init__(self, stream, failure=None):
+        import threading
+
+        self.stream = stream
+        self.failure = failure
+        self.written = 0
+        self.snapshots = []
+        self.persisted = threading.Event()
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+    def _fail(self, operation):
+        if self.failure == operation:
+            raise OSError(f"stderr {operation} failed")
+
+    def write(self, data):
+        self._fail("write")
+        size = self.stream.write(data)
+        self.written += size
+        return size
+
+    def truncate(self):
+        self._fail("truncate")
+        return self.stream.truncate()
+
+    def flush(self):
+        self._fail("flush")
+        self.stream.flush()
+        self.snapshots.append(self.written)
+        self.persisted.set()
+
+    def close(self):
+        self.stream.close()
+        self._fail("close")
+
+
+def _write_stderr_payload(capture, data):
+    remaining = memoryview(data)
+    while remaining:
+        remaining = remaining[os.write(capture.writer, remaining):]
+
+
+def test_stderr_sustained_flood_bounds_actual_snapshot_writes(tmp_path, monkeypatch):
+    # Advance only the drain's clock: exercise twelve seconds of sustained
+    # output without a slow benchmark, counting real file writes and flushes.
+    now = [0.0]
+    monkeypatch.setattr(
+        binradar_runtime, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    capture = binradar_runtime._BoundedStderr(str(tmp_path / "stderr.log"))
+    with capture._lock:
+        probe = _StderrFileProbe(capture._file)
+        capture._file = probe
+    try:
+        for second in range(1, 13):
+            now[0] = float(second)
+            _write_stderr_payload(capture, f"{second:02d}".encode() * (512 * 1024))
+            if second < 5:
+                assert probe.written == 0
+            if second in (5, 10):
+                assert probe.persisted.wait(1)
+                probe.persisted.clear()
+    finally:
+        capture.close()
+    assert len(probe.snapshots) == 3  # Two periodic snapshots and final flush.
+    bound = capture.retained_bytes + len(capture.marker)
+    assert probe.written <= 3 * bound
+    assert (tmp_path / "stderr.log").read_bytes() == (
+        b"01" * (256 * 1024) + capture.marker + b"12" * (256 * 1024))
+
+
+def test_stderr_diagnostics_capture_pending_bytes_before_periodic_flush(tmp_path):
+    executor = _host_stderr_executor(tmp_path, forkserver=False, source="")
+    capture = binradar_runtime._BoundedStderr(executor.stderr_path)
+    executor._stderr_log = capture
+    try:
+        # Holding the lock keeps the drain from consuming the pending error.
+        with capture._lock:
+            os.write(capture.writer, b"FAST-STARTUP-ERROR\n")
+            assert os.stat(executor.stderr_path).st_size == 0
+        assert "FAST-STARTUP-ERROR" in executor._stderr_diagnostics()
+        with open(executor.stderr_path, "rb") as stream:
+            assert stream.read() == b"FAST-STARTUP-ERROR\n"
+    finally:
+        capture.close()
+    os.unlink(executor.stderr_path)
+    assert "FAST-STARTUP-ERROR" in executor._stderr_diagnostics()
+
+
+def test_stderr_diagnostics_are_consistent_during_rewrite_and_close(tmp_path):
+    import threading
+
+    capture = binradar_runtime._BoundedStderr(str(tmp_path / "stderr.log"))
+    payload = b"HEAD\n" + b"x" * (1024 * 1024) + b"ERROR-TAIL\n"
+    failures = []
+    entered = threading.Event()
+    resume = threading.Event()
+    diagnosed = threading.Event()
+
+    class PausedSnapshot(_StderrFileProbe):
+        def write(self, data):
+            size = super().write(data)
+            if not entered.is_set():
+                entered.set()
+                assert resume.wait(2)
+            return size
+
+    try:
+        _write_stderr_payload(capture, payload)
+        expected = payload[-8192:]
+        assert capture.diagnostics()[0] == expected
+        with capture._lock:
+            capture._file = PausedSnapshot(capture._file)
+
+        def reader():
+            try:
+                for _ in range(64):
+                    assert capture.diagnostics() == (expected, None)
+                diagnosed.set()
+            except BaseException as exc:
+                failures.append(exc)
+
+        def persist():
+            try:
+                with capture._lock:
+                    capture._dirty = True
+                    capture._snapshot()
+            except BaseException as exc:
+                failures.append(exc)
+
+        writer = threading.Thread(target=persist)
+        writer.start()
+        assert entered.wait(1)
+        readers = [threading.Thread(target=reader) for _ in range(2)]
+        for thread in readers:
+            thread.start()
+        assert not diagnosed.wait(0.02)
+        closer = threading.Thread(target=capture.close)
+        closer.start()
+        resume.set()
+        for thread in [*readers, writer, closer]:
+            thread.join(timeout=2)
+            assert not thread.is_alive()
+        assert failures == []
+        assert diagnosed.is_set()
+        assert capture.diagnostics() == (expected, None)
+    finally:
+        resume.set()
+        capture.close()
+
+
+@pytest.mark.parametrize("operation", ["write", "truncate", "flush", "close"])
+def test_stderr_persistence_errors_keep_draining_and_memory_diagnostics(
+        tmp_path, operation):
+    executor = _host_stderr_executor(tmp_path, forkserver=False, source="")
+    capture = binradar_runtime._BoundedStderr(executor.stderr_path)
+    executor._stderr_log = capture
+    with capture._lock:
+        capture._file = _StderrFileProbe(capture._file, failure=operation)
+    try:
+        _write_stderr_payload(capture, b"INITIAL-ERROR\n")
+        capture.flush()
+        # More than pipe capacity must still drain after persistence failed.
+        _write_stderr_payload(capture, b"x" * (2 * 1024 * 1024) + b"FINAL-ERROR\n")
+        message = executor._stderr_diagnostics()
+        assert "FINAL-ERROR" in message
+        if operation != "close":
+            assert f"log persistence failed: stderr {operation} failed" in message
+        assert capture._thread.is_alive()
+    finally:
+        capture.close()
+    assert not capture._thread.is_alive()
+    message = executor._stderr_diagnostics()
+    assert "FINAL-ERROR" in message
+    assert f"log persistence failed: stderr {operation} failed" in message
+
+
+def test_stderr_drain_shutdown_does_not_wait_for_inherited_writer(tmp_path):
+    capture = binradar_runtime._BoundedStderr(str(tmp_path / "stderr.log"))
+    inherited = os.dup(capture.writer)
+    try:
+        os.write(inherited, b"retained descendant diagnostic")
+        capture.close()
+        assert not capture._thread.is_alive()
+        assert (tmp_path / "stderr.log").read_bytes() == b"retained descendant diagnostic"
+    finally:
+        os.close(inherited)
+        capture.close()
+
+
+def test_resident_replay_cancellation_keeps_stderr_drain_owned(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.setattr(binradar_runtime._BoundedStderr, "retained_bytes", 8192)
+    source = (
+        "import os, signal, struct, time\n"
+        "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+        "ctrl = int(os.environ['BINRADAR_FORKSERVER_CTRL_R'])\n"
+        "stat = int(os.environ['BINRADAR_FORKSERVER_STAT_W'])\n"
+        "os.write(2, b'REPLAY-START\\n' + b'x' * 65536 + b'REPLAY-TAIL\\n')\n"
+        f"banner = struct.pack('<I', {binradar_runtime.REPLAY_HANDSHAKE_EXPECTED})\n"
+        "os.write(stat, banner)\n"
+        "assert len(os.read(ctrl, 4)) == 4\n"
+        "os.write(stat, banner)\n"
+        "time.sleep(60)\n")
+    executor = _host_stderr_executor(tmp_path, forkserver=True, replay=True, source=source)
+    before = set(os.listdir("/proc/self/fd"))
+    try:
+        executor.start()
+        executor.cancel_replay_child()
+        assert "REPLAY-TAIL" in executor._stderr_diagnostics()
+        assert executor._stderr_log._thread.is_alive()
+    finally:
+        executor.stop()
+    assert not executor.registry.snapshot()
+    assert not executor._stderr_log._thread.is_alive()
+    assert set(os.listdir("/proc/self/fd")) == before
+    data = Path(executor.stderr_path).read_bytes()
+    assert data.startswith(b"REPLAY-START\n") and data.endswith(b"REPLAY-TAIL\n")
 
 
 @pytest.mark.parametrize("forkserver", [False, True])
@@ -1096,6 +1424,9 @@ def test_tracer_spawn_failure_releases_stderr_and_transport(tmp_path, forkserver
         with pytest.raises(RuntimeError) as failure:
             executor.start()
         assert executor.stderr_path in str(failure.value)
+        assert set(os.listdir("/proc/self/fd")) == before
+        assert executor.transport is None
+        assert not executor._stderr_log._thread.is_alive()
     finally:
         executor.stop()
     assert set(os.listdir("/proc/self/fd")) == before

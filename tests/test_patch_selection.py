@@ -226,7 +226,8 @@ def test_cli_rejects_invalid_observation_timeout(tmp_path, value):
 
 def test_families_use_upstream_classification_not_reconstructed_signals():
     for family in selector.SINGLE_FORMATS:
-        metadata = {"format": family, "weakness": family.split()[1]}
+        metadata = {"format": family, "weakness": family.split()[1],
+                    "location": 0x401000, "native_crash": 0x401000}
         assert selector._single_family(metadata) == family
         expected = "ERM CWE-805" if metadata["weakness"] == "CWE-805" else "ERM generic"
         assert selector._erm_family(metadata) == expected
@@ -234,7 +235,8 @@ def test_families_use_upstream_classification_not_reconstructed_signals():
     assert selector._erm_family({"weakness": "CWE-823"}) == "ERM generic"
 
 
-def _fake_selection(root: Path, *, kind="single", terminal="done") -> dict:
+def _fake_selection(root: Path, *, kind="single", terminal="done", schema=5) -> dict:
+    policy = "target-normal-v1" if schema == 4 else "target-normal-v2"
     binary = "fixture"
     _write(root / "fixture.orig", b"original")
     for name in ("fixture.brpatched", "fixture.brpatched.json"):
@@ -247,7 +249,7 @@ def _fake_selection(root: Path, *, kind="single", terminal="done") -> dict:
         "fixture.orig": b"original", "args": "fixture @@\n", "poc": "poc\n",
         "weakness": "CWE-617\n", "patch-format": "Single CWE-617\n",
         "patch-location": "401a82\n", "destinations": "401a1f\n",
-        "generate-concrete.env": environment, "trace/crash.address": "401c30\n",
+        "generate-concrete.env": environment, "trace/crash.address": "401a82\n",
         "trace/qasan.log": "#0 0x401c30 in crash\n", "input/poc/poc": b"malicious",
     }
     for name, content in source_files.items():
@@ -266,7 +268,7 @@ def _fake_selection(root: Path, *, kind="single", terminal="done") -> dict:
                 "artifact_sha256": _sha(b"original"), "target_crash": True,
                 "outcome": {"outcome": "crash", "fault_addr": 0x401c30, "fault_valid": True},
                 "patch_hits": 1, "branches": None, "probe": probe}
-    proof = {"schema_version": 2, "acceptance_policy": "target-normal-v1",
+    proof = {"schema_version": 2, "acceptance_policy": policy,
              "status": "accepted", "originals": [original],
              "observations": [{"id": 0, "input_sha256": _sha(b"malicious"), "scope": "target",
                                "original": selector._compact(original),
@@ -283,7 +285,7 @@ def _fake_selection(root: Path, *, kind="single", terminal="done") -> dict:
     artifacts["trials/000-cwe-617/evaluation.json"] = {
         "path": "trials/000-cwe-617/evaluation.json",
         "sha256": _sha(trial.read_bytes())}
-    value = {"schema_version": 4, "acceptance_policy": "target-normal-v1",
+    value = {"schema_version": schema, "acceptance_policy": policy,
              "kind": "single-first-selection", "status": "selected",
              "selection": kind, "binary": binary,
              "trials": [{"family": "Single CWE-617", "location": "0x401a82", "destination": "0x401a1f",
@@ -298,12 +300,14 @@ def _fake_selection(root: Path, *, kind="single", terminal="done") -> dict:
                           "terminal": terminal, "cases_sha256": ""},
              "source": {"workdir": str(source), "original_sha256": _sha(b"original"),
                         "weakness": "CWE-617", "patch_format": "Single CWE-617",
-                        "native_crash": 0x401c30,
+                        "native_crash": 0x401a82,
                         "configuration": {"subject": str(source),
                                           "artifact": selector._reference(source, source / "config.env")},
                         "artifacts": selector._source_references(source, binary)},
              "artifacts": artifacts,
              "verified": False, "binradar_verification": "not_run"}
+    if schema == 5:
+        value["normal_controls"] = 0
     value["stage"] = {"kind": "upstream-taosc-stage",
                       "status": "built" if kind == "single" else "prepared",
                       "guard_status": 0, "original_sha256": _sha(b"original"),
@@ -341,9 +345,64 @@ def _fake_concrete(root: Path, value: dict) -> None:
                                         selector._metadata(Path(value["source"]["workdir"])))
     proof = json.loads((root / "evaluation.json").read_text())
     evidence = _write(root / "original-evidence.json", json.dumps({
-        "schema_version": 2, "acceptance_policy": "target-normal-v1", "location": value["patch_location"],
+        "schema_version": 2, "acceptance_policy": value["acceptance_policy"], "location": value["patch_location"],
         "target": value["target"], "observations": proof["originals"]}))
     value["original_evidence"] = value["artifacts"]["original-evidence.json"] = selector._reference(root, evidence)
+
+
+@pytest.mark.parametrize("terminal", ["done", "wall-time-reached"])
+def test_schema_four_erm_is_authenticated_without_mutation(tmp_path, terminal):
+    root = tmp_path / "selected"
+    value = _fake_selection(root, kind="erm", schema=4, terminal=terminal)
+    _fake_concrete(root, value)
+    _write(root / "patch-selection.json", json.dumps(value))
+    before = {str(path.relative_to(tmp_path)): path.read_bytes()
+              for path in tmp_path.rglob("*") if path.is_file()}
+    assert selector.load_patch_selection(root) == value
+    assert "normal_controls" not in value
+    assert before == {str(path.relative_to(tmp_path)): path.read_bytes()
+                      for path in tmp_path.rglob("*") if path.is_file()}
+
+
+@pytest.mark.parametrize("damage", ["single", "schema-three", "policy", "source", "corpus", "artifact",
+                                    "original-policy", "original-target", "trial-policy", "target", "count"])
+def test_schema_four_admission_retains_erm_identity_and_original_proof_gates(tmp_path, damage):
+    root = tmp_path / "selected"
+    value = _fake_selection(root, kind="single" if damage == "single" else "erm", schema=4)
+    _fake_concrete(root, value)
+    if damage == "schema-three":
+        value["schema_version"] = 3
+    elif damage == "policy":
+        value["acceptance_policy"] = "target-normal-v2"
+    elif damage == "source":
+        _write(Path(value["source"]["workdir"]) / "fixture.orig", b"changed original")
+    elif damage == "corpus":
+        _write(root / "concrete/minimized/0_first", b"changed input")
+    elif damage == "artifact":
+        _write(root / "stack-size", "32\n")
+    elif damage.startswith("original-"):
+        path = root / "original-evidence.json"
+        proof = json.loads(path.read_text())
+        if damage == "original-policy":
+            proof["acceptance_policy"] = "target-normal-v2"
+        else:
+            proof["observations"][0]["target_crash"] = False
+        _write(path, json.dumps(proof))
+        value["original_evidence"] = value["artifacts"][path.name] = selector._reference(root, path)
+    elif damage == "trial-policy":
+        path = root / value["trials"][0]["evaluation"]["path"]
+        proof = json.loads(path.read_text())
+        proof["acceptance_policy"] = "target-normal-v2"
+        _write(path, json.dumps(proof))
+        reference = selector._reference(root, path)
+        value["trials"][0]["evaluation"] = value["artifacts"][reference["path"]] = reference
+    elif damage == "target":
+        value["target"]["fault_addr"] += 1
+    elif damage == "count":
+        value["normal_controls"] = 1
+    _write(root / "patch-selection.json", json.dumps(value))
+    with pytest.raises(SelectionError):
+        selector.load_patch_selection(root)
 
 
 def test_selection_authentication_rejects_changed_artifacts_and_corpus(tmp_path):
@@ -562,6 +621,132 @@ def test_selector_publishes_accepted_single_and_authenticates_it(
              for path in source.rglob("*") if path.is_file()}
     assert after == before
     assert not (tmp_path / "patch" / "trials" / "000-cwe-823-0x401a1f" / "trials").exists()
+
+
+@pytest.mark.parametrize("branches,selection", [([1], "erm"), ([0, 1], "erm"),
+                                                ([1, 0], "erm"), ([0, 0], "single"),
+                                                (None, "erm")])
+def test_normal_branch_evidence_controls_single_admission(
+        tmp_path, monkeypatch, single_subject, branches, selection):
+    subject_dir, source, run = single_subject
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    def observe(*args, **kwargs):
+        result = backend.observe(*args, **kwargs)
+        if kwargs["artifact"].endswith(".brpatched") and Path(args[2]).read_bytes() == b"normal":
+            result["branches"] = branches
+            result["patch_hits"] = len(branches) if branches is not None else 1
+        return result
+    monkeypatch.setattr(selector, "observe", observe)
+    output = tmp_path / "patch"
+    selector.select(_select_args(subject_dir, source, run, output))
+    saved = selector.load_patch_selection(output)
+    assert saved["selection"] == selection
+    assert saved["normal_controls"] == 1
+    if selection == "erm":
+        status = "unavailable" if branches is None else "rejected"
+        reason = "required-observations-unavailable" if branches is None else "normal_repair_fired"
+        assert [(trial["status"], trial["reason"]) for trial in saved["trials"]] == [(status, reason)] * 2
+
+
+def test_normal_fire_advances_to_next_destination(tmp_path, monkeypatch, single_subject):
+    subject_dir, source, run = single_subject
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    def observe(*args, **kwargs):
+        result = backend.observe(*args, **kwargs)
+        if (kwargs["artifact"].endswith(".brpatched") and Path(args[2]).read_bytes() == b"normal"
+                and args[0].name.endswith("0x401a1f")):
+            result["branches"] = [1]
+        return result
+    monkeypatch.setattr(selector, "observe", observe)
+    output = tmp_path / "patch"
+    selector.select(_select_args(subject_dir, source, run, output))
+    saved = selector.load_patch_selection(output)
+    assert saved["patch_destination"] == "0x401b59"
+    assert [trial["status"] for trial in saved["trials"]] == ["rejected", "accepted"]
+
+
+@pytest.mark.parametrize("branches", [[True], [2], [], "0"])
+def test_malformed_normal_branches_fail_without_publication(
+        tmp_path, monkeypatch, single_subject, branches):
+    subject_dir, source, run = single_subject
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    def observe(*args, **kwargs):
+        result = backend.observe(*args, **kwargs)
+        if kwargs["artifact"].endswith(".brpatched") and Path(args[2]).read_bytes() == b"normal":
+            result["branches"] = branches
+        return result
+    monkeypatch.setattr(selector, "observe", observe)
+    output = tmp_path / "patch"
+    with pytest.raises(SelectionError, match="branch evidence is malformed"):
+        selector.select(_select_args(subject_dir, source, run, output))
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("native", ["401c30", "401a82", "", None])
+@pytest.mark.parametrize("normals", ["absent", "preserved", "fired"])
+def test_assertion_single_uses_corpus_evidence_not_native_abort_frame(
+        tmp_path, monkeypatch, single_subject, capsys, native, normals):
+    subject_dir, source, run = single_subject
+    _write(source / "weakness", "CWE-617\n")
+    _write(source / "patch-format", "Single CWE-617\n")
+    if native is None:
+        (source / "trace/crash.address").unlink()
+    else:
+        _write(source / "trace/crash.address", native)
+    if not native:
+        _write(source / "trace/qasan.log", "QEMU-AddressSanitizer: ABRT\n"
+               "#0 0x7fff1234 in __pthread_kill_implementation (libc.so.6)\n"
+               "#1 0x7fff2345 in abort (libc.so.6)\n")
+    if normals == "absent":
+        _write(run / "minimizer.sbsv", "\n".join([
+            "[minimizer] [baseline] [version 1] [baseline original]",
+            _case(0, "0_first", b"malicious", location="401c30"), "[minimizer] [done]", ""]))
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    def observe(*args, **kwargs):
+        result = backend.observe(*args, **kwargs)
+        if (normals == "fired" and kwargs["artifact"].endswith(".brpatched")
+                and Path(args[2]).read_bytes() == b"normal"):
+            result["branches"] = [1]
+        return result
+    monkeypatch.setattr(selector, "observe", observe)
+    output = tmp_path / "patch"
+    selector.select(_select_args(subject_dir, source, run, output))
+    saved = selector.load_patch_selection(output)
+    assert saved["normal_controls"] == (0 if normals == "absent" else 1)
+    report = json.loads(capsys.readouterr().out)
+    assert report["warnings"] == (["no-normal-controls"] if normals == "absent" else [])
+    assert saved["selection"] == ("erm" if normals == "fired" else "single")
+    if normals == "fired":
+        assert {trial["reason"] for trial in saved["trials"]} == {"normal_repair_fired"}
+
+
+@pytest.mark.parametrize("damage", ["normal-fire", "normal-gap", "count", "old-policy", "old-schema"])
+def test_saved_selection_cannot_bypass_normal_fire_policy(
+        tmp_path, monkeypatch, single_subject, damage):
+    subject_dir, source, run = single_subject
+    _install(monkeypatch, FakeBackend(tmp_path))
+    output = tmp_path / "patch"
+    selector.select(_select_args(subject_dir, source, run, output))
+    saved = selector.load_patch_selection(output)
+    if damage in ("normal-fire", "normal-gap"):
+        evaluation = output / "evaluation.json"
+        proof = json.loads(evaluation.read_text())
+        proof["observations"][1]["candidate"]["branches"] = [1] if damage == "normal-fire" else None
+        _write(evaluation, json.dumps(proof))
+        saved["evaluation"] = saved["artifacts"]["evaluation.json"] = selector._reference(output, evaluation)
+    elif damage == "count":
+        saved["normal_controls"] = 0
+    elif damage == "old-policy":
+        saved["acceptance_policy"] = "target-normal-v1"
+    else:
+        saved["schema_version"] = 4
+    _write(output / "patch-selection.json", json.dumps(saved))
+    with pytest.raises(SelectionError):
+        selector.load_patch_selection(output)
 
 
 def test_selector_tries_next_destination_after_setup_rejection(

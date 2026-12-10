@@ -97,7 +97,8 @@ static int check_descriptor(const struct STATE *state, const char *descriptor,
 {
 	CHECK(strlen(descriptor) + 12 < sizeof(descriptor_env));
 	strcpy(descriptor_env + 11, descriptor);
-	selected_initialized = selected_invalid = 0;
+	selected_invalid = 0;
+	compile_selected_descriptor(descriptor);
 	int fds[2];
 	CHECK(pipe(fds) == 0);
 	cache_fd = fds[1];

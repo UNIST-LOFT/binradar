@@ -24,6 +24,7 @@ stored workdirs:
 Grammar source: utils/taosc/CWE805/filter.zig (61f9f3a).
 """
 
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -744,7 +745,7 @@ def test_c_runtime_parity():
     assert results["patch-id-0"] == ["0", "0"]
 
 
-def _run_cached_runtime_test(tmp_path, cwe805):
+def _build_cached_runtime_test(tmp_path, cwe805):
     _write_empty_observation_plan(tmp_path)
     executable = tmp_path / ("cached-cwe805" if cwe805 else "cached-generic")
     cmd = [
@@ -758,9 +759,56 @@ def _run_cached_runtime_test(tmp_path, cwe805):
     ]
     if cwe805:
         cmd[1:1] = ["-DBRPATCH_CWE805", "-DBRPATCH_ALLOC_MALLOC"]
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, timeout=10)
+    return executable
+
+
+def _run_cached_runtime_test(tmp_path, cwe805):
+    executable = _build_cached_runtime_test(tmp_path, cwe805)
     return subprocess.run(
-        [str(executable)], check=True, capture_output=True)
+        [str(executable)], check=True, capture_output=True, timeout=2)
+
+
+@pytest.mark.parametrize("cwe805", [False, True], ids=["generic", "CWE805"])
+def test_cached_concrete_selection_survives_guest_environment_mutation(tmp_path, cwe805):
+    executable = _build_cached_runtime_test(tmp_path, cwe805)
+    nonneutral = "c1p0" if cwe805 else "=p0p0"
+    for descriptor, expected_branch, invalid in (
+            ("p0", 0, False), (nonneutral, 1, False),
+            ("Op1v16", 0, True), (None, 0, True)):
+        for mutation in ("overwrite", "unset", "replace"):
+            patch_id = 0 if descriptor == "p0" else 37
+            environment = dict(os.environ, PATCH_ID=str(patch_id), BRCACHE_STACK_SIZE="0")
+            environment.pop("TAOSC_PRED", None)
+            if descriptor is not None:
+                environment["TAOSC_PRED"] = descriptor
+            result = subprocess.run(
+                [str(executable), mutation], env=environment,
+                check=True, capture_output=True, timeout=2)
+            fields = binradar_taosc_predicates.CACHED_SNAPSHOT_HEADER.unpack_from(result.stdout)
+            assert fields[2:5] == (patch_id, expected_branch, 0), (descriptor, mutation, fields)
+            assert bool(fields[5] & 4) == invalid, (descriptor, mutation, fields)
+            if not invalid:
+                snapshots, error = binradar_taosc_predicates.parse_cached_snapshots(result.stdout)
+                assert error is None
+                assert snapshots[0].branch == expected_branch
+
+
+@pytest.mark.parametrize("cwe805", [False, True], ids=["generic", "CWE805"])
+def test_cached_shm_selection_republishes_for_each_forked_child(tmp_path, cwe805):
+    import ctypes
+
+    executable = _build_cached_runtime_test(tmp_path, cwe805)
+    libc = ctypes.CDLL(None, use_errno=True)
+    key = int.from_bytes(os.urandom(4), "little") & 0x7fffffff or 1
+    shmid = libc.shmget(key, 32, 0o1000 | 0o2000 | 0o600)
+    assert shmid >= 0, os.strerror(ctypes.get_errno())
+    try:
+        environment = dict(os.environ, PATCH_ID="123456", BINRADAR_PATCH_SHM_KEY=str(key))
+        subprocess.run([str(executable), "shm-reuse"], env=environment,
+                       check=True, capture_output=True, timeout=2)
+    finally:
+        assert libc.shmctl(shmid, 0, None) == 0
 
 
 def test_cached_runtime_captures_generic_and_CWE805_states(tmp_path):

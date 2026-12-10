@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
@@ -649,6 +650,163 @@ def _resident_operation(method):
     return serialized
 
 
+class _BoundedStderr:
+    """Host-only log: drain a non-seekable pipe, retain a bounded head/tail.
+
+    The writer never inherits the log file. A stop event bounds teardown even
+    if an escaped descendant retains its pipe endpoint after group cleanup.
+    """
+
+    retained_bytes = 1024 * 1024
+    marker = b"\n[binradar stderr truncated: middle omitted]\n"
+    chunk_bytes = 65536
+    # Periodic persistence is deliberately infrequent: a full retained log is
+    # rewritten each time. Explicit diagnostics and exit still flush promptly.
+    snapshot_interval = 5.0
+
+    def __init__(self, path: str):
+        self._file = open(path, "wb")
+        self._reader = self.writer = -1
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._head = bytearray()
+        self._tail = deque()
+        self._tail_bytes = 0
+        self._total = 0
+        self._dirty = False
+        self.error: Optional[OSError] = None
+        self._thread: Optional[threading.Thread] = None
+        try:
+            self._reader, self.writer = os.pipe()
+            os.set_blocking(self._reader, False)
+            self._thread = threading.Thread(
+                target=self._drain, name="binradar-stderr-drain", daemon=True)
+            self._thread.start()
+        except BaseException:
+            self.close()
+            raise
+
+    def close_writer(self) -> None:
+        if self.writer >= 0:
+            os.close(self.writer)
+            self.writer = -1
+
+    def _read(self) -> bool:
+        """Read at most one chunk, with the lock held; false means EOF."""
+        try:
+            chunk = os.read(self._reader, self.chunk_bytes)
+        except BlockingIOError:
+            return True
+        if not chunk:
+            return False
+        self._total = min(self.retained_bytes + 1, self._total + len(chunk))
+        self._dirty = True
+        head_limit = self.retained_bytes // 2
+        take = min(head_limit - len(self._head), len(chunk))
+        if take:
+            self._head.extend(chunk[:take])
+            chunk = chunk[take:]
+        if chunk:
+            self._tail.append(chunk)
+            self._tail_bytes += len(chunk)
+            tail_limit = self.retained_bytes - head_limit
+            while self._tail_bytes > tail_limit:
+                excess = self._tail_bytes - tail_limit
+                first = self._tail.popleft()
+                if len(first) > excess:
+                    self._tail.appendleft(first[excess:])
+                    self._tail_bytes -= excess
+                else:
+                    self._tail_bytes -= len(first)
+        return True
+
+    def _snapshot(self) -> None:
+        if self.error is not None or not self._dirty:
+            return
+        try:
+            self._file.seek(0)
+            self._file.write(self._head)
+            if self._total > self.retained_bytes:
+                self._file.write(self.marker)
+            for chunk in self._tail:
+                self._file.write(chunk)
+            self._file.truncate()
+            self._file.flush()
+            self._dirty = False
+        except OSError as exc:
+            # Keep draining on a log I/O failure, rather than deadlocking the
+            # tracer. Diagnostics explicitly report the persistence failure.
+            self.error = exc
+
+    def _flush_locked(self) -> None:
+        if self._file.closed:
+            return
+        # Capture pending error bytes before reporting a startup failure.
+        # This is bounded even when a live descendant continuously writes.
+        for _ in range(max(1, self.retained_bytes // self.chunk_bytes)):
+            ready, _, _ = select.select([self._reader], [], [], 0)
+            if not ready or not self._read():
+                break
+        self._snapshot()
+
+    def flush(self) -> None:
+        with self._lock:
+            self._flush_locked()
+
+    def diagnostics(self, limit: int = 8192) -> tuple[bytes, Optional[OSError]]:
+        """Flush promptly and return a consistent retained tail, even after close.
+
+        Read only the requested suffix from memory, never the rewriting file.
+        Persistence failures do not prevent the pipe from supplying diagnostics.
+        """
+        with self._lock:
+            self._flush_locked()
+            parts = []
+            remaining = limit
+            for chunk in reversed(self._tail):
+                if remaining <= 0:
+                    break
+                part = memoryview(chunk)[-remaining:]
+                parts.append(part)
+                remaining -= len(part)
+            if remaining > 0 and self._total > self.retained_bytes:
+                part = self.marker[-remaining:]
+                parts.append(part)
+                remaining -= len(part)
+            if remaining > 0:
+                parts.append(self._head[-remaining:])
+            return b"".join(reversed(parts)), self.error
+
+    def _drain(self) -> None:
+        next_snapshot = time.monotonic() + self.snapshot_interval
+        try:
+            while not self._stop.is_set():
+                ready, _, _ = select.select([self._reader], [], [], 0.05)
+                with self._lock:
+                    if ready and not self._read():
+                        break
+                    if time.monotonic() >= next_snapshot:
+                        self._snapshot()
+                        next_snapshot = time.monotonic() + self.snapshot_interval
+        finally:
+            self.flush()
+
+    def close(self) -> None:
+        self.close_writer()
+        self._stop.set()
+        if self._thread is not None and self._thread.ident is not None:
+            self._thread.join()
+        with self._lock:
+            if self._reader >= 0:
+                os.close(self._reader)
+                self._reader = -1
+            try:
+                self._file.close()
+            except OSError as exc:
+                if self.error is None:
+                    self.error = exc
+
+
 class TracerExecutor:
     forkserver_init_timeout = 1800.0
     forkserver_timeout = 1800.0
@@ -697,6 +855,7 @@ class TracerExecutor:
         self.stop_reason = StopReason.EXHAUSTED
         self.run_result: Optional[binradar_utils.ExecutionResult] = None
         self.transport: Optional[ForkserverTransport] = None
+        self._stderr_log: Optional[_BoundedStderr] = None
         self.stderr_path = str(
             Path(rundir).resolve() / f"{mode}-tracer-stderr.log")
         self.collection_status_path = str(
@@ -716,14 +875,21 @@ class TracerExecutor:
         return self.deadline.expired()
 
     def _stderr_diagnostics(self) -> str:
-        try:
-            with open(self.stderr_path, "rb") as stream:
-                stream.seek(0, os.SEEK_END)
-                stream.seek(max(0, stream.tell() - 8192), os.SEEK_SET)
-                tail = stream.read(8192).decode("utf-8", errors="replace").strip()
-        except OSError as exc:
-            return f"tracer stderr {self.stderr_path} unavailable: {exc}"
-        return f"tracer stderr {self.stderr_path}: {tail or '(empty)'}"
+        persistence_error = None
+        if self._stderr_log is not None:
+            data, persistence_error = self._stderr_log.diagnostics()
+        else:
+            try:
+                with open(self.stderr_path, "rb") as stream:
+                    stream.seek(0, os.SEEK_END)
+                    stream.seek(max(0, stream.tell() - 8192), os.SEEK_SET)
+                    data = stream.read(8192)
+            except OSError as exc:
+                return f"tracer stderr {self.stderr_path} unavailable: {exc}"
+        tail = data.decode("utf-8", errors="replace").strip()
+        error = (f"; log persistence failed: {persistence_error}"
+                 if persistence_error is not None else "")
+        return f"tracer stderr {self.stderr_path}: {tail or '(empty)'}{error}"
 
     def _forkserver_startup_diagnostics(self) -> str:
         stderr = self._stderr_diagnostics()
@@ -773,42 +939,44 @@ class TracerExecutor:
         raise EOFError(message) from error
 
     def start(self) -> None:
+        try:
+            self._start()
+        except BaseException:
+            # Also own cleanup when called without a PhaseSession, including
+            # interrupted startup and partially created transports.
+            self.stop()
+            raise
+
+    def _start(self) -> None:
         self._clear_collection_status()
         self._early_capacity = False
         self._process_cleanup_started = False
         self._process_cleanup_done = False
-        if not self.forkserver_mode:
-            try:
-                with open(self.stderr_path, "wb") as stderr_file:
-                    self.process = subprocess.Popen(
-                        self.command, stdout=subprocess.DEVNULL,
-                        stderr=stderr_file, cwd=self.workdir, env=self.env,
-                        start_new_session=True)
-            except OSError as exc:
-                raise RuntimeError(
-                    f"[TRACER] [{self.mode}] Could not start tracer: {exc}; "
-                    f"{self._stderr_diagnostics()}") from exc
-            self.pgid = self.registry.register(self.process)
-            logger.info(
-                f"[TRACER] [{self.mode}] Started tracer without forkserver mode. "
-                f"{' '.join(self.command)}")
-            return
-
-        self.transport = ForkserverTransport(self.env, self.mode,
-                                             replay_mode=self.replay_mode)
-        self.transport.setup()
-        pass_fds = self.transport.pass_fds()
+        self._stderr_log = _BoundedStderr(self.stderr_path)
+        pass_fds = ()
+        if self.forkserver_mode:
+            self.transport = ForkserverTransport(self.env, self.mode,
+                                                 replay_mode=self.replay_mode)
+            self.transport.setup()
+            pass_fds = self.transport.pass_fds()
         try:
-            with open(self.stderr_path, "wb") as stderr_file:
-                self.process = subprocess.Popen(
-                    self.command, stdout=subprocess.DEVNULL, stderr=stderr_file,
-                    cwd=self.workdir, env=self.env, pass_fds=pass_fds,
-                    start_new_session=True)
+            self.process = subprocess.Popen(
+                self.command, stdout=subprocess.DEVNULL,
+                stderr=self._stderr_log.writer, cwd=self.workdir, env=self.env,
+                pass_fds=pass_fds, start_new_session=True)
+            self.pgid = self.registry.register(self.process)
         except OSError as exc:
             raise RuntimeError(
                 f"[TRACER] [{self.mode}] Could not start tracer: {exc}; "
                 f"{self._stderr_diagnostics()}") from exc
-        self.pgid = self.registry.register(self.process)
+        finally:
+            self._stderr_log.close_writer()
+        if not self.forkserver_mode:
+            logger.info(
+                f"[TRACER] [{self.mode}] Started tracer without forkserver mode. "
+                f"{' '.join(self.command)}")
+            return
+        assert self.transport is not None
         self.transport.close_child_ends()
 
         logger.info(f"[TRACER] [{self.mode}] Started tracer {' '.join(self.command)}")
@@ -866,6 +1034,8 @@ class TracerExecutor:
         if not self.forkserver_mode:
             self.run_result = binradar_utils.execute_await(
                 self.process, timeout=self.deadline.remaining())
+            if self._stderr_log is not None:
+                self._stderr_log.flush()
             logger.info(
                 f"[TRACER] [{self.mode}] Target process finished with exit code "
                 f"{self.run_result.decode_status()}, success {self.run_result.success}")
@@ -1301,17 +1471,22 @@ class TracerExecutor:
         self.registry.unregister(process)
 
     def stop(self) -> None:
-        if self.transport is not None:
-            self.transport.cleanup()
-            self.transport = None
-        if self.process is None:
-            return
-        logger.info(f"[TRACER] [{self.mode}] Stopping tracer process...")
-        self._cleanup_process_group(
-            grace=self.process_cleanup_grace,
-            wait_before_signal=self.process_cleanup_wait)
-        if self._process_cleanup_done:
-            self.process = None
+        try:
+            if self.transport is not None:
+                self.transport.cleanup()
+                self.transport = None
+            if self.process is not None:
+                logger.info(f"[TRACER] [{self.mode}] Stopping tracer process...")
+                self._cleanup_process_group(
+                    grace=self.process_cleanup_grace,
+                    wait_before_signal=self.process_cleanup_wait)
+                if self._process_cleanup_done:
+                    self.process = None
+        finally:
+            if self._stderr_log is not None:
+                self._stderr_log.close()
+                if self._stderr_log.error is not None:
+                    logger.error(f"[TRACER] stderr log failed: {self._stderr_log.error}")
 
 
 class SolverExecutor:

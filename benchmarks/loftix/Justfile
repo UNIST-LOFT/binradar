@@ -180,6 +180,8 @@ resume cmd workdir="workdir" argfile="exp.list" jobs="50" run_id="latest":
     #!/usr/bin/env bash
     set -euo pipefail
     cmd=$1; work=$2; subjects=$3; jobs=$4; run_id=$5
+    # Authorization applies only to failed init jobs selected by --resume-failed.
+    if [[ "$cmd" == taosc-init ]]; then export BINRADAR_TAOSC_INIT_RETRY_PARTIAL=1; fi
     just --justfile {{quote(justfile())}} _parallel-subjects resume "$cmd" "$run_id" "$jobs" "$subjects" \
         just --justfile '{}/Justfile' "$cmd" "$work"
 

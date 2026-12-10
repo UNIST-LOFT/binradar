@@ -2297,6 +2297,78 @@ def test_stability_only_cannot_replace_primary_outcome_evidence():
     assert plan["analysis_status"] == "malformed_run"
 
 
+@pytest.mark.parametrize("unstable", [False, True])
+def test_same_msb_stability_partner_preserves_actual_seed_and_value_checks(unstable):
+    runs = _corpus()
+    partner = runs[1]
+    partner.update(perturb=51, stability_only=True)
+    partner["records"].pop(-2)  # A completed noncrashing partner is not the oracle.
+    if unstable:
+        partner["records"][1]["regions"][0] = _region(fields=[(8, 4, 51)])
+    plan = _plan(runs)
+    assert plan["analysis_completeness"] == "partial" and plan["discovery_complete"] is False
+    assert {"code": "perturb_dependent_reachability", "case_id": "crash", "perturb": 51} in plan["diagnostics"]
+    if unstable:
+        assert not _scalars(plan)
+        assert "malloc_perturbation_inconsistent" in _reasons(plan)
+    else:
+        assert _scalars(plan) and all(slot["population_score"] > 0 for slot in _scalars(plan))
+    assert plan == _plan(list(reversed(runs)))
+
+
+@pytest.mark.parametrize("label", ["normal", "target_crash"])
+@pytest.mark.parametrize("unstable", [False, True])
+def test_normal_same_msb_partner_uses_primary_outcome_and_no_extra_population_vote(label, unstable):
+    baseline = _plan()
+    runs = _corpus()
+    partner = runs[3]
+    partner.update(perturb=51, stability_only=True, outcome=label)
+    if label == "target_crash":
+        partner["records"].insert(-1, _fault())
+    if unstable:
+        partner["records"][1]["regions"][0] = _region(fields=[(8, 4, 51)])
+    plan = _plan(runs)
+    assert plan["analysis_completeness"] == "partial" and not plan["discovery_complete"]
+    assert {"code": "perturb_dependent_reachability", "case_id": "normal", "perturb": 51} in plan["diagnostics"]
+    if unstable:
+        assert not _scalars(plan) and "malloc_perturbation_inconsistent" in _reasons(plan)
+    else:
+        assert _scalars(plan) and plan["slots"] == baseline["slots"]
+    assert plan == _plan(list(reversed(runs)))
+
+
+def test_same_msb_partner_without_a_common_hit_cannot_certify_slots():
+    runs = [run for run in _corpus() if run["outcome"] == "target_crash"]
+    runs[1].update(perturb=51, stability_only=True)
+    runs[1]["records"][1]["hit_id"] = 7
+    runs[1]["records"].pop(-2)
+    plan = _plan(runs)
+    assert plan["analysis_status"] == "perturbation_visit_mismatch" and not plan["slots"]
+    assert plan["analysis_completeness"] == "partial" and not plan["discovery_complete"]
+
+
+@pytest.mark.parametrize("defect", ["primary", "not_stability", "third_seed", "missing_primary"])
+def test_same_msb_partner_never_substitutes_for_primary_or_adds_an_extra_vote(defect):
+    runs = [run for run in _corpus() if run["outcome"] == "target_crash"]
+    partner = runs[1]
+    partner.update(perturb=51, stability_only=True)
+    partner["records"].pop(-2)
+    if defect == "primary":
+        runs[0].update(perturb=51, stability_only=True)
+        runs.pop()
+    elif defect == "not_stability":
+        partner.pop("stability_only")
+    elif defect == "third_seed":
+        third = deepcopy(partner)
+        third["perturb"] = 170
+        runs.append(third)
+    else:
+        runs.pop(0)
+    plan = _plan(runs)
+    assert not plan["slots"]
+    assert plan["analysis_status"] not in ("ok", "no_additional_separating_slot")
+
+
 def _sample_runs(runs, *, hits=(0, 1, 2049), total=2050):
     for run in runs:
         records = run["records"]

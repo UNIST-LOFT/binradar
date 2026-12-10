@@ -50,7 +50,7 @@ _COMMON_FILES = (
 )
 _ENVIRONMENT_FILES = ("generate-concrete.env",)
 _SELECTION = "patch-selection.json"
-_ACCEPTANCE_POLICY = "target-normal-v1"
+_ACCEPTANCE_POLICY = "target-normal-v2"
 _DIAGNOSTIC_LIMIT = 1024 * 1024
 _CHUNK = 64
 _PUBLISHED_SINGLE = ("patched", "brpatched", "brpatched.json")
@@ -250,6 +250,8 @@ def _metadata(source: Path) -> dict:
 
 
 def _single_family(metadata: dict) -> str | None:
+    # Native abort frames may be entirely inside libc, leaving crash.address
+    # empty even for a direct assertion call. Corpus evidence decides admission.
     return metadata["format"] if metadata["format"] in SINGLE_FORMATS else None
 
 
@@ -634,11 +636,19 @@ def _candidate_verdict(scope: str, original_available: bool, candidate: dict | N
         return "diagnostic", "non-target-crash"
     if candidate["outcome"] == "crash":
         return "rejected", "target_crash" if candidate["fault_addr"] == target_fault else "other_crash"
+    branches = candidate["branches"]
+    if branches is None:
+        return "unavailable", "branch-evidence-unavailable"
+    if (not isinstance(branches, list) or len(branches) != candidate["patch_hits"]
+            or any(type(branch) is not int or branch not in (0, 1) for branch in branches)):
+        raise SelectionError("selected-site candidate branch evidence is malformed")
+    fired = 1 in branches
     if scope == "target":
-        branches = candidate["branches"]
-        if not isinstance(branches, list) or not any(type(branch) is int and branch == 1 for branch in branches):
+        if not fired:
             return "rejected", "repair_not_observed"
         return "repaired", None
+    if fired:
+        return "rejected", "normal_repair_fired"
     return "preserved", None
 
 
@@ -869,7 +879,8 @@ def select(args) -> int:
                     continue
                 artifacts[str(relative)] = _reference(staging, path)
         selection = {
-            "schema_version": 4, "acceptance_policy": _ACCEPTANCE_POLICY,
+            "schema_version": 5, "acceptance_policy": _ACCEPTANCE_POLICY,
+            "normal_controls": sum(row["original"]["exit"] == "ok" for row in rows),
             "kind": "single-first-selection", "status": "selected",
             "selection": "single" if selected is not None else "erm",
             "binary": metadata["binary"], "patch_format": format_text,
@@ -920,6 +931,8 @@ def select(args) -> int:
         print(json.dumps({"selection": selection["selection"], "output": str(output),
                           "patch_format": format_text, "patch_destination": f"0x{destination:x}",
                           "observation_timeout": f"{observation_timeout:g}",
+                          "normal_controls": selection["normal_controls"],
+                          "warnings": ([] if selection["normal_controls"] else ["no-normal-controls"]),
                           "trials": selection["trials"]}, sort_keys=True))
         return 0
     except BaseException:
@@ -979,14 +992,15 @@ def _authenticate_corpus(concrete: dict, run: Path, binary: str) -> list[dict]:
 
 
 def _authenticate_originals(evidence: dict, rows: list[dict], *, target: dict,
-                            original_sha256: str, location: str) -> list[dict]:
+                            original_sha256: str, location: str,
+                            policy: str = _ACCEPTANCE_POLICY) -> list[dict]:
     """Check saved originals, including explicit gaps, against producer scope."""
     from binradar import binradar_verifier
     import sbsv
 
     originals = evidence.get("observations")
     if (evidence.get("schema_version") != 2
-            or evidence.get("acceptance_policy") != _ACCEPTANCE_POLICY
+            or evidence.get("acceptance_policy") != policy
             or evidence.get("location") != location or evidence.get("target") != target
             or not isinstance(originals, list) or len(originals) != len(rows)):
         raise SelectionError("selected-site original evidence lacks complete target observations")
@@ -1093,8 +1107,12 @@ def load_patch_selection(workdir: Path) -> dict:
     """Authenticate the published selection and its concrete corpus reference."""
     path = Path(workdir) / _SELECTION
     value = _read_json(path)
-    if (value.get("schema_version") != 4 or value.get("acceptance_policy") != _ACCEPTANCE_POLICY
-            or value.get("kind") != "single-first-selection"
+    schema, policy = value.get("schema_version"), value.get("acceptance_policy")
+    # V1's acceptance defect concerned selected Singles, not ERM preparation.
+    # Authenticate legacy ERM evidence under its recorded policy, never relabel it.
+    compatible = ((schema, policy) == (5, _ACCEPTANCE_POLICY)
+                  or ((schema, policy) == (4, "target-normal-v1") and value.get("selection") == "erm"))
+    if (not compatible or value.get("kind") != "single-first-selection"
             or value.get("status") != "selected" or value.get("selection") not in ("single", "erm")):
         raise SelectionError("invalid saved patch selection")
     binary = value.get("binary")
@@ -1116,6 +1134,10 @@ def load_patch_selection(workdir: Path) -> dict:
         raise SelectionError("concrete path disagrees with concrete_run")
     run = Path(str(value.get("concrete_run", "")))
     rows = _authenticate_corpus(concrete, run, binary)
+    if ((schema == 5 or "normal_controls" in value)
+            and (type(value.get("normal_controls")) is not int
+                 or value["normal_controls"] != sum(row["original"]["exit"] == "ok" for row in rows))):
+        raise SelectionError("selection normal-control count disagrees with producer evidence")
     if _parse_hex(concrete.get("location"))[0] != _parse_hex(value["patch_location"])[0]:
         raise SelectionError("selected concrete site disagrees with the selection")
     source_concrete = value.get("source_concrete")
@@ -1139,6 +1161,8 @@ def load_patch_selection(workdir: Path) -> dict:
     if _source_references(source_root, binary) != references:
         raise SelectionError("source preparation identity set is incomplete or changed")
     source_metadata = _metadata(source_root)
+    if value["selection"] == "single" and _single_family(source_metadata) != format_text:
+        raise SelectionError("selected Single is ineligible at the authenticated source site")
     _match_execution_identity(_execution_identity(Path(source_concrete["path"])), source_metadata)
     if (source_metadata["location_text"] != value["patch_location"]
             or _parse_hex(value["patch_destination"], allow_zero=True)[0] not in source_metadata["destinations"]):
@@ -1172,7 +1196,7 @@ def load_patch_selection(workdir: Path) -> dict:
         _parse_hex(trial["destination"], allow_zero=True)
         record = _read_json(_selected_reference(Path(workdir), trial.get("evaluation")))
         if (record.get("schema_version") != 2
-                or record.get("acceptance_policy") != _ACCEPTANCE_POLICY
+                or record.get("acceptance_policy") != policy
                 or any(record.get(key) != trial.get(key) for key in
                        ("family", "location", "destination", "status", "reason"))):
             raise SelectionError("saved trial verdict disagrees with evaluation evidence")
@@ -1201,7 +1225,7 @@ def load_patch_selection(workdir: Path) -> dict:
     evidence = _read_json(_selected_reference(Path(workdir), evidence_reference))
     originals = _authenticate_originals(evidence, rows, target=target,
                                         original_sha256=concrete["original_sha256"],
-                                        location=value["patch_location"])
+                                        location=value["patch_location"], policy=policy)
     if value["selection"] == "single":
         publication = value.get("publication")
         if (not isinstance(publication, dict) or publication.get("kind") != "single-patch"

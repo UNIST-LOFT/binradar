@@ -613,11 +613,12 @@ def _event(record):
 
 def _parse_run(run, patch_location, fault_reference, check=lambda: None, *, records=None):
     stability_only = run.get("stability_only", False)
-    if type(stability_only) is not bool or (stability_only and run.get("perturb") != 170):
+    if (type(stability_only) is not bool or (stability_only and run.get("perturb") not in (51, 170))
+            or (run.get("perturb") == 51 and not stability_only)):
         raise _Reject("malformed_run")
     if (not isinstance(run["case_id"], str) or not run["case_id"] or
             len(run["case_id"]) > 256 or run["outcome"] not in ("target_crash", "normal") or
-            type(run["perturb"]) is not int or run["perturb"] not in (85, 170)):
+            type(run["perturb"]) is not int or run["perturb"] not in (51, 85, 170)):
         raise _Reject("malformed_run")
     if records is None:
         records = run["records"]
@@ -1327,8 +1328,10 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
     deadline is an absolute time.monotonic() deadline. checkpoint synchronously
     consumes a borrowed plan containing only fully evaluated slots; intermediate
     plans are explicitly partial. Neither callback nor deadline renews a budget.
-    stability_only=True is restricted to perturbation 170: its completed patch
-    snapshots validate values, never supply fault slices or outcome labels.
+    stability_only=True is restricted to perturbation 170 or alternate 51:
+    completed patch snapshots validate values, never supply fault slices or
+    outcome labels. Each case has primary 85 and exactly one stability partner;
+    the actual perturbation identity is never relabelled.
     Sampled captures explicitly limit discovery. Unpaired primary fault windows
     can discover paths, but only common-hit snapshots validate and rank them.
     A run may replace records with records_loader, a zero-argument callable
@@ -1419,7 +1422,7 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
             case, perturb = run["case_id"], run["perturb"]
             if not isinstance(case, str) or not case or len(case) > 256:
                 raise _Reject("malformed_run")
-            if type(perturb) is not int or perturb not in (85, 170):
+            if type(perturb) is not int or perturb not in (51, 85, 170):
                 raise _Reject("malformed_run")
             if perturb in by_case[case]:
                 raise _Reject("duplicate_case_perturbation")
@@ -1436,6 +1439,8 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                 records = run.get("records")
             try:
                 parsed = _parse_run(run, patch_location, fault_reference, check, records=records)
+                if perturb == 51:
+                    limited("perturb_dependent_reachability", case_id=case, perturb=perturb)
                 for visit in parsed:
                     if not visit.capture_complete:
                         limited("snapshot_byte_sampling", case_id=case, perturb=perturb, hit_id=visit.hit)
@@ -1468,10 +1473,11 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
         for case, replays in by_case.items():
             reason = excluded_cases.get(case)
             if reason is None:
-                if set(replays) != {85, 170}:
+                if set(replays) not in ({85, 170}, {51, 85}):
                     reason = "missing_perturbation_run"
                 else:
-                    left, right = replays[85], replays[170]
+                    partner = 170 if 170 in replays else 51
+                    left, right = replays[85], replays[partner]
                     primary_discovery = left
                     stability_only = case in stability_cases
                     if not stability_only and left[-1].outcome != right[-1].outcome:
@@ -1483,7 +1489,7 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                             reason = "perturbation_visit_mismatch"
                         else:
                             left = replays[85] = [v for v in left if v.hit in common]
-                            right = replays[170] = [v for v in right if v.hit in common]
+                            right = replays[partner] = [v for v in right if v.hit in common]
                             for visit in primary_discovery:
                                 if (visit.hit not in common and visit.events and
                                         visit.events[-1]["kind"] == "fault"):
@@ -1556,8 +1562,9 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
     unreachable_targets = 0
 
     visit_indexes = {(v.case, v.perturb, v.hit): i for i, v in enumerate(visits)}
-    pairs = [(visit_indexes[(case, 85, v.hit)], visit_indexes[(case, 170, v.hit)])
-             for case, replays in by_case.items() for v in replays[85]]
+    pairs = [(visit_indexes[(case, 85, v.hit)], visit_indexes[(case, partner, v.hit)])
+             for case, replays in by_case.items() for partner in replays if partner != 85
+             for v in replays[85]]
     primary_indexes = [i for i, visit in enumerate(visits) if visit.perturb == 85]
     last_checkpoint = None
     last_publication = None

@@ -2443,6 +2443,398 @@ def test_queued_seed_releases_buffer_capacity_without_losing_retained_charge(tmp
     assert budget.reserved == budget.retained == 0 and not kept.exists()
 
 
+def _publish_site_miss(scratch):
+    records = [{"kind": "header", "schema_version": 2, "capture_mode": "snapshot"},
+               {"kind": "end", "status": "patch-not-reached"}]
+    (scratch / "trace.jsonl").write_text("".join(json.dumps(row) + "\n" for row in records))
+    return 0
+
+
+@pytest.mark.parametrize("workers", [2, 4])
+@pytest.mark.parametrize("failure", ["primary_timeout", "alternate_timeout", "stability_deadline"])
+def test_site_miss_retry_tracks_missing_seeds_not_display_reason(
+        tmp_path, synthetic_collection, monkeypatch, workers, failure):
+    import time
+    from binradar import plan_observations as planner
+
+    run, _ = synthetic_collection
+    monkeypatch.setattr(planner, "_FIRST_PASS_SECONDS", .1)
+    monkeypatch.setattr(planner, "_RETRY_PASS_SECONDS", .25)
+    launches, allowances = [], {}
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        launches.append(prefix.name)
+        allowances[prefix.name] = allowance
+        if prefix.name == "0000-085" and failure == "primary_timeout":
+            raise subprocess.TimeoutExpired("first primary", allowance)
+        if prefix.name == "0000-170":
+            if failure == "stability_deadline":
+                time.sleep(allowance + .01)
+            return _publish_site_miss(scratch)
+        if prefix.name == "0000-alternate-051" and failure == "alternate_timeout":
+            raise subprocess.TimeoutExpired("first alternate", allowance)
+        if prefix.name == "0000-retry-085":
+            time.sleep(.03)
+        result = publish()
+        if prefix.name.startswith("0000"):
+            path = scratch / "trace.jsonl"
+            rows = _trace_records(path)
+            for row in rows:
+                if row["kind"] in ("patch", "fault"):
+                    row["hit_id"] = 7
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            if prefix.name.endswith("051"):
+                assert int(environment["BINRADAR_OBS_REQUIRED_HIT"]) == 7
+        return result
+
+    status, plan, admitted = run(worker, workers=workers, extra=1)
+    assert status == 0 and plan["corpus_counts"]["completed"] == 4, plan
+    case = plan["collection"]["cases"][0]
+    assert case["status"] == "complete" and case["stability_fallback"]["status"] == "complete"
+    assert case["retry_history"] == [{"pass": 1, "reason": "patch_not_reached"}]
+    assert [(identity, seed) for identity, seed in admitted if identity == "target_crash:0"] == [
+        ("target_crash:0", 85), ("target_crash:0", 51)]
+    assert launches.count("0000-170") == 1 and "0000-retry-170" not in launches
+    assert launches.count("0000-retry-alternate-051") == 1
+    assert ("0000-retry-085" in launches) == (failure == "primary_timeout")
+    assert case["reused_seeds"] == ([] if failure == "primary_timeout" else [85])
+    assert sum(row["perturb"] == 85 for row in case["attempts"]) == (2 if failure == "primary_timeout" else 1)
+    assert sum(row["perturb"] == 170 for row in case["attempts"]) == 1
+    assert all(row["pass"] <= 2 for row in case["attempts"])
+    assert 0 < allowances["0000-retry-alternate-051"] <= .25
+    if failure == "primary_timeout":
+        primary, = [row for row in case["attempts"] if row["perturb"] == 85 and row["pass"] == 2]
+        assert allowances["0000-retry-alternate-051"] <= primary["allowance_seconds"] - primary["elapsed_seconds"]
+    if failure == "alternate_timeout":
+        assert allowances["0000-alternate-051"] <= allowances["0000-170"]
+    assert plan["analysis_completeness"] == "partial" and not plan["discovery_complete"]
+    assert (tmp_path / "plan/traces/0000-170.summary.json").is_file()
+    assert not (tmp_path / "plan/traces/0000-170.jsonl").exists()
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("signal_result", [None, -6, 134])
+def test_primary_target_and_normal_can_replace_authenticated_snapshot_miss(
+        synthetic_collection, index, signal_result):
+    run, _ = synthetic_collection
+    launches = []
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        launches.append(prefix.name)
+        if prefix.name == f"{index:04d}-170":
+            result = _publish_site_miss(scratch)
+            if signal_result is not None:
+                path = scratch / "trace.jsonl"
+                rows = _trace_records(path)
+                rows.insert(1, {"kind": "terminal_signal", "pc": 0x401100,
+                                "actual_pc": 0x401101, "fault_kind": "signal-6"})
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                return signal_result
+            return result
+        return publish()
+
+    status, plan, admitted = run(worker, workers=2)
+    assert status == 0 and plan["corpus_counts"]["completed"] == 2, plan
+    case = plan["collection"]["cases"][index]
+    assert case["status"] == "complete" and case["stability_fallback"]["status"] == "complete"
+    assert launches.count(f"{index:04d}-085") == 1 and launches.count(f"{index:04d}-alternate-051") == 1
+    assert [seed for identity, seed in admitted if identity == case["case_id"]] == [85, 51]
+    miss, = [row for row in case["attempts"] if row["perturb"] == 170]
+    assert miss["completed_site_miss"] is True
+    assert ("terminal_signal" in miss) == (signal_result is not None)
+    assert plan["analysis_completeness"] == "partial" and not plan["discovery_complete"]
+
+
+@pytest.mark.parametrize("defect", ["exit_mismatch", "signal", "pc", "actual_pc", "extra",
+                                    "duplicate", "patch", "header", "unsupported", "timeout", "storage"])
+def test_malformed_signalled_miss_and_infrastructure_failure_never_select_alternate(
+        synthetic_collection, defect):
+    import errno
+
+    run, _ = synthetic_collection
+    launches = []
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        launches.append(prefix.name)
+        if prefix.name != "0000-170":
+            return publish()
+        if defect == "storage":
+            raise OSError(errno.EIO, "snapshot miss storage failure")
+        if defect == "timeout":
+            raise subprocess.TimeoutExpired("snapshot incomplete", allowance)
+        _publish_site_miss(scratch)
+        path = scratch / "trace.jsonl"
+        rows = _trace_records(path)
+        terminal = {"kind": "terminal_signal", "pc": 0x401100,
+                    "actual_pc": 0x401101, "fault_kind": "signal-6"}
+        rows.insert(1, terminal)
+        if defect == "signal":
+            terminal["fault_kind"] = "signal-invalid"
+        elif defect == "pc":
+            terminal["pc"] = True
+        elif defect == "actual_pc":
+            terminal["actual_pc"] = -1
+        elif defect == "extra":
+            terminal["infrastructure_failure"] = True
+        elif defect == "duplicate":
+            rows.insert(1, dict(terminal))
+        elif defect == "patch":
+            rows.insert(1, {"kind": "patch", "pc": 0x401100})
+        elif defect == "header":
+            rows[0]["architecture"] = {"scratch_base": 16}
+        elif defect == "unsupported":
+            rows[-1]["status"] = "unsupported-process"
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return 0 if defect == "exit_mismatch" else 134
+
+    status, plan, admitted = run(worker, workers=2, extra=1, case_timeout=.5)
+    assert status == (1 if defect == "storage" else 0), plan
+    assert not any(name.endswith("051") for name in launches)
+    assert not any(identity == "target_crash:0" for identity, _ in admitted)
+    assert "stability_fallback" not in plan["collection"]["cases"][0]
+    if defect != "storage":
+        assert plan["corpus_counts"]["completed"] == 3
+        assert ("target_crash:1", 85) in admitted and ("target_crash:1", 170) in admitted
+    else:
+        assert plan["analysis_status"] == "execution_error" and not plan["slots"]
+
+
+@pytest.mark.parametrize("failure", ["timeout", "incomplete"])
+def test_alternate_retry_stops_after_second_pass_and_keeps_other_pairs(synthetic_collection, failure):
+    run, _ = synthetic_collection
+    launches = []
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        launches.append(prefix.name)
+        if prefix.name == "0000-170":
+            return _publish_site_miss(scratch)
+        if prefix.name == "0000-alternate-051" or prefix.name == "0000-retry-alternate-051" and failure == "timeout":
+            raise subprocess.TimeoutExpired("alternate seed timeout", allowance)
+        if prefix.name == "0000-retry-alternate-051":
+            return _publish_site_miss(scratch)
+        return publish()
+
+    status, plan, admitted = run(worker, workers=2, extra=1)
+    assert status == 0 and plan["corpus_counts"]["completed"] == 3, plan
+    assert not any(identity == "target_crash:0" for identity, _ in admitted)
+    assert launches.count("0000-085") == launches.count("0000-170") == 1
+    assert launches.count("0000-alternate-051") == launches.count("0000-retry-alternate-051") == 1
+    case = plan["collection"]["cases"][0]
+    assert case["status"] == "excluded" and [row["pass"] for row in case["retry_history"]] == [1, 2]
+    assert plan["analysis_completeness"] == "partial" and not plan["discovery_complete"]
+
+
+@pytest.mark.parametrize("workers,retry", [(1, False), (2, False), (4, False), (2, True)])
+def test_target_site_miss_retries_actual_same_msb_partner_without_recapturing_primary(
+        tmp_path, synthetic_collection, workers, retry):
+    run, _ = synthetic_collection
+    launches, allowances = [], {}
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        launches.append(prefix.name)
+        allowances[prefix.name] = allowance
+        if prefix.name == "0000-170" and retry:
+            raise subprocess.TimeoutExpired("first stability attempt", allowance)
+        if prefix.name.startswith("0000") and prefix.name.endswith("170"):
+            return _publish_site_miss(scratch)
+        if prefix.name.startswith("0000") and prefix.name.endswith("051"):
+            assert environment["MALLOC_PERTURB_"] == "51"
+            assert environment["BINRADAR_OBS_MODE"] == "snapshot"
+            assert int(environment["BINRADAR_OBS_REQUIRED_HIT"]) == 7
+            assert (tmp_path / "plan/traces/0000-085.jsonl").is_file()
+        result = publish()
+        if prefix.name.startswith("0000"):
+            path = scratch / "trace.jsonl"
+            records = _trace_records(path)
+            for row in records:
+                if row["kind"] in ("patch", "fault"):
+                    row["hit_id"] = 7
+            path.write_text("".join(json.dumps(row) + "\n" for row in records))
+        return result
+
+    status, plan, admitted = run(worker, workers=workers, concrete=retry,
+                                 case_timeout=None if retry else .8)
+    assert status == 0 and plan["corpus_counts"]["completed"] == 2, plan
+    case = plan["collection"]["cases"][0]
+    assert case["status"] == "complete" and case["stability_alignment"] == {"status": "aligned", "hit_id": 7}
+    assert case["stability_fallback"] == {
+        "from_perturb": 170, "perturb": 51, "status": "complete", "reason": "patch_not_reached"}
+    case_id = "corpus:0" if retry else "target_crash:0"
+    assert [seed for identity, seed in admitted if identity == case_id] == [85, 51]
+    assert launches.count("0000-085") == 1
+    alternate = "0000-retry-alternate-051" if retry else "0000-alternate-051"
+    missed = "0000-retry-170" if retry else "0000-170"
+    assert launches.count(alternate) == 1 and allowances[alternate] <= allowances[missed]
+    assert plan["analysis_completeness"] == "partial" and plan["discovery_complete"] is False
+    assert any(row["code"] == "perturb_dependent_reachability" for row in plan["diagnostics"])
+    assert (tmp_path / f"plan/traces/{alternate}.jsonl").is_file()
+    assert (tmp_path / f"plan/traces/{missed}.summary.json").is_file()
+    assert not (tmp_path / f"plan/traces/{missed}.jsonl").exists()
+    failed = next(row for row in case["attempts"] if row.get("completed_site_miss"))
+    assert failed["perturb"] == 170 and failed["capture_status"] == "patch-not-reached"
+    if retry:
+        assert case["reused_seeds"] == [85]
+        assert next(row for row in case["attempts"] if row["perturb"] == 85)["reused_in_pass"] == 2
+
+
+@pytest.mark.parametrize("failure", ["miss", "malformed", "timeout", "deadline", "capacity", "storage"])
+def test_failed_same_msb_fallback_never_admits_unpaired_target_or_diagnostic_k0(
+        tmp_path, synthetic_collection, failure):
+    import errno
+    import time
+
+    run, _ = synthetic_collection
+    launches = []
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        launches.append(prefix.name)
+        if prefix.name == "0000-170":
+            if failure == "deadline":
+                time.sleep(allowance + .01)
+            return _publish_site_miss(scratch)
+        if prefix.name == "0000-alternate-051":
+            if failure == "storage":
+                raise OSError(errno.EIO, "alternate storage failure")
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired("alternate deadline", allowance)
+            if failure == "malformed":
+                (scratch / "trace.jsonl").write_text("not JSON\n")
+                return 0
+            if failure == "capacity":
+                result = publish()
+                path = scratch / "trace.jsonl"
+                records = _trace_records(path)
+                records[-1]["status"] = "snapshot-capacity"
+                path.write_text("".join(json.dumps(row) + "\n" for row in records))
+                return result
+            return _publish_site_miss(scratch)
+        return publish()
+
+    status, plan, admitted = run(worker, workers=2, case_timeout=.05 if failure == "deadline" else .8)
+    assert status == (1 if failure == "storage" else 0), plan
+    assert not any(case_id == "target_crash:0" for case_id, _ in admitted)
+    assert not plan["slots"] and plan["analysis_status"] not in ("ok", "no_additional_separating_slot")
+    assert plan["collection"]["cases"][0]["status"] == "excluded"
+    assert not list((tmp_path / "plan/traces").glob("0000*.jsonl"))
+    assert launches.count("0000-alternate-051") == (0 if failure == "deadline" else 1)
+    assert not any("retry" in name for name in launches)
+    if failure == "storage":
+        assert plan["analysis_status"] == "execution_error"
+        assert "alternate storage failure" in plan["diagnostics"][-1]["detail"]
+    else:
+        fallback = plan["collection"]["cases"][0]["stability_fallback"]
+        assert fallback["status"] == "unavailable"
+        assert fallback["reason"] == {
+            "miss": "patch_not_reached", "malformed": "capture_error", "timeout": "timeout",
+            "deadline": "budget_exhausted", "capacity": "snapshot_capacity"}[failure]
+
+
+def test_failed_alternate_preserves_other_complete_pairs_as_partial(synthetic_collection):
+    run, _ = synthetic_collection
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        if prefix.name in ("0000-170", "0000-alternate-051"):
+            return _publish_site_miss(scratch)
+        return publish()
+
+    status, plan, admitted = run(worker, workers=2, extra=1)
+    assert status == 0 and plan["analysis_status"] == "ok", plan
+    assert plan["corpus_counts"]["completed"] == 3
+    assert not any(case_id == "target_crash:0" for case_id, _ in admitted)
+    assert ("target_crash:1", 85) in admitted and ("target_crash:1", 170) in admitted
+    assert plan["analysis_completeness"] == "partial" and not plan["discovery_complete"]
+
+
+@pytest.mark.parametrize("defect", ["primary_mismatch", "no_oracle_target",
+                                   "malformed_miss", "signalled_miss", "unexpected_patch"])
+def test_same_msb_retry_requires_completed_primary_and_authenticated_partner_miss(
+        tmp_path, synthetic_collection, defect):
+    run, _ = synthetic_collection
+    launches = []
+
+    def without_fault(scratch, environment, allowance, prefix, publish):
+        result = publish()
+        path = scratch / "trace.jsonl"
+        records = [row for row in _trace_records(path) if row["kind"] != "fault"]
+        path.write_text("".join(json.dumps(row) + "\n" for row in records))
+        return result
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        launches.append(prefix.name)
+        if prefix.name == "0000-085" and defect == "primary_mismatch":
+            return without_fault(scratch, environment, allowance, prefix, publish)
+        if prefix.name == "0000-170":
+            result = _publish_site_miss(scratch)
+            path = scratch / "trace.jsonl"
+            if defect == "malformed_miss":
+                path.write_text(path.read_text()[:-1])
+            elif defect == "unexpected_patch":
+                rows = _trace_records(path)
+                rows.insert(1, {"kind": "patch", "pc": int(environment["BINRADAR_OBS_PATCH_LOC"], 16), "hit_id": 0})
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            return -9 if defect == "signalled_miss" else result
+        return publish()
+
+    status, plan, admitted = run(worker, probe=without_fault if defect == "no_oracle_target" else None)
+    assert status == 0, plan
+    assert not any(name.endswith("051") for name in launches)
+    assert not any("stability_fallback" in case for case in plan["collection"]["cases"])
+    assert not any(case_id == "target_crash:0" for case_id, _ in admitted)
+    assert not plan["slots"] and plan["analysis_status"] not in ("ok", "no_additional_separating_slot")
+    if defect == "signalled_miss":
+        assert plan["collection"]["cases"][0]["reason"] == "process_error"
+
+
+def test_real_seed_dependent_fixture_captures_alternate_without_relabelling(tmp_path, observation_guests):
+    original, _ = observation_guests[False]
+    source = tmp_path / "seed-gate.S"
+    # Deterministic, harmless environment gate, not undefined C reads or a PoC.
+    gate = f"""
+    cmpb $0, value(%rip)
+    jne env_done
+    mov (%rsp), %rax
+    lea 16(%rsp,%rax,8), %rsi
+ env_next:
+    mov (%rsi), %rdi
+    test %rdi, %rdi
+    jz env_done
+    add $8, %rsi
+    movabs ${int.from_bytes(b'MALLOC_P', 'little')}, %rax
+    cmp %rax, (%rdi)
+    jne env_next
+    movabs ${int.from_bytes(b'ERTURB_=', 'little')}, %rax
+    cmp %rax, 8(%rdi)
+    jne env_next
+    cmpl $0x00303731, 16(%rdi)
+    jne env_done
+    xor %edi, %edi
+    mov $60, %eax
+    syscall
+ env_done:
+"""
+    source.write_text(original.with_suffix(".S").read_text().replace(
+        "    xor %eax, %eax\n    xor %ebx, %ebx\n", gate + "    xor %eax, %eax\n    xor %ebx, %ebx\n"))
+    guest = tmp_path / "seed-gate"
+    subprocess.run(["cc", "-nostdlib", "-static", "-no-pie", "-o", str(guest), str(source)],
+                   check=True, capture_output=True, timeout=10)
+    symbols = {parts[2]: int(parts[0], 16)
+               for line in subprocess.check_output(["nm", "-n", str(guest)], text=True).splitlines()
+               if len(parts := line.split()) == 3}
+    result = subprocess.run(_command(tmp_path, guest, symbols) + ["--workers", "2"],
+                            cwd=ROOT, capture_output=True, text=True, timeout=10)
+    plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
+    assert result.returncode == 0 and plan["analysis_status"] == "ok", (plan, result.stderr)
+    assert plan["corpus_counts"]["completed"] == 2
+    assert plan["collection"]["cases"][0]["stability_fallback"]["status"] == "complete"
+    assert plan["analysis_completeness"] == "partial" and not plan["discovery_complete"]
+    assert any(slot["kind"] == "global" and int(slot["rva"], 16) == symbols["value"] for slot in plan["slots"])
+    alternate = _trace_records(tmp_path / "plan/traces/0000-alternate-051.jsonl")
+    assert alternate[0]["capture_mode"] == "snapshot" and alternate[-1]["status"] == "ok"
+    assert any(row["kind"] == "patch" for row in alternate)
+    assert not (tmp_path / "plan/traces/0000-170.jsonl").exists()
+    assert (tmp_path / "plan/traces/0000-170.summary.json").is_file()
+
+
 def test_retention_copy_eio_removes_partial_destination_and_releases_capacity(tmp_path, monkeypatch):
     import errno
     from binradar import plan_observations as planner

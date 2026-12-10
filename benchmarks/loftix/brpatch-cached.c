@@ -111,6 +111,8 @@ static void attach_cache_selector(void)
 	cache_selector_size = info.shm_segsz;
 }
 
+static void compile_selected_descriptor(const char *encoded);
+
 void init(int argc, const char *const *argv, char **envp)
 {
 	brpatch_base_init(argc, argv, envp);
@@ -129,6 +131,13 @@ void init(int argc, const char *const *argv, char **envp)
 	const uint64_t max_bytes = getenvull("BRCACHE_MAX_BYTES");
 	if (max_bytes > 0)
 		cache_max_bytes = max_bytes;
+	/* Guest code may overwrite envp or unset TAOSC_PRED before the first
+	 * instrumented hit.  Concrete selection must own its parsed nodes now.
+	 * SHM selection stays deferred until the child observes publication. */
+	if (env_patch_id != MAGIC_VALUE_PATCH) {
+		selected_patch_id = env_patch_id;
+		compile_selected_descriptor(getenv("TAOSC_PRED"));
+	}
 }
 
 static int write_all(int fd, const void *buf, size_t count)
@@ -246,9 +255,6 @@ static const char *select_descriptor(uint32_t *patch_id,
 	*patch_id = env_patch_id;
 	*iteration = 0;
 	*unpublished = 0;
-	if (env_patch_id != MAGIC_VALUE_PATCH)
-		return getenv("TAOSC_PRED");
-
 	if (cache_selector == NULL) {
 		*patch_id = 0;
 		*invalid = 1;
@@ -277,6 +283,27 @@ static const char *select_descriptor(uint32_t *patch_id,
 	return cache_selector->descriptor;
 }
 
+static void compile_selected_descriptor(const char *encoded)
+{
+	if (!selected_invalid &&
+	    (encoded == NULL ||
+	     parse_predicate(encoded, &selected_predicate, selected_nodes,
+	                     BR_MAX_NODES) < 0))
+		selected_invalid = 1;
+	if (!selected_invalid &&
+	    selected_predicate.stack_bytes > cache_stack_size)
+		selected_invalid = 1;
+#ifndef BRPATCH_CWE805
+	if (!selected_invalid && selected_predicate.kind == BR_PRED_CWE805)
+		selected_invalid = 1;
+#else
+	/* The reserved p0 parses as BR_PRED_FALSE in either family. */
+	if (!selected_invalid && selected_predicate.kind == BR_PRED_GENERIC)
+		selected_invalid = 1;
+#endif
+	selected_initialized = 1;
+}
+
 /* E9 action: if dest(state)@brpatch-cached goto */
 const void *dest(const struct STATE *state)
 {
@@ -288,23 +315,7 @@ const void *dest(const struct STATE *state)
 		                                      &unpublished);
 		if (unpublished)
 			return NULL;
-		if (!selected_invalid &&
-		    (encoded == NULL ||
-		     parse_predicate(encoded, &selected_predicate, selected_nodes,
-		                     BR_MAX_NODES) < 0))
-			selected_invalid = 1;
-		if (!selected_invalid &&
-		    selected_predicate.stack_bytes > cache_stack_size)
-			selected_invalid = 1;
-#ifndef BRPATCH_CWE805
-		if (!selected_invalid && selected_predicate.kind == BR_PRED_CWE805)
-			selected_invalid = 1;
-#else
-		/* The reserved p0 parses as BR_PRED_FALSE in either family. */
-		if (!selected_invalid && selected_predicate.kind == BR_PRED_GENERIC)
-			selected_invalid = 1;
-#endif
-		selected_initialized = 1;
+		compile_selected_descriptor(encoded);
 	}
 	int invalid = selected_invalid;
 	struct brobs_capture observations;
