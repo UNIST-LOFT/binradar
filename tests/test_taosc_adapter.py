@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 
 import pytest
 
@@ -140,6 +142,57 @@ def installed(tmp_path):
 def invoke(installed, format_text='Single CWE-617', timeout=3, **environment):
     work, settings, _ = installed
     return stage(work, format_text, '0x10', '0', timeout, {**settings, **environment})
+
+
+@pytest.fixture(scope='module')
+def openmp_probe(tmp_path_factory):
+    compiler = shutil.which('gcc')
+    if compiler is None:
+        pytest.skip('gcc with OpenMP is required')
+    directory = tmp_path_factory.mktemp('openmp')
+    source = directory / 'probe.c'
+    source.write_text(r'''
+#include <omp.h>
+#include <stdio.h>
+#include <stdlib.h>
+int main(int argc, char **argv) {
+    if (argc != 2) return 1;
+    int expected = atoi(argv[1]);
+    /* Fail before creating a host-sized team if the default regresses. */
+    if (omp_get_max_threads() != expected) return 2;
+    int threads = 0;
+    #pragma omp parallel reduction(+:threads)
+    threads += 1;
+    printf("%d\n", threads);
+    return threads == expected ? 0 : 3;
+}
+''')
+    executable = directory / 'probe'
+    subprocess.run([compiler, '-fopenmp', str(source), '-o', str(executable)],
+                   check=True, capture_output=True, timeout=10)
+    return executable
+
+
+@pytest.mark.parametrize(('format_text', 'launches'), [
+    ('Single CWE-617', 1), ('Single CWE-805', 2),
+    ('ERM generic', 1), ('ERM CWE-805', 3),
+])
+@pytest.mark.parametrize('configured', [None, '', '4', '16', '4,2'])
+def test_stage_bounds_openmp_teams_without_overriding_caller(
+        installed, openmp_probe, monkeypatch, format_text, launches, configured):
+    work, environment, prefix = installed
+    # A library caller's supplied mapping, not ambient process state, owns policy.
+    monkeypatch.setenv('OMP_NUM_THREADS', '32')
+    if configured is not None:
+        environment['OMP_NUM_THREADS'] = configured
+    expected = int((configured or '8').split(',')[0])
+    helpers = prefix / 'libexec/taosc/helpers'
+    helpers.write_text(_HELPERS + f'\n"{openmp_probe}" {expected} >> "{work / "omp-teams"}"\n')
+    before = dict(environment)
+    stage(work, format_text, '0x10', '0', 3, environment)
+    assert (work / 'omp-teams').read_text().splitlines() == [str(expected)] * launches
+    assert environment == before
+    assert os.environ['OMP_NUM_THREADS'] == '32'
 
 
 @pytest.mark.parametrize('format_text', ['Single CWE-617', 'Single CWE-369', 'Single CWE-823'])

@@ -55,7 +55,7 @@ taosc-init workdir="workdir" timeout=env("TAOSC_INIT_TIMEOUT", ""):
         echo "Archived partial taosc-init: $archive" >&2
     fi
     BINARY_PATH=$(uv run {{quote(BENCHMARK_PATH + "/scripts/binradar_get_binary.py")}})
-    exec env OMP_NUM_THREADS=8 guix shell taosc -- taosc-init "$timeout" "$work" {{quote(poc_dir)}} "$BINARY_PATH" {{test_cmd}}
+    exec env OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}" guix shell taosc -- taosc-init "$timeout" "$work" {{quote(poc_dir)}} "$BINARY_PATH" {{test_cmd}}
 
 br-gen-con workdir="workdir":
     #!/usr/bin/env bash
@@ -74,7 +74,7 @@ binradar-select-patch workdir="workdir" concrete_run=(workdir + "/out/br-gen-con
     #!/usr/bin/env bash
     set -eu
     work=$1; concrete=$2; shift 2
-    exec guix shell taosc -- \
+    exec env OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}" guix shell taosc -- \
         uv run --project {{quote(FUZZOLIC_ROOT)}} binradar-select-patch \
         --subject "$PWD" --workdir "$work" --concrete-run "$concrete" "$@"
 

@@ -301,6 +301,9 @@ def stage(workdir: Path, format_text: str, location: str, destination: str,
     with tempfile.TemporaryDirectory(prefix=".upstream-stage-", dir=workdir) as temporary:
         temporary = Path(temporary)
         child_environment = dict(environment)
+        # Dyninst otherwise creates a host-sized OpenMP team for every stage.
+        if not child_environment.get("OMP_NUM_THREADS"):
+            child_environment["OMP_NUM_THREADS"] = "8"
         # Shell startup hooks/ambient exported functions must not redefine the
         # installed upstream helpers.
         for key in tuple(child_environment):
