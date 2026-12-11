@@ -762,6 +762,66 @@ def test_selector_tries_next_destination_after_setup_rejection(
     assert saved["trials"][0]["reason"] == "setup_rejected"
 
 
+@pytest.mark.parametrize("format_text", ["Single CWE-416", "ERM CWE-416", "ERM generic"])
+@pytest.mark.parametrize("destination", ["401a1f", "0"])
+def test_cwe416_init_prepares_generic_erm_without_single_or_allocator_stage(
+        tmp_path, monkeypatch, subject, format_text, destination):
+    subject_dir, source, run = subject
+    _write(source / "weakness", "CWE-416\n")
+    _write(source / "patch-format", format_text + "\n")
+    _write(source / "destinations", destination + "\n")
+    before = {str(path.relative_to(source)): path.read_bytes()
+              for path in source.rglob("*") if path.is_file()}
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    output = tmp_path / "patch"
+    assert selector.select(_select_args(subject_dir, source, run, output)) == 0
+    saved = selector.load_patch_selection(output)
+    assert saved["selection"] == "erm" and saved["patch_format"] == "ERM generic"
+    assert saved["source"]["weakness"] == "CWE-416"
+    assert saved["source"]["patch_format"] == format_text
+    assert saved["patch_destination"] == f"0x{int(destination, 16):x}"
+    assert saved["trials"] == [] and backend.setups == []
+    assert [stage[1:] for stage in backend.stages] == [
+        ("ERM generic", "0x401a82", saved["patch_destination"])]
+    assert len(backend.observations) == 2
+    assert all(artifact == "fixture.orig" for artifact, _, _ in backend.observations)
+    assert (output / "stack-size").read_text().strip() == "64"
+    assert not (output / "fixture.brpatched").exists()
+    assert not list((output / "trace").glob("*.calls"))
+    assert before == {str(path.relative_to(source)): path.read_bytes()
+                      for path in source.rglob("*") if path.is_file()}
+    _write(source / "weakness", "CWE-805\n")
+    with pytest.raises(SelectionError, match="checksum mismatch"):
+        selector.load_patch_selection(output)
+
+
+@pytest.mark.parametrize("format_text", ["Single CWE-416", "ERM CWE-416"])
+@pytest.mark.parametrize("mode,error", [("drift", "original fault drifted"),
+                                         ("timeout", "no reproduced target crash")])
+def test_cwe416_preparation_still_requires_reproduced_original_target(
+        tmp_path, monkeypatch, subject, format_text, mode, error):
+    subject_dir, source, run = subject
+    _write(source / "weakness", "CWE-416\n")
+    _write(source / "patch-format", format_text + "\n")
+    backend = FakeBackend(tmp_path, mode=mode)
+    _install(monkeypatch, backend)
+    output = tmp_path / "patch"
+    with pytest.raises(SelectionError, match=error):
+        selector.select(_select_args(subject_dir, source, run, output))
+    assert not output.exists() and not backend.stages and not backend.setups
+
+
+@pytest.mark.parametrize("weakness,format_text", [("CWE-805", "Single CWE-416"),
+    ("CWE-823", "ERM CWE-416"), ("CWE-416", "Single CWE-805"), ("CWE-416", "ERM CWE-805")])
+def test_cwe416_labels_cannot_reclassify_another_weakness(subject, weakness, format_text):
+    _, source, _ = subject
+    _write(source / "weakness", weakness + "\n")
+    _write(source / "patch-format", format_text + "\n")
+    with pytest.raises(SelectionError, match="patch-format disagrees"):
+        selector._metadata(source)
+
+
 def test_selector_falls_back_to_clean_erm_after_evidence_rejection(
         tmp_path, monkeypatch, single_subject):
     subject_dir, source, run = single_subject

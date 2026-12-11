@@ -57,13 +57,14 @@ trace_alloc
 _STACK = _BIND + '\nmeasure_stack_size\n'
 
 
-def _record(path: Path, *, limit: int | None = None, executable: bool = False) -> dict:
+def _record(path: Path, *, limit: int | None = None, executable: bool = False,
+            allow_empty: bool = False) -> dict:
     """Hash a stable regular file without following a replaced leaf symlink."""
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(descriptor, "rb") as stream:
             before = os.fstat(stream.fileno())
-            if not stat.S_ISREG(before.st_mode) or before.st_size == 0:
+            if not stat.S_ISREG(before.st_mode) or (before.st_size == 0 and not allow_empty):
                 raise TaoscError(f"required nonempty regular file: {path.name}")
             if executable and not before.st_mode & 0o111:
                 raise TaoscError(f"required executable file: {path.name}")
@@ -220,6 +221,25 @@ def _address(value: str, *, zero: bool = False) -> str:
     return f"0x{number:x}"
 
 
+def _crash_frames(path: Path) -> list[tuple[int, str]]:
+    """Normalize upstream's subject-only fault/return PCs, retaining frame gaps."""
+    frames = []
+    for line in _text(path).splitlines():
+        match = re.fullmatch(r"#([0-9]+) (0x[0-9a-fA-F]+)", line)
+        if match is None:
+            raise TaoscError(f"invalid upstream crash frames: {path.name}")
+        try:
+            index = int(match[1])
+        except ValueError as error:
+            raise TaoscError(f"invalid upstream crash frame index: {path.name}") from error
+        if frames and index <= frames[-1][0]:
+            raise TaoscError(f"unordered upstream crash frames: {path.name}")
+        frames.append((index, _address(match[2])))
+    if not frames:
+        raise TaoscError(f"missing upstream crash frames: {path.name}")
+    return frames
+
+
 def _installation(environment: dict) -> tuple[Path, Path, Path]:
     selected = environment.get("TAOSC_GUARD", os.environ.get("TAOSC_GUARD", "taosc-guard"))
     found = shutil.which(selected, path=environment.get("PATH", os.defpath))
@@ -331,7 +351,17 @@ def stage(workdir: Path, format_text: str, location: str, destination: str,
                             str(helpers), str(timeout), str(workdir), binary, *extra])
 
             if cwe805:
-                recorded_fault = _address(_text(workdir / "trace/crash.address"))
+                fault_path = workdir / "trace/crash.address"
+                fault_record = _record(fault_path, limit=_METADATA_LIMIT,
+                                       allow_empty=format_text == "ERM CWE-805")
+                recorded_fault = _address(_text(fault_path)) if fault_record["bytes"] else None
+                recorded_frames = None
+                if recorded_fault is None:
+                    recorded_frames = _crash_frames(workdir / "trace/crash.log")
+                    calls = [_address(line) for line in
+                             _text(workdir / "trace/crash.calls").splitlines()]
+                    if recorded_frames[0][0] == 0 or location not in calls:
+                        raise TaoscError("indirect CWE-805 stage requires recorded caller/site evidence")
                 if _text(workdir / "weakness") != "CWE-805":
                     raise TaoscError("CWE-805 stage requires upstream CWE-805 crash evidence")
                 # Init's QASAN log names the external source. The upstream
@@ -339,9 +369,12 @@ def stage(workdir: Path, format_text: str, location: str, destination: str,
                 # Replay through upstream QASAN rather than relabeling that log.
                 shell(_REFRESH, str(temporary))
                 code = _text(temporary / "exit-code")
-                crash = _text(temporary / "crash.log").splitlines()
-                fault = re.fullmatch(r"#0 (0x[0-9a-fA-F]+)", crash[0]) if crash else None
-                if code != "139" or fault is None or _address(fault[1]) != recorded_fault:
+                frames = _crash_frames(temporary / "crash.log")
+                # Library faults have no subject frame #0. Equal ordered return
+                # PCs on the same frozen original retain init's caller/site binding.
+                same_crash = (frames[0] == (0, recorded_fault) if recorded_fault is not None
+                              else frames == recorded_frames)
+                if code != "139" or not same_crash:
                     raise TaoscError("refreshed CWE-805 PoC signal/fault disagrees with recorded crash")
                 if "SUMMARY: QEMU-AddressSanitizer: heap-buffer-overflow" not in _text(workdir / "trace/qasan.log"):
                     raise TaoscError("refreshed CWE-805 PoC lacks heap-buffer-overflow evidence")

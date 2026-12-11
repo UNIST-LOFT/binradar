@@ -569,27 +569,26 @@ static int CWE805_branch_taken(const struct STATE *state,
 	return 1;
 }
 
-/*
- * CWE-805 direct call-site decision: match Taosc's joob($mem0,
- * mem[0].size,dest).  A clamp accepts the complete memory access only when
- * address >= begin and address + access_size < end. Candidate id 1 repairs
- * when no clamp accepts it (zero dest exits 128); patch id 0 preserves flow.
- */
-const void *jnz(uint64_t base, uint64_t index, uint8_t scale, uint32_t disp,
-                uint64_t access_size, const void *dest)
+/* E9 supplies the effective address, including signed displacement, index
+ * wrapping and RIP-relative addressing. A nonempty access must fit wholly in
+ * one half-open clamp. Subtraction avoids overflow at the access end. */
+const void *jnz(const void *effective_address, uint64_t access_size,
+                const void *dest)
 {
 	uint32_t v = 0;
 	const uint32_t patch_id = select_patch_id(&v);
-	const uint64_t address = base + index * scale + disp;
-	const uint64_t access_end = address + access_size;
 	int branch_taken = 0;
-	if (patch_id == 1) {
-		struct clamp *i = buffers + 256;
-		while (i-- > buffers)
-			if (address >= i->begin && access_end < i->end)
+	if (patch_id == 1 && access_size != 0) {
+		const uint64_t address = (uint64_t)(uintptr_t)effective_address;
+		branch_taken = 1;
+		for (int index = 255; index >= 0; --index) {
+			const struct clamp *i = &buffers[index];
+			if (address >= i->begin && address < i->end
+			    && access_size <= i->end - address) {
+				branch_taken = 0;
 				break;
-		if (i < buffers) /* no clamp matched */
-			branch_taken = 1;
+			}
+		}
 	}
 	log_patch(patch_id, branch_taken, v);
 	return repair_action(branch_taken, dest);

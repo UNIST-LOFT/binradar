@@ -88,8 +88,7 @@ static void run_dest(const char *name, uint32_t patch_id,
 
 /* Run one jnz() scenario and print the result. */
 static void run_jnz(const char *name, uint32_t patch_id,
-                    uint64_t base, uint64_t index, uint8_t scale,
-                    uint32_t disp, uint64_t access_size,
+                    uint64_t address, uint64_t access_size,
                     const uint64_t clamps[][2], int clamp_count)
 {
 	set_clamps(clamps, clamp_count);
@@ -102,7 +101,7 @@ static void run_jnz(const char *name, uint32_t patch_id,
 	patch_fd = fds[1];
 	env_patch_id = patch_id;
 	patch_shm = NULL;
-	const void *ret = jnz(base, index, scale, disp, access_size,
+	const void *ret = jnz((const void *)(uintptr_t)address, access_size,
 	                      (const void *)TAOSC_DEST);
 	close(fds[1]);
 	char log[128] = {0};
@@ -172,8 +171,8 @@ static int check_direct_zero_action(void)
 			patch_shm = NULL;
 			const uint64_t clamps[][2] = {{0x1000, 0x2000}};
 			set_clamps(clamps, 1);
-			const void *ret = jnz(scenario == 1 ? 0x1000 : 0x3000,
-			                      0, 1, 0, 1, NULL);
+			const void *ret = jnz((const void *)(uintptr_t)(scenario == 1 ? 0x1000 : 0x3000),
+			                      1, NULL);
 			exit(ret == NULL ? 17 : 99);
 		}
 		close(fds[1]);
@@ -249,16 +248,24 @@ int main(void)
 	run_dest("generic-always-true", 1, regs0, NULL, clamp1, 1);
 	run_dest("patch-id-0", 0, regs_ptr_inside, NULL, clamp1, 1);
 
-	/* jnz() scenarios: address = base + index*scale + disp; the
-	 * complete access must end strictly before the clamp end. */
-	run_jnz("jnz-id0-inside", 0, 0x1000, 0, 1, 0, 1, clamp1, 1);
-	run_jnz("jnz-id1-inside", 1, 0x1000, 0, 1, 0, 1, clamp1, 1);
-	run_jnz("jnz-id1-outside", 1, 0x3000, 0, 1, 0, 1, clamp1, 1);
-	run_jnz("jnz-id1-indexed", 1, 0x1000, 2, 8, 0x10, 4,
-	        clamp1, 1);
-	run_jnz("jnz-id1-boundary", 1, 0x1fff, 0, 1, 0, 1,
-	        clamp1, 1);
-	run_jnz("jnz-id1-multi", 1, 0x2500, 0, 1, 0, 1, clamp2, 2);
+	/* Full-width containment includes the final byte, not a wrapped end. */
+	run_jnz("jnz-id0-inside", 0, 0x1000, 1, clamp1, 1);
+	run_jnz("jnz-id0-outside", 0, 0x3000, 1, clamp1, 1);
+	run_jnz("jnz-id2-outside", 2, 0x3000, 1, clamp1, 1);
+	run_jnz("jnz-id1-inside", 1, 0x1000, 1, clamp1, 1);
+	run_jnz("jnz-id1-outside", 1, 0x3000, 1, clamp1, 1);
+	run_jnz("jnz-id1-indexed", 1, 0x1020, 4, clamp1, 1);
+	run_jnz("jnz-id1-boundary", 1, 0x1fff, 1, clamp1, 1);
+	run_jnz("jnz-id1-final-wide", 1, 0x1ff8, 8, clamp1, 1);
+	run_jnz("jnz-id1-straddle", 1, 0x1ff9, 8, clamp1, 1);
+	run_jnz("jnz-id1-one-past", 1, 0x2000, 1, clamp1, 1);
+	run_jnz("jnz-id1-below", 1, 0xfff, 1, clamp1, 1);
+	run_jnz("jnz-id1-empty", 1, 0, 1, clamp_zero, 1);
+	run_jnz("jnz-id1-zero-width", 1, 0, 0, clamp1, 1);
+	run_jnz("jnz-id1-multi", 1, 0x2500, 1, clamp2, 2);
+	static const uint64_t high_clamp[][2] = {{UINT64_MAX - 7, UINT64_MAX}};
+	run_jnz("jnz-id1-extent-overflow", 1, UINT64_MAX - 3, 8, high_clamp, 1);
+	run_jnz("jnz-id1-huge-width", 1, 0x1000, UINT64_MAX, clamp1, 1);
 
 	/* Dynamic selection: patch_shm {id, v} overrides env_patch_id. */
 	{
@@ -269,7 +276,7 @@ int main(void)
 		patch_fd = fds[1];
 		env_patch_id = MAGIC_VALUE_PATCH;
 		patch_shm = shm;
-		const void *ret = jnz(0x3000, 0, 1, 0, 1,
+		const void *ret = jnz((const void *)0x3000, 1,
 		                      (const void *)TAOSC_DEST);
 		close(fds[1]);
 		char log[128] = {0};

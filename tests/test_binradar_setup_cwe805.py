@@ -34,8 +34,10 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _e9_executables(monkeypatch):
+    native = {name: os.environ.get(name) for name in ("E9TOOL", "E9COMPILE")}
     monkeypatch.setenv("E9TOOL", "/bin/true")
     monkeypatch.setenv("E9COMPILE", "/bin/false")
+    return native
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -617,21 +619,24 @@ CWE805_SCENARIOS = [
      [0, 0x5000] + [0] * 14, b"", [(0x1000, 0x2000), (0x2000, 0x3000)], 1),
 ]
 
-# jnz scenarios:
-# (name, patch_id, base, index, scale, disp, access_size, clamps, br).
+# (name, patch_id, effective_address, access_size, clamps, br).
 JNZ_SCENARIOS = [
-    ("jnz-id0-inside", 0, 0x1000, 0, 1, 0, 1,
-     [(0x1000, 0x2000)], 0),
-    ("jnz-id1-inside", 1, 0x1000, 0, 1, 0, 1,
-     [(0x1000, 0x2000)], 0),
-    ("jnz-id1-outside", 1, 0x3000, 0, 1, 0, 1,
-     [(0x1000, 0x2000)], 1),
-    ("jnz-id1-indexed", 1, 0x1000, 2, 8, 0x10, 4,
-     [(0x1000, 0x2000)], 0),
-    ("jnz-id1-boundary", 1, 0x1FFF, 0, 1, 0, 1,
-     [(0x1000, 0x2000)], 1),
-    ("jnz-id1-multi", 1, 0x2500, 0, 1, 0, 1,
-     [(0x1000, 0x2000), (0x2000, 0x3000)], 0),
+    ("jnz-id0-inside", 0, 0x1000, 1, [(0x1000, 0x2000)], 0),
+    ("jnz-id0-outside", 0, 0x3000, 1, [(0x1000, 0x2000)], 0),
+    ("jnz-id2-outside", 2, 0x3000, 1, [(0x1000, 0x2000)], 0),
+    ("jnz-id1-inside", 1, 0x1000, 1, [(0x1000, 0x2000)], 0),
+    ("jnz-id1-outside", 1, 0x3000, 1, [(0x1000, 0x2000)], 1),
+    ("jnz-id1-indexed", 1, 0x1020, 4, [(0x1000, 0x2000)], 0),
+    ("jnz-id1-boundary", 1, 0x1FFF, 1, [(0x1000, 0x2000)], 0),
+    ("jnz-id1-final-wide", 1, 0x1FF8, 8, [(0x1000, 0x2000)], 0),
+    ("jnz-id1-straddle", 1, 0x1FF9, 8, [(0x1000, 0x2000)], 1),
+    ("jnz-id1-one-past", 1, 0x2000, 1, [(0x1000, 0x2000)], 1),
+    ("jnz-id1-below", 1, 0xFFF, 1, [(0x1000, 0x2000)], 1),
+    ("jnz-id1-empty", 1, 0, 1, [(0, 0)], 1),
+    ("jnz-id1-zero-width", 1, 0, 0, [(0x1000, 0x2000)], 0),
+    ("jnz-id1-multi", 1, 0x2500, 1, [(0x1000, 0x2000), (0x2000, 0x3000)], 0),
+    ("jnz-id1-extent-overflow", 1, (1 << 64) - 4, 8, [((1 << 64) - 8, (1 << 64) - 1)], 1),
+    ("jnz-id1-huge-width", 1, 0x1000, (1 << 64) - 1, [(0x1000, 0x2000)], 1),
 ]
 
 
@@ -714,15 +719,12 @@ def test_c_runtime_parity():
         assert jumped == ("1" if expected == 1 else "0"), \
             f"{name}: C jumped {jumped} inconsistent with br {c_br}"
 
-    # jnz() scenarios: id 0 never jumps; id 1 matches Taosc joob.
-    for name, patch_id, base, index, scale, disp, access_size, clamps, \
-            expected in JNZ_SCENARIOS:
-        address = (base + index * scale + disp) & ((1 << 64) - 1)
-        access_end = (address + access_size) & ((1 << 64) - 1)
-        if patch_id == 0:
+    # Mathematical extents do not wrap; inactive selectors/empty accesses never repair.
+    for name, patch_id, address, access_size, clamps, expected in JNZ_SCENARIOS:
+        if patch_id != 1 or access_size == 0:
             assert expected == 0
         else:
-            inside = any(begin <= address and access_end < end
+            inside = any(begin <= address and address + access_size <= end
                          for begin, end in clamps)
             assert expected == (0 if inside else 1)
         c_br, jumped = results[name]
@@ -992,7 +994,7 @@ def test_e9tool_command_identical_spec():
         [(0, "486b4f"), (1, "487287")],
         ["486b55", "48728c"])
     spec = binradar_setup.build_instrumentation_spec(
-        trace, "0x4d60a5", "if jnz($mem0,dest)@brpatch goto")
+        trace, "0x4d60a5", "if jnz(&mem[0],mem[0].size,dest)@brpatch goto")
     json_cmd = binradar_setup.e9tool_command(
         spec, Path("out.json"), Path("bin.orig"), fmt="json")
     bin_cmd = binradar_setup.e9tool_command(
@@ -1012,23 +1014,86 @@ def test_e9tool_command_identical_spec():
     assert bin_cmd[-3:] == ["-o", "out.bin", "bin.orig"]
 
 
-def test_direct_action_expands_mem0():
-    """The direct action passes Taosc's four $mem0 fields plus the memory
-    access width required by joob's complete-access bounds check."""
-    trace = binradar_setup.AllocatorTrace(
-        "malloc",
-        [(0, "40661c"), (1, "404eb4"), (2, "405c4b")],
-        ["406621"])
-    spec = binradar_setup.build_instrumentation_spec(
-        trace, "0x4066d0",
-        f"if jnz({binradar_setup.E9_MEM0_ACCESS},0x4066e4)@brpatch goto")
-    action = (
-        "if jnz(mem[0].base,mem[0].index,mem[0].scale,mem[0].disp,"
-        "mem[0].size,0x4066e4)@brpatch goto")
-    assert spec.entries[-1] == ("0x4066d0", action)
-    cmd = binradar_setup.e9tool_command(
-        spec, Path("out.bin"), Path("bin.orig"))
-    assert action in cmd
+def test_real_direct_effective_address_and_width(tmp_path, monkeypatch, _e9_executables):
+    """Benign backed storage: negative/indexed/RIP addresses and width reach jnz."""
+    import shutil
+    tools = _e9_executables
+    if any(not tools[name] or not shutil.which(tools[name]) for name in tools):
+        pytest.skip("native direct guard requires explicit E9TOOL/E9COMPILE")
+    for name, value in tools.items():
+        monkeypatch.setenv(name, value)
+    source = tmp_path / "fixture.c"
+    source.write_text(r'''
+#include <stdint.h>
+unsigned char arena[32] = {[0 ... 31] = 7};
+extern uintptr_t allocate_outer(unsigned long);
+extern uint64_t read_disp(uintptr_t), read_index(uintptr_t, uint64_t);
+extern uint64_t read_rip(void), read_wide(void);
+__asm__(
+    ".text\n"
+    "allocate_inner: lea arena(%rip),%rax; ret\n"
+    ".globl allocate_outer\n"
+    "allocate_outer: sub $8,%rsp\n"
+    ".globl inner_call\ninner_call: call allocate_inner\n"
+    ".globl inner_return\ninner_return: add $8,%rsp; ret\n"
+    ".globl read_disp, site_disp\n"
+    "read_disp:\nsite_disp: movzbl -8(%rdi),%eax; ret\n"
+    ".globl read_index, site_index\n"
+    "read_index:\nsite_index: movzbl -8(%rdi,%rsi,8),%eax; ret\n"
+    ".globl read_rip, site_rip\n"
+    "read_rip:\nsite_rip: movzbl arena+15(%rip),%eax; ret\n"
+    ".globl read_wide, site_wide\n"
+    "read_wide:\nsite_wide: mov arena+8(%rip),%rax; ret\n");
+int main(int argc, char **argv) {
+    if (argc != 2) return 99;
+    uintptr_t base;
+    __asm__ volatile("mov $16, %%edi\n.globl outer_call\nouter_call: call allocate_outer"
+        : "=a"(base) : : "rdi", "rsi", "rdx", "rcx", "r8", "r9", "r10", "r11", "memory");
+    uint64_t value;
+    switch (argv[1][0]) {
+    case 'd': value = read_disp(base + 8); break;
+    case 'i': value = read_index(base + 16, UINT64_MAX); break;
+    case 'w': value = read_index(base + 8, UINT64_C(1) << 61); break;
+    case 'r': value = read_rip(); break;
+    case 'q': value = read_wide(); break;
+    /* Outside the tracked 16-byte extent, still inside the real 32-byte arena. */
+    case 'o': value = read_disp(base + 24); break;
+    default: return 99;
+    }
+    return (value & 255) == 7 ? 17 : 98;
+}
+''')
+    original = tmp_path / "fixture.orig"
+    subprocess.run(["cc", "-O0", "-g", "-fno-pie", "-no-pie", str(source), "-o", str(original)],
+                   check=True, capture_output=True, timeout=10)
+    symbols = subprocess.run(["nm", "--defined-only", str(original)],
+                             check=True, capture_output=True, text=True, timeout=5).stdout
+    addresses = {name: int(address, 16) for line in symbols.splitlines()
+                 if len(parts := line.split()) == 3 for address, _, name in [parts]}
+    _build_brpatches_inc(tmp_path)
+    (tmp_path / "brpatch.c").write_text(f'#include "{ROOT / "benchmarks/loftix/brpatch.c"}"\n')
+    subprocess.run([tools["E9COMPILE"], "brpatch.c", "-DBRPATCH_CWE805", "-DBRPATCH_ALLOC_MALLOC",
+                    "-DTAOSC_DEST=0", f"-I{tmp_path}", f"-I{ROOT / 'utils/e9patch/examples'}"],
+                   cwd=tmp_path, check=True, capture_output=True, text=True, timeout=15)
+    trace = binradar_setup.AllocatorTrace("malloc", [
+        (0, f"{addresses['inner_call']:x}"), (1, f"{addresses['outer_call']:x}")],
+        [f"{addresses['inner_return']:x}"])
+    action = f"if jnz({binradar_setup.E9_MEM0_ACCESS},0)@brpatch goto"
+    spec = binradar_setup.build_instrumentation_spec(trace, hex(addresses["site_disp"]), action)
+    spec = binradar_setup.InstrumentationSpec(spec.entries + tuple(
+        (hex(addresses[name]), action) for name in ("site_index", "site_rip", "site_wide")), o0=True)
+    patched = tmp_path / "fixture.brpatched"
+    subprocess.run(binradar_setup.e9tool_command(spec, patched, original), cwd=tmp_path,
+                   check=True, capture_output=True, text=True, timeout=15)
+    environment = {key: value for key, value in os.environ.items()
+                   if key not in ("PATCH_FD", "BINRADAR_PATCH_SHM_KEY")}
+    cases = [(mode, 1, 17, 0) for mode in "diwrq"] + [("o", 1, 128, 1), ("o", 0, 17, 0)]
+    for mode, patch_id, expected_status, expected_branch in cases:
+        result = subprocess.run([str(patched), mode], env={**environment, "PATCH_ID": str(patch_id)},
+                                capture_output=True, text=True, timeout=3)
+        assert result.returncode == expected_status, (mode, result.stderr)
+        assert re.findall(r"\[patch\] \[id (\d+)\] \[br (\d+)\] \[v (\d+)\]", result.stderr) == [
+            (str(patch_id), str(expected_branch), "0")]
 
 
 def _real_multipoint_workdir():

@@ -208,9 +208,11 @@ def _metadata(source: Path) -> dict:
     digest = _sha256(original)
     weakness = (source / "weakness").read_text().strip()
     format_text = (source / "patch-format").read_text().strip()
-    if weakness not in ("Unknown", "CWE-617", "CWE-369", "CWE-805", "CWE-823"):
+    if weakness not in ("Unknown", "CWE-617", "CWE-369", "CWE-416", "CWE-805", "CWE-823"):
         raise SelectionError("unsupported upstream weakness")
-    if (format_text not in (*FORMATS, "ERM CWE-823")
+    # CWE-416 labels describe init input, not a supported fixed guard/runtime.
+    # Both variants proceed through the existing generic ERM preparation path.
+    if (format_text not in (*FORMATS, "ERM CWE-823", "Single CWE-416", "ERM CWE-416")
             or (format_text != "ERM generic" and not format_text.endswith(weakness))):
         raise SelectionError("upstream patch-format disagrees with weakness")
     location, location_text = _read_hex(source / "patch-location")

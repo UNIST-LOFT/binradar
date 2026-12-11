@@ -17,14 +17,21 @@ save_exit_code_qasan() {
     refresh-timeout) sleep 60;;
   esac
   exit_code=${REFRESH_STATUS:-139}
-  printf 'QEMU-AddressSanitizer:DEADLYSIGNAL\n'
-  printf '    #0 0x%s in fixture %s\n' "${REFRESH_FAULT:-10}" "$binary"
-  printf 'previously allocated\n    #0 0x20 in __libqasan_malloc\n'
+  printf 'allocated by thread\n    #0 0x20 in __libqasan_malloc\n'
   printf '    #1 0x30 in fixture %s\n' "$binary"
-  printf 'SUMMARY: QEMU-AddressSanitizer: heap-buffer-overflow\n'
+  printf 'SUMMARY: QEMU-AddressSanitizer: %s\n' "${REFRESH_WEAKNESS:-heap-buffer-overflow}"
+  printf 'QEMU-AddressSanitizer:DEADLYSIGNAL\n'
+  if test "${REFRESH_FRAME:-0}" != 0; then
+    printf '    #0 0x777 in __libqasan_memcpy /external/libqasan.so\n'
+  fi
+  printf '    #%s 0x%s in fixture %s\n' "${REFRESH_FRAME:-0}" "${REFRESH_FAULT:-10}" "$binary"
+  if test "${REFRESH_FRAME:-0}" != 0; then
+    printf '    #%s 0x%s in caller %s\n' "$((REFRESH_FRAME + 2))" "${REFRESH_CALLER:-40}" "$binary"
+  fi
 }
 trace_crash_qasan() {
-  grep -F "$1" | head -n1 | sed -n 's/^    \(#0 0x[0-9a-f]*\).*/\1/p'
+  sed -n '/^QEMU-AddressSanitizer:DEADLYSIGNAL$/,$p' |
+    grep -F "$1" | grep -o '#[0-9]\+ 0x[0-9a-f]\+'
 }
 measure_stack_size() {
   printf 'measure:%s:%s\n' "$binary" "$patch_loc" >> "$wd/events"
@@ -259,6 +266,107 @@ def test_cwe805_refreshes_private_qasan_before_real_allocator_and_stack_helpers(
     assert not (work / 'poc-exit-code').exists()
 
 
+@pytest.fixture
+def indirect(installed):
+    work, environment, _ = installed
+    (work / 'trace/crash.address').write_bytes(b'')
+    (work / 'trace/crash.log').write_text('#1 0x0000000000000015\n#3 0x0000000000000040\n')
+    (work / 'trace/crash.calls').write_text('10\n35\n')
+    environment.update(REFRESH_FRAME='1', REFRESH_FAULT='15')
+    return installed
+
+
+@pytest.mark.parametrize('first_frame', [1, 3])
+def test_indirect805_preserves_empty_fault_and_binds_all_caller_frames(indirect, first_frame):
+    work, _, _ = indirect
+    (work / 'trace/crash.log').write_text(
+        f'#{first_frame} 0x0000000000000015\n#{first_frame + 2} 0x0000000000000040\n')
+    retained = {name: (work / name).read_bytes() for name in
+                ('trace/crash.address', 'trace/crash.log', 'trace/crash.calls',
+                 'fixture.orig', 'input/poc/sample')}
+    result = invoke(indirect, 'ERM CWE-805', REFRESH_FRAME=str(first_frame))
+    assert result['status'] == 'prepared' and result['verified'] is False
+    assert result['patch_location'] == '0x10' and result['patch_destination'] == '0x0'
+    assert set(result['artifacts']) == {'stack-size', 'trace/qasan.log',
+                                       'trace/malloc.calls', 'trace/malloc.returns'}
+    assert (work / 'trace/malloc.calls').read_text() == '0 20\n1 25\n'
+    assert (work / 'trace/malloc.returns').read_text() == '30\n'
+    assert (work / 'stack-size').read_text() == '32\n'
+    assert f'in fixture {work}/fixture.orig' in (work / 'trace/qasan.log').read_text()
+    assert {name: (work / name).read_bytes() for name in retained} == retained
+    assert not (work / 'fixture.patched').exists()
+
+
+@pytest.mark.parametrize('environment', [
+    {'REFRESH_FRAME': '0'}, {'REFRESH_FRAME': '2'},
+    {'REFRESH_FAULT': '16'}, {'REFRESH_CALLER': '41'},
+    {'REFRESH_STATUS': '0'}, {'REFRESH_STATUS': '124'}, {'REFRESH_STATUS': '134'},
+])
+def test_indirect805_rejects_signal_or_any_caller_drift_before_allocation(indirect, environment):
+    work, _, _ = indirect
+    with pytest.raises(TaoscError, match='signal/fault disagrees'):
+        invoke(indirect, 'ERM CWE-805', **environment)
+    assert 'allocator:' not in (work / 'events').read_text()
+    assert not (work / 'stack-size').exists()
+
+
+@pytest.mark.parametrize(('name', 'value', 'message'), [
+    ('trace/crash.address', ' \n', 'invalid stage address'),
+    ('trace/crash.address', 'bogus\n', 'invalid stage address'),
+    ('trace/crash.log', '', 'nonempty regular file'),
+    ('trace/crash.log', ' \n', 'missing upstream crash frames'),
+    ('trace/crash.log', '#0 0x15\n#3 0x40\n', 'caller/site evidence'),
+    ('trace/crash.log', '#1 invalid\n', 'invalid upstream crash frames'),
+    ('trace/crash.log', '#3 0x15\n#1 0x40\n', 'unordered upstream crash frames'),
+    ('trace/crash.log', '#1 0x15\n#1 0x40\n', 'unordered upstream crash frames'),
+    ('trace/crash.calls', '', 'nonempty regular file'),
+    ('trace/crash.calls', '11\n35\n', 'caller/site evidence'),
+    ('trace/crash.calls', '10\nbogus\n', 'invalid stage address'),
+])
+def test_indirect805_rejects_inconsistent_init_evidence(indirect, name, value, message):
+    work, _, _ = indirect
+    (work / name).write_text(value)
+    with pytest.raises(TaoscError, match=message):
+        invoke(indirect, 'ERM CWE-805')
+    assert not (work / 'events').exists()
+
+
+@pytest.mark.parametrize('name', ['trace/crash.address', 'trace/crash.log', 'trace/crash.calls'])
+@pytest.mark.parametrize('kind', ['missing', 'symlink', 'directory'])
+def test_indirect805_requires_regular_evidence_even_for_empty_fault(indirect, name, kind):
+    work, _, _ = indirect
+    path = work / name
+    path.unlink()
+    if kind == 'symlink':
+        target = work / 'empty'
+        target.touch()
+        path.symlink_to(target)
+    elif kind == 'directory':
+        path.mkdir()
+    with pytest.raises(TaoscError, match='regular.*file'):
+        invoke(indirect, 'ERM CWE-805')
+    assert not (work / 'events').exists()
+
+
+def test_single805_does_not_accept_indirect_empty_fault(indirect):
+    work, _, _ = indirect
+    with pytest.raises(TaoscError, match='nonempty regular file: crash.address'):
+        invoke(indirect, 'Single CWE-805')
+    assert not (work / 'events').exists()
+
+
+@pytest.mark.parametrize(('environment', 'message'), [
+    ({'REFRESH_WEAKNESS': 'heap-use-after-free'}, 'lacks heap-buffer-overflow evidence'),
+    ({'MODE': 'allocator-missing'}, 'complete allocator trace'),
+    ({'MODE': 'allocator-partial'}, 'incomplete allocator trace'),
+    ({'MODE': 'allocator-malformed'}, '64-bit trace mask'),
+    ({'MODE': 'stack-missing'}, 'stack-size'),
+])
+def test_indirect805_keeps_heap_allocator_and_stack_gates(indirect, environment, message):
+    with pytest.raises(TaoscError, match=message):
+        invoke(indirect, 'ERM CWE-805', **environment)
+
+
 def test_single805_uses_guard_after_qasan_refresh_without_stack_synthesis(installed):
     work, _, _ = installed
     result = invoke(installed, 'Single CWE-805')
@@ -297,11 +405,12 @@ def test_stack_measurement_never_invents_zero(installed, stack):
         invoke(installed, 'ERM generic', STACK_SIZE=stack)
 
 
+@pytest.mark.parametrize('format_text', ['Single CWE-805', 'ERM CWE-805'])
 @pytest.mark.parametrize(('status', 'fault'), [('134', '10'), ('124', '10'), ('139', '11')])
-def test_refreshed_poc_requires_same_real_signal_and_fault(installed, status, fault):
+def test_refreshed_poc_requires_same_real_signal_and_fault(installed, format_text, status, fault):
     work, _, _ = installed
     with pytest.raises(TaoscError, match='signal/fault disagrees'):
-        invoke(installed, 'ERM CWE-805', REFRESH_STATUS=status, REFRESH_FAULT=fault)
+        invoke(installed, format_text, REFRESH_STATUS=status, REFRESH_FAULT=fault)
     assert 'allocator:' not in (work / 'events').read_text()
 
 

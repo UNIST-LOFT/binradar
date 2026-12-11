@@ -354,10 +354,8 @@ class E9MapType(enum.IntEnum):
 
 
 E9_CONFIG_MAGIC = b"E9PATCH\0"
-# Taosc's $mem0 shell expansion (utils/taosc/helpers.in): the four E9
-# memory-operand fields of the matched instruction.
-E9_MEM0 = "mem[0].base,mem[0].index,mem[0].scale,mem[0].disp"
-E9_MEM0_ACCESS = f"{E9_MEM0},mem[0].size"
+# Use E9's effective address rather than reconstructing signed/RIP operands.
+E9_MEM0_ACCESS = "&mem[0],mem[0].size"
 E9_CONFIG_STRUCT = struct.Struct("<8s16sIIqqqqIIII" + "II" * 5 + "I")
 E9_MAP_STRUCT = struct.Struct("<iII")
 
@@ -1508,7 +1506,7 @@ def prepare_patch(
         binradar_env["TAOSC_TOTAL_PATCHES"] = "1"
         binradar_env["FILTER_TOTAL_PATCHES"] = "1"
         # The direct call-site metapatch has no predicate list: the E9
-        # jnz($mem0,mem[0].size,dest) decision evaluates the complete access
+        # jnz(&mem[0],mem[0].size,dest) decision evaluates the complete access
         # against the allocation clamps.  A leftover predicates file is stale Taosc
         # output and must not be compiled in.  The binary is rebuilt with
         # BinRadar patch-id switching and [patch] logging (plan §7.4).
@@ -1547,11 +1545,8 @@ def prepare_patch(
         else:
             print(f"Patch compiled successfully")
 
-        # Patch the original binary with the allocator hooks and the
-        # jnz(mem[0].base,mem[0].index,mem[0].scale,mem[0].disp,
-        #     mem[0].size,dest) decision at the patch site. Taosc's $mem0
-        # expands to the first four fields; mem[0].size preserves joob's
-        # complete-access boundary check.
+        # E9 supplies the effective address and width at the matched site;
+        # allocator hooks and the decision share the exact metadata/build spec.
         patch_addr = binradar_env["PATCH_LOC"]
         metadata_path = workdir / f"{binradar_env['BINARY']}.brpatched.json"
         spec = build_instrumentation_spec(
