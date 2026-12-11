@@ -1,5 +1,5 @@
 /*
- * Runtime contract harness for benchmarks/loftix/brpatch-cached.c.
+ * Runtime contract harness for resources/patches/brpatch-cached.c.
  *
  * Compile with:
  *   cc -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-function \
@@ -12,7 +12,7 @@
  */
 
 #define TAOSC_DEST 0x1234
-#include "../benchmarks/loftix/brpatch-cached.c"
+#include "../resources/patches/brpatch-cached.c"
 
 /* Like E9's loader, freeze the launch environment before guest main runs. */
 __attribute__((constructor))

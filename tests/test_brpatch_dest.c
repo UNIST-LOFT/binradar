@@ -16,7 +16,7 @@
  */
 
 #define TAOSC_DEST 0x1234
-#include "../benchmarks/loftix/brpatch.c"
+#include "../resources/patches/brpatch.c"
 
 static int failures = 0;
 

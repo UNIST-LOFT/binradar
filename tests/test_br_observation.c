@@ -12,7 +12,7 @@
 #define calloc fixture_plugin_calloc
 #define realloc fixture_plugin_realloc
 #define free fixture_plugin_free
-#include "../benchmarks/loftix/brpatch-cached.c"
+#include "../resources/patches/brpatch-cached.c"
 #undef malloc
 #undef calloc
 #undef realloc

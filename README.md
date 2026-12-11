@@ -106,6 +106,33 @@ just post-patch llm    workdir-patch exp.list 2
 Batch logs are written under `benchmarks/loftix/logs/`. To aggregate synthesis
 results, see [`utils/taosc-llm/README.md`](utils/taosc-llm/README.md#result-collection).
 
+#### ARVO cohort (`benchmarks/arvo`)
+
+The same subject and batch commands are available under
+[`benchmarks/arvo`](benchmarks/arvo), independently of the Loftix cohort.
+Recipes resolve local Guix packages through `LOFTIX_ARVO_PATH` (default
+`/home/shhan/code/loftix`); set it to an empty string after channel publication.
+Direct Python commands instead require `GUIX_PACKAGE_PATH` explicitly.
+
+`exp.list` contains the registered cohort; `exp.tier1.list` / `exp.tier2.list`
+partition CVE matching confidence, and `exp.cli.list` / `exp.harness.list`
+partition executable modes. Each subject has one byte-identical Loftix PoC
+and `arvo-meta.json` with matching evidence and measured verification status.
+Registration does not imply E2E readiness: inspect `verification.taosc_init_status`
+before concrete generation. `alpha12_no_jump` retains a valid reproducer but
+cannot proceed with incomplete init artifacts. Tracer fault-reference mismatch,
+access-PC agreement, and unchecked fix contrast remain separate fields.
+
+```sh
+cd benchmarks/arvo
+just run taosc-init workdir exp.cli.list 4
+just failed taosc-init failed.list
+just success taosc-init ready.list
+# Run downstream stages only for successfully initialized subjects.
+just run br-gen-con workdir ready.list 4
+just binradar-select-patch workdir ready.list 4
+```
+
 ---
 
 ### Workflow 2: Classic Taosc Patch Generation + BinRadar Verification
@@ -183,6 +210,7 @@ GUIX_SPEC="binutils@2.29"   # optional; omit if <BINARY> is provided directly
 ## Repository Layout
 
 - `binradar/` — Python orchestrator, verifier, setup, Single-first selector, observation planner, and result collectors. Import via `from binradar import ...` (do not put `binradar/` on `PYTHONPATH`).
+- `resources/patches/` — Shared native patch runtime sources (`brpatch.c`, `brpatch-cached.c`, `br-observation.h`), independent of benchmark cohorts.
 - `tracer/` — Modified QEMU 4.1.1 with symbolic execution, snapshot/forkserver, memcheck/provenance, observation analysis, and in-process OSPREY.
 - `solver/` — Path-constraint solver producing concrete test cases for `fuzzolic` and `directed`.
 - `LibAFL/` — `qemu_stacktrace` (concrete probe/minimizer/verifier) and `qemu_targeted_simple` (targeted coverage fuzzer).

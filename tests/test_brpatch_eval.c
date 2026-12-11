@@ -1,6 +1,6 @@
 #define BINRADAR_EVAL_ONLY
 #define TAOSC_DEST 0
-#include "../benchmarks/loftix/brpatch.c"
+#include "../resources/patches/brpatch.c"
 
 static bool check_eval(const char *expression, const int64_t env[16],
                        int64_t expected, int expected_crash)

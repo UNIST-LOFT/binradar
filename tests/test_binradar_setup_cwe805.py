@@ -1071,7 +1071,7 @@ int main(int argc, char **argv) {
     addresses = {name: int(address, 16) for line in symbols.splitlines()
                  if len(parts := line.split()) == 3 for address, _, name in [parts]}
     _build_brpatches_inc(tmp_path)
-    (tmp_path / "brpatch.c").write_text(f'#include "{ROOT / "benchmarks/loftix/brpatch.c"}"\n')
+    (tmp_path / "brpatch.c").write_text(f'#include "{ROOT / "resources/patches/brpatch.c"}"\n')
     subprocess.run([tools["E9COMPILE"], "brpatch.c", "-DBRPATCH_CWE805", "-DBRPATCH_ALLOC_MALLOC",
                     "-DTAOSC_DEST=0", f"-I{tmp_path}", f"-I{ROOT / 'utils/e9patch/examples'}"],
                    cwd=tmp_path, check=True, capture_output=True, text=True, timeout=15)

@@ -100,7 +100,7 @@ valid — `binradar.py` handles the no-patch case).
 
 ### Cached artifact (`.brcached`)
 
-`setup` also builds `<binary>.brcached` from `benchmarks/loftix/brpatch-cached.c`,
+`setup` also builds `<binary>.brcached` from `resources/patches/brpatch-cached.c`,
 the taosc-style single-predicate plugin: it evaluates the `TAOSC_PRED`
 environment predicate at the patch site and jumps to the first `destinations`
 entry when it holds. The cached build uses the same e9tool invocation as

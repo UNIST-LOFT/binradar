@@ -6,7 +6,6 @@ poc_dir := env("POC_DIR", "input/poc")
 binary := env("BINARY")
 guix_spec := env("GUIX_SPEC")
 test_cmd := env("TEST_CMD")
-patch_source := source_directory() + "/brpatch.c"
 
 default:
     just --list

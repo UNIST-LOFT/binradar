@@ -1,0 +1,12 @@
+workdir*
+.workdir*
+logs/
+out/
+*.orig
+*.brpatched
+*.brcached
+*.tmp
+*.log
+failed.list
+success.list
+dev.justfile

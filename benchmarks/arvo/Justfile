@@ -1,0 +1,236 @@
+# Build and run subjects in the independent ARVO benchmark.
+# Run in benchmarks/arvo: just build-all
+
+# sequential
+run-all cmd:
+    #!/usr/bin/env bash
+    for project in *; do \
+        if [ -d "$project" ]; then \
+            for bug in "$project"/*; do \
+                if [ -d "$bug" ]; then \
+                    if [ -f "$bug/config.env" ]; then \
+                        echo "Running $bug"; \
+                        (cd "$bug" && {{cmd}}); \
+                    else \
+                        echo "Skipping $bug, no config.env found"; \
+                    fi; \
+                fi; \
+            done; \
+        fi; \
+    done;
+
+# Internal parallel runner with timestamped logs and no input-order buffering:
+#   logs/<log_name>/<YYYY-MM-DD_HH-MM-SS>.tsv
+#   logs/<log_name>/<YYYY-MM-DD_HH-MM-SS>/
+#   logs/<log_name>/latest.tsv -> <run_id>.tsv
+#   logs/<log_name>/latest     -> <run_id>
+[positional-arguments]
+_parallel-subjects mode log_name run_id jobs argfile *cmd:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mode=$1; log_name=$2; run_id=$3; jobs=$4; argfile=$5; shift 5
+    [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { echo 'jobs must be a positive integer' >&2; exit 2; }
+    if [[ -z "$log_name" || "$log_name" == */* || "$log_name" == "." || "$log_name" == ".." ]]; then
+        echo "invalid log name: $log_name" >&2
+        exit 2
+    fi
+    log_dir="logs/$log_name"
+    mkdir -p "$log_dir"
+    extra_args=()
+    if [[ "$mode" == "resume" ]]; then
+        if [[ "$run_id" == "latest" ]]; then
+            if [[ -L "$log_dir/latest.tsv" ]]; then
+                target=$(readlink "$log_dir/latest.tsv")
+                run_id="${target%.tsv}"
+            elif [[ -f "$log_dir/latest.tsv" ]]; then
+                run_id="latest"
+            else
+                echo "No joblog to resume: $log_dir/latest.tsv" >&2
+                exit 1
+            fi
+        else
+            run_id="${run_id#"$log_dir/"}"
+            run_id="${run_id%.tsv}"
+            if [[ -z "$run_id" || "$run_id" == */* || "$run_id" == "." || "$run_id" == ".." ]]; then
+                echo "invalid run_id: $run_id" >&2
+                exit 2
+            fi
+        fi
+        joblog="$log_dir/$run_id.tsv"
+        results="$log_dir/$run_id"
+        [[ -f "$joblog" ]] || { echo "Joblog not found: $joblog" >&2; exit 1; }
+        mkdir -p "$results"
+        extra_args+=(--resume-failed)
+    elif [[ "$mode" == "run" ]]; then
+        ts=$(TZ=Asia/Seoul date +%Y-%m-%d_%H-%M-%S)
+        run_id="$ts"
+        n=1
+        while [[ -e "$log_dir/$run_id.tsv" || -e "$log_dir/$run_id" ]]; do
+            run_id="${ts}_$(printf '%02d' "$n")"
+            n=$((n + 1))
+        done
+        joblog="$log_dir/$run_id.tsv"
+        results="$log_dir/$run_id"
+        mkdir -p "$results"
+        ln -sfn "$run_id.tsv" "$log_dir/latest.tsv"
+        ln -sfn "$run_id" "$log_dir/latest"
+    else
+        echo "Expected mode: run or resume" >&2
+        exit 2
+    fi
+    parallel "${extra_args[@]}" --tag --joblog "$joblog" \
+        --results "$results/{= s!/!_!g =}" -j "$jobs" --quote \
+        "$@" :::: "$argfile"
+
+list out="exp.list":
+    mkdir -p "$(dirname {{out}})"
+    find . -maxdepth 3 -name config.env -exec dirname {} \; | sort -u > {{out}}
+    echo "Experiment list ({{out}}): $(wc -l < {{out}})"
+
+[positional-arguments]
+_extract-joblog command mode out run_id:
+    #!/usr/bin/env -S uv run --no-project python
+    import re, shlex, sys
+    from pathlib import Path
+
+    cmd, mode, out_path, run_id = sys.argv[1:5]
+    log_dir = Path("logs") / cmd
+    if run_id == "latest":
+        candidates = [log_dir / "latest.tsv", Path("logs") / f"{cmd}.tsv"]
+        joblog = next((p for p in candidates if p.is_file()), None)
+        if joblog is None:
+            sys.exit(f"Joblog not found: {candidates[0]} (or legacy {candidates[1]})")
+    else:
+        explicit = Path(run_id)
+        if explicit.is_file():
+            joblog = explicit
+        else:
+            name = run_id if run_id.endswith(".tsv") else f"{run_id}.tsv"
+            joblog = log_dir / name
+            if not joblog.is_file():
+                sys.exit(f"Joblog not found: {joblog}")
+
+    def extract_subject(command: str) -> str:
+        try:
+            tokens = shlex.split(command)
+        except ValueError:
+            tokens = []
+        for idx, tok in enumerate(tokens):
+            if tok == "--justfile" and idx + 1 < len(tokens) and tokens[idx + 1].endswith("/Justfile"):
+                return tokens[idx + 1][:-len("/Justfile")]
+        match = re.search(r'cd\s+"([^"]+)"', command) or re.search(r"cd\s+'([^']+)'", command)
+        return match.group(1) if match else command
+
+    latest_by_seq = {}
+    order = []
+    for lineno, line in enumerate(joblog.read_text(encoding="utf-8").splitlines(), 1):
+        if lineno == 1 or not line.strip():
+            continue
+        parts = line.split("\t", 8)
+        if len(parts) < 9:
+            continue
+        seq, exitval, sig, command = parts[0], int(parts[6]), int(parts[7]), parts[8]
+        if seq not in latest_by_seq:
+            order.append(seq)
+        latest_by_seq[seq] = (exitval, sig, extract_subject(command))
+
+    want_ok = mode == "success"
+    selected = [
+        subj for seq in order
+        for exitval, sig, subj in (latest_by_seq[seq],)
+        if (exitval == 0 and sig == 0) == want_ok
+    ]
+    Path(out_path).write_text(("\n".join(selected) + "\n") if selected else "", encoding="utf-8")
+    label = "Successes" if want_ok else "Failures"
+    print(f"{label} ({out_path}): {len(selected)}")
+
+[positional-arguments]
+failed command out="failed.list" run_id="latest":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just --justfile {{quote(justfile())}} _extract-joblog "$1" failed "$2" "$3"
+
+[positional-arguments]
+success command out="success.list" run_id="latest":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just --justfile {{quote(justfile())}} _extract-joblog "$1" success "$2" "$3"
+
+[positional-arguments]
+run cmd workdir="workdir" argfile="exp.list" jobs="50":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cmd=$1; work=$2; subjects=$3; jobs=$4
+    just --justfile {{quote(justfile())}} _parallel-subjects run "$cmd" "" "$jobs" "$subjects" \
+        just --justfile '{}/Justfile' "$cmd" "$work"
+
+[positional-arguments]
+resume cmd workdir="workdir" argfile="exp.list" jobs="50" run_id="latest":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cmd=$1; work=$2; subjects=$3; jobs=$4; run_id=$5
+    # Authorization applies only to failed init jobs selected by --resume-failed.
+    if [[ "$cmd" == taosc-init ]]; then export BINRADAR_TAOSC_INIT_RETRY_PARTIAL=1; fi
+    just --justfile {{quote(justfile())}} _parallel-subjects resume "$cmd" "$run_id" "$jobs" "$subjects" \
+        just --justfile '{}/Justfile' "$cmd" "$work"
+
+selected_patch_workdir := "workdir-patch"
+
+# Forward selector options unchanged to each subject; each output must be fresh.
+[positional-arguments]
+binradar-select-patch workdir="workdir" argfile="exp.list" jobs="1" concrete_run=(workdir + "/out/br-gen-con") *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    work=$1; subjects=$2; jobs=$3; concrete=$4; shift 4
+    just --justfile {{quote(justfile())}} _parallel-subjects run binradar-select-patch "" "$jobs" "$subjects" \
+        just --justfile '{}/Justfile' binradar-select-patch "$work" "$concrete" "$@"
+
+# Inventory only: each runner authenticates the selection, corpus and supplied plan.
+[positional-arguments]
+post-patch-list workdir=selected_patch_workdir argfile="exp.list":
+    #!/usr/bin/env -S uv run --no-project python
+    import json, sys
+    from pathlib import Path
+    work, subjects = map(Path, sys.argv[1:])
+    if work.is_absolute() or '..' in work.parts:
+        sys.exit('workdir must be relative to each subject')
+    eligible = []
+    missing = singles = 0
+    for subject in dict.fromkeys(subjects.read_text().splitlines()):
+        if not subject:
+            continue
+        marker = Path(subject) / work / 'patch-selection.json'
+        try:
+            record = json.loads(marker.read_bytes())
+        except FileNotFoundError:
+            missing += 1
+            continue
+        except ValueError as exc:
+            sys.exit(f'{marker}: {exc}')
+        if not isinstance(record, dict) or record.get('status') != 'selected' or record.get('selection') not in ('erm', 'single'):
+            sys.exit(f'{marker}: not a published ERM or Single selection')
+        if record['selection'] == 'single':
+            singles += 1
+        else:
+            eligible.append(subject)
+    print(f'ERM: {len(eligible)}, skipped Single: {singles}, missing selection: {missing}', file=sys.stderr)
+    if not eligible:
+        sys.exit('No selected ERM subjects to run')
+    print(*eligible, sep='\n')
+
+# Run one stage for the selected ERM cohort. Provider calls require the explicit llm stage.
+[positional-arguments]
+post-patch stage workdir=selected_patch_workdir argfile="exp.list" jobs="1" plan_run=(workdir + "/out/observations"):
+    #!/usr/bin/env bash
+    set -euo pipefail
+    stage=$1; work=$2; argfile=$3; jobs=$4; plan_run=$5
+    case "$stage" in plan|no-llm|llm) ;; *) echo 'Expected stage: plan, no-llm or llm' >&2; exit 2 ;; esac
+    [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { echo 'jobs must be a positive integer' >&2; exit 2; }
+    case "/$plan_run/" in //*|*/../*) echo 'plan_run must be relative to each subject' >&2; exit 2 ;; esac
+    subjects=$(just --justfile {{quote(justfile())}} post-patch-list "$work" "$argfile")
+    printf '%s\n' "$subjects" | just --justfile {{quote(justfile())}} _parallel-subjects \
+        run "post-patch-$stage" "" "$jobs" - \
+        just --justfile '{}/Justfile' post-patch "$stage" "$work" "$plan_run"
+
+build-all:
+    just run-all "just build"
