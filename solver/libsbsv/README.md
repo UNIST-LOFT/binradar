@@ -231,6 +231,8 @@ if (sbsv_parser_parse_line_detached(parser, "[node] [id 1] [value 2]", 1, &row) 
 
 - Names use `[A-Za-z0-9_-]`. Field tags use `$`, for example `node$0`.
 - Empty lines, lines starting with `#` (after whitespace), and unbracketed text outside `[...]` are skipped/ignored.
+- Whitespace uses the Unicode whitespace characters recognized by Python strings, encoded as UTF-8. A blank between schema components breaks the path: `[graph] [] [node]` is skipped by default or rejected with `SBSV_PARSER_NO_IGNORE_UNKNOWN`. Blank list elements are ignored, so `[src []]` denotes an empty list.
+- Numeric fields accept underscores between digits and after the hexadecimal `0x` prefix. Quoted numbers, booleans, and nulls may contain surrounding whitespace. Float overflow and underflow produce the corresponding floating-point values rather than parse errors.
 - Built-in types are `str`, `int`, `hex`, `float`, `bool`, and `null`.
   - `int`: values within `long long` use `SBSV_VALUE_INT` (`sbsv_row_get_int()`); values outside `long long` are kept as decimal strings with `SBSV_VALUE_BIG_INT` (`sbsv_row_get_big_int()`).
   - `hex`: parses without a callback. Values through `LLONG_MAX` (or signed negative within `long long`) use `SBSV_VALUE_INT` (`sbsv_row_get_int()`), values through `ULLONG_MAX` use `SBSV_VALUE_UINT` (`sbsv_row_get_uint()`), and wider values use `SBSV_VALUE_BIG_HEX` (`sbsv_row_get_big_int()`).

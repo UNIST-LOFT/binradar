@@ -50,6 +50,20 @@ def test_progress_skips_malformed_unknown_phase_but_keeps_quoted_path(tmp_path):
     assert progress.probe_done
 
 
+def test_blank_schema_component_cannot_mark_a_run_complete(tmp_path):
+    progress_file = tmp_path / "progress.sbsv"
+    progress_file.write_text(
+        "[rundir] [set] [prefix run] [id 2] [dir /tmp/run-2]\n"
+        "[rundir] [] [done] [prefix run] [id 2] [dir /tmp/run-2]\n"
+    )
+
+    progress = binradar_run_records.BinRadarProgress.from_progress_file(
+        "run", str(progress_file))
+
+    assert progress.run_id == 2
+    assert not progress.done
+
+
 def test_run_directory_selection_preserves_new_and_last_semantics(tmp_path):
     outdir = tmp_path / "out"
     outdir.mkdir()

@@ -1,5 +1,6 @@
 #include "sbsv.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -280,6 +281,38 @@ static int test_parser_nullable_and_list(void) {
         }
     }
 
+    sbsv_parser_free(parser);
+    return failed;
+}
+
+static int test_empty_list_values(void) {
+    sbsv_parser* parser = sbsv_parser_new(SBSV_PARSER_DEFAULT);
+    int failed = 0;
+    size_t i;
+    failed |= assert_true(sbsv_parser_add_schema(parser,
+        "[def] [pc: int] [dst: int] [src?: list[int]]") == SBSV_OK, "add list schema");
+    failed |= assert_true(sbsv_parser_loads(parser,
+        "[def] [pc 1] [dst 3] [src []]\n"
+        "[def] [pc 2] [dst 3] [src \"\"]\n"
+        "[def] [pc 3] [dst 3] [src [ ] []]\n"
+        "[def] [pc 4] [dst 3] [src [] [7] [] [9]]\n"
+        "[def] [pc 5] [dst 3] [src]") == SBSV_OK, "parse empty and nullable lists");
+    failed |= assert_true(sbsv_parser_row_count(parser) == 5, "retain every list row");
+    if (!failed) {
+        const sbsv_value_list* list;
+        const sbsv_value* missing;
+        for (i = 0; i < 3; ++i) {
+            list = sbsv_row_get_list(sbsv_parser_row_at(parser, i), "src");
+            failed |= assert_true(list != NULL && list->count == 0, "empty list, not null");
+        }
+        list = sbsv_row_get_list(sbsv_parser_row_at(parser, 3), "src");
+        failed |= assert_true(list != NULL && list->count == 2
+            && list->items[0].data.int_value == 7 && list->items[1].data.int_value == 9,
+            "skip empty tokens without changing item order");
+        missing = sbsv_row_get(sbsv_parser_row_at(parser, 4), "src");
+        failed |= assert_true(missing != NULL && missing->type == SBSV_VALUE_NULL,
+            "nullable field without a value stays null");
+    }
     sbsv_parser_free(parser);
     return failed;
 }
@@ -1151,6 +1184,71 @@ static int test_integer_boundaries(void) {
     return failed;
 }
 
+static int test_schema_gaps_and_utf8_spaces(void) {
+    sbsv_parser* parser = sbsv_parser_new(SBSV_PARSER_DEFAULT);
+    int failed = 0, valid = 0;
+    const char* broken = "[graph] [] [node] [id 1]";
+    const char* schema = "[graph] [node] [id: int]";
+    failed |= assert_true(sbsv_parser_add_schema(parser, schema) == SBSV_OK, "graph schema");
+    failed |= assert_true(sbsv_parser_parse_line(parser, broken, 1) == SBSV_OK,
+        "skip invalid gap in schema path");
+    failed |= assert_true(sbsv_parser_loads(parser,
+        "[graph] [\xe3\x80\x80] [node] [id 2]\n"
+        "\xc2\xa0# [graph] [node] [id 3]\n"
+        "[graph] [node] [] [id 4]\n"
+        "[\xe2\x80\x83graph\xc2\xa0] [node] [id\xc2\xa0" "5]") == SBSV_OK,
+        "recognize UTF-8 token separators and comments");
+    failed |= assert_true(sbsv_parser_row_count(parser) == 2, "only uninterrupted paths match");
+    if (!failed) {
+        failed |= assert_true(sbsv_row_get_int(sbsv_parser_row_at(parser, 0), "id", &valid) == 4 && valid,
+            "blank body token is ignored");
+        failed |= assert_true(sbsv_row_get_int(sbsv_parser_row_at(parser, 1), "id", &valid) == 5 && valid,
+            "nonbreaking space separates key and value");
+    }
+    sbsv_parser_free(parser);
+
+    parser = sbsv_parser_new(SBSV_PARSER_NO_IGNORE_UNKNOWN);
+    failed |= assert_true(sbsv_parser_add_schema(parser, schema) == SBSV_OK, "strict graph schema");
+    failed |= assert_true(sbsv_parser_parse_line(parser, broken, 8) == SBSV_ERR_INVALID_ARG,
+        "report broken schema path when unknown schemas are errors");
+    failed |= assert_contains(sbsv_parser_last_error(parser), "line=8", "gap error line number");
+    sbsv_parser_free(parser);
+    return failed;
+}
+
+static int test_native_scalar_parity(void) {
+    sbsv_parser* parser = sbsv_parser_new(SBSV_PARSER_DEFAULT);
+    int failed = 0, valid = 0;
+    const sbsv_row* row;
+    const sbsv_value_list* samples;
+    failed |= assert_true(sbsv_parser_ignore_prefix(parser, "[LOG:DEBUG] [$code: int]", 1) == SBSV_OK,
+        "register literal colon and typed capture");
+    failed |= assert_true(sbsv_parser_add_schema(parser,
+        "[m] [h: hex] [d: int] [b: bool] [n: null] [f: list[float]] [s: str]") == SBSV_OK,
+        "scalar schema");
+    failed |= assert_true(sbsv_parser_loads(parser,
+        "[LOG:DEBUG] [\" 1_000 \"] [m] [h 0x_FF_FF] [d \" -12 \"] [b \" true\\t\"] "
+        "[n \" null \"] [f [1_2.3_4e+1] [1e400] [1e-400]] [s \" text \"]") == SBSV_OK,
+        "accept scalar whitespace, separators and float range limits");
+    failed |= assert_true(sbsv_parser_row_count(parser) == 1, "scalar record retained");
+    if (!failed) {
+        row = sbsv_parser_row_at(parser, 0);
+        failed |= assert_true(sbsv_row_get_int(row, "$code", &valid) == 1000 && valid, "prefix int");
+        failed |= assert_true(sbsv_row_get_int(row, "h", &valid) == 65535 && valid, "hex separators");
+        failed |= assert_true(sbsv_row_get_int(row, "d", &valid) == -12 && valid, "quoted int");
+        failed |= assert_true(sbsv_row_get_bool(row, "b", &valid) && valid, "quoted bool");
+        failed |= assert_true(sbsv_row_get(row, "n")->type == SBSV_VALUE_NULL, "quoted null");
+        failed |= assert_str_eq(sbsv_row_get_string(row, "s"), " text ", "preserve quoted string");
+        samples = sbsv_row_get_list(row, "f");
+        failed |= assert_true(samples && samples->count == 3
+            && samples->items[0].data.float_value == 123.4
+            && isinf(samples->items[1].data.float_value)
+            && samples->items[2].data.float_value == 0.0, "float range and digit separators");
+    }
+    sbsv_parser_free(parser);
+    return failed;
+}
+
 static int test_strict_parser_syntax(void) {
     sbsv_token_list tokens;
     sbsv_parser* parser;
@@ -1192,6 +1290,7 @@ int main(void) {
     assert_no_error(test_tokenize_remove_noise(), "test_tokenize_remove_noise");
     assert_no_error(test_parser_basic(), "test_parser_basic");
     assert_no_error(test_parser_nullable_and_list(), "test_parser_nullable_and_list");
+    assert_no_error(test_empty_list_values(), "test_empty_list_values");
     assert_no_error(test_parser_custom_type_and_registration_order(), "test_parser_custom_type_and_registration_order");
     assert_no_error(test_parser_builtin_hex(), "test_parser_builtin_hex");
     assert_no_error(test_parser_rejects_late_or_unknown_custom_types(), "test_parser_rejects_late_or_unknown_custom_types");
@@ -1216,6 +1315,8 @@ int main(void) {
     assert_no_error(test_schema_validation_v020(), "test_schema_validation_v020");
     assert_no_error(test_parser_big_int(), "test_parser_big_int");
     assert_no_error(test_integer_boundaries(), "test_integer_boundaries");
+    assert_no_error(test_schema_gaps_and_utf8_spaces(), "test_schema_gaps_and_utf8_spaces");
+    assert_no_error(test_native_scalar_parity(), "test_native_scalar_parity");
     assert_no_error(test_strict_parser_syntax(), "test_strict_parser_syntax");
 
     printf("sbsv C tests passed\n");
