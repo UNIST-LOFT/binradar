@@ -106,7 +106,7 @@ __attribute__((noinline)) void replay_entry(void) {
     if (mode == 5) source = (const void *)0x700000000000UL;
     long written = mode == 3 ? raw(1, fd, (long)source, len) :
         brobs_probe_syscall(1, fd, (long)source, len);
-    if (mode == 7 && selector[0] && ((volatile char *)selector)[16] == 'o') {
+    if (mode == 7 && selector[0] && ((volatile char *)selector)[16] == '=') {
         const char pending[] = "brobs pending scalar\n";
         raw(1, 2, (long)pending, sizeof(pending) - 1);
         for (;;) __asm__ volatile("" ::: "memory");
@@ -118,8 +118,10 @@ __attribute__((noinline)) void replay_entry(void) {
     } else {
         record.status[0] = 2;
     }
-    record.branch = record.patch_id && ((volatile char *)selector)[16] == 'o'
-        ? (record.status[0] ? 2 : record.value != 0) : 0;
+    char lead = ((volatile char *)selector)[16];
+    record.branch = !record.patch_id ? 0 : lead == 'p' ? 1 :
+        lead == '=' ? (record.status[0] ? 2 : record.value == 0) :
+        lead == 'o' ? (record.status[0] ? 2 : record.value != 0) : 0;
     char row[] = "[patch] [id 0] [br 0] [v 0]\n";
     if (record.patch_id > 9 || selector[1] > 9) finish(98);
     row[12] += record.patch_id; row[19] += record.branch; row[25] += selector[1];
@@ -127,6 +129,9 @@ __attribute__((noinline)) void replay_entry(void) {
         raw(1, capture_fd, (long)&record, sizeof(record)) != sizeof(record)) finish(99);
     if (mode == 6 && brobs_probe_syscall(1, channel[1], (long)&observed_value, 8) != 8)
         finish(101); /* Deliberately leave a scalar for the parent lifecycle drain. */
+    /* A deliberate UD2 only in artifact baseline 1 gives CASE a real
+     * independent oracle. Mutations and replay still exit normally. */
+    if (selector[1] == 1) __builtin_trap();
     finish(0);
 }
 __asm__(".text\n.globl _start\n_start:\nmov (%rsp),%rdi\n"
@@ -197,7 +202,7 @@ def test_real_observation_channel_preserves_resident_capture(observation_native)
         summary = executor.run()
         assert summary.attempt_result == binradar_runtime.AttemptResult.COMPLETED
         assert "[unsupported-syscall]" not in log.read_text()
-        assert "[analyze] [crash]" not in log.read_text()
+        assert "[analyze] [crash] [exit" in log.read_text() and "[target 4]" in log.read_text()
         # Keep generating only until a real ordinary global mutation is retained.
         for _ in range(4):
             if summary.retained_mutations or summary.terminal:
@@ -206,10 +211,9 @@ def test_real_observation_channel_preserves_resident_capture(observation_native)
         info = executor.finish_generation()
         assert info["mutation_ids"], log.read_text()
         replay = executor.request_replay_case(info["mutation_ids"][0], "o0", 5)
-        # A harmless normal guest has no immutable target-crash oracle. Native
-        # admission still checks its descriptor against actual captured bytes.
-        assert replay.reason != binradar_runtime.ReplayReason.UNSUPPORTED_EXTERNAL_STATE
-        assert replay.reason != binradar_runtime.ReplayReason.PREDICATE_TRAP
+        assert replay.outcome == binradar_runtime.ReplayOutcome.NORMAL
+        assert replay.reason == binradar_runtime.ReplayReason.NONE
+        assert replay.capture is not None
         assert "[unsupported-syscall]" not in log.read_text()
         captures = list(feedback.rglob("*.brch"))
         assert captures, log.read_text()
@@ -231,7 +235,11 @@ def test_real_observation_channel_rejects_noncapability_operations(observation_n
         summary = executor.run()
         assert summary.attempt_result == binradar_runtime.AttemptResult.COMPLETED
         text = log.read_text()
-        assert "[unsupported-syscall] [nr 1]" in text, text
+        # Rebinding the channel is already unsupported. Only the first
+        # refusal per child is logged, not the subsequent write as well.
+        first = 33 if mode == 2 else 1
+        assert f"[unsupported-syscall] [nr {first}]" in text, text
+        assert text.count("[unsupported-syscall]") == 1, text
         executor.finish_generation()
         executor.shutdown_replay()
 
@@ -259,7 +267,8 @@ def test_real_observation_probe_unmapped_is_unavailable_not_crash(observation_na
         assert summary.attempt_result == binradar_runtime.AttemptResult.COMPLETED
         text = log.read_text()
         assert "[unsupported-syscall]" not in text, text
-        assert "[analyze] [crash]" not in text, text
+        # Only the intentional post-capture UD2, never a fault at the probe.
+        assert "[target 4]" in text and "[target 11]" not in text, text
         for _ in range(4):
             if summary.retained_mutations or summary.terminal:
                 break
@@ -304,7 +313,9 @@ def test_real_cancelled_scalar_never_leaks_into_next_replay_child(observation_na
 
         def request():
             try:
-                results.append(executor.request_replay_case(mutation, "o0", 5,
+                # Diverge from p0 ([0]) so the resident forks a fresh child
+                # rather than reusing the cached neutral capture.
+                results.append(executor.request_replay_case(mutation, "=o0p0", 5,
                                                             cancel_event=cancel))
             except BaseException as exc:
                 errors.append(exc)
@@ -314,7 +325,7 @@ def test_real_cancelled_scalar_never_leaks_into_next_replay_child(observation_na
         deadline = time.monotonic() + 1.5
         try:
             while time.monotonic() < deadline:
-                if "brobs pending scalar" in Path(executor.stderr_path).read_text():
+                if "brobs pending scalar" in executor._stderr_diagnostics():
                     break
                 time.sleep(0.01)
             else:
@@ -327,13 +338,15 @@ def test_real_cancelled_scalar_never_leaks_into_next_replay_child(observation_na
             worker.join(timeout=5)
         assert not worker.is_alive() and not errors, errors
         assert len(results) == 1
+        assert results[0].source == "executed"
         assert results[0].reason == binradar_runtime.ReplayReason.CANCELLED
         assert results[0].capture is None
-        # p0 does not enter the fixture's deliberate pending-scalar loop. The
-        # next child asserts an actual EAGAIN before its new observation write.
-        following = executor.request_replay_case(mutation, "p0", 5)
-        assert following.reason not in (binradar_runtime.ReplayReason.TIMEOUT,
-                                        binradar_runtime.ReplayReason.UNSUPPORTED_EXTERNAL_STATE)
+        # p1 also diverges from p0 so the server forks a real next child, which
+        # skips mode 7's loop and asserts EAGAIN before its new observation write.
+        following = executor.request_replay_case(mutation, "p1", 5)
+        assert following.source == "executed"
+        assert following.outcome == binradar_runtime.ReplayOutcome.NORMAL
+        assert following.reason == binradar_runtime.ReplayReason.NONE
         text = log.read_text()
         assert "[exit 100]" not in text and "[unsupported-syscall]" not in text, text
         executor.shutdown_replay()

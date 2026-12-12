@@ -1666,10 +1666,11 @@ class BinRadarExecutor:
                     "server was not started")
             service.update_generation(generation_stop=stop_reason)
             info = tracer.finish_generation()
+            coverage = " [coverage zero]" if info["retained_mutations"] == 0 else ""
             self.save_progress(
                 f"[generate-binradar] [done] [prefix {self.run_prefix}] "
                 f"[id {self.run_id}] [reason {stop_reason}] "
-                f"[retained-mutations {info['retained_mutations']}]")
+                f"[retained-mutations {info['retained_mutations']}]{coverage}")
             service.serve(tracer, info["mutation_ids"], stop_reason,
                           info["remaining_plans"])
             try:

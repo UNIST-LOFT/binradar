@@ -255,7 +255,7 @@ if mode == "wrong_ack":
     raise SystemExit(0)
 
 send(version)
-if version == 0x41464c09:
+if version == 0x41464c0a:
     cancel = int(os.environ["BINRADAR_REPLAY_CANCEL_FD"])
     while True:
         header = read_exact(ctrl, 8)
@@ -928,6 +928,9 @@ def test_resource_failure_summary_marks_phase_failed(monkeypatch, tmp_path,
         ((1, 1, 2, 0, 1), "exhaustion with 2 queued plan"),
         ((1, 1, 0, 0, 2), "invalid baseline-unavailable"),
         ((1, 1, 2, 3, 4), "resource-failure with timeout"),
+        ((1, 1, 2, 0, 6), "Invalid resident partial stop"),
+        ((1, 1, 2, 0, 7), "Invalid resident partial stop"),
+        ((1, 1, 2, 1, 8), "Invalid resident partial stop"),
     ],
 )
 def test_inconsistent_summary_is_a_protocol_error(
@@ -1083,6 +1086,30 @@ def resident_audit_guest(tmp_path):
     return run
 
 
+@pytest.mark.parametrize("resident", [False, True])
+def test_real_generation_entrypoint_flood_preserves_exact_exit_count(
+        resident_audit_guest, resident):
+    text = resident_audit_guest("mov $4096, %r15\n",
+                                "dec %r15\njnz audit_entry\n", resident=resident)
+    hits = _audit_log_events(text, "snapshot", "entrypoint-hit")
+    assert [row["count"] for row in hits] == ["1"]
+    exits = _audit_log_events(text, "snapshot", "exit", "normal")
+    assert [row["entrypoint-hit"] for row in exits] == ["4096"]
+
+
+@pytest.mark.parametrize("number,args,reason", [
+    (186, (), "process-or-thread-identity"),
+    (234, ("$-1", "$-1", "$0"), "thread-directed-signal"),
+    (257, ("$-100", "$null_path", "$0"), "post-snapshot-path-lookup"),
+    (5, ("$2", "$after_stat"), "unaudited-fd"),
+])
+def test_real_resident_audit_identifies_external_observations(
+        resident_audit_guest, number, args, reason):
+    text = resident_audit_guest("", _audit_guest_syscall(number, *args))
+    violations = _audit_log_events(text, "replay", "unsupported-syscall")
+    assert [(int(row["nr"]), row["reason"]) for row in violations] == [(number, reason)]
+
+
 def test_real_resident_unsupported_syscall_flood_logs_only_first(resident_audit_guest):
     text = resident_audit_guest(
         "", "mov $4096, %r15\naudit_flood:\n" +
@@ -1208,6 +1235,37 @@ def test_real_resident_audit_regular_stat_snapshot_includes_atime(
     assert input_path.stat().st_atime_ns != before_atime
     if resident:
         _assert_resident_audit_supported(text)
+
+
+@pytest.mark.parametrize("kind,reason", [
+    ("immutable", None),
+    ("unrelated", "shared-map-not-immutable-testcase"),
+    ("writable-fd", "shared-map-fd-or-extent"),
+    ("writable-map", "shared-map-not-read-only-file"),
+    ("past-eof", "shared-map-fd-or-extent"),
+    ("renamed", "mapped-testcase-changed"),
+])
+def test_real_resident_shared_mapping_requires_immutable_testcase(
+        tmp_path, resident_audit_guest, kind, reason):
+    (tmp_path / "input").write_bytes(b"immutable input")
+    prefix = _audit_open("input_path", 2 if kind.startswith("writable") else 0)
+    prefix += _audit_guest_syscall(
+        9, "$0", "$4096" if kind == "past-eof" else "$15",
+        "$3" if kind == "writable-map" else "$1", "$1", "%r12", "$0")
+    prefix += "test %rax, %rax\njs audit_fail\nmov %rax, %r14\n"
+    prefix += _audit_guest_syscall(3, "%r12", result=0)
+    if kind == "renamed":
+        prefix += _audit_guest_syscall(82, "$input_path", "$output_path", result=0)
+    text = resident_audit_guest(prefix, "cmpb $105, (%r14)\njne audit_fail\n",
+                                testcase="/dev/null" if kind == "unrelated" else "input")
+    if reason is None:
+        _assert_resident_audit_supported(text)
+        assert _audit_log_events(text, "replay", "shared-map")[0]["source"] == "immutable-testcase"
+    else:
+        event = "restore-failed" if kind == "renamed" else "unsupported-boundary"
+        assert _audit_log_events(text, "replay", event)[0]["reason"] == reason
+        if kind != "renamed":
+            assert _audit_log_events(text, "replay", "audit")[0]["unsupported"] == "true"
 
 
 def test_real_resident_audit_failed_prefix_shared_mmap_is_not_shared_state(
@@ -1370,7 +1428,7 @@ def test_real_resident_protocol_reports_ready_after_finish(
 
 
 @pytest.mark.parametrize("failure", [
-    "missing-oracle", "unsupported-external-state", "timeout", "predicate-trap",
+    "missing-oracle", "unsupported-boundary", "unsupported-external-state", "timeout", "predicate-trap",
     "predicate-trap-timeout", "predicate-trap-unsupported", "corrupt-predicate-trap",
     "corrupt-text-predicate-trap", "many-hits-normal", "many-hits-timeout",
     "many-hits-predicate-trap",
@@ -1383,8 +1441,8 @@ def test_real_resident_ignored_observations_never_admit_capture_or_cache(tmp_pat
     The trap variants emit the actual constant-division descriptor's br=2 in
     both channels, optionally followed by a deadline, unsupported operation or
     corrupt trailing capture. Many-hit variants exercise real pipe drains and
-    full-vector admission without replay diagnostic amplification; generation
-    still logs every hit. No provider, solver or vulnerability is involved.
+    full-vector admission without generation or replay diagnostic amplification.
+    No provider, solver or vulnerability is involved.
     """
     many_hits = failure.startswith("many-hits-")
     if many_hits:
@@ -1434,7 +1492,12 @@ void prepare(char **environment) {
 }
 __asm__(
     ".text\n.globl _start, replay_entry\n"
-    "_start:\nmov (%rsp),%rdi\nlea 16(%rsp,%rdi,8),%rdi\ncall prepare\nud2\n"
+    "_start:\n"
+#ifdef REPLAY_SHARED_BOUNDARY
+    "xor %edi,%edi\nmov $4096,%esi\nmov $3,%edx\nmov $0x21,%r10d\n"
+    "mov $-1,%r8\nxor %r9d,%r9d\nmov $9,%eax\nsyscall\n"
+#endif
+    "mov (%rsp),%rdi\nlea 16(%rsp,%rdi,8),%rdi\ncall prepare\nud2\n"
     "replay_entry:\nmov %rdi,%r12\nmov %rsi,%r13\nmov %rdx,%r14\n"
     "mov observed_value(%rip),%r15\n"
     "mov %rax,branch_record+40(%rip)\nmov %rbx,branch_record+48(%rip)\n"
@@ -1457,7 +1520,7 @@ __asm__(
     "replay_emit:\n"
 #elif defined(REPLAY_TIMEOUT)
     "cmpl $0,(%r14)\njne replay_spin\n"
-#elif !defined(REPLAY_NO_ORACLE)
+#elif !defined(REPLAY_NO_ORACLE) && !defined(REPLAY_SHARED_BOUNDARY)
     "mov $39,%eax\nsyscall\n" /* real unsupported external-state observation */
 #endif
     "mov 4(%r14),%eax\nadd $48,%al\nmov %al,patch_row+25(%rip)\n"
@@ -1506,6 +1569,8 @@ __asm__(
                "-fno-builtin", "-O0", "-o", str(guest), str(source)]
     if failure == "missing-oracle":
         command.insert(1, "-DREPLAY_NO_ORACLE")
+    if failure == "unsupported-boundary":
+        command.insert(1, "-DREPLAY_SHARED_BOUNDARY")
     if failure == "timeout" and not many_hits:
         command.insert(1, "-DREPLAY_TIMEOUT")
     if "predicate-trap" in failure or many_hits:
@@ -1557,6 +1622,28 @@ __asm__(
         for _ in range(8):
             summary = executor.run()
             generation_runs += summary.representative_runs
+            if failure in ("missing-oracle", "unsupported-boundary"):
+                from binradar import binradar_baseline, binradar_evidence
+                expected = (binradar_runtime.StopReason.MISSING_ARTIFACT_ORACLE
+                            if failure == "missing-oracle" else
+                            binradar_runtime.StopReason.UNSUPPORTED_BOUNDARY)
+                assert summary.attempt == 1 and summary.terminal and summary.success
+                assert summary.stop_reason == expected and summary.remaining_plans > 0
+                assert summary.attempt_result == binradar_runtime.AttemptResult.COMPLETED
+                assert summary.retained_mutations == 0
+                assert executor.finish_generation() == {
+                    "mutation_ids": [], "retained_mutations": 0,
+                    "remaining_plans": summary.remaining_plans}
+                assert executor.validate_replay_descriptor("p0", 5)
+                executor.shutdown_replay()
+                assert executor.process.wait(timeout=10) == 0
+                assert len(_audit_log_events(log.read_text(), "forkserver", "wait-child")) == 1
+                frames = list(binradar_evidence.read_binradar(tmp_path / "binradar.br"))
+                assert len(frames) == 1 and frames[0].timeout_excluded
+                reference = binradar_baseline.reference_from_baseline(frames[0])
+                assert (reference is None) == (failure == "missing-oracle")
+                assert not list((tmp_path / "feedback").glob("*.brch"))
+                return
             if summary.retained_mutations:
                 break
             assert not summary.terminal, log.read_text()
@@ -1569,10 +1656,7 @@ __asm__(
         descriptor = "/p1p0" if trapping or corrupt else "p1"
         # Exact diagnostic negatives never advertise admitted cache results.
         # Previously authenticated traps survive a later external-state audit.
-        requests = ([(mutation, candidate) for mutation in info["mutation_ids"]
-                     for candidate in ("p1", "/p1p0", "Ap0/p1p0")]
-                    if failure == "missing-oracle" else
-                    [(info["mutation_ids"][0], descriptor)] * 2)
+        requests = [(info["mutation_ids"][0], descriptor)] * 2
         if failure == "timeout":
             # Boolean-equivalent is not full-vector evidence when the first
             # capture was incomplete. Only the exact descriptor may skip fork.
@@ -1592,10 +1676,10 @@ __asm__(
                 assert result.capture["reuse"] == ("fresh" if index == 0 else "exact-descriptor")
                 continue
             assert result.outcome == (binradar_runtime.ReplayOutcome.UNAVAILABLE
-                                      if trapping or corrupt or failure == "missing-oracle"
+                                      if trapping or corrupt
                                       else binradar_runtime.ReplayOutcome.IGNORED)
             expected_reason = ("predicate-trap" if trapping else
-                               "incomplete-observation" if corrupt or failure == "missing-oracle"
+                               "incomplete-observation" if corrupt
                                else failure)
             assert binradar_runtime.protocol_enum_name(result.reason) == expected_reason
             assert result.source == "executed" and result.capture is None
@@ -1616,13 +1700,12 @@ __asm__(
     text = log.read_text()
     if many_hits:
         from binradar.binradar_taosc_predicates import parse_cached_snapshots
-        # Every generation hit is still logged; no CASE hit is copied, even
-        # on timeout/final drains. Successful admission above also requires
-        # native binary/text/full ordered-vector equality.
-        patch_rows = [row for row in text.splitlines() if "[binradar] [patch-res]" in row]
-        assert len(patch_rows) == generation_runs * 1024
-        assert all("[id 0] [br 0]" in row for row in patch_rows)
-        for capture in (tmp_path / "feedback").glob("*.brch"):
+        # Successful admission requires complete binary/text vector equality,
+        # not sampled generation hits, including on timeout/final drains.
+        assert "[binradar] [patch-res]" not in text
+        captures = list((tmp_path / "feedback").glob("*.brch"))
+        assert captures
+        for capture in captures:
             snapshots, error = parse_cached_snapshots(capture.read_bytes())
             assert error is None
             assert [snapshot.branch for snapshot in snapshots] == [0] * 1024
@@ -1636,12 +1719,8 @@ __asm__(
         replay_runs = 2 if failure == "timeout" else 1
         assert len(_audit_log_events(text, "forkserver", "child-timeout")) == replay_runs
         assert len(_audit_log_events(text, "forkserver", "wait-child")) == generation_runs + replay_runs
-    if failure == "missing-oracle":
-        assert len(_audit_log_events(text, "forkserver", "wait-child")) == generation_runs
-        assert not _audit_log_events(text, "replay", "unsupported-syscall")
     if failure == "normal":
-        # A fresh ordinary generation after an exact replay cache hit must
-        # retain its per-hit diagnostics, with no persistent suppression state.
+        # Patch-zero generation also suppresses diagnostic copies without a server.
         ordinary_log = tmp_path / "ordinary.log"
         ordinary_env = dict(env, BINRADAR_REPLAY_SERVER="0",
                             BINRADAR_TRACER_LOG_FILE=str(ordinary_log),
@@ -1655,13 +1734,16 @@ __asm__(
                 binary=str(guest), test_cmd="", testcase="/dev/null")
             summary = executor.run()
             assert summary.success
-        assert ordinary_log.read_text().count("[binradar] [patch-res]") == summary.representative_runs * 1024
+        from binradar import binradar_evidence
+        assert "[binradar] [patch-res]" not in ordinary_log.read_text()
+        frames = list(binradar_evidence.read_binradar(tmp_path / "ordinary.br"))
+        assert frames[0].groups[0].branches == [0] * 1024
 
 
 def make_resident_executor(tmp_path, monkeypatch, fake_script, mode="resident"):
     executor, log_path = make_executor(tmp_path, monkeypatch, fake_script, mode=mode)
     executor.replay_mode = True
-    executor.env["FAKE_VERSION"] = "0x41464c09"
+    executor.env["FAKE_VERSION"] = "0x41464c0a"
     return executor, log_path
 
 
@@ -1776,7 +1858,7 @@ def test_resident_rejects_invalid_ignored_contract(
         stop_executor(executor)
 
 
-@pytest.mark.parametrize("version", ["0x41464c05", "0x41464c06", "0x41464c07", "0x41464c08"])
+@pytest.mark.parametrize("version", ["0x41464c05", "0x41464c06", "0x41464c07", "0x41464c08", "0x41464c09"])
 def test_old_resident_peer_is_rejected(tmp_path, monkeypatch, fake_script, version):
     executor, _ = make_resident_executor(tmp_path, monkeypatch, fake_script)
     executor.env["FAKE_VERSION"] = version

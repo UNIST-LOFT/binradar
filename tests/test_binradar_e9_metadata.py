@@ -2059,6 +2059,50 @@ def test_block_copy_run_with_original_branch_target_maps_every_instruction(
     ]
 
 
+@pytest.mark.parametrize('defect', [None, 'first-target', 'fall-through', 'return'])
+def test_conditional_copy_proves_fall_through_until_return(tmp_path, defect):
+    access = b'\x03\xb7\x38\x01\x00\x00'
+    original_run = b'\x79\x09' + access + b'\x79\x11\xc3'
+    copy = (b'\x0f\x89' + struct.pack('<i', 0x40100b + (defect == 'first-target') - 0x54b006)
+            + (access if defect != 'fall-through' else b'\x03\xb7\x39\x01\x00\x00')
+            + b'\x0f\x89' + struct.pack('<i', 0x40101b - 0x54b012)
+            + (b'\xc3' if defect != 'return' else b'\xc2\x08\x00'))
+    original, metadata, patched = _write_block_copy_artifacts(
+        tmp_path, original_run, copy, site_length=2, suffix='brcached')
+    calls, pairs = binradar_setup._extract_instruction_relocations(patched, metadata, original, 0x401000)
+    expected = [(0x54b000, 0x401000), (0x54b006, 0x401002),
+                (0x54b00c, 0x401008), (0x54b012, 0x40100a)]
+    assert not calls
+    assert pairs == expected[:{None: 4, 'first-target': 0, 'fall-through': 1, 'return': 3}[defect]]
+
+
+@pytest.mark.parametrize('pie', [False, True])
+@pytest.mark.parametrize('defect', [None, 'return', 'callee', 'gap', 'operand'])
+def test_long_copied_run_ends_in_emulated_call(tmp_path, pie, defect):
+    # Eleven matched instructions before the call, no earlier end-edge.
+    head = b'\x48\x8b\x03' + b'\x48\x83\xc1\x01' * 10
+    ret, dest = 0x401000 + len(head) + 5, 0x401100
+    original_run = head + b'\xe8' + struct.pack('<i', dest - ret)
+    pc = 0x54b000 + len(head)
+    pushed, target = ret + (defect == 'return'), dest + (defect == 'callee')
+    tail = (_pie_call_emulation(pc, return_address=pushed, target=target) if pie else
+            b'\x68' + struct.pack('<I', pushed) + b'\xe9' + struct.pack('<i', target - pc - 10))
+    if defect == 'gap':
+        tail = tail[:-5] + b'\x90' + tail[-5:]
+    if defect == 'operand':
+        head = head[:-1] + b'\x02'
+    original, metadata, patched = _write_block_copy_artifacts(
+        tmp_path, original_run, head + tail, site_length=3, suffix='brcached')
+    calls, pairs = binradar_setup._extract_instruction_relocations(patched, metadata, original, 0x401000)
+    if defect:
+        assert not pairs and not calls
+    else:
+        jump = pc + len(tail) - 5
+        assert calls == [(jump, ret - 5, ret)]
+        assert pairs == [(0x54b000 + offset, 0x401000 + offset)
+                         for offset in (0, *range(3, len(head), 4))] + [(jump, ret - 5)]
+
+
 def test_register_indirect_call_emulation_maps_exact_jump(tmp_path):
     """A non-RIP indirect call site maps through its emulated jmp copy.
 

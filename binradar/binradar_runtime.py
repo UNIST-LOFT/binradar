@@ -39,7 +39,7 @@ FORKSERVER_SUMMARY_WORDS = 5
 # the command/reply words in tracer/linux-user/binradar-forkserver.h.  The
 # resident handshake word is distinct so a generation-only tracer never
 # interprets a replay command as was-killed.
-REPLAY_HANDSHAKE_EXPECTED = 0x41464C09
+REPLAY_HANDSHAKE_EXPECTED = 0x41464C0A
 REPLAY_SUMMARY_WORDS = 8
 REPLAY_COMMAND_GENERATE = 0
 REPLAY_COMMAND_FINISH = 1
@@ -84,6 +84,9 @@ class StopReason(enum.IntEnum):
     FAILURE_LIMIT = 3
     RESOURCE_FAILURE = 4
     CAPACITY = 5
+    MISSING_ARTIFACT_ORACLE = 6
+    UNSUPPORTED_BOUNDARY = 7
+    NO_OBSERVATION_LIMIT = 8
 
 
 @dataclass(frozen=True)
@@ -1017,6 +1020,19 @@ class TracerExecutor:
         logger.info(
             f"[TRACER] [{self.mode}] Tracer forkserver started successfully.")
 
+    def _validate_partial_stop(self, summary: Tuple[int, ...]) -> None:
+        """Only a resident parent may stop a live, still-empty queue early."""
+        attempt, runs, remaining, result, stop = summary[:5]
+        if stop in (StopReason.MISSING_ARTIFACT_ORACLE, StopReason.UNSUPPORTED_BOUNDARY):
+            valid = attempt == 1 and result == AttemptResult.COMPLETED
+        elif stop == StopReason.NO_OBSERVATION_LIMIT:
+            valid = attempt > 1 and result == AttemptResult.NO_OBSERVATION
+        else:
+            return
+        if (not self.replay_mode or not valid or runs != 1 or remaining == 0
+                or summary[5] != 0 or self.retained_mutations != 0):
+            raise RuntimeError(f"Invalid resident partial stop {stop} at attempt {attempt}")
+
     @_resident_operation
     def run(self) -> RunSummary:
         if self.process is None:
@@ -1075,6 +1091,7 @@ class TracerExecutor:
                 self.deadline.remaining(self.forkserver_response_timeout()))
             attempt, representative_runs, remaining_plans, attempt_result, \
                 stop_reason = summary[:5]
+            self._validate_partial_stop(summary)
             if self.replay_mode:
                 self.retained_mutations = summary[5]
             try:
@@ -1224,6 +1241,8 @@ class TracerExecutor:
                 f"[TRACER] [{self.mode}] Resident finish was refused with "
                 f"code {code}")
         ids = self.transport.read_replay_list(self.forkserver_response_timeout())
+        if len(ids) != self.retained_mutations:
+            raise RuntimeError("Resident FINISH count disagrees with generation summary")
         info: Dict[str, object] = {
             "mutation_ids": ids,
             "retained_mutations": len(ids),
@@ -1354,6 +1373,7 @@ class TracerExecutor:
         self.cancel_replay_child()
         summary = self.transport.read_summary(
             self.forkserver_response_timeout() if timeout is None else timeout)
+        self._validate_partial_stop(summary)
         attempt, representative_runs, remaining_plans, attempt_result, \
             stop_reason = summary[:5]
         try:

@@ -141,6 +141,7 @@ StateCell = Union[RegisterCell, StackCell, ObservationCell]
 @dataclass(frozen=True)
 class CWE805ValidPredicate:
     index: int
+    negated: bool = False
 
 
 @dataclass(frozen=True)
@@ -152,6 +153,22 @@ class CWE805PointerPredicate:
 class CWE805SizePredicate:
     scale: int  # 1, 2, 4 or 8
     cell: StateCell
+    inclusive: bool = False
+
+
+@dataclass(frozen=True)
+class CWE805ComparisonPredicate:
+    index: int  # Left operand is always a frozen observation.
+    op: str
+    right: Union[RegisterCell, ObservationCell, int]
+
+
+_CWE805_COMPARISONS = {
+    "==": ("=", int.__eq__), "!=": ("!", int.__ne__),
+    "<": ("<", int.__lt__), "<=": ("L", int.__le__),
+    ">": (">", int.__gt__), ">=": ("G", int.__ge__),
+}
+_CWE805_COMPARISON_OPS = {code: op for op, (code, _) in _CWE805_COMPARISONS.items()}
 
 
 @dataclass(frozen=True)
@@ -162,7 +179,8 @@ class CWE805LogicalPredicate:
 
 
 CWE805Predicate = Union[CWE805PointerPredicate, CWE805SizePredicate,
-                        CWE805LogicalPredicate, CWE805ValidPredicate]
+                        CWE805LogicalPredicate, CWE805ValidPredicate,
+                        CWE805ComparisonPredicate]
 ParsedPredicate = Union[str, CWE805Predicate]
 
 
@@ -185,7 +203,18 @@ def predicate_stack_bytes(predicate: ParsedPredicate) -> int:
             if not 0 <= node.index < 64:
                 raise ValueError("observation index out of range")
             continue
-        cell = node.cell
+        if isinstance(node, CWE805ComparisonPredicate):
+            if node.op not in _CWE805_COMPARISONS or not 0 <= node.index < 64:
+                raise ValueError("invalid CWE-805 observation comparison")
+            if type(node.right) is int:
+                if not 0 <= node.right <= _MASK64:
+                    raise ValueError("CWE-805 literal out of uint64 range")
+                continue
+            if not isinstance(node.right, (ObservationCell, RegisterCell)):
+                raise ValueError("invalid CWE-805 comparison operand")
+            cell = node.right
+        else:
+            cell = node.cell
         if isinstance(cell, ObservationCell):
             if not 0 <= cell.index < 64:
                 raise ValueError("observation index out of range")
@@ -210,18 +239,17 @@ class PredicateRecord:
     parsed: ParsedPredicate  # generic: encoded branch expression
 
 
-# The closed CWE-805 grammar emitted by utils/taosc/CWE805/filter.zig
-# (revision 61f9f3a).  Pointer predicates require both textual cell
-# occurrences to be identical; size predicates use scales 1/2/4/8.
+# BinRadar's closed extension of the Taosc CWE-805 pointer/size grammar.
+_CWE805_REGISTER = r"s->(?:" + "|".join(REGISTER_TO_VAR) + ")"
 _CWE805_POINTER_RE = re.compile(
-    r"^(?P<c1>s->(?:rax|rbx|rcx|rdx|rsi|rdi|rsp|rbp|r8|r9|r10|r11|r12|r13|r14|r15)"
-    r"|o[0-9]+|\(\(uint64_t \*\)s->rsp\)\[[0-9]+\]) >= i->begin && "
-    r"(?P<c2>s->(?:rax|rbx|rcx|rdx|rsi|rdi|rsp|rbp|r8|r9|r10|r11|r12|r13|r14|r15)"
-    r"|o[0-9]+|\(\(uint64_t \*\)s->rsp\)\[[0-9]+\]) < i->end$")
+    rf"(?P<cell>{_CWE805_REGISTER}|o[0-9]+|\(\(uint64_t \*\)s->rsp\)\[[0-9]+\])"
+    r" >= i->begin && (?P=cell) < i->end")
 _CWE805_SIZE_RE = re.compile(
-    r"^(?P<scale>[1-9][0-9]*) \* "
-    r"(?P<cell>s->(?:rax|rbx|rcx|rdx|rsi|rdi|rsp|rbp|r8|r9|r10|r11|r12|r13|r14|r15)"
-    r"|o[0-9]+|\(\(uint(?:8|16|32)_t \*\)s->rsp\)\[[0-9]+\]) < i->end - i->begin$")
+    rf"(?P<scale>[1-9][0-9]*) \* (?P<cell>{_CWE805_REGISTER}|o[0-9]+"
+    r"|\(\(uint(?:8|16|32)_t \*\)s->rsp\)\[[0-9]+\]) (?P<op><=?) i->end - i->begin")
+_CWE805_COMPARISON_RE = re.compile(
+    rf"o([0-9]+) (==|!=|<=?|>=?) ({_CWE805_REGISTER}|o[0-9]+|[0-9]+)")
+_CWE805_VALID_RE = re.compile(r"(!?)valid\(o([0-9]+)\)")
 _CWE805_STACK_CELL_RE = re.compile(r"\(\(uint(?P<width>8|16|32|64)_t \*\)s->rsp\)\[(?P<index>[0-9]+)\]")
 
 
@@ -237,35 +265,9 @@ def _parse_CWE805_cell(text: str) -> StateCell:
     return StackCell(int(match.group("width")), int(match.group("index")))
 
 
-def _parse_CWE805_atom(line: str) -> CWE805Predicate:
-    """Parse one CWE-805 predicate line into a typed descriptor.
-
-    Raises ValueError with a reason on any line outside the closed
-    filter.zig grammar.
-    """
-    match = _CWE805_POINTER_RE.match(line)
-    if match is not None:
-        if match.group("c1") != match.group("c2"):
-            raise ValueError(
-                "pointer predicate cells differ: "
-                f"{match.group('c1')!r} vs {match.group('c2')!r}")
-        return CWE805PointerPredicate(_parse_CWE805_cell(match.group("c1")))
-    match = _CWE805_SIZE_RE.match(line)
-    if match is not None:
-        scale = int(match.group("scale"))
-        if scale not in (1, 2, 4, 8):
-            raise ValueError(f"unsupported CWE-805 size scale: {scale}")
-        return CWE805SizePredicate(scale, _parse_CWE805_cell(match.group("cell")))
-    raise ValueError("not a CWE-805 predicate")
-
-
 def parse_CWE805_predicate(line: str) -> CWE805Predicate:
     """Parse typed leaves before interpreting their internal pointer &&."""
     _check_source(line)
-    # Regexes retain the closed atom grammar; remove only their end anchor
-    # so a leaf can precede a logical operator or grouping delimiter.
-    pointer = re.compile(_CWE805_POINTER_RE.pattern[:-1])
-    size = re.compile(_CWE805_SIZE_RE.pattern[:-1])
     pos = 0
 
     def whitespace() -> None:
@@ -278,15 +280,23 @@ def parse_CWE805_predicate(line: str) -> CWE805Predicate:
         if depth > MAX_EXPR_DEPTH:
             raise ValueError("predicate source nesting exceeds 256")
         whitespace()
-        guard = re.match(r"valid\(o([0-9]+)\)", line[pos:])
-        if guard is not None:
-            pos += guard.end()
-            return CWE805ValidPredicate(int(guard.group(1)))
-        for regex in (pointer, size):
-            match = regex.match(line[pos:])
-            if match is not None:
-                pos += match.end()
-                return _parse_CWE805_atom(match.group(0))
+        if match := _CWE805_VALID_RE.match(line, pos):
+            pos = match.end()
+            return CWE805ValidPredicate(int(match.group(2)), bool(match.group(1)))
+        if match := _CWE805_POINTER_RE.match(line, pos):
+            pos = match.end()
+            return CWE805PointerPredicate(_parse_CWE805_cell(match.group("cell")))
+        if match := _CWE805_SIZE_RE.match(line, pos):
+            pos = match.end()
+            return CWE805SizePredicate(int(match.group("scale")),
+                                       _parse_CWE805_cell(match.group("cell")),
+                                       match.group("op") == "<=")
+        if match := _CWE805_COMPARISON_RE.match(line, pos):
+            pos = match.end()
+            index, op, right = match.groups()
+            operand = (RegisterCell(REGISTER_TO_VAR[right[3:]]) if right.startswith("s->") else
+                       ObservationCell(int(right[1:])) if right.startswith("o") else int(right))
+            return CWE805ComparisonPredicate(int(index), op, operand)
         if pos < len(line) and line[pos] == "(":
             pos += 1
             result = logical_or(depth + 1)
@@ -992,6 +1002,47 @@ def eval_patch_str(s: str, env: Sequence[int],
     return _compile_patch_str(s)(env, observation_values, observation_status)
 
 
+def _CWE805_safe(predicate: CWE805Predicate, begin: int, end: int,
+                 registers: Sequence[int], stack: bytes,
+                 observation_values: Sequence[int], observation_status: Sequence[int]) -> bool:
+    """Evaluate one clamp after whole-tree admission; visited traps propagate."""
+    if isinstance(predicate, CWE805LogicalPredicate):
+        left = _CWE805_safe(predicate.left, begin, end, registers, stack,
+                            observation_values, observation_status)
+        if (predicate.op == "&&" and not left) or (predicate.op == "||" and left):
+            return left
+        return _CWE805_safe(predicate.right, begin, end, registers, stack,
+                            observation_values, observation_status)
+    if isinstance(predicate, CWE805ValidPredicate):
+        return bool(_observation_valid(observation_status, predicate.index)) != predicate.negated
+    if isinstance(predicate, CWE805ComparisonPredicate):
+        left = _observation_value(observation_values, observation_status, predicate.index) & _MASK64
+        if isinstance(predicate.right, ObservationCell):
+            right = _observation_value(observation_values, observation_status, predicate.right.index) & _MASK64
+        elif isinstance(predicate.right, RegisterCell):
+            right = registers[predicate.right.register_index] & _MASK64
+        else:
+            right = predicate.right
+        return _CWE805_COMPARISONS[predicate.op][1](left, right)
+    cell = predicate.cell
+    if isinstance(cell, ObservationCell):
+        value = _observation_value(observation_values, observation_status, cell.index) & _MASK64
+    elif isinstance(cell, RegisterCell):
+        value = registers[cell.register_index] & _MASK64
+    else:
+        width = cell.width_bits // 8
+        offset = cell.index * width
+        value = int.from_bytes(stack[offset:offset + width], "little")
+    if isinstance(predicate, CWE805PointerPredicate):
+        return begin <= value < end
+    size = predicate.scale * value
+    if size > _MASK64:
+        raise PredicateTrap("CWE-805 size multiplication overflow")
+    if predicate.inclusive:
+        return begin < end and size <= end - begin
+    return size < ((end - begin) & _MASK64)
+
+
 def CWE805_branch_taken(predicate: CWE805Predicate,
                         registers: Sequence[int], stack: bytes,
                         clamps: Sequence[Tuple[int, int]],
@@ -1000,9 +1051,9 @@ def CWE805_branch_taken(predicate: CWE805Predicate,
     """Mirror brpatch.c::CWE805_branch_taken (plan §7.3).
 
     Returns 0 (no jump: some clamp matches), 1 (jump: no clamp matches) or
-    2 (checked-multiply overflow: conservative no-jump, reported as br 2).
+    2 (visited checked-multiply overflow or unavailable observation).
     Cells use the unsigned 64-bit bit-domain; stack loads are x86-64
-    little-endian.  Zero-initialized clamps never match.
+    little-endian. Only validity and comparisons can match empty clamps.
     """
     required = predicate_stack_bytes(predicate)
     validate_predicate_observations(predicate, len(observation_values))
@@ -1010,30 +1061,6 @@ def CWE805_branch_taken(predicate: CWE805Predicate,
         raise ValueError("observation value/status counts differ")
     if len(stack) < required:
         raise ValueError(f"insufficient captured stack: need {required} bytes")
-
-    def evaluate(node: CWE805Predicate, begin: int, end: int) -> bool:
-        if isinstance(node, CWE805LogicalPredicate):
-            left = evaluate(node.left, begin, end)
-            if node.op == "&&":
-                return left and evaluate(node.right, begin, end)
-            return left or evaluate(node.right, begin, end)
-        if isinstance(node, CWE805ValidPredicate):
-            return bool(_observation_valid(observation_status, node.index))
-        cell = node.cell
-        if isinstance(cell, ObservationCell):
-            value = _observation_value(observation_values, observation_status, cell.index) & _MASK64
-        elif isinstance(cell, RegisterCell):
-            value = registers[cell.register_index] & _MASK64
-        else:
-            width = cell.width_bits // 8
-            offset = cell.index * width
-            value = int.from_bytes(stack[offset:offset + width], "little")
-        if isinstance(node, CWE805PointerPredicate):
-            return begin <= value < end
-        size = node.scale * value
-        if size > _MASK64:
-            raise PredicateTrap("CWE-805 size multiplication overflow")
-        return size < ((end - begin) & _MASK64)
 
     try:
         previous = None
@@ -1044,7 +1071,8 @@ def CWE805_branch_taken(predicate: CWE805Predicate,
                 continue
             previous = clamp
             begin, end = clamp
-            if evaluate(predicate, begin, end):
+            if _CWE805_safe(predicate, begin, end, registers, stack,
+                            observation_values, observation_status):
                 return 0
     except PredicateTrap:
         return 2
@@ -1155,7 +1183,9 @@ def parse_cached_snapshots(
                 return [], "partial cached clamp payload"
             raw = CACHED_SNAPSHOT_CLAMPS.unpack_from(data, offset)
             offset += CACHED_SNAPSHOT_CLAMPS.size
-            clamps = tuple((raw[i], raw[i + 1])
+            # Preserve every raw index for evidence and display, without
+            # allocating hundreds of identical empty pairs per captured hit.
+            clamps = tuple((raw[i], raw[i + 1]) if raw[i] or raw[i + 1] else (0, 0)
                            for i in range(0, len(raw), 2))
 
         if offset + CACHED_SNAPSHOT_REGS.size + stack_size > len(data):
@@ -1201,6 +1231,49 @@ def prepare_generic_environments(
         return None
     return [tuple(wrap64(value) for value in snapshot.registers)
             for snapshot in snapshots]
+
+
+def evaluate_CWE805_clamp_masks(
+    predicate: CWE805Predicate, snapshots: Sequence[CachedSnapshot], *,
+    start: int = 0, check: Optional[Callable[[], None]] = None,
+) -> Tuple[Tuple[int, int], ...]:
+    """Safe/trap bits by clamp visit, before any hit-level reduction.
+
+    Bit zero denotes snapshots[start]. Missing lanes have neither bit. The
+    caller can thus combine factors on the same clamp before the first safe
+    or trapping lane decides each hit. These are not execution vectors.
+    """
+    required = predicate_stack_bytes(predicate)
+    size = (len(snapshots) - start + 7) // 8
+    lanes: List[Tuple[bytearray, bytearray]] = []
+    validated_count = None
+    for position in range(start, len(snapshots)):
+        index = position - start
+        if check is not None and index % 256 == 0:
+            check()
+        state = snapshots[position]
+        if not state.is_CWE805:
+            raise ValueError("CWE-805 predicate with a generic snapshot")
+        if len(state.stack) < required:
+            raise ValueError(f"insufficient captured stack: need {required} bytes")
+        count = len(state.observation_values)
+        if count != len(state.observation_status):
+            raise ValueError("observation value/status counts differ")
+        if count != validated_count:
+            validate_predicate_observations(predicate, count)
+            validated_count = count
+        byte, bit = index // 8, 1 << (index % 8)
+        for lane, (begin, end) in enumerate(reversed(state.clamps)):
+            if lane == len(lanes):
+                lanes.append((bytearray(size), bytearray(size)))
+            try:
+                if _CWE805_safe(predicate, begin, end, state.registers, state.stack,
+                                state.observation_values, state.observation_status):
+                    lanes[lane][0][byte] |= bit
+            except PredicateTrap:
+                lanes[lane][1][byte] |= bit
+    return tuple((int.from_bytes(safe, "little"), int.from_bytes(trap, "little"))
+                 for safe, trap in lanes)
 
 
 def _evaluate_CWE805_snapshot(
@@ -1424,8 +1497,11 @@ def validate_predicate_observations(predicate: ParsedPredicate, count: int) -> N
                 pending.extend(node[1:])
         elif isinstance(node, CWE805LogicalPredicate):
             pending.extend((node.left, node.right))
-        elif isinstance(node, CWE805ValidPredicate):
+        elif isinstance(node, (CWE805ValidPredicate, CWE805ComparisonPredicate)):
             if not 0 <= node.index < count:
+                raise ValueError("observation index exceeds bound plan")
+            if (isinstance(node, CWE805ComparisonPredicate)
+                    and isinstance(node.right, ObservationCell) and not 0 <= node.right.index < count):
                 raise ValueError("observation index exceeds bound plan")
         elif isinstance(node.cell, ObservationCell) and not 0 <= node.cell.index < count:
             raise ValueError("observation index exceeds bound plan")
@@ -1442,18 +1518,27 @@ def predicate_descriptor(predicate: ParsedPredicate) -> str:
         if isinstance(node, CWE805LogicalPredicate):
             return ("A" if node.op == "&&" else "O") + encode(node.left) + encode(node.right)
         if isinstance(node, CWE805ValidPredicate):
-            return f"V{node.index}"
-        cell = node.cell
+            return f"{'I' if node.negated else 'V'}{node.index}"
+        cell = node.right if isinstance(node, CWE805ComparisonPredicate) else node.cell
         encoded_cell = (f"p{cell.register_index}" if isinstance(cell, RegisterCell)
                         else f"o{cell.index}" if isinstance(cell, ObservationCell)
+                        else f"u{cell}" if isinstance(cell, int)
                         else f"s{cell.width_bits}i{cell.index}")
+        if isinstance(node, CWE805ComparisonPredicate):
+            return f"c5o{node.index}{_CWE805_COMPARISONS[node.op][0]}{encoded_cell}"
         if isinstance(node, CWE805PointerPredicate):
             return f"c1{encoded_cell}"
-        return f"c2{encoded_cell}q{node.scale}"
+        return f"c{4 if node.inclusive else 2}{encoded_cell}q{node.scale}"
 
     descriptor = ("c3" if isinstance(predicate, (CWE805LogicalPredicate, CWE805ValidPredicate)) else "") + encode(predicate)
     _check_descriptor(descriptor)
     return descriptor
+
+
+_CWE805_VALID_DESC = re.compile(r"([VI])([0-9]+)")
+_CWE805_COMPARISON_DESC = re.compile(r"c5o([0-9]+)([=!<L>G])([pou])([0-9]+)")
+_CWE805_CLAMP_DESC = re.compile(
+    r"c([124])(?:p([0-9]+)|s(8|16|32|64)i([0-9]+)|o([0-9]+))(?:q([0-9]+))?")
 
 
 def parse_predicate_descriptor(descriptor: str) -> ParsedPredicate:
@@ -1473,22 +1558,27 @@ def parse_predicate_descriptor(descriptor: str) -> ParsedPredicate:
             op = descriptor[pos]
             pos += 1
             return CWE805LogicalPredicate("&&" if op == "A" else "||", parse(depth + 1), parse(depth + 1))
-        guard = re.match(r"V([0-9]+)", descriptor[pos:])
-        if guard is not None:
-            pos += guard.end()
-            return CWE805ValidPredicate(int(guard.group(1)))
-        match = re.match(r"c([12])(?:p([0-9]+)|s(8|16|32|64)i([0-9]+)|o([0-9]+))(?:q([0-9]+))?", descriptor[pos:])
+        if guard := _CWE805_VALID_DESC.match(descriptor, pos):
+            pos = guard.end()
+            return CWE805ValidPredicate(int(guard.group(2)), guard.group(1) == "I")
+        if match := _CWE805_COMPARISON_DESC.match(descriptor, pos):
+            pos = match.end()
+            left, op, kind, value = match.groups()
+            right = (RegisterCell(int(value)) if kind == "p" else
+                     ObservationCell(int(value)) if kind == "o" else int(value))
+            return CWE805ComparisonPredicate(int(left), _CWE805_COMPARISON_OPS[op], right)
+        match = _CWE805_CLAMP_DESC.match(descriptor, pos)
         if match is None:
             raise ValueError("invalid CWE-805 predicate descriptor")
         kind, register, width, index, observation, scale = match.groups()
-        pos += match.end()
+        pos = match.end()
         cell = (RegisterCell(int(register)) if register is not None else
                 ObservationCell(int(observation)) if observation is not None else
                 StackCell(int(width), int(index)))
         if kind == "1" and scale is None:
             return CWE805PointerPredicate(cell)
-        if kind == "2" and scale is not None:
-            return CWE805SizePredicate(int(scale), cell)
+        if kind in ("2", "4") and scale is not None:
+            return CWE805SizePredicate(int(scale), cell, kind == "4")
         raise ValueError("invalid CWE-805 atom scale")
 
     result = parse(1)
@@ -1595,21 +1685,30 @@ def _emit_brpatches_inc(brpatches_inc: Path,
                     fields = {"op": repr({">=": "G", "<=": "L"}.get(op, op)),
                               "left": add(node[1]), "right": add(node[2])}
             elif isinstance(node, CWE805ValidPredicate):
-                fields = {"op": "'V'", "cell_index": node.index}
+                fields = {"op": "'I'" if node.negated else "'V'", "cell_index": node.index}
             elif isinstance(node, CWE805LogicalPredicate):
                 fields = {"op": "'A'" if node.op == "&&" else "'O'",
                           "left": add(node.left), "right": add(node.right)}
             else:
-                cell = node.cell
-                fields = {"op": "'P'" if isinstance(node, CWE805PointerPredicate) else "'S'"}
+                if isinstance(node, CWE805ComparisonPredicate):
+                    cell = node.right
+                    fields = {"op": "'C'", "observation": node.index,
+                              "comparison": repr(_CWE805_COMPARISONS[node.op][0])}
+                else:
+                    cell = node.cell
+                    fields = {"op": "'P'" if isinstance(node, CWE805PointerPredicate) else "'S'"}
                 if isinstance(cell, ObservationCell):
                     fields.update(cell_kind=5, cell_index=cell.index)
                 elif isinstance(cell, RegisterCell):
                     fields.update(cell_kind=0, cell_index=cell.register_index)
+                elif isinstance(cell, int):
+                    fields.update(cell_kind="BR_CELL_LITERAL", literal=f"UINT64_C({cell})")
                 else:
                     fields.update(cell_kind={8: 1, 16: 2, 32: 3, 64: 4}[cell.width_bits], cell_index=cell.index)
                 if isinstance(node, CWE805SizePredicate):
                     fields["scale"] = node.scale
+                    if node.inclusive:
+                        fields["inclusive"] = 1
             index = len(nodes)
             nodes.append("    { " + ", ".join(f".{key} = {value}" for key, value in fields.items()) + " },\n")
             return index

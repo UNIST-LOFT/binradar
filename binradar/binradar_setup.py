@@ -797,71 +797,81 @@ _TERMINAL_MNEMONICS = frozenset(
      "syscall", "sysenter"))
 
 
+_COPY_RUN_LIMIT = 32
+
+
+def _emulated_call_jump(original, insns, index, in_e9):
+    """Prove the reached return setup and return the equivalent jump PC only."""
+    address, raw, _ = original
+    ret = address + len(raw)
+    pc, push, _ = insns[index]
+    if push == b"\x50" and index + 3 < len(insns):
+        # PIE: push rax; lea rax,[rip+disp32]; xchg [rsp],rax.
+        lea, xchg, jump = insns[index + 1:index + 4]
+        if (lea[0] != pc + 1 or len(lea[1]) != 7 or lea[1][:3] != b"\x48\x8d\x05"
+                or pc + 8 + struct.unpack_from("<i", lea[1], 3)[0] != ret
+                or xchg[0] != pc + 8 or xchg[1] != b"\x48\x87\x04\x24"
+                or jump[0] != pc + 12):
+            return None
+    elif (index + 1 < len(insns) and (push[:1], len(push)) in ((b"\x68", 5), (b"\x6a", 2))
+          and int.from_bytes(push[1:], "little", signed=True) == ret):
+        jump = insns[index + 1]
+        if jump[0] != pc + len(push):
+            return None
+    else:
+        return None
+    if _mnemonic(jump[2]) != "jmp":
+        return None
+    kind, displacement = _decode_call_site(raw)
+    if kind == "direct":
+        target = ret + displacement
+        if _direct_jump_target(jump[2]) == target and not in_e9(target):
+            return jump[0]
+    elif kind == "indirect" and _same_instruction(original, jump, call_emulation=True):
+        return jump[0]
+    return None
+
+
 def _relocated_run_length(original_run, insns, index, in_e9,
                           following_at=None) -> Optional[int]:
-    """Prove how many leading original instructions a trampoline copy holds.
-
-    Returns the number of consecutive matched instructions whose control flow
-    is also proved, or None when the copy diverges.  Two exact proofs are
-    accepted:
-
-    - the instruction after the matched run is a direct jump back to the
-      original continuation address (the single-instruction move the earlier
-      extractor recognized); or
-    - a matched direct branch keeps its original target and that target is
-      outside every E9 mapping, so both copies leave the instrumented code
-      along the same original edge.
-
-    Anything else (altered operand, different target, indirect transfer into
-    E9 pages, decode gap) ends the proof; the remaining instructions stay
-    unmapped rather than being guessed.
-    """
-    k = 0
-    j = index
-    while k < len(original_run) and j < len(insns):
-        if j > index and insns[j][0] != insns[j - 1][0] + len(insns[j - 1][1]):
-            # ``insns`` is a sorted PC list over merged decodes: a branch
-            # entry may decode an address inside another instruction.  Such
-            # an entry is not the k-th copied instruction of a contiguous
-            # run; accepting it would publish a mid-instruction address as
-            # an original-instruction identity.
-            return None
-        if not _same_instruction(original_run[k], insns[j]):
-            return None
-        continuation = original_run[k][0] + len(original_run[k][1])
+    """Longest matched prefix with a proved exit; never infer a divergent tail."""
+    proved = None
+    for k, original in enumerate(original_run):
+        j = index + k
+        if j >= len(insns) or (k and insns[j][0] != insns[j - 1][0] + len(insns[j - 1][1])):
+            # The sorted reachable stream can contain overlapping decodes.
+            break
+        mnemonic = _mnemonic(original[2])
+        if mnemonic == "call" and _mnemonic(insns[j][2]) == "push":
+            return k + 1 if _emulated_call_jump(original, insns, j, in_e9) is not None else proved
+        if not _same_instruction(original, insns[j]):
+            break
+        if mnemonic in ("ret", "retq"):
+            return k + 1
+        continuation = original[0] + len(original[1])
         following = insns[j + 1] if j + 1 < len(insns) else None
         copied_end = insns[j][0] + len(insns[j][1])
         if (following_at is not None
                 and (following is None or following[0] > copied_end)):
-            # E9 may retain a continuation jump after a terminal copied
-            # instruction. It is structural end-edge evidence, not a CFG
-            # fall-through: inspect only its exact boundary, without making
-            # it (or any later dead copy) reachable. An overlapping decode
-            # still cannot be skipped to manufacture a contiguous run.
+            # Inspect a structural jump-back after a terminal copy without
+            # making its dead fall-through reachable or skipping overlaps.
             following = following_at(copied_end)
-        if (following is not None and _mnemonic(following[2]) == "jmp"
-                and following[0] == insns[j][0] + len(insns[j][1])
+        if (following is not None and following[0] == copied_end
+                and _mnemonic(following[2]) == "jmp"
                 and _direct_jump_target(following[2]) == continuation):
-            # The jump-back must start exactly where the matched instruction
-            # ends; a jump that merely happens to target the continuation is
-            # not proof that this copy holds the run.
             return k + 1
-        original_target = _direct_jump_target(original_run[k][2])
-        copied_target = _direct_jump_target(insns[j][2])
-        if (original_target is not None and copied_target == original_target
-                and not in_e9(copied_target)):
-            return k + 1
-        if _mnemonic(original_run[k][2]) in _TERMINAL_MNEMONICS:
-            # The original flow ends here; a later instruction is not part of
-            # this run and must not be compared.
-            return None
-        k += 1
-        j += 1
-    return None
+        target = _direct_jump_target(original[2])
+        if target is not None and _direct_jump_target(insns[j][2]) == target and not in_e9(target):
+            # A conditional taken edge proves this prefix. Fall-through may
+            # itself contain the faulting copy, so keep looking for its exit.
+            proved = k + 1
+        if mnemonic in _TERMINAL_MNEMONICS:
+            break
+    return proved
 
 
 def _original_instruction_run(original_data: bytes, address: int,
-                              limit: int = 8, cache=None):
+                              limit: int = _COPY_RUN_LIMIT, cache=None):
     """Decode a bounded fall-through run, reusing exact instruction starts."""
     if cache is None:
         cache = {}
@@ -1105,9 +1115,9 @@ def _extract_instruction_relocations(patched_binary: Path, metadata_path: Path,
                 window = _elf_executable_window(original_data, address)
                 if window is None or window[0] != offset or length > window[1]:
                     raise ValueError("instruction metadata does not match original ELF address")
-                kind, displacement = _decode_call_site(raw)
+                kind, _ = _decode_call_site(raw)
                 if address not in original_cache:
-                    count = length if kind != "other" else 120
+                    count = length if kind != "other" else 15 * _COPY_RUN_LIMIT
                     data = original_data[offset:offset + min(count, window[1])]
                     jobs.append((original_cache, data, address, address + len(data), True))
                 if address not in traps:
@@ -1121,7 +1131,7 @@ def _extract_instruction_relocations(patched_binary: Path, metadata_path: Path,
                                 if address not in cache and file_offset is not None else b"")
                     if data:
                         jobs.append((cache, data, address, address + 15, False))
-                prepared.append((offset, address, length, raw, kind, displacement))
+                prepared.append((offset, address, length, raw, kind))
             prime(jobs)
             entries = [site_entry(record[1]) for record in prepared]
             jobs, requested = [], set()
@@ -1138,11 +1148,10 @@ def _extract_instruction_relocations(patched_binary: Path, metadata_path: Path,
                 yield (*record, entry)
 
     calls, pairs = [], []
-    for offset, address, length, raw, kind, displacement, executed_entry in prepared_sites():
+    for _, address, length, raw, kind, executed_entry in prepared_sites():
         original_run = _original_instruction_run(
-            original_data, address, limit=1 if kind != "other" else 8, cache=original_cache)
-        original = original_run[:1]
-        if not original or original[0][1] != raw:
+            original_data, address, limit=1 if kind != "other" else _COPY_RUN_LIMIT, cache=original_cache)
+        if not original_run or original_run[0][1] != raw:
             raise ValueError("instruction metadata does not describe one original instruction")
         reachable = {}
         if executed_entry is not None:
@@ -1166,70 +1175,26 @@ def _extract_instruction_relocations(patched_binary: Path, metadata_path: Path,
                 if mnemonic not in _TERMINAL_MNEMONICS:
                     pending.append(pc + len(encoded))
 
-        predecessors = {}
-        for insn in reachable.values():
-            predecessors.setdefault(insn[0] + len(insn[1]), []).append(insn)
-        ret = address + length
-
+        ordered = [reachable[key] for key in sorted(reachable)]
         if kind != "other":
-            # Relocated call emulation: push the original return address, then
-            # jump to the original target (direct) or to the copied indirect
-            # target (indirect).
             if executed_entry is None:
                 raise ValueError(
                     f"no relocated call-equivalent jump found for patched "
                     f"original call at 0x{address:x}")
-            matches = []
-            for pc, insn in reachable.items():
-                if _mnemonic(insn[2]) != "jmp":
-                    continue
-                pushes = []
-                for prev in predecessors.get(pc, ()):
-                    if _mnemonic(prev[2]) == "push":
-                        operand = prev[2].split()[-1]
-                        if re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", operand) \
-                                and int(operand, 16) == ret:
-                            pushes.append(prev)
-                    # PIE cannot push an absolute image address. E9 instead
-                    # preserves RAX while putting the RIP-relative original
-                    # return on the stack:
-                    #   push rax; lea rax,[rip+disp32]; xchg [rsp],rax
-                    # Prove every reached instruction and exact boundary from
-                    # bytes, not objdump's rendered operand/comment. The xchg
-                    # restores RAX and leaves exactly one return-address slot.
-                    if prev[1] != b"\x48\x87\x04\x24":
-                        continue
-                    lea = reachable.get(prev[0] - 7)
-                    push = reachable.get(prev[0] - 8)
-                    if (lea is not None and push is not None
-                            and push[1] == b"\x50"
-                            and len(lea[1]) == 7
-                            and lea[1][:3] == b"\x48\x8d\x05"
-                            and lea[0] + 7 + struct.unpack_from("<i", lea[1], 3)[0] == ret):
-                        pushes.append(push)
-                if len(pushes) != 1:
-                    continue
-                if kind == "direct":
-                    equivalent = _direct_jump_target(insn[2]) == ret + displacement
-                else:
-                    equivalent = _same_instruction(original[0], insn, call_emulation=True)
-                if equivalent:
-                    matches.append(pc)
-            if len(matches) == 1:
-                pairs.append((matches[0], address))
-                calls.append((matches[0], address, ret))
-            else:
+            matches = [pc for index, insn in enumerate(ordered)
+                       if _mnemonic(insn[2]) == "push"
+                       and (pc := _emulated_call_jump(original_run[0], ordered, index, in_e9)) is not None]
+            if len(matches) != 1:
                 raise ValueError(
                     f"expected one proved relocated call-equivalent jump for "
                     f"original call at 0x{address:x}; found {len(matches)}")
+            pairs.append((matches[0], address))
+            calls.append((matches[0], address, address + length))
             continue
 
-        # Only site-reachable instructions can be identities. Scanning every
-        # decoded map for each non-call site adds no proof: dead copies were
-        # discarded anyway. Keep the same run/end-edge and ambiguity checks
-        # on this site's reachable stream (including cross-map runs).
-        candidates: Dict[int, List[int]] = {}
-        ordered = [reachable[key] for key in sorted(reachable)]
+        # The return setup is E9 helper code. Only its final equivalent jump
+        # gets an instruction identity and a tracer call triple.
+        candidates = {}
         for index, insn in enumerate(ordered):
             if not _same_instruction(original_run[0], insn):
                 continue
@@ -1238,10 +1203,19 @@ def _extract_instruction_relocations(patched_binary: Path, metadata_path: Path,
             if proved is None:
                 continue
             for k in range(proved):
-                candidates.setdefault(original_run[k][0], []).append(ordered[index + k][0])
+                pc, _, text = ordered[index + k]
+                origin, encoded, source = original_run[k]
+                ret = None
+                if k + 1 == proved and _mnemonic(source) == "call" and _mnemonic(text) == "push":
+                    pc = _emulated_call_jump(original_run[k], ordered, index + k, in_e9)
+                    ret = origin + len(encoded)
+                candidates.setdefault(origin, []).append((pc, ret))
         for original_pc, copies in candidates.items():
             if len(copies) == 1:
-                pairs.append((copies[0], original_pc))
+                pc, ret = copies[0]
+                pairs.append((pc, original_pc))
+                if ret is not None:
+                    calls.append((pc, original_pc, ret))
     # A copy shared by two byte-identical original instructions is ambiguous;
     # such identities are omitted, never guessed.  Calls are already exact
     # (push-site plus target match), so a non-call conflict cannot invalidate

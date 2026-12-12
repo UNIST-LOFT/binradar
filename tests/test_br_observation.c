@@ -3,7 +3,8 @@
  *   -Wno-unused-parameter -Wno-missing-field-initializers \
  *   -Wno-implicit-fallthrough -Iutils/e9patch/examples \
  *   -Itests/fixtures/brobs tests/test_br_observation.c -o /tmp/test_br_observation
- * Also build with -DBRPATCH_CWE805 -DBRPATCH_ALLOC_MALLOC.
+ * test_observation_runtime.py::test_shared_guest_capture_contract also builds
+ * the CWE-805 variant with an emitted brpatches.inc for static/cached parity.
  */
 #define TAOSC_DEST 0x1234
 /* Keep the plugin's private stdlib allocator distinct from the target's real
@@ -13,6 +14,9 @@
 #define realloc fixture_plugin_realloc
 #define free fixture_plugin_free
 #include "../resources/patches/brpatch-cached.c"
+#ifdef BRPATCH_CWE805
+#include "brpatches.inc"
+#endif
 #undef malloc
 #undef calloc
 #undef realloc
@@ -548,11 +552,39 @@ int main(void)
 
 #ifdef BRPATCH_CWE805
 	memset(buffers, 0, sizeof(buffers));
+	CHECK(check_descriptor(&state, "c4p3q1", 1, BR_OBS_OK) == 0); /* 0 <= empty */
+	CHECK(check_descriptor(&state, "c3AV1c5o1Gp3", 0, BR_OBS_OK) == 0);
+	CHECK(check_descriptor(&state, "c3I2", 1, BR_OBS_OK) == 0);
+	CHECK(check_descriptor(&state, "c5o0=u18446744073709551615", 0, BR_OBS_OK) == 0);
+	CHECK(check_descriptor(&state, "c5o2!u42", 1, BR_OBS_OK) == 0);
+	CHECK(check_descriptor(&state, "c5o2<o0", 0, BR_OBS_OK) == 0);
+	CHECK(check_descriptor(&state, "c5o2Lu42", 0, BR_OBS_OK) == 0);
+	CHECK(check_descriptor(&state, "c5o0>o2", 0, BR_OBS_OK) == 0);
+	CHECK(check_descriptor(&state, "c3Oc4o0q2c5o0Gu724", 2, BR_OBS_OK) == 0);
+	CHECK(check_descriptor(&state, "c3Oc5o0Gu724c4o0q2", 0, BR_OBS_OK) == 0);
+	buffers[255] = (struct clamp){10, 34};
+	CHECK(check_descriptor(&state, "c4o8q2", 0, BR_OBS_OK) == 0);
+	CHECK(check_descriptor(&state, "c2o8q2", 1, BR_OBS_OK) == 0);
+	struct br_predicate emitted;
+	get_patch_pred(1, &emitted);
+	CHECK(CWE805_branch_taken(&state, &emitted, &capture) == 0);
+	state.rdx = -1;
+	CHECK(CWE805_branch_taken(&state, &emitted, &capture) == 1);
+	state.rdx = 0;
 	buffers[255] = (struct clamp){10, 20};
+	CHECK(CWE805_branch_taken(&state, &emitted, &capture) == 1);
 	buffers[254] = (struct clamp){100, 200};
 	CHECK(check_descriptor(&state, "c3Ac1o7c2o8q1", 1, BR_OBS_OK) == 0);
 	buffers[255].end = 100;
 	CHECK(check_descriptor(&state, "c3Ac1o7c2o8q1", 0, BR_OBS_OK) == 0);
+	/* !valid(o2) || (o2 >= s->rdx): a valid value must reach the comparison. */
+	get_patch_pred(2, &emitted);
+	state.rdx = 42;
+	CHECK(CWE805_branch_taken(&state, &emitted, &capture) == 0);
+	CHECK(check_descriptor(&state, "c3OI2c5o2Gp3", 0, BR_OBS_OK) == 0);
+	state.rdx = 43;
+	CHECK(CWE805_branch_taken(&state, &emitted, &capture) == 1);
+	CHECK(check_descriptor(&state, "c3OI2c5o2Gp3", 1, BR_OBS_OK) == 0);
 #else
 	CHECK(check_descriptor(&state, "=o2p42", 1, BR_OBS_OK) == 0);
 #endif
@@ -561,15 +593,36 @@ int main(void)
 	CHECK(check_descriptor(&state, "c3AV2c1o2", 1, BR_OBS_NULL) == 0);
 	CHECK(check_descriptor(&state, "c1o2", 2, BR_OBS_NULL) == 0);
 	CHECK(check_descriptor(&state, "c3OV0c1o2", 0, BR_OBS_NULL) == 0);
+	CHECK(check_descriptor(&state, "c3AV2c5o2Gp3", 1, BR_OBS_NULL) == 0);
+	brobs_capture(&state, &capture);
+	CHECK(CWE805_branch_taken(&state, &emitted, &capture) == 0);
+	CHECK(check_descriptor(&state, "c3I2", 0, BR_OBS_NULL) == 0);
+	CHECK(check_descriptor(&state, "c3OI2c5o2Gp3", 0, BR_OBS_NULL) == 0);
+	CHECK(check_descriptor(&state, "c3Oc5o2Gp3I2", 2, BR_OBS_NULL) == 0);
+	CHECK(check_descriptor(&state, "c5o2Gp3", 2, BR_OBS_NULL) == 0);
+	CHECK(check_descriptor(&state, "c3Oc5o0=o2V0", 2, BR_OBS_NULL) == 0);
+	CHECK(check_descriptor(&state, "c3OV0c5o0=o2", 0, BR_OBS_NULL) == 0);
 #else
 	CHECK(check_descriptor(&state, "AV2=o2p42", 0, BR_OBS_NULL) == 0);
 	CHECK(check_descriptor(&state, "=o2p42", 2, BR_OBS_NULL) == 0);
 	CHECK(check_descriptor(&state, "Op1=o2p42", 1, BR_OBS_NULL) == 0);
+	compile_selected_descriptor("c3I2");
+	CHECK(selected_invalid);
 #endif
 	struct br_node nodes[BR_MAX_NODES];
 	struct br_predicate predicate;
 	CHECK(parse_predicate("Op1o14", &predicate, nodes, BR_MAX_NODES) < 0);
+	CHECK(parse_predicate("I2", &predicate, nodes, BR_MAX_NODES) < 0);
+	CHECK(parse_predicate("Op1I2", &predicate, nodes, BR_MAX_NODES) < 0);
 	CHECK(parse_predicate("c3OV0c1o14", &predicate, nodes, BR_MAX_NODES) < 0);
+	const char *invalid_cwe[] = {
+		"c3OV0I14", "c3I", "c3I-1", "c3I18446744073709551616", "c3!V0",
+		"c3OV0c5o14Gu0", "c3OV0c5o0Go14", "c3OV0c5o0Gp16", "c3OV0c4o14q1",
+		"c5o0Gu18446744073709551616", "c5o0Gs8i0", "c5o0+o0", "c5p0Gu1",
+		"c4s64i0q1", "c4u0q1", "c4p0q3", "c5o0Gu1q1", "c5o0",
+	};
+	for (unsigned i = 0; i < sizeof(invalid_cwe) / sizeof(*invalid_cwe); i++)
+		CHECK(parse_predicate(invalid_cwe[i], &predicate, nodes, BR_MAX_NODES) < 0);
 	state.rdi = 0x600000000000ULL;
 	brobs_capture(&state, &capture);
 	CHECK(capture.status[2] == BR_OBS_UNMAPPED && capture.values[2] == 0);

@@ -268,7 +268,12 @@ def test_strict_descriptor_validation_in_skipped_operands():
     parse = binradar_taosc_predicates.parse_predicate_descriptor
     for descriptor in ("", "p", "n", "v", "v16", "Op1v16", "Ap0?", "p1p0",
                        "p18446744073709551616", "c3c1p0", "c3Ac1p0p0",
-                       "c1s64i65536", "c2s64i0q1", "c2p16q1", "c2p0q3"):
+                       "c1s64i65536", "c2s64i0q1", "c2p16q1", "c2p0q3",
+                       "c4s64i0q1", "c4p0q0", "c4o0", "c4u0q1", "c3c4p0q1",
+                       "c5o0", "c5o0Gu", "c5o0Gs8i0", "c5p0Go0", "c5o0+o0",
+                       "c5o0Go64", "c5o64Gu0", "c5o0Gp16", "c5o0Gu0q1",
+                       "c3OV0c5o0Gu18446744073709551616", "c3I", "c3I64", "c3OV0I64",
+                       "I0", "Op1I0"):
         with pytest.raises(ValueError):
             parse(descriptor)
     assert parse("c1s64i65535")
@@ -341,6 +346,12 @@ def test_observation_cwe_same_clamp_and_guarded_trap():
     assert api.evaluate_cached_branch(parse("c1o0"), unavailable) == 2
     assert api.evaluate_cached_branch(parse("c3AV0c1o0"), unavailable) == 1
     assert api.evaluate_cached_branch(parse("c3OV0c1o0"), unavailable) == 2
+    guarded = api.parse_CWE805_predicate("!valid(o0) || (o0 >= 724)")
+    states = [api.CachedSnapshot(0, 0, registers, ((0, 0),),
+                                 observation_values=(value,), observation_status=(status,))
+              for value, status in ((723, 0), (724, 0), (0, 1), (0, 2), (0, 3), (0, 4))]
+    assert api.evaluate_cached_predicate(guarded, states) == [1, 0, 0, 0, 0, 0]
+    assert api.evaluate_cached_predicate(parse("c3I0"), states) == [1, 1, 0, 0, 0, 0]
     assert api.predicate_descriptor(api.parse_CWE805_predicate(
         "valid(o0) && (o0 >= i->begin && o0 < i->end)")) == "c3AV0c1o0"
     assert api.predicate_descriptor(api.parse_CWE805_predicate(

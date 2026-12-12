@@ -136,11 +136,12 @@ static void state_to_env(const struct STATE *state, int64_t env[16])
 enum br_predicate_kind { BR_PRED_FALSE, BR_PRED_GENERIC, BR_PRED_CWE805 };
 enum br_cell_kind {
 	BR_CELL_REGISTER, BR_CELL_STACK8, BR_CELL_STACK16,
-	BR_CELL_STACK32, BR_CELL_STACK64, BR_CELL_OBSERVATION,
+	BR_CELL_STACK32, BR_CELL_STACK64, BR_CELL_OBSERVATION, BR_CELL_LITERAL,
 };
 struct br_node {
-	uint8_t op, cell_kind, scale;
-	uint16_t left, right, cell_index;
+	uint8_t op, cell_kind, scale, inclusive;
+	uint16_t left, right, cell_index, observation;
+	uint8_t comparison;
 	uint64_t literal;
 };
 struct br_predicate {
@@ -185,16 +186,29 @@ static int br_parse_node(struct br_parser *p, unsigned depth, int cwe,
 		return -1;
 	++p->cursor;
 	uint64_t value;
-	if (op == 'V' || (!cwe && op == 'o')) {
+	if (op == 'V' || (cwe ? op == 'I' : op == 'o')) {
 		if (!BROBS_COUNT || br_number(&p->cursor, BROBS_COUNT ? BROBS_COUNT - 1 : 0, &value) < 0)
 			return -1;
 		node.op = op;
 		node.cell_index = value;
 	} else if (cwe && op == 'c') {
 		char family = *p->cursor++;
-		if (family != '1' && family != '2')
+		if (family == '5') {
+			/* c5oN OP RHS: RHS is a register, observation or u64 literal. */
+			if (*p->cursor++ != 'o' || !BROBS_COUNT ||
+			    br_number(&p->cursor, BROBS_COUNT ? BROBS_COUNT - 1 : 0, &value) < 0)
+				return -1;
+			node.op = 'C';
+			node.observation = value;
+			node.comparison = *p->cursor++;
+			if (!node.comparison || !strchr("=!<L>G", node.comparison))
+				return -1;
+		} else if (family == '1' || family == '2' || family == '4') {
+			node.op = family == '1' ? 'P' : 'S';
+			node.inclusive = family == '4';
+		} else {
 			return -1;
-		node.op = family == '1' ? 'P' : 'S';
+		}
 		char cell = *p->cursor;
 		if (!cell)
 			return -1;
@@ -208,7 +222,11 @@ static int br_parse_node(struct br_parser *p, unsigned depth, int cwe,
 				return -1;
 			node.cell_kind = BR_CELL_OBSERVATION;
 			node.cell_index = value;
-		} else if (cell == 's') {
+		} else if (cell == 'u' && node.op == 'C') {
+			node.cell_kind = BR_CELL_LITERAL;
+			if (br_number(&p->cursor, UINT64_MAX, &node.literal) < 0)
+				return -1;
+		} else if (cell == 's' && node.op != 'C') {
 			if (br_number(&p->cursor, 64, &value) < 0 || *p->cursor != 'i')
 				return -1;
 			++p->cursor;
@@ -284,7 +302,7 @@ static int parse_predicate(const char *s, struct br_predicate *out,
 	const char *cursor = s;
 	if (cwe && s[1] == '3') {
 		cursor += 2;
-		if (*cursor != 'A' && *cursor != 'O' && *cursor != 'V')
+		if (*cursor != 'A' && *cursor != 'O' && *cursor != 'V' && *cursor != 'I')
 			return -1;
 	}
 	struct br_parser parser = {
@@ -480,8 +498,38 @@ static uint64_t read_cell(const struct STATE *state,
 		return ((const uint32_t *)state->rsp)[index];
 	case BR_CELL_STACK64:
 		return ((const uint64_t *)state->rsp)[index];
-	case BR_CELL_OBSERVATION: return 0; /* Read from the per-hit capture below. */
+	case BR_CELL_LITERAL:
+	case BR_CELL_OBSERVATION: return 0; /* Not loaded from guest state. */
 	}
+	return 0;
+}
+
+static int br_compare_observation(const struct STATE *state, const struct br_node *node,
+                                  const struct brobs_capture *observations, int *crashed)
+{
+	uint64_t left, right;
+	if (brobs_cell(observations, node->observation, 0, &left))
+		goto trap;
+	if (node->cell_kind == BR_CELL_OBSERVATION) {
+		if (brobs_cell(observations, node->cell_index, 0, &right))
+			goto trap;
+	} else if (node->cell_kind == BR_CELL_REGISTER && node->cell_index < 16) {
+		right = read_cell(state, BR_CELL_REGISTER, node->cell_index);
+	} else if (node->cell_kind == BR_CELL_LITERAL) {
+		right = node->literal;
+	} else {
+		goto trap;
+	}
+	switch (node->comparison) {
+	case '=': return left == right;
+	case '!': return left != right;
+	case '<': return left < right;
+	case 'L': return left <= right;
+	case '>': return left > right;
+	case 'G': return left >= right;
+	}
+trap:
+	*crashed = 1;
 	return 0;
 }
 
@@ -503,13 +551,21 @@ static int br_cwe_node(const struct STATE *state, const struct br_predicate *pre
 		return br_cwe_node(state, pred, node->right, clamp, values,
 		                   visited, observations, crashed);
 	}
-	if (node->op == 'V') {
-		uint64_t value;
-		if (brobs_cell(observations, node->cell_index, 1, &value)) {
+	if (node->op == 'V' || node->op == 'I') {
+		uint64_t valid;
+		if (brobs_cell(observations, node->cell_index, 1, &valid)) {
 			*crashed = 1;
 			return 0;
 		}
-		return value != 0;
+		return node->op == 'V' ? valid != 0 : valid == 0;
+	}
+	if (node->op == 'C') {
+		if (!visited[index]) {
+			values[index] = br_compare_observation(state, node, observations, crashed);
+			if (*crashed) return 0;
+			visited[index] = 1;
+		}
+		return values[index] != 0;
 	}
 	if (node->op != 'P' && node->op != 'S') {
 		*crashed = 1;
@@ -545,8 +601,11 @@ static int br_cwe_node(const struct STATE *state, const struct br_predicate *pre
 		visited[index] = 1;
 	}
 	uint64_t value = values[index];
-	return node->op == 'P' ? value >= clamp->begin && value < clamp->end
-	                       : value < clamp->end - clamp->begin;
+	if (node->op == 'P')
+		return value >= clamp->begin && value < clamp->end;
+	if (node->inclusive)
+		return clamp->begin < clamp->end && value <= clamp->end - clamp->begin;
+	return value < clamp->end - clamp->begin;
 }
 
 static int CWE805_branch_taken(const struct STATE *state,

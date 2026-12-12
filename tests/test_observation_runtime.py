@@ -109,7 +109,15 @@ def test_shared_guest_capture_contract(tmp_path, cwe):
                "-Wno-missing-field-initializers", "-Wno-implicit-fallthrough",
                "-Iutils/e9patch/examples", "-Itests/fixtures/brobs"]
     if cwe:
-        command += ["-DBRPATCH_CWE805", "-DBRPATCH_ALLOC_MALLOC"]
+        expression = ("o0 == 18446744073709551615 && o1 >= s->rdx && o1 > o2 && "
+                      "2 * o8 <= i->end - i->begin")
+        parsed = predicates.parse_CWE805_predicate(expression)
+        predicates.validate_predicate_observations(parsed, 14)
+        nullable = "!valid(o2) || (o2 >= s->rdx)"
+        predicates._emit_brpatches_inc(tmp_path / "brpatches.inc", [
+            predicates.PredicateRecord(1, 1, expression, parsed),
+            predicates.PredicateRecord(2, 2, nullable, predicates.parse_CWE805_predicate(nullable))])
+        command += ["-DBRPATCH_CWE805", "-DBRPATCH_ALLOC_MALLOC", f"-I{tmp_path}"]
     command += ["tests/test_br_observation.c", "-o", str(binary)]
     compiled = subprocess.run(command, cwd=ROOT, capture_output=True, timeout=15)
     assert compiled.returncode == 0, compiled.stderr
