@@ -100,7 +100,7 @@ def test_generic_cached_setup_rejects_invalid_stack_size(tmp_path, stack_size, c
     assert exc.value.code == 1
     assert "stack-size" in capsys.readouterr().out
     assert "BRCACHE_STACK_SIZE" not in env
-    assert not (workdir / "brpatches.json").exists()
+    assert not (workdir / "brpatches.sbsv").exists()
 
 
 def test_generic_env_counters_with_survivor_selection(tmp_path, monkeypatch):
@@ -117,12 +117,9 @@ def test_generic_env_counters_with_survivor_selection(tmp_path, monkeypatch):
     assert env["TAOSC_TOTAL_PATCHES"] == "3"
     assert env["FILTER_TOTAL_PATCHES"] == "2"
     assert env["TOTAL_PATCHES"] == "2"
-    import json
-    manifest = json.loads((workdir / "brpatches.json").read_text())
-    assert manifest["predicates"] == [
-        {"id": 1, "source_line": 4, "descriptor": "==v1p0p0"},
-        {"id": 2, "source_line": 5, "descriptor": "==v2p0p0"},
-    ]
+    manifest = binradar_taosc_predicates.load_runtime_manifest(workdir / "brpatches.sbsv")
+    assert manifest.source_lines == {1: 4, 2: 5}
+    assert manifest.predicates == {1: "==v1p0p0", 2: "==v2p0p0"}
 
 
 def test_setup_filter_probes_original_and_uses_cached_representatives(
@@ -209,8 +206,8 @@ def test_setup_filter_probes_original_and_uses_cached_representatives(
     ) == {2: 1}
 
 
-def test_brpatches_json_exports_all_filter_survivors(tmp_path, monkeypatch):
-    """brpatches.json keeps every filter survivor past the top-30 cap."""
+def test_brpatches_sbsv_exports_all_filter_survivors(tmp_path, monkeypatch):
+    """brpatches.sbsv keeps every filter survivor past the top-30 cap."""
     predicates = "\n".join("max1 - rax == ~max1" for _ in range(34)) + "\n"
     workdir, env = _prepare_workdir(tmp_path, predicates)
     loaded = binradar_setup.load_setup_predicates(workdir)
@@ -223,16 +220,11 @@ def test_brpatches_json_exports_all_filter_survivors(tmp_path, monkeypatch):
     # The binaries and TOTAL_PATCHES stay capped at the top 30...
     assert env["FILTER_TOTAL_PATCHES"] == "32"
     assert env["TOTAL_PATCHES"] == "30"
-    # ...but the manifest exports all 32 filter survivors, consecutively
-    # from id 1 so load_runtime_predicates still accepts it.
-    import json
-    manifest = json.loads((workdir / "brpatches.json").read_text())
-    assert [(row["id"], row["source_line"]) for row in manifest["predicates"]] == \
-        list(enumerate(range(2, 34), start=1))
-    family, predicates = binradar_taosc_predicates.load_runtime_predicates(
-        workdir / "brpatches.json")
-    assert family is binradar_setup.PredicateFamily.GENERIC_ERM
-    assert set(predicates) == set(range(1, 33))
+    # ...but the manifest exports all 32 filter survivors, consecutively from id 1.
+    manifest = binradar_taosc_predicates.load_runtime_manifest(workdir / "brpatches.sbsv")
+    assert list(manifest.source_lines.items()) == list(enumerate(range(2, 34), start=1))
+    assert manifest.family is binradar_setup.PredicateFamily.GENERIC_ERM
+    assert set(manifest.predicates) == set(range(1, 33))
 
 
 
@@ -254,7 +246,7 @@ def test_cwe805_direct_env_counters(tmp_path, monkeypatch):
     assert env["TAOSC_TOTAL_PATCHES"] == "1"
     assert env["FILTER_TOTAL_PATCHES"] == "1"
     assert env["TOTAL_PATCHES"] == "1"
-    assert not (workdir / "brpatches.json").exists()
+    assert not (workdir / "brpatches.sbsv").exists()
 
 
 def test_specialized_env_counters(tmp_path, monkeypatch):
@@ -483,7 +475,7 @@ def test_generate_concrete_cli_isolated_environment(tmp_path, monkeypatch):
         "predicates": b"invalid predicate data\n",
         "patch-destination": b"unchanged destination\n",
         "filter.sbsv": b"unchanged filter\n",
-        "brpatches.json": b"unchanged metadata\n",
+        "brpatches.sbsv": b"unchanged metadata\n",
         "benign.brpatched": b"unchanged patched executable",
     }
     for name, data in protected.items():
@@ -663,7 +655,7 @@ def test_generate_binradar_builds_patchless_capture(
     assert not {"BRPATCHED_E9_EXCLUDE_RANGES", "TAOSC_TOTAL_PATCHES",
                 "BINRADAR_CONCRETE_INPUT_SCHEDULE"}.intersection(saved)
     loaded_family, loaded = binradar_taosc_predicates.load_runtime_predicates(
-        workdir / "brpatches.json")
+        workdir / "brpatches.sbsv")
     assert loaded_family.value == family
     assert loaded == {}
     assert (workdir / "benign.brcached").is_file()
@@ -698,7 +690,7 @@ def test_generate_binradar_unsupported_replaces_stale_env_quietly(
     }
     assert (workdir / "subject.orig").read_bytes() == b"original"
     assert (workdir / "subject.brpatched").read_bytes() == b"patched"
-    assert not (workdir / "brpatches.json").exists()
+    assert not (workdir / "brpatches.sbsv").exists()
 
 
 @pytest.mark.parametrize("missing", ["patch-format", "patch-location", "destinations"])

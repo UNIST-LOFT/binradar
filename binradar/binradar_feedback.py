@@ -12,7 +12,7 @@ from . import binradar_baseline
 from . import binradar_evidence
 from . import binradar_verifier
 from .binradar_feedback_export import write_classification
-from .binradar_taosc_predicates import parse_cached_snapshots
+from .binradar_taosc_predicates import RUNTIME_MANIFEST_NAME, parse_cached_snapshots
 from . import logger
 import sbsv
 
@@ -208,7 +208,7 @@ def _committed_mutation_pairs(
     from .observation_plan import load_observation_binding
     from .binradar_taosc_predicates import load_runtime_observation
     binding = load_observation_binding(Path(request.workdir))
-    if binding != load_runtime_observation(Path(request.workdir) / "brpatches.json"):
+    if binding != load_runtime_observation(Path(request.workdir) / RUNTIME_MANIFEST_NAME):
         raise ValueError("mutation feedback observation plan binding mismatch")
     pairs = []
     for frame in binradar_evidence.read_binradar(evidence_path):
@@ -271,9 +271,9 @@ def _write_feedback_bundle(request: FeedbackExportRequest, feedback_dir: str,
     os.makedirs(os.path.dirname(poc_destination), exist_ok=True)
     shutil.copyfile(request.poc_source, poc_destination)
 
-    manifest = os.path.join(request.workdir, "brpatches.json")
+    manifest = os.path.join(request.workdir, RUNTIME_MANIFEST_NAME)
     if os.path.exists(manifest):
-        shutil.copyfile(manifest, os.path.join(feedback_dir, "brpatches.json"))
+        shutil.copyfile(manifest, os.path.join(feedback_dir, RUNTIME_MANIFEST_NAME))
     if os.path.isdir(os.path.join(request.run_dir, "binradar-feedback")):
         mutation_destination = os.path.join(feedback_dir, "binradar")
         os.makedirs(mutation_destination)

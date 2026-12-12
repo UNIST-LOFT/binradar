@@ -34,7 +34,8 @@ from .binradar_taosc_predicates import (
     cached_predicate_matches,
     evaluate_cached_branch,
     evaluate_cached_predicate,
-    load_runtime_predicates,
+    load_runtime_manifest,
+    RUNTIME_MANIFEST_NAME,
     parse_cached_snapshots,
     predicate_descriptor,
     prepare_generic_environments,
@@ -451,7 +452,7 @@ def load_cached_predicate_set(manifest: Path, cached_binary: Path,
                               patch_kind: str, brcache_stack_size: int,
                               patches: List[int], *,
                               allow_empty: bool = False) -> CachedPredicateSet:
-    """Validate that `.brcached` + `brpatches.json` cover ``patches``.
+    """Validate that `.brcached` + `brpatches.sbsv` cover ``patches``.
 
     ``patches`` are the runtime candidate ids that must be executable on the
     cached artifact. Returns the parsed manifest on success, otherwise an
@@ -461,17 +462,15 @@ def load_cached_predicate_set(manifest: Path, cached_binary: Path,
     if not patches and not allow_empty:
         return CachedPredicateSet(None, None, "no candidate patches")
     if not manifest.is_file():
-        return CachedPredicateSet(None, None, "brpatches.json missing")
+        return CachedPredicateSet(None, None, f"{RUNTIME_MANIFEST_NAME} missing")
     if not cached_binary.is_file():
         return CachedPredicateSet(
             None, None, f"{cached_binary.name} missing")
     try:
-        family, predicates = load_runtime_predicates(manifest)
-        from .observation_plan import load_observation_binding, artifact_observation_environment
-        from .binradar_taosc_predicates import load_runtime_observation
-        if load_runtime_observation(manifest) != load_observation_binding(manifest.parent):
-            raise ValueError("runtime observation plan hash mismatch")
-        artifact_observation_environment(cached_binary)
+        from .observation_plan import artifact_observation_environment
+        runtime = load_runtime_manifest(manifest, include_source_lines=False)
+        family, predicates = runtime.family, runtime.predicates
+        artifact_observation_environment(cached_binary, expected_binding=runtime.observation)
     except ValueError as e:
         return CachedPredicateSet(None, None, str(e))
     if patch_kind and patch_kind != family.value:
@@ -1038,7 +1037,8 @@ class BinRadarQemuRunner:
         return "", []
     
     def get_env_for_exec(self, patch_id: str, patch_fd: Optional[int] = None,
-                         binary: Optional[str] = None) -> Dict[str, str]:
+                         binary: Optional[str] = None, *,
+                         expected_binding: Optional[dict] = None) -> Dict[str, str]:
         env = os.environ.copy()
         env.pop("BINRADAR_REPLAY_NO_OBSERVATION_LIMIT", None)
         # env["LC_ALL"] = "C"
@@ -1046,7 +1046,8 @@ class BinRadarQemuRunner:
         selected_binary = binary if binary is not None else self.patched_binary()
         from .observation_plan import artifact_observation_environment
         env.update(artifact_observation_environment(
-            Path(selected_binary), original=Path(self.original_binary())))
+            Path(selected_binary), original=Path(self.original_binary()),
+            expected_binding=expected_binding))
         if selected_binary == self.original_binary():
             # Original probes must not borrow instrumentation scope or capture
             # channels from a parent executing an E9-patched/cached artifact.
@@ -1314,6 +1315,7 @@ class BinRadarQemuRunner:
         verbose: bool = False, extra_env: Optional[Dict[str, str]] = None,
         capture_cached: bool = False,
         base_env: Optional[Dict[str, str]] = None,
+        expected_binding: Optional[dict] = None,
     ) -> Tuple[Optional[BinRadarProbeResult], Optional[bytes],
                Optional[bytes]]:
         """Run one probe and drain the patch text and cached binary channels.
@@ -1336,7 +1338,8 @@ class BinRadarQemuRunner:
         try:
             patch_rfd, patch_wfd = os.pipe()
             owned_fds.update((patch_rfd, patch_wfd))
-            env = (self.get_env_for_exec(patch_id=patch_id, binary=binary)
+            env = (self.get_env_for_exec(patch_id=patch_id, binary=binary,
+                                         expected_binding=expected_binding)
                    if base_env is None else dict(base_env))
             env["PATCH_ID"] = patch_id
             env["PATCH_FD"] = str(patch_wfd)
@@ -1418,10 +1421,7 @@ class BinRadarQemuRunner:
         verbose: bool = False,
     ) -> Tuple[Optional[BinRadarProbeResult], Optional[BinRadarCachedRun]]:
         from .binradar_taosc_predicates import load_runtime_observation, validate_predicate_observations
-        from .observation_plan import load_observation_binding
-        binding = load_runtime_observation(Path(self.dir) / "brpatches.json")
-        if binding != load_observation_binding(Path(self.dir)):
-            raise ValueError("cached runtime observation plan hash mismatch")
+        binding = load_runtime_observation(Path(self.dir) / RUNTIME_MANIFEST_NAME)
         validate_predicate_observations(predicate, binding["count"])
         probe, patch_data, cached_data = self._test_with_capture(
             self.cached_binary(), "0", testcase, verbose,
@@ -1429,7 +1429,7 @@ class BinRadarQemuRunner:
                 "TAOSC_PRED": predicate_descriptor(predicate),
                 "BRCACHE_STACK_SIZE": str(self.brcache_stack_size),
             },
-            capture_cached=True)
+            capture_cached=True, expected_binding=binding)
         if probe is None or patch_data is None or cached_data is None:
             return probe, None
         snapshots, error = parse_cached_snapshots(
@@ -1726,7 +1726,7 @@ class BinRadarConcreteVerifier:
             not self._patched_executable(patch) for patch in patches)
         if cache_needed:
             coverage = load_cached_predicate_set(
-                Path(dir) / "brpatches.json",
+                Path(dir) / RUNTIME_MANIFEST_NAME,
                 Path(runner.cached_binary()), runner.patch_kind,
                 runner.brcache_stack_size, patches)
             if coverage.predicates is None:
@@ -2057,6 +2057,31 @@ class BinRadarConcreteVerifier:
             if on_rejected is not None:
                 on_rejected(patch)
 
+        def skip_rejected(first: int, pending=None) -> Optional[int]:
+            # On a representative scan, peek but don't pop the next active
+            # index: the append can itself cross a deadline. In an atomic
+            # equivalence scan, hand that index back to the same iterator's
+            # caller. Commit consumed skips even on timeout/cancellation.
+            batch = [first]
+            try:
+                indices = sweep.pending_indices() if pending is None else pending
+                for index in indices:
+                    patch = patches[index]
+                    if patch in active:
+                        return index
+                    if pending is None:
+                        self._raise_if_timed_out(deadline)
+                        if worked and time.monotonic() >= quantum_end:
+                            break
+                    sweep.discard(index)
+                    batch.append(patch)
+                    if len(batch) == 4096:
+                        break
+                return None
+            finally:
+                journal.skip(testcase.id, testcase.filename, batch,
+                             "not-run-global-reject")
+
         first_branches: Optional[Dict[int, int]] = {}
         worked = False
         while sweep.remaining:
@@ -2066,8 +2091,7 @@ class BinRadarConcreteVerifier:
             representative = patches[sweep.pop()]
             if representative not in active:
                 if journal is not None:
-                    journal.skip(testcase.id, testcase.filename,
-                                 [representative], "not-run-global-reject")
+                    skip_rejected(representative)
                 continue
             worked = True
             if self.cache_family is None:
@@ -2136,16 +2160,19 @@ class BinRadarConcreteVerifier:
             members = [representative] if journal is not None else None
 
             equivalent = 0
-            for index in sweep.pending_indices():
+            pending = sweep.pending_indices()
+            for index in pending:
                 if not self.feedback_mode:
                     self._raise_if_timed_out(deadline)
                 patch = patches[index]
                 if patch not in active:
                     sweep.discard(index)
-                    if journal is not None:
-                        journal.skip(testcase.id, testcase.filename,
-                                     [patch], "not-run-global-reject")
-                    continue
+                    if journal is None:
+                        continue
+                    index = skip_rejected(patch, pending)
+                    if index is None:
+                        continue
+                    patch = patches[index]
                 start_index = 0
                 if observed and first_branches is not None:
                     first_branch = first_branches.get(patch)
@@ -2265,7 +2292,7 @@ class BinRadarConcreteVerifier:
             # Local import keeps the capture owner out of verifier's import cycle.
             from .binradar_input_features import descriptor_digest
             coverage = load_cached_predicate_set(
-                Path(self.dir) / "brpatches.json", Path(self.runner.cached_binary()),
+                Path(self.dir) / RUNTIME_MANIFEST_NAME, Path(self.runner.cached_binary()),
                 self.runner.patch_kind, self.runner.brcache_stack_size, self.patches)
             if coverage.predicates is None or descriptor_digest({
                     patch: coverage.predicates[patch] for patch in self.patches

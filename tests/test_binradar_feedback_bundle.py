@@ -8,7 +8,9 @@ from test_binradar_feedback import _commits, _feedback_executor, _full_row
 from test_binradar_evidence import _group
 from binradar import binradar_feedback_bundle as bundle_reader
 from binradar.binradar_feedback_capture import CaptureJournal, decode_ids, unpack_branches
-from binradar.binradar_taosc_predicates import CachedSnapshot
+from binradar.binradar_taosc_predicates import (
+    CachedSnapshot, PredicateFamily, PredicateRecord, write_runtime_predicates,
+)
 from binradar import binradar_verifier as verifier
 
 
@@ -66,10 +68,10 @@ class _CaptureRun:
         self.workdir = tmp_path / "workdir"
         # A real generic expression: signed rax > 5. Physical source lines are
         # deliberately distinct from runtime ids.
-        (self.workdir / "brpatches.json").write_text(json.dumps({
-            "version": 2, "observation": {"schema_version": 1, "count": 0, "plan_sha256": "0" * 64, "plan_crc32": 0}, "kind": "generic-erm", "predicates": [
-                {"id": patch, "source_line": 2 * patch,
-                 "descriptor": ">v0p5"} for patch in range(1, max(candidates, default=0) + 1)]}))
+        write_runtime_predicates(
+            self.workdir / "brpatches.sbsv", PredicateFamily.GENERIC_ERM,
+            [PredicateRecord(patch, 2 * patch, ">v0p5", ">v0p5")
+             for patch in range(1, max(candidates, default=0) + 1)])
         self.baseline = CaptureJournal(str(self.run_dir), "baseline",
                                       workdir=str(self.workdir), candidates=candidates)
         self.verifier = CaptureJournal(str(self.run_dir), "verifier",
@@ -578,6 +580,18 @@ def test_relative_symlink_root_remains_anchored_after_chdir(tmp_path, monkeypatc
     monkeypatch.chdir(tmp_path.parent)
     assert loaded.states(trace)[0].registers[0] == 8
     assert loaded.evaluate(1, trace) == [1]
+
+
+def test_cached_table_cannot_authorize_a_replaced_manifest(tmp_path):
+    run = _CaptureRun(tmp_path)
+    run.case(0)
+    trace = run.trace(0, 1)
+    bundle = run.export()
+    assert bundle.evaluate(1, trace) == [1]
+    write_runtime_predicates(bundle.root / "brpatches.sbsv", PredicateFamily.GENERIC_ERM,
+                             [PredicateRecord(1, 2, "p0", "p0")])
+    with pytest.raises(ValueError, match="manifest checksum mismatch"):
+        bundle.evaluate(1, trace)
 
 
 def test_lazy_state_rechecks_symlink_containment_even_for_identical_bytes(tmp_path):

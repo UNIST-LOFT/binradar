@@ -266,7 +266,7 @@ __asm__(".text\n.globl observe,patch_site\nobserve:\npatch_site:\n"
     metadata = binradar_setup.build_cached_binary(work, work, env, predicates.PredicateFamily.GENERIC_ERM,
                                                  None, persist_metadata=False)
     binding = load_observation_binding(work)
-    predicates.write_runtime_predicates(work / "brpatches.json", predicates.PredicateFamily.GENERIC_ERM,
+    predicates.write_runtime_predicates(work / "brpatches.sbsv", predicates.PredicateFamily.GENERIC_ERM,
                                          [], observation=binding)
     env.update(BRCACHED_E9_EXCLUDE_RANGES=metadata.exclude_ranges_str(),
                BRCACHED_E9_RELOCATED_CALL_JUMPS=metadata.relocated_calls_str(),
@@ -552,7 +552,7 @@ __asm__(".text\n.globl observe,patch_site,fault_site\nobserve:\npatch_site:\n"
                                            predicates.PredicateFamily.GENERIC_ERM, None,
                                            persist_metadata=False)
     binding = load_observation_binding(tmp_path)
-    predicates.write_runtime_predicates(tmp_path / "brpatches.json",
+    predicates.write_runtime_predicates(tmp_path / "brpatches.sbsv",
                                          predicates.PredicateFamily.GENERIC_ERM, [], observation=binding)
     settings.update(BRCACHED_E9_EXCLUDE_RANGES=e9.exclude_ranges_str(),
                     BRCACHED_E9_RELOCATED_CALL_JUMPS=e9.relocated_calls_str())

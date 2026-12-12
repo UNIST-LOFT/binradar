@@ -36,6 +36,7 @@ import shutil
 import sys
 import tempfile
 
+from .binradar_taosc_predicates import RUNTIME_MANIFEST_NAME
 from .native_exec import ExecutionUnavailable
 from .patch_execution import observe
 from .process_supervisor import RunnerInterrupted, RunnerTimeout, Supervisor
@@ -754,7 +755,7 @@ def _publish_single(staging: Path, trial: Path, metadata: dict) -> None:
     for suffix in _PUBLISHED_SINGLE:
         shutil.copy2(trial / f"{metadata['binary']}.{suffix}",
                      staging / f"{metadata['binary']}.{suffix}")
-    for name in ("filter.sbsv", "binradar.env", "brpatches.json"):
+    for name in ("filter.sbsv", "binradar.env", RUNTIME_MANIFEST_NAME):
         path = trial / name
         if path.is_file() and not path.is_symlink():
             shutil.copy2(path, staging / name)

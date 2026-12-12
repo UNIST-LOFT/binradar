@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from binradar import binradar_runtime, paths
+from binradar import binradar_taosc_predicates as predicates
 
 
 BINDING = {"schema_version": 1, "count": 1,
@@ -156,12 +157,15 @@ def observation_native(tmp_path):
                for row in result.stdout.splitlines() if len(row.split()) == 3}
 
     @contextmanager
-    def run(mode=0, *, manifest_binding=None, manifest_version=2):
-        manifest = tmp_path / "brpatches.json"
-        manifest.write_text(json.dumps({"version": manifest_version,
-            "kind": "generic-erm", "predicates": [],
-            "observation": BINDING if manifest_binding is None else manifest_binding}),
-            encoding="ascii")
+    def run(mode=0, *, manifest_binding=None, legacy=False):
+        manifest = tmp_path / predicates.RUNTIME_MANIFEST_NAME
+        binding = BINDING if manifest_binding is None else manifest_binding
+        if legacy:
+            manifest.write_text(json.dumps({"version": 2, "kind": "generic-erm",
+                                            "predicates": [], "observation": binding}))
+        else:
+            predicates.write_runtime_predicates(
+                manifest, predicates.PredicateFamily.GENERIC_ERM, [], binding)
         feedback = tmp_path / "feedback"
         feedback.mkdir(exist_ok=True)
         log = tmp_path / "tracer.log"
@@ -355,7 +359,6 @@ def test_real_cancelled_scalar_never_leaks_into_next_replay_child(observation_na
 @pytest.mark.parametrize("mismatch", ["version", "count", "crc", "sha"])
 def test_real_native_manifest_rejects_old_or_unbound_plan(observation_native, mismatch):
     binding = dict(BINDING)
-    version = 1 if mismatch == "version" else 2
     if mismatch == "count":
         binding["count"] = 2
     elif mismatch == "crc":
@@ -363,5 +366,5 @@ def test_real_native_manifest_rejects_old_or_unbound_plan(observation_native, mi
     elif mismatch == "sha":
         binding["plan_sha256"] = "b" * 64
     with pytest.raises((EOFError, RuntimeError)):
-        with observation_native(manifest_binding=binding, manifest_version=version):
+        with observation_native(manifest_binding=binding, legacy=mismatch == "version"):
             pytest.fail("native startup admitted an unbound manifest")

@@ -13,6 +13,7 @@ import pytest
 
 from binradar import binradar_runtime
 from binradar import paths
+from binradar import binradar_taosc_predicates as predicates
 
 
 @pytest.mark.parametrize("result,stop", [(4, 0), (0, 5), (4, 1)])
@@ -402,13 +403,147 @@ def test_real_forkserver_starts_before_first_entrypoint_body(
         executor.stop()
 
 
+@pytest.fixture(scope="module")
+def native_manifest(tmp_path_factory):
+    """Link only the real cache reader; no guest, forkserver or solver."""
+    tracer = Path(__file__).resolve().parents[1] / "tracer"
+    if not (tracer / "build/x86_64-linux-user/config-target.h").is_file():
+        pytest.skip("configured x86_64 tracer headers required")
+    work = tmp_path_factory.mktemp("native-manifest")
+    subprocess.run(["make", "-C", tracer / "tests/osprey", f"WORK={work}",
+                    "cache-manifest"], check=True, timeout=30)
+
+    def load(path, active=None, *, env=None):
+        command = [work / "cache_manifest", path]
+        if active is not None:
+            command.append(str(active))
+        return subprocess.run(command, env=env or {}, capture_output=True,
+                              text=True, timeout=5)
+    return load
+
+
+@pytest.mark.parametrize("family,first,second,extent", [
+    ("generic-erm", "=p0p0", "v15", 0),
+    ("CWE805-erm", "c3Oc1p0c1s64i5", "c2p0q4", 48),
+])
+def test_native_manifest_owns_all_rows(tmp_path, native_manifest, family, first, second, extent):
+    path = tmp_path / "brpatches.sbsv"
+    records = [predicates.PredicateRecord(i, line, text, predicates.parse_predicate_descriptor(text))
+               for i, line, text in [(1, 4, first), (2, 0xffffffff, second)]]
+    predicates.write_runtime_predicates(path, predicates.PredicateFamily(family), records)
+    for active, descriptor, stack in [(1, first, extent), (2, second, 0)]:
+        result = native_manifest(path, active)
+        assert result.returncode == 0, result.stderr
+        assert f"[descriptor {descriptor}] [stack-bytes {stack}]" in result.stdout
+    for active in (0, 3):
+        result = native_manifest(path, active)
+        assert result.returncode == 1 and "[error missing-active-id]" in result.stderr
+
+
+@pytest.mark.parametrize("before,after", [
+    (b"[version 3]", b"[version 2]"),
+    (b"generic-erm", b"CWE805-erm"),  # same rows, wrong grammar
+    (b"generic-erm", b"generic"),
+    (b"[count 2]", b"[count 1]"),
+    (b"[count 2]", b"[count 3]"),
+    (b"[count 2]", b"[count 02]"),
+    (b"[count 2]", b"[count 1048577]"),
+    (b"[count 2]", b"[count 2] [extra x]"),
+    (b"[schema_version 1]", b"[schema_version 2]"),
+    (b"[count 0] [plan_crc32 0]", b"[plan_crc32 0] [count 0]"),
+    (b"[plan_crc32 0]", b"[plan_crc32 1]"),
+    (b"[plan_crc32 0]", b"[plan_crc32 00]"),
+    (b"0" * 64, b"a" * 64),
+    (b"0" * 64, b"0" * 63),
+    (b"[id 2]", b"[id 1]"),
+    (b"[id 2]", b"[id 02]"),
+    (b"[id 2]", b"[id +2]"),
+    (b"[source_line 9]", b"[source_line 0]"),
+    (b"[source_line 9]", b"[source_line 09]"),
+    (b"[source_line 9]", b"[source_line 4294967296]"),
+    (b"[source_line 9]", b"[source_line 9] [source_line 9]"),
+    (b"[source_line 9]", b" [source_line 9]"),
+    (b"[source_line 9]", b"\t[source_line 9]"),
+    (b"descriptor v1", b"descriptor "),
+    (b"v1", b"v16"),
+    (b"v1", b"Op1o0"),  # skipped observation, no plan
+    (b"v1", b"v1\x00x"),
+    (b"v1", b"v1\xff"),
+    (b"v1", b'"v1"'),
+    (b"v1", b"v1] [extra ignored"),
+    (b"v1", b"p" + b"0" * 4095),
+    (b"v1", b"p" + b"0" * 4224),
+    (b"v1]\n", b"v1]"),
+    (b"v1]\n", b"v1]\r\n"),
+    (b"v1]\n", b"v1]\n\n"),
+    (b"v1]\n", b"v1]\n\x00"),
+], ids=lambda value: None if len(value) < 128 else f"{len(value)}-bytes")
+def test_native_manifest_rejects_malformed_inactive_rows(tmp_path, native_manifest, before, after):
+    path = tmp_path / "brpatches.sbsv"
+    predicates.write_runtime_predicates(path, predicates.PredicateFamily.GENERIC_ERM, [
+        predicates.PredicateRecord(1, 4, "=p0p0", "=p0p0"),
+        predicates.PredicateRecord(2, 9, "v1", "v1"),
+    ])
+    path.write_bytes(path.read_bytes().replace(before, after, 1))
+    result = native_manifest(path, 1)
+    assert result.returncode == 1 and "[cache-manifest] [error " in result.stderr
+    with pytest.raises(ValueError):
+        predicates.load_runtime_predicates(path)
+
+
+def test_native_manifest_limits_and_empty(tmp_path, native_manifest):
+    path = tmp_path / "brpatches.sbsv"
+    predicates.write_runtime_predicates(path, predicates.PredicateFamily.GENERIC_ERM, [])
+    result = native_manifest(path)
+    assert result.returncode == 0, result.stderr
+    assert "[selector-size 19]" in result.stderr  # 16-byte prefix plus p0 and NUL
+    assert native_manifest(path, 1).returncode == 1
+    # A balanced generic tree reaches the exact byte limit without exhausting depth.
+    descriptor = "p12345678901234"
+    for _ in range(8):
+        descriptor = "+" + descriptor + descriptor
+    predicates.write_runtime_predicates(path, predicates.PredicateFamily.GENERIC_ERM, [
+        predicates.PredicateRecord(1, 1, descriptor, descriptor)])
+    assert native_manifest(path, 1).returncode == 0
+    with path.open("r+b") as stream:
+        stream.truncate(64 * 1024 * 1024 + 1)
+    result = native_manifest(path)
+    assert result.returncode == 1 and "[error file-size]" in result.stderr
+
+
+@pytest.mark.parametrize("digest,accepted", [("a" * 64, True), ("0" * 64, False), ("A" * 64, False)])
+def test_native_manifest_validates_bound_digest_itself(tmp_path, native_manifest, digest, accepted):
+    path = tmp_path / "brpatches.sbsv"
+    binding = dict(schema_version=1, count=64, plan_crc32=0xffffffff, plan_sha256="a" * 64)
+    predicates.write_runtime_predicates(path, predicates.PredicateFamily.GENERIC_ERM, [
+        predicates.PredicateRecord(1, 1, "AV63o63", "AV63o63")], binding)
+    if not accepted:
+        path.write_bytes(path.read_bytes().replace(b"a" * 64, digest.encode("ascii")))
+    env = {
+        "BINRADAR_BROBS_PC": "1234", "BINRADAR_BROBS_COUNT": "64",
+        "BINRADAR_BROBS_CRC32": str(0xffffffff), "BINRADAR_BROBS_SHA256": digest,
+    }
+    result = native_manifest(path, 1, env=env)
+    assert result.returncode == (0 if accepted else 1), result.stderr
+    if not accepted:
+        assert "[error observation-binding]" in result.stderr
+        return
+    for field, bad in [("COUNT", "63"), ("CRC32", "0"), ("SHA256", "b" * 64)]:
+        result = native_manifest(path, 1, env={**env, f"BINRADAR_BROBS_{field}": bad})
+        assert result.returncode == 1 and "[error observation-binding]" in result.stderr
+
+
+def _empty_manifest(tmp_path, family="generic-erm"):
+    path = tmp_path / predicates.RUNTIME_MANIFEST_NAME
+    predicates.write_runtime_predicates(path, predicates.PredicateFamily(family), [])
+    return path
+
+
 @pytest.mark.parametrize("family", ["generic-erm", "CWE805-erm"])
 def test_real_empty_manifest_executes_patch_zero(tmp_path, reentered_guest, family):
     """An empty candidate list still needs selector space for neutral p0."""
     guest, entrypoint = reentered_guest
-    manifest = tmp_path / "brpatches.json"
-    manifest.write_text(
-        '{"version":2,"observation":{"schema_version":1,"count":0,"plan_sha256":"0000000000000000000000000000000000000000000000000000000000000000","plan_crc32":0},"kind":"' + family + '","predicates":[]}', encoding="ascii")
+    manifest = _empty_manifest(tmp_path, family)
     marker = tmp_path / "visits"
     env = {
         "PATH": os.environ["PATH"],
@@ -471,9 +606,7 @@ int main(int argc, char **argv)
     ready = tmp_path / "child-ready"
     os.mkfifo(ready)
     ready_fd = os.open(ready, os.O_RDWR | os.O_NONBLOCK)
-    manifest = tmp_path / "brpatches.json"
-    manifest.write_text('{"version":2,"observation":{"schema_version":1,"count":0,"plan_sha256":"0000000000000000000000000000000000000000000000000000000000000000","plan_crc32":0},"kind":"generic-erm","predicates":[]}',
-                        encoding="ascii")
+    manifest = _empty_manifest(tmp_path)
     log = tmp_path / "tracer.log"
     env = {
         "PATH": os.environ["PATH"],
@@ -570,9 +703,7 @@ int main(void)
         ["nm", str(guest)], check=True, capture_output=True, text=True)
     entrypoint = next(row.split()[0] for row in symbols.stdout.splitlines()
                       if row.split()[-1] == "main")
-    manifest = tmp_path / "brpatches.json"
-    manifest.write_text(
-        '{"version":2,"observation":{"schema_version":1,"count":0,"plan_sha256":"0000000000000000000000000000000000000000000000000000000000000000","plan_crc32":0},"kind":"generic-erm","predicates":[]}', encoding="ascii")
+    manifest = _empty_manifest(tmp_path)
     log = tmp_path / "tracer.log"
     env = {
         "PATH": os.environ["PATH"],
@@ -1033,10 +1164,7 @@ def resident_audit_guest(tmp_path):
             timeout=10)
         entrypoint = next(row.split()[0] for row in symbols.stdout.splitlines()
                           if row.split()[-1] == "audit_entry")
-        manifest = tmp_path / "brpatches.json"
-        manifest.write_text(
-            '{"version":2,"observation":{"schema_version":1,"count":0,"plan_sha256":"0000000000000000000000000000000000000000000000000000000000000000","plan_crc32":0},"kind":"generic-erm","predicates":[]}',
-            encoding="ascii")
+        manifest = _empty_manifest(tmp_path)
         log = tmp_path / "audit-tracer.log"
         env = {
             "PATH": os.environ["PATH"],
@@ -1379,9 +1507,7 @@ def test_real_resident_protocol_reports_ready_after_finish(
         tmp_path, zero_plan_guest, stale_cancel):
     """Exhausted zero-plan parent stays resident; a stale cancel cannot kill it."""
     guest, entrypoint = zero_plan_guest
-    manifest = tmp_path / "brpatches.json"
-    manifest.write_text(
-        '{"version":2,"observation":{"schema_version":1,"count":0,"plan_sha256":"0000000000000000000000000000000000000000000000000000000000000000","plan_crc32":0},"kind":"generic-erm","predicates":[]}', encoding="ascii")
+    manifest = _empty_manifest(tmp_path)
     marker = tmp_path / "visits"
     env = {
         "PATH": os.environ["PATH"],
@@ -1603,9 +1729,7 @@ __asm__(
                              capture_output=True, text=True, timeout=10)
     entrypoint = next(row.split()[0] for row in symbols.stdout.splitlines()
                       if row.split()[-1] == "replay_entry")
-    manifest = tmp_path / "brpatches.json"
-    manifest.write_text('{"version":2,"observation":{"schema_version":1,"count":0,"plan_sha256":"0000000000000000000000000000000000000000000000000000000000000000","plan_crc32":0},"kind":"generic-erm","predicates":[]}',
-                        encoding="ascii")
+    manifest = _empty_manifest(tmp_path)
     log = tmp_path / "tracer.log"
     replay_dir = tmp_path / "replay"
     env = {

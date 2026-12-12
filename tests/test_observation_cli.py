@@ -1125,6 +1125,18 @@ def test_malformed_diagnostics_do_not_replace_analysis_evidence(
     assert plan["collection"]["cases"][0]["attempts"][0]["telemetry"]["status"] == "invalid"
 
 
+def test_trace_decoder_preserves_uint64_and_rejects_non_json_values(tmp_path):
+    path = tmp_path / "trace.jsonl"
+    header = b'{"kind":"header","schema_version":2}\n'
+    end = b'{"kind":"end","status":"ok"}\n'
+    path.write_bytes(header + b'{"kind":"patch","regs":[18446744073709551615]}\n' + end)
+    assert _read_trace(path, 1024)[0][1]["regs"] == [2**64 - 1]
+    for bad in (b'NaN', b'Infinity', b'"\xff"'):
+        path.write_bytes(header + b'{"kind":"patch","pc":' + bad + b'}\n' + end)
+        with pytest.raises(AnalysisError, match="corrupt"):
+            _read_trace(path, 1024)
+
+
 @pytest.mark.parametrize("encoding", ["plain", "gzip", "members"])
 def test_trace_reader_accepts_bounded_plain_and_gzip_members(tmp_path, encoding):
     import gzip

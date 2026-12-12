@@ -5,6 +5,7 @@ description = "BinRadar verification pipeline and reusable analysis tools"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
+    "orjson>=3.10,<4",
     "pyelftools>=0.31",
     "pytest>=8.3.5",
     "sbsv==0.3.4",

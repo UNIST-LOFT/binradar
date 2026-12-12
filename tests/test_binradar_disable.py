@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
 """Tests for disabling the optional BinRadar phase."""
 
-import json
 import threading
 from types import SimpleNamespace
 
 import pytest
 
 from binradar import binradar_config
-
-
 from binradar import cli as binradar
 from binradar import binradar_artifacts
+from binradar import binradar_taosc_predicates as predicates
 from binradar import binradar_utils
 
 
@@ -384,15 +382,10 @@ def _write_generic_manifest(workdir, descriptors):
         if not original.exists():
             original.write_bytes(b"original-fixture")
         publish_artifact_observations(artifact, original)
-    (workdir / "brpatches.json").write_text(json.dumps({
-        "version": 2,
-        "observation": {"schema_version": 1, "count": 0, "plan_sha256": "0" * 64, "plan_crc32": 0},
-        "kind": "generic-erm",
-        "predicates": [
-            {"id": idx, "source_line": idx, "descriptor": descriptor}
-            for idx, descriptor in enumerate(descriptors, start=1)
-        ],
-    }))
+    predicates.write_runtime_predicates(
+        workdir / "brpatches.sbsv", predicates.PredicateFamily.GENERIC_ERM,
+        [predicates.PredicateRecord(idx, idx, descriptor, descriptor)
+         for idx, descriptor in enumerate(descriptors, start=1)])
 
 
 

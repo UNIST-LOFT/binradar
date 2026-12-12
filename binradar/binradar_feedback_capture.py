@@ -14,12 +14,15 @@ import re
 import shutil
 import struct
 import tempfile
+from bisect import bisect_left
 from collections.abc import Mapping, Sequence
+
+import sbsv
 
 from .binradar_taosc_predicates import (
     CachedSnapshot, CACHED_SNAPSHOT_HEADER, CACHED_SNAPSHOT_MAGIC,
     CACHED_SNAPSHOT_VERSION, CACHED_SNAPSHOT_FLAG_CWE805, CACHED_SNAPSHOT_FLAG_HAS_OBS,
-    load_runtime_observation,
+    RUNTIME_MANIFEST_NAME, load_runtime_observation,
     CACHED_SNAPSHOT_CLAMPS, CACHED_SNAPSHOT_MAX_STACK_SIZE, CACHED_SNAPSHOT_REGS,
 )
 
@@ -27,7 +30,24 @@ VERSION = 1
 BINS = ("crash-fail", "crash-pass", "no-crash-pass-same-br",
         "no-crash-confidence-diff-br", "no-crash-fail", "patch-crashed")
 _TOKEN = re.compile(r"[A-Za-z0-9_.:-]+\Z")
-_ID_RANGES = re.compile(r"[1-9][0-9]*(?:-[1-9][0-9]*)?(?:,[1-9][0-9]*(?:-[1-9][0-9]*)?)*")
+_ID_RANGE = re.compile(r"([1-9][0-9]{0,9})(?:-([1-9][0-9]{0,9}))?(?:,|\Z)")
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+# Neither two-bit branch in a hex digit may be 3.
+_BRANCH_DIGITS = re.compile(r"[01245689a]+")
+_MAX_LINE_BYTES = 64 * 1024 * 1024
+_FIELDS = {
+    "input": dict(case=int, file=str, sha256=str),
+    "skip": dict(members=str, reason=str),
+    "trace": dict(key=str, representative=int, members=str, artifact=str,
+                  artifact_name=str, hits=int, branches=str, state_sha256=str,
+                  capture_id=int, state_reason=str, observation=str, outcome=str,
+                  oracle=str, fault_valid=bool, fault_addr=int, fault_source=str,
+                  raw_fault_addr=int, fault_image=str, fault_offset=int),
+}
+_PARSER = sbsv.parser(ignore_unknown=False)
+for _kind, _fields in _FIELDS.items():
+    _PARSER.add_schema(f"[{_kind}]" + "".join(
+        f" [{key}: {kind.__name__}]" for key, kind in _fields.items()))
 
 
 def file_sha256(path: str | Path) -> str:
@@ -58,28 +78,34 @@ def encode_ids(ids) -> str:
     return ",".join(parts) or "none"
 
 
-def parse_id_ranges(text: str) -> list[tuple[int, int]]:
-    """Validate sorted inclusive ranges without expanding their members."""
+def _id_ranges(text: str, *, canonical: bool = False):
     if text == "none":
-        return []
-    if _ID_RANGES.fullmatch(text) is None:
+        return
+    if not text or text.endswith(","):
         raise ValueError("invalid feedback member range")
-    result = []
-    previous = 0
-    for part in text.split(","):
-        first, separator, last = part.partition("-")
-        start = int(first)
-        end = int(last) if separator else start
+    previous = pos = 0
+    while pos < len(text):
+        part = _ID_RANGE.match(text, pos)
+        if part is None:
+            raise ValueError("invalid feedback member range")
+        start = int(part[1])
+        end = int(part[2]) if part[2] else start
         if start <= previous or end < start or end > 0xffffffff:
             raise ValueError("unordered feedback member range")
-        result.append((start, end))
-        previous = end
-    return result
+        if canonical and ((part[2] and end == start) or (previous and start == previous + 1)):
+            raise ValueError("noncanonical feedback member range")
+        yield start, end
+        previous, pos = end, part.end()
+
+
+def parse_id_ranges(text: str) -> list[tuple[int, int]]:
+    """Validate sorted inclusive ranges without expanding their members."""
+    return list(_id_ranges(text))
 
 
 def decode_ids(text: str, *, universe: set[int] | None = None) -> list[int]:
     result = []
-    for start, end in parse_id_ranges(text):
+    for start, end in _id_ranges(text):
         # A corrupt range must not allocate gigabytes before membership checks.
         if universe is None and end - start > 1_000_000:
             raise ValueError("feedback range requires a candidate universe")
@@ -103,22 +129,27 @@ def pack_branches(branches: Sequence[int] | None) -> tuple[int, str]:
     return len(branches), packed.hex() or "none"
 
 
-def unpack_branches(hits: int, packed: str) -> list[int] | None:
+def _validate_branches(hits: int, packed: str) -> None:
     if type(hits) is not int or hits < -1:
         raise ValueError("invalid feedback hit count")
     if hits <= 0:
         if packed != "none":
             raise ValueError("empty feedback vector has bytes")
-        return None if hits == -1 else []
-    if re.fullmatch(r"[0-9a-f]+", packed) is None or len(packed) != 2 * ((hits + 3) // 4):
+        return
+    if len(packed) != 2 * ((hits + 3) // 4):
         raise ValueError("invalid packed feedback vector length")
-    raw = bytes.fromhex(packed)
-    if hits % 4 and raw[-1] >> (2 * (hits % 4)):
-        raise ValueError("nonzero feedback vector padding")
-    result = [(raw[i // 4] >> (2 * (i % 4))) & 3 for i in range(hits)]
-    if 3 in result:
+    if _BRANCH_DIGITS.fullmatch(packed) is None:
         raise ValueError("invalid packed feedback branch")
-    return result
+    if hits % 4 and int(packed[-2:], 16) >> (2 * (hits % 4)):
+        raise ValueError("nonzero feedback vector padding")
+
+
+def unpack_branches(hits: int, packed: str) -> list[int] | None:
+    _validate_branches(hits, packed)
+    if hits <= 0:
+        return None if hits == -1 else []
+    raw = bytes.fromhex(packed)
+    return [(raw[i // 4] >> (2 * (i % 4))) & 3 for i in range(hits)]
 
 
 def _atomic_json(path: Path, value) -> None:
@@ -159,15 +190,46 @@ def write_mutation_context(run_dir: str, *, workdir: str, artifact: str,
     root.mkdir(parents=True, exist_ok=True)
     from .observation_plan import load_observation_binding
     binding = load_observation_binding(Path(workdir))
-    if load_runtime_observation(Path(workdir) / "brpatches.json") != binding:
+    if load_runtime_observation(Path(workdir) / RUNTIME_MANIFEST_NAME) != binding:
         raise ValueError("mutation capture observation plan mismatch")
     context = {"version": VERSION, "observation": binding, "candidates": encode_ids(candidates),
                "artifact": file_sha256(artifact), "artifact_name": Path(artifact).name,
                "input_sha256": file_sha256(input_file)}
-    for name in ("brpatches.json", configuration_file):
+    for name in (RUNTIME_MANIFEST_NAME, configuration_file):
         path = Path(workdir) / name
         context[name] = file_sha256(path) if path.is_file() else None
     _atomic_json(root / "mutation.json", context)
+
+
+def _quoted_name(name: str) -> str:
+    if not name or name in (".", "..") or "/" in name or "\0" in name:
+        raise ValueError("invalid feedback basename")
+    return f'"{name}"' if _TOKEN.fullmatch(name) else sbsv.escape_str(name, quote=True)
+
+
+def _input_line(case: int, name: str, digest: str) -> str:
+    return f"[input] [case {case}] [file {_quoted_name(name)}] [sha256 {digest}]\n"
+
+
+def _skip_line(members: str, reason: str) -> str:
+    return f"[skip] [members {members}] [reason {reason}]\n"
+
+
+def _trace_line(row: Mapping, quoted_artifact: str) -> str:
+    if (not _TOKEN.fullmatch(row['oracle']) or not _TOKEN.fullmatch(row['fault_source'])
+            or row['fault_image'] != 'none' or row['fault_offset'] != 0
+            or type(row['fault_addr']) is not int or type(row['raw_fault_addr']) is not int
+            or not 0 <= row['fault_addr'] < 1 << 64 or not 0 <= row['raw_fault_addr'] < 1 << 64):
+        raise ValueError("invalid concrete feedback fault fields")
+    valid = "true" if row["fault_valid"] else "false"
+    return (f"[trace] [key {row['key']}] [representative {row['representative']}] "
+            f"[members {row['members']}] [artifact {row['artifact']}] "
+            f"[artifact_name {quoted_artifact}] [hits {row['hits']}] [branches {row['branches']}] "
+            f"[state_sha256 {row['state_sha256']}] [capture_id {row['capture_id']}] "
+            f"[state_reason {row['state_reason']}] [observation {row['observation']}] "
+            f"[outcome {row['outcome']}] [oracle {row['oracle']}] [fault_valid {valid}] "
+            f"[fault_addr {row['fault_addr']}] [fault_source {row['fault_source']}] "
+            f"[raw_fault_addr {row['raw_fault_addr']}] [fault_image none] [fault_offset 0]\n")
 
 
 class CaptureJournal:
@@ -183,9 +245,9 @@ class CaptureJournal:
         self.channel = channel
         self.candidates = set(candidates)
         candidate_ranges = encode_ids(candidates)
-        self._inputs: dict[int, tuple[str, str]] = {}
+        self._inputs: dict[int, str] = {}
         self._sequences: dict[int, int] = {}
-        self._artifacts: dict[str, str] = {}
+        self._artifacts: dict[str, tuple[str, str]] = {}
         self._finished = False
         self.root.mkdir(parents=True, exist_ok=True)
         if self.directory.exists():
@@ -195,7 +257,7 @@ class CaptureJournal:
         work = Path(workdir)
         from .observation_plan import load_observation_binding
         self.observation = load_observation_binding(work)
-        if (work / "brpatches.json").is_file() and load_runtime_observation(work / "brpatches.json") != self.observation:
+        if (work / RUNTIME_MANIFEST_NAME).is_file() and load_runtime_observation(work / RUNTIME_MANIFEST_NAME) != self.observation:
             raise ValueError("feedback capture observation plan mismatch")
         context = dict(context or {})
         if "observation" in context and context["observation"] != self.observation:
@@ -203,33 +265,34 @@ class CaptureJournal:
         context["observation"] = self.observation
         header = {"version": VERSION, "channel": channel,
                   "candidates": candidate_ranges, "context": dict(context or {})}
-        for name in ("brpatches.json", "binradar.env"):
+        for name in (RUNTIME_MANIFEST_NAME, "binradar.env"):
             path = work / name
             header[name] = file_sha256(path) if path.is_file() else None
         _atomic_json(self.directory / "header.json", header)
 
-    def _append(self, case: int, record: Mapping) -> None:
+    def _append(self, case: int, line: str) -> None:
         if self._finished:
             raise RuntimeError("feedback journal already finalized")
-        with (self.directory / f"{case}.jsonl").open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
-            stream.flush()
+        data = line.encode("utf-8")
+        if len(data) > _MAX_LINE_BYTES:
+            raise ValueError("feedback journal row too long")
+        with (self.directory / f"{case}.sbsv").open("ab") as stream:
+            stream.write(data)
 
     def start(self, case: int, filename: str) -> None:
         if type(case) is not int or case < 0:
             raise ValueError("invalid feedback testcase id")
-        if not filename or Path(filename).name != filename or filename in (".", ".."):
-            raise ValueError("feedback testcase must be a minimized basename")
         existing = self._inputs.get(case)
         if existing is not None:
-            if existing[0] != filename:
+            if existing != filename:
                 raise ValueError("feedback testcase id changed filename")
             return
+        if not filename or Path(filename).name != filename or filename in (".", ".."):
+            raise ValueError("feedback testcase must be a minimized basename")
         digest = file_sha256(self.run_dir / "minimized" / filename)
-        self._inputs[case] = (filename, digest)
+        self._append(case, _input_line(case, filename, digest))
+        self._inputs[case] = filename
         self._sequences[case] = 0
-        self._append(case, {"kind": "input", "case": case,
-                            "file": filename, "sha256": digest})
 
     def _states(self, snapshots: Sequence[CachedSnapshot], branches) -> tuple[str, int]:
         if branches is None or len(snapshots) != len(branches):
@@ -309,17 +372,16 @@ class CaptureJournal:
                                  if snapshots is not None else ("none", -1))
         artifact = os.path.realpath(artifact)
         if artifact not in self._artifacts:
-            self._artifacts[artifact] = file_sha256(artifact)
+            self._artifacts[artifact] = file_sha256(artifact), _quoted_name(Path(artifact).name)
+        artifact_hash, quoted_name = self._artifacts[artifact]
         sequence = self._sequences[case] + 1
         key = f"c{case}-{self.channel[0]}{sequence}"
-        record = {"kind": "trace", "key": key, "representative": representative,
-                  "members": member_ranges, "artifact": self._artifacts[artifact],
-                  "artifact_name": Path(artifact).name,
-                  "hits": hits, "branches": vector,
-                  "state_sha256": state_hash, "capture_id": capture_id,
-                  "state_reason": state_reason, "observation": observation,
-                  **concrete_result(probe)}
-        self._append(case, record)
+        record = concrete_result(probe)
+        record.update(key=key, representative=representative, members=member_ranges,
+                      artifact=artifact_hash, hits=hits, branches=vector,
+                      state_sha256=state_hash, capture_id=capture_id,
+                      state_reason=state_reason, observation=observation)
+        self._append(case, _trace_line(record, quoted_name))
         self._sequences[case] = sequence
         return key
 
@@ -329,7 +391,7 @@ class CaptureJournal:
         self.start(case, filename)
         if not set(members) <= self.candidates or not _TOKEN.fullmatch(reason):
             raise ValueError("invalid feedback skipped group")
-        self._append(case, {"kind": "skip", "members": encode_ids(members), "reason": reason})
+        self._append(case, _skip_line(encode_ids(members), reason))
 
     def finish(self, reason: str) -> None:
         if not _TOKEN.fullmatch(reason):
@@ -349,16 +411,112 @@ def read_header(run_dir: str | Path, channel: str) -> dict | None:
     return value
 
 
+def _legacy_record(pairs):
+    row = dict(pairs)
+    kind = row.get("kind")
+    fields = _FIELDS.get(kind) if isinstance(kind, str) else None
+    if (not fields or len(row) != len(pairs) or len(row) != len(fields) + 1
+            or any(type(row.get(key)) is not kind for key, kind in fields.items())):
+        raise ValueError("invalid or duplicate feedback capture fields")
+    return row
+
+
+def _claim_members(row: Mapping, bounds: list[int]) -> None:
+    # Sorted, disjoint inclusive intervals. Merge neighbours as they arrive:
+    # even a long run of historical singleton skips only needs two endpoints.
+    representative = row.get("representative")
+    included = representative is None or row["members"] == "none"
+    for start, end in _id_ranges(row["members"], canonical=True):
+        if not included and start <= representative <= end:
+            included = True
+        pos = bisect_left(bounds, start)
+        if pos % 2 or (pos < len(bounds) and bounds[pos] <= end):
+            raise ValueError("duplicate concrete feedback candidate observation")
+        left = pos and bounds[pos - 1] + 1 == start
+        right = pos < len(bounds) and bounds[pos] == end + 1
+        if left and right:
+            del bounds[pos - 1:pos + 1]
+        elif left:
+            bounds[pos - 1] = end
+        elif right:
+            bounds[pos] = start
+        else:
+            bounds[pos:pos] = start, end
+    if not included:
+        raise ValueError("feedback representative outside observed group")
+
+
+def _check_trace(row: Mapping, expected_key: str) -> None:
+    captured = row["state_sha256"] != "none"
+    if (row["key"] != expected_key or row["representative"] < 0
+            or not _DIGEST.fullmatch(row["artifact"])
+            or row["outcome"] not in ("normal", "crash", "timeout", "unusable")
+            or not _TOKEN.fullmatch(row["state_reason"]) or not _TOKEN.fullmatch(row["observation"])
+            or captured != (row["state_reason"] == "none")
+            or captured and (not _DIGEST.fullmatch(row["state_sha256"]) or row["hits"] < 0)):
+        raise ValueError("invalid or duplicate feedback capture trace")
+    if captured and row["hits"]:
+        if not 0 <= row["capture_id"] <= 0xffffffff:
+            raise ValueError("invalid feedback capture id")
+    elif row["capture_id"] != -1:
+        raise ValueError("unexpected feedback capture id")
+    _validate_branches(row["hits"], row["branches"])
+
+
 def read_case(run_dir: str | Path, channel: str, case: int):
-    """Yield committed lines only; a final interrupted append remains unknown."""
-    path = Path(run_dir) / "feedback-capture" / channel / f"{case}.jsonl"
-    if not path.exists():
-        return
-    with path.open("rb") as stream:
-        for line in stream:
-            if not line.endswith(b"\n"):
-                break
-            value = json.loads(line)
-            if not isinstance(value, dict) or value.get("kind") not in ("input", "trace", "skip"):
-                raise ValueError("invalid feedback capture record")
-            yield value
+    """Stream committed groups. Only an absent SBSV journal permits legacy JSONL."""
+    if channel not in ("baseline", "verifier") or type(case) is not int or case < 0:
+        raise ValueError("invalid feedback journal identity")
+    path = Path(run_dir) / "feedback-capture" / channel / f"{case}.sbsv"
+    legacy = False
+    try:
+        stream = path.open("rb")
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise
+        try:
+            stream = path.with_suffix(".jsonl").open("rb")
+        except FileNotFoundError:
+            return
+        legacy = True
+    sequence = 0
+    bounds = []
+    with stream:
+        for number, raw in enumerate(iter(lambda: stream.readline(_MAX_LINE_BYTES + 1), b""), 1):
+            if len(raw) > _MAX_LINE_BYTES:
+                raise ValueError("feedback journal row too long")
+            if not raw.endswith(b"\n"):
+                break  # Do not decode a torn UTF-8 character or a partial record.
+            if legacy:
+                row = json.loads(raw, object_pairs_hook=_legacy_record)
+                if not isinstance(row, dict):
+                    raise ValueError("invalid feedback capture record")
+                kind = row["kind"]
+            else:
+                line = raw.decode("utf-8")
+                row = _PARSER.parse_line_detached(line, number)
+                if row is None:
+                    raise ValueError("invalid feedback capture record")
+                kind = row.schema_name
+                row["kind"] = kind
+            if (number == 1) != (kind == "input"):
+                raise ValueError("missing or duplicate feedback input")
+            if kind == "input":
+                if row["case"] != case or not _DIGEST.fullmatch(row["sha256"]):
+                    raise ValueError("invalid feedback input identity")
+                canonical = _input_line(case, row["file"], row["sha256"])
+            elif kind == "skip":
+                if row["members"] == "none" or not _TOKEN.fullmatch(row["reason"]):
+                    raise ValueError("invalid feedback skipped group")
+                canonical = _skip_line(row["members"], row["reason"])
+            else:
+                sequence += 1
+                _check_trace(row, f"c{case}-{channel[0]}{sequence}")
+                canonical = _trace_line(row, _quoted_name(row["artifact_name"]))
+            # SBSV normally ignores surplus fields and unbracketed text. Exact
+            # re-encoding also rejects duplicate keys and noncanonical scalars.
+            if not legacy and canonical != line:
+                raise ValueError("noncanonical or duplicate feedback capture fields")
+            if kind != "input":
+                _claim_members(row, bounds)
+            yield row

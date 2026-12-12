@@ -41,6 +41,7 @@ from .binradar_taosc_predicates import (
     InstrumentationSpec,
     PredicateFamily,
     PredicateRecord,
+    RUNTIME_MANIFEST_NAME,
     RegisterCell,
     StackCell,
     _emit_brpatches_inc,
@@ -72,7 +73,7 @@ Usage:
   uv run binradar-setup.py setup -w <workdir>
 
 The compiled `.brpatched` table contains at most the top 30 setup-filter
-survivors.  `brpatches.json` and `.brcached` cover every survivor so
+survivors.  `brpatches.sbsv` and `.brcached` cover every survivor so
 `--target-patches all` remains loadable and auditable.
 """
 
@@ -277,7 +278,7 @@ def _remove_cached_artifact(workdir: Path,
     binary = binradar_env["BINARY"]
     for name in (f"{binary}.brcached", f"{binary}.brcached.json",
                  f"{binary}.brcached.e9map.json", f"{binary}.brcached.brobs.json",
-                 "brpatch-cached.c", "brpatches.json"):
+                 "brpatch-cached.c", "brpatches.json", RUNTIME_MANIFEST_NAME):
         (workdir / name).unlink(missing_ok=True)
     for key in binradar_utils.e9_metadata_keys("brcached"):
         binradar_env.pop(key, None)
@@ -306,7 +307,7 @@ def build_cached_artifact(
 ) -> None:
     """Build .brcached only when branch-equivalence can skip executions.
 
-    The runtime-id manifest (brpatches.json) exports ``survived`` — every
+    The runtime-id manifest (brpatches.sbsv) exports ``survived`` — every
     predicate that survived setup filtering — not just the top-30
     ``selected`` subset compiled into the binaries.  Cache consumers look up
     only configured candidate ids, so the extra ids are harmless during the
@@ -341,7 +342,7 @@ def build_cached_artifact(
         print(f"Error building cached binary: {e}")
         exit(1)
     write_runtime_predicates(
-        workdir / "brpatches.json", family, manifest_records,
+        workdir / RUNTIME_MANIFEST_NAME, family, manifest_records,
         observation=load_observation_binding(workdir))
     binradar_utils.set_e9_metadata(
         binradar_env, "brcached",
@@ -1639,7 +1640,7 @@ def prepare_patch(
     # Runtime patch IDs are compact and start at 1.  Each selected record
     # retains the original predicate source line for traceability.
     # The compiled candidates are capped at the top 30 filter survivors
-    # (keeps the binaries small); brpatches.json still exports every
+    # (keeps the binaries small); brpatches.sbsv still exports every
     # survivor past the cap.
     selected_patch_records = patch_records[:30]
     print(f"Targeting top {len(selected_patch_records)} of "
@@ -1881,7 +1882,7 @@ def _generate_binradar(configdir: Path, workdir: Path) -> None:
     shutil.copy(paths.BRPATCH_SOURCE, workdir / "brpatch.c")
     metadata = build_cached_binary(
         workdir, configdir, env, family, allocator, persist_metadata=False)
-    write_runtime_predicates(workdir / "brpatches.json", family, [],
+    write_runtime_predicates(workdir / RUNTIME_MANIFEST_NAME, family, [],
                              observation=load_observation_binding(workdir))
     binradar_utils.set_e9_metadata(
         env, "brcached", metadata.exclude_ranges_str(), metadata.relocated_calls_str())
@@ -2005,7 +2006,7 @@ def run_setup_filter(
     if family in (PredicateFamily.GENERIC_ERM, PredicateFamily.CWE805_ERM) \
             and len(runtime_records) > 1:
         coverage = binradar_verifier.load_cached_predicate_set(
-            workdir / "brpatches.json",
+            workdir / RUNTIME_MANIFEST_NAME,
             workdir / f"{binradar_env['BINARY']}.brcached",
             family.value,
             int(binradar_env.get("BRCACHE_STACK_SIZE", "0"), 0),

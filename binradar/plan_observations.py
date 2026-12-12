@@ -23,6 +23,7 @@ import threading
 import time
 import zlib
 
+import orjson
 import sbsv
 from elftools.common.exceptions import ELFError
 from elftools.elf.elffile import ELFFile
@@ -556,14 +557,14 @@ def _read_trace(path: Path, remaining: int) -> tuple[list[dict], int]:
                         raise AnalysisError("analysis trace decompressed byte budget exceeded")
                     if not line.endswith(b"\n"):
                         raise AnalysisError("truncated trace record")
-                    record = json.loads(line)
+                    record = orjson.loads(line)
                     if not isinstance(record, dict):
                         raise AnalysisError("invalid trace record")
                     records.append(record)
             finally:
                 if compressed:
                     stream.close()
-    except (gzip.BadGzipFile, EOFError, UnicodeError, json.JSONDecodeError, zlib.error) as error:
+    except (gzip.BadGzipFile, EOFError, orjson.JSONDecodeError, zlib.error) as error:
         # Storage OSError must reach main(), not become a skippable case failure.
         raise AnalysisError(f"corrupt/truncated analysis trace: {error}") from error
     if (not records or records[0].get("kind") != "header" or records[0].get("schema_version") != 2

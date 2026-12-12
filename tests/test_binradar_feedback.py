@@ -22,9 +22,10 @@ def _feedback_executor(tmp_path, *, stack_size=0):
     (workdir / "poc" / "input").write_bytes(b"poc")
     (workdir / "binradar.env").write_text(
         f"BINARY=target\nBRCACHE_STACK_SIZE={stack_size}\n")
-    (workdir / "brpatches.json").write_text(json.dumps({"version": 2, "observation": {"schema_version": 1, "count": 0, "plan_sha256": "0" * 64, "plan_crc32": 0}, "kind": "generic-erm",
-        "predicates": [{"id": 1, "source_line": 2, "descriptor": "p0"},
-                       {"id": 2, "source_line": 4, "descriptor": "p1"}]}))
+    predicates.write_runtime_predicates(
+        workdir / "brpatches.sbsv", predicates.PredicateFamily.GENERIC_ERM,
+        [predicates.PredicateRecord(1, 2, "p0", "p0"),
+         predicates.PredicateRecord(2, 4, "p1", "p1")])
     (workdir / "target.orig").write_bytes(b"original")
     executor = binradar.BinRadarExecutor.__new__(binradar.BinRadarExecutor)
     executor.workdir = str(workdir)

@@ -18,6 +18,7 @@ from .binradar_feedback_capture import (
     BINS, decode_ids, file_sha256, parse_id_ranges, unpack_branches,
 )
 from .binradar_taosc_predicates import (
+    RUNTIME_MANIFEST_NAME,
     parse_cached_snapshots, load_runtime_predicates, evaluate_cached_predicate,
 )
 
@@ -247,6 +248,7 @@ class FeedbackBundle:
     excluded: dict[int, dict] = field(default_factory=dict)
     _member_sets: dict[str, tuple[str, _MemberSet]] = field(default_factory=dict, repr=False)
     _candidate_ids: array = field(default_factory=lambda: array("I"), repr=False)
+    _runtime: tuple[str, dict] | None = field(default=None, init=False, repr=False, compare=False)
 
     def observations_for(self, predicate_id: int) -> Iterator[dict]:
         """Yield this candidate's evidence in file order, without ID expansion.
@@ -270,7 +272,7 @@ class FeedbackBundle:
             raise ValueError("feedback state checksum mismatch")
         from .binradar_taosc_predicates import load_runtime_observation
         from .observation_plan import load_observation_binding
-        binding = load_runtime_observation(self.root / "brpatches.json")
+        binding = load_runtime_observation(self.root / RUNTIME_MANIFEST_NAME)
         if (binding != self.metadata.get("state", {}).get("observation")
                 or binding != load_observation_binding(self.root)):
             raise ValueError("feedback observation plan binding mismatch")
@@ -288,11 +290,16 @@ class FeedbackBundle:
         """Offline guard values only, never a new execution outcome."""
         if predicate_id not in self.selected:
             raise ValueError("predicate outside feedback scope")
-        manifest = _bundle_path(self.root, "brpatches.json")
-        expected = self.metadata.get("files", {}).get("brpatches.json")
+        manifest = _bundle_path(self.root, RUNTIME_MANIFEST_NAME)
+        expected = self.metadata.get("files", {}).get(RUNTIME_MANIFEST_NAME)
         if expected is None or file_sha256(manifest) != expected:
             raise ValueError("feedback descriptor manifest checksum mismatch")
-        _, predicates = load_runtime_predicates(manifest)
+        # Reauthenticate the file on every lookup, but parse a given table once.
+        if self._runtime is None or self._runtime[0] != expected:
+            _, predicates = load_runtime_predicates(manifest)
+            self._runtime = (expected, predicates)
+        else:
+            predicates = self._runtime[1]
         if predicate_id not in predicates:
             raise ValueError("feedback predicate has no supported descriptor")
         return evaluate_cached_predicate(predicates[predicate_id], self.states(trace_key))

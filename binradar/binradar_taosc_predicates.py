@@ -11,13 +11,14 @@ import enum
 import functools
 import hashlib
 import io
-import json
+import os
 import re
 import struct
+import tempfile
 import sbsv
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union, cast
+from typing import BinaryIO, Callable, Dict, List, Optional, Sequence, Tuple, Union, cast
 
 from . import paths
 
@@ -1448,7 +1449,31 @@ def write_filter(filter_file: Path, results: List[Tuple[int, bool, str, str]],
           f"[survived {survived}] [time {elapsed:.2f}]")
 
 
-RUNTIME_PREDICATES_VERSION = 2
+RUNTIME_MANIFEST_NAME = "brpatches.sbsv"
+RUNTIME_PREDICATES_VERSION = 3
+_MAX_MANIFEST_ROWS = 1 << 20
+_MAX_MANIFEST_BYTES = 64 << 20
+_MAX_MANIFEST_LINE = 4224
+
+# This is an executable mapping, not a permissive log. Match the entire SBSV
+# row so duplicate, omitted, reordered or otherwise ignored fields cannot pass.
+_MANIFEST_HEADER = re.compile(
+    rb"\[manifest\] \[version ([0-9]+)\] \[kind (generic-erm|CWE805-erm)\] "
+    rb"\[count (0|[1-9][0-9]{0,6})\]\n")
+_MANIFEST_OBSERVATION = re.compile(
+    rb"\[observation\] \[schema_version 1\] \[count (0|[1-9][0-9]?)\] "
+    rb"\[plan_crc32 (0|[1-9][0-9]{0,9})\] \[plan_sha256 ([0-9a-f]{64})\]\n")
+_MANIFEST_PREDICATE = re.compile(
+    rb"\[predicate\] \[id ([1-9][0-9]{0,6})\] \[source_line ([1-9][0-9]{0,9})\] "
+    rb"\[descriptor ([!-~]+)\]\n")
+
+
+@dataclass(frozen=True)
+class RuntimeManifest:
+    family: PredicateFamily
+    observation: dict
+    predicates: Dict[int, ParsedPredicate]
+    source_lines: Dict[int, int]  # Empty when the caller skipped the source index.
 
 
 def empty_runtime_observation() -> dict:
@@ -1471,14 +1496,32 @@ def validate_runtime_observation(value) -> dict:
     return dict(value)
 
 
+def _runtime_header(stream: BinaryIO) -> tuple[PredicateFamily, int, dict]:
+    if os.fstat(stream.fileno()).st_size > _MAX_MANIFEST_BYTES:
+        raise ValueError("runtime predicate manifest exceeds byte limit")
+    header = _MANIFEST_HEADER.fullmatch(stream.readline(_MAX_MANIFEST_LINE + 1))
+    if not header or header[1] != str(RUNTIME_PREDICATES_VERSION).encode("ascii"):
+        raise ValueError("unsupported runtime predicate manifest; rerun setup")
+    count = int(header[3])
+    if count > _MAX_MANIFEST_ROWS:
+        raise ValueError("runtime predicate count exceeds limit")
+    binding = _MANIFEST_OBSERVATION.fullmatch(stream.readline(_MAX_MANIFEST_LINE + 1))
+    if not binding:
+        raise ValueError("invalid runtime observation binding")
+    observation = validate_runtime_observation({
+        "schema_version": 1, "count": int(binding[1]),
+        "plan_crc32": int(binding[2]), "plan_sha256": binding[3].decode("ascii"),
+    })
+    return PredicateFamily(header[2].decode("ascii")), count, observation
+
+
 def load_runtime_observation(path: Path) -> dict:
+    """Read the current binding, not candidate admission or coverage evidence."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        with path.open("rb") as stream:
+            return _runtime_header(stream)[2]
+    except OSError as exc:
         raise ValueError(f"cannot read runtime predicates: {exc}") from exc
-    if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != RUNTIME_PREDICATES_VERSION:
-        raise ValueError("unsupported runtime predicate manifest")
-    return validate_runtime_observation(data.get("observation"))
 
 
 @functools.cache
@@ -1597,65 +1640,75 @@ def write_runtime_predicates(
     """Persist the exact compact runtime-id mapping used by both binaries."""
     if family not in (PredicateFamily.GENERIC_ERM, PredicateFamily.CWE805_ERM):
         raise ValueError(f"predicate cache does not support {family.value}")
-    expected_ids = list(range(1, len(selected) + 1))
-    if [record.runtime_id for record in selected] != expected_ids:
-        raise ValueError("runtime predicate ids must be consecutive from 1")
-    observation = validate_runtime_observation(observation if observation is not None else empty_runtime_observation())
-    for record in selected:
-        validate_predicate_observations(record.parsed, observation["count"])
-    data = {
-        "version": RUNTIME_PREDICATES_VERSION,
-        "observation": observation,
-        "kind": family.value,
-        "predicates": [
-            {
-                "id": record.runtime_id,
-                "source_line": record.source_line,
-                "descriptor": predicate_descriptor(record.parsed),
-            }
-            for record in selected
-        ],
-    }
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-
-
-def load_runtime_predicates(
-    path: Path,
-) -> Tuple[PredicateFamily, Dict[int, ParsedPredicate]]:
-    """Load and validate the runtime-id mapping emitted by setup."""
+    if len(selected) > _MAX_MANIFEST_ROWS:
+        raise ValueError("runtime predicate count exceeds limit")
+    binding = validate_runtime_observation(
+        observation if observation is not None else empty_runtime_observation())
+    header = (
+        f"[manifest] [version {RUNTIME_PREDICATES_VERSION}] [kind {family.value}] [count {len(selected)}]\n"
+        f"[observation] [schema_version 1] [count {binding['count']}] "
+        f"[plan_crc32 {binding['plan_crc32']}] [plan_sha256 {binding['plan_sha256']}]\n"
+    )
+    # A validation or write failure must never publish a prefix as a manifest.
+    temporary = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".brpatches-", delete=False)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as e:
-        raise ValueError(f"cannot read runtime predicates: {e}") from e
-    if not isinstance(data, dict) or data.get("version") != \
-            RUNTIME_PREDICATES_VERSION:
-        raise ValueError("unsupported runtime predicate manifest")
-    try:
-        family = PredicateFamily(data["kind"])
-    except (KeyError, ValueError) as e:
-        raise ValueError("invalid runtime predicate family") from e
-    if family not in (PredicateFamily.GENERIC_ERM, PredicateFamily.CWE805_ERM):
-        raise ValueError(f"predicate cache does not support {family.value}")
-    rows = data.get("predicates")
-    if not isinstance(rows, list):
-        raise ValueError("runtime predicates must be a list")
+        with temporary as stream:
+            size = stream.write(header.encode("ascii"))
+            generic = family == PredicateFamily.GENERIC_ERM
+            for expected_id, record in enumerate(selected, 1):
+                if type(record.runtime_id) is not int or record.runtime_id != expected_id:
+                    raise ValueError("runtime predicate ids must be consecutive from 1")
+                if type(record.source_line) is not int or not 1 <= record.source_line <= 0xffffffff:
+                    raise ValueError("invalid runtime predicate source line")
+                if isinstance(record.parsed, str) != generic:
+                    raise ValueError("runtime predicate family mismatch")
+                validate_predicate_observations(record.parsed, binding["count"])
+                descriptor = predicate_descriptor(record.parsed)
+                size += stream.write(
+                    f"[predicate] [id {expected_id}] [source_line {record.source_line}] "
+                    f"[descriptor {descriptor}]\n".encode("ascii"))
+                if size > _MAX_MANIFEST_BYTES:
+                    raise ValueError("runtime predicate manifest exceeds byte limit")
+        os.replace(temporary.name, path)
+    finally:
+        Path(temporary.name).unlink(missing_ok=True)
 
-    observation = validate_runtime_observation(data.get("observation"))
-    predicates: Dict[int, ParsedPredicate] = {}
-    for expected_id, row in enumerate(rows, start=1):
-        if not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] != expected_id \
-                or type(row.get("source_line")) is not int or row["source_line"] < 1 \
-                or not isinstance(row.get("descriptor"), str):
-            raise ValueError(
-                f"invalid runtime predicate row at index {expected_id}")
-        parsed = parse_predicate_descriptor(row["descriptor"])
-        validate_predicate_observations(parsed, observation["count"])
-        if family == PredicateFamily.GENERIC_ERM and not isinstance(parsed, str):
-            raise ValueError("CWE-805 descriptor in generic manifest")
-        if family == PredicateFamily.CWE805_ERM and isinstance(parsed, str):
-            raise ValueError("generic descriptor in CWE-805 manifest")
-        predicates[expected_id] = parsed
-    return family, predicates
+
+def load_runtime_manifest(path: Path, *, include_source_lines: bool = True) -> RuntimeManifest:
+    """Validate one complete artifact, keeping only data the caller consumes."""
+    predicates = {}
+    source_lines = {}
+    try:
+        with path.open("rb") as stream:
+            family, count, observation = _runtime_header(stream)
+            generic = family == PredicateFamily.GENERIC_ERM
+            consumed = stream.tell()
+            for index in range(1, count + 1):
+                line = stream.readline(_MAX_MANIFEST_LINE + 1)
+                consumed += len(line)
+                if consumed > _MAX_MANIFEST_BYTES:
+                    raise ValueError("runtime predicate manifest exceeds byte limit")
+                row = _MANIFEST_PREDICATE.fullmatch(line)
+                if not row or int(row[1]) != index or (source_line := int(row[2])) > 0xffffffff:
+                    raise ValueError(f"invalid runtime predicate row at index {index}")
+                parsed = parse_predicate_descriptor(row[3].decode("ascii"))
+                if isinstance(parsed, str) != generic:
+                    raise ValueError("runtime predicate family mismatch")
+                validate_predicate_observations(parsed, observation["count"])
+                predicates[index] = parsed
+                if include_source_lines:
+                    source_lines[index] = source_line
+            if stream.read(1):
+                raise ValueError("trailing runtime predicate manifest data")
+    except OSError as exc:
+        raise ValueError(f"cannot read runtime predicates: {exc}") from exc
+    return RuntimeManifest(family, observation, predicates, source_lines)
+
+
+def load_runtime_predicates(path: Path) -> Tuple[PredicateFamily, Dict[int, ParsedPredicate]]:
+    """Return the validated executable mapping without the source-line index."""
+    manifest = load_runtime_manifest(path, include_source_lines=False)
+    return manifest.family, manifest.predicates
 
 
 def _emit_brpatches_inc(brpatches_inc: Path,
@@ -1667,7 +1720,7 @@ def _emit_brpatches_inc(brpatches_inc: Path,
     cases = []
     for record in selected:
         predicate = record.parsed
-        # Admission is shared with the JSON/cached runtime descriptor boundary.
+        # Admission is shared with the cached runtime manifest.
         parsed = parse_predicate_descriptor(predicate_descriptor(predicate))
         nodes = []
 

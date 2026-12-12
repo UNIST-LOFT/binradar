@@ -12,6 +12,7 @@ from typing import Mapping, Optional, Sequence
 from . import paths
 from . import binradar_verifier as verifier
 from .binradar_taosc_predicates import (
+    RUNTIME_MANIFEST_NAME,
     CachedSnapshot, ParsedPredicate, PredicateFamily, parse_cached_snapshots,
     predicate_descriptor, predicate_stack_bytes, load_runtime_observation,
 )
@@ -128,12 +129,12 @@ class BaselineFeatureCollector:
             raise ValueError("baseline candidates must be positive integer ids")
         ids = sorted(set(patches))
         selected = verifier.load_cached_predicate_set(
-            Path(runner.dir) / "brpatches.json", Path(runner.cached_binary()),
+            Path(runner.dir) / RUNTIME_MANIFEST_NAME, Path(runner.cached_binary()),
             runner.patch_kind, runner.brcache_stack_size, ids)
         self.family = selected.family
         from .observation_plan import load_observation_binding
         self.observation = load_observation_binding(Path(runner.dir))
-        if selected.predicates is not None and load_runtime_observation(Path(runner.dir) / "brpatches.json") != self.observation:
+        if selected.predicates is not None and load_runtime_observation(Path(runner.dir) / RUNTIME_MANIFEST_NAME) != self.observation:
             raise ValueError("baseline observation plan hash mismatch")
         self.predicates = ({patch: selected.predicates[patch] for patch in ids}
                            if selected.predicates is not None else {})

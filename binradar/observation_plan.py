@@ -215,12 +215,16 @@ def load_observation_plan(path: Path, *, original_sha256: str | None = None,
                   "plan_crc32": zlib.crc32(encoded) & 0xffffffff}
 
 
-def load_observation_binding(workdir: Path) -> dict:
-    """Return the canonical plan identity; no plan means explicit zero slots."""
+def _workdir_plan(workdir: Path) -> tuple[dict | None, dict]:
     path = Path(workdir) / "observation-plan.json"
     if not path.exists() and not path.is_symlink():
-        return zero_observation_binding()
-    return load_observation_plan(path)[1]
+        return None, zero_observation_binding()
+    return load_observation_plan(path)
+
+
+def load_observation_binding(workdir: Path) -> dict:
+    """Return the canonical plan identity; no plan means explicit zero slots."""
+    return _workdir_plan(workdir)[1]
 
 
 def _elf_regions(original: Path) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
@@ -480,21 +484,23 @@ def publish_artifact_observations(artifact: Path, original: Path) -> None:
     temporary.replace(sidecar)
 
 
-def artifact_observation_environment(artifact: Path, *, original: Path | None = None) -> dict[str, str]:
+def artifact_observation_environment(artifact: Path, *, original: Path | None = None,
+                                     expected_binding: dict | None = None) -> dict[str, str]:
     """Validate selected artifact/plan hashes before enabling native authority."""
     artifact = Path(artifact)
     if artifact.suffix == ".orig":
         return cleared_observation_environment()
     original = Path(original) if original is not None else artifact.with_suffix(".orig")
     sidecar = _read_json(Path(str(artifact) + ".brobs.json"))
-    binding = load_observation_binding(artifact.parent)
+    plan, binding = _workdir_plan(artifact.parent)
+    if expected_binding is not None and binding != expected_binding:
+        raise ValueError("runtime observation plan hash mismatch")
     if (sidecar.get("schema_version") != 1 or sidecar.get("artifact_sha256") != _sha256(artifact)
             or sidecar.get("original_sha256") != _sha256(original)
             or any(sidecar.get(key) != binding[key] for key in ("count", "plan_sha256", "plan_crc32"))):
         raise ValueError("observation artifact/original/plan identity mismatch")
     if binding["count"]:
-        plan = _read_json(artifact.parent / "observation-plan.json")
-        if plan["artifact_orig_sha256"] != sidecar["original_sha256"]:
+        if plan is None or plan["artifact_orig_sha256"] != sidecar["original_sha256"]:
             raise ValueError("observation original identity mismatch")
         pc = _integer(sidecar.get("probe_pc"), 1)
         if _probe_pc(artifact) != pc:

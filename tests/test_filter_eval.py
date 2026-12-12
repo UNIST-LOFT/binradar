@@ -365,7 +365,6 @@ def test_brch_v3_integrity_and_bound_plan_vectors():
 
 
 def _check_brch_v3_integrity_and_bound_plan_vectors(tmp_path):
-    import json
     import struct
     import pytest
     api = binradar_taosc_predicates
@@ -389,20 +388,19 @@ def _check_brch_v3_integrity_and_bound_plan_vectors(tmp_path):
         assert api.parse_cached_snapshots(raw, expected_observation_count=count,
             expected_observation_plan_crc32=crc)[1] is not None
     binding = {"schema_version": 1, "count": 2, "plan_sha256": "a" * 64, "plan_crc32": 19}
-    manifest = tmp_path / "brpatches.json"
+    manifest = tmp_path / "brpatches.sbsv"
     record = api.PredicateRecord(1, 1, "guard", "AV0>o0p5")
     api.write_runtime_predicates(manifest, api.PredicateFamily.GENERIC_ERM, [record], binding)
     assert api.load_runtime_observation(manifest) == binding
     assert api.load_runtime_predicates(manifest)[1] == {1: record.parsed}
-    data = json.loads(manifest.read_text())
-    data["predicates"][0]["descriptor"] = "Ap0o2"
-    manifest.write_text(json.dumps(data))
+    valid = manifest.read_bytes()
+    manifest.write_bytes(valid.replace(b"[descriptor AV0>o0p5]", b"[descriptor Ap0o2]"))
     with pytest.raises(ValueError, match="bound plan"):
         api.load_runtime_predicates(manifest)
-    data["version"] = 1
-    manifest.write_text(json.dumps(data))
-    with pytest.raises(ValueError, match="unsupported"):
-        api.load_runtime_predicates(manifest)
+    for version in (b"[version 1]", b"[version 2]"):
+        manifest.write_bytes(valid.replace(b"[version 3]", version))
+        with pytest.raises(ValueError, match="unsupported"):
+            api.load_runtime_predicates(manifest)
     empty = (api.CACHED_SNAPSHOT_HEADER.pack(api.CACHED_SNAPSHOT_MAGIC, 3, 0, 0, 0, 0, 0, 0)
              + api.CACHED_SNAPSHOT_REGS.pack(*ZERO_ENV))
     assert api.parse_cached_snapshots(empty)[1] is None

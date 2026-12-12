@@ -5,21 +5,18 @@ the .brcached artifact and its runtime manifest can execute every survivor.
 .brpatched compiles a static predicate table capped at the setup-time top 30,
 so an id past that cap has no entry there and silently evaluates as the false
 predicate. The cached artifact resolves its predicate per run from
-brpatches.json, which exports every filter survivor. These tests pin the
+brpatches.sbsv, which exports every filter survivor. These tests pin the
 boundary between the two artifacts: the expansion, the artifact selection that
 must follow it, and the refusal to run such an id on .brpatched.
 """
 
-import json
 import sys
-from types import SimpleNamespace
 
 import pytest
 
-
-
 from binradar import cli as binradar
 from binradar import binradar_artifacts
+from binradar import binradar_taosc_predicates as predicates
 
 binradar_verifier = binradar.binradar_verifier
 
@@ -31,15 +28,10 @@ def _write_manifest(workdir, descriptors, kind="generic-erm"):
         if not original.exists():
             original.write_bytes(b"original-fixture")
         publish_artifact_observations(artifact, original)
-    (workdir / "brpatches.json").write_text(json.dumps({
-        "version": 2,
-        "observation": {"schema_version": 1, "count": 0, "plan_sha256": "0" * 64, "plan_crc32": 0},
-        "kind": kind,
-        "predicates": [
-            {"id": idx, "source_line": idx, "descriptor": descriptor}
-            for idx, descriptor in enumerate(descriptors, start=1)
-        ],
-    }))
+    predicates.write_runtime_predicates(
+        workdir / "brpatches.sbsv", predicates.PredicateFamily(kind),
+        [predicates.PredicateRecord(idx, idx, descriptor, predicates.parse_predicate_descriptor(descriptor))
+         for idx, descriptor in enumerate(descriptors, start=1)])
 
 
 def _run_main(monkeypatch, tmp_path, extra_args, env_lines, prepare=None):
@@ -196,7 +188,7 @@ def test_cwe805_coverage_requires_only_the_used_stack_bytes(
     _write_manifest(workdir, [descriptor], kind="CWE805-erm")
 
     coverage = binradar_verifier.load_cached_predicate_set(
-        workdir / "brpatches.json", workdir / "bin.brcached",
+        workdir / "brpatches.sbsv", workdir / "bin.brcached",
         "CWE805-erm", stack_size, [1])
 
     assert (coverage.family.value if coverage.family else None) == expected
@@ -208,7 +200,7 @@ def test_generic_cache_manifest_rejects_out_of_bounds_stack(tmp_path, stack_size
     (tmp_path / "bin.brcached").write_bytes(b"cached")
     _write_manifest(tmp_path, ["p0"], kind="generic-erm")
     coverage = binradar_verifier.load_cached_predicate_set(
-        tmp_path / "brpatches.json", tmp_path / "bin.brcached",
+        tmp_path / "brpatches.sbsv", tmp_path / "bin.brcached",
         "generic-erm", stack_size, [1])
     assert coverage.predicates is None
     assert "invalid cache stack size" in coverage.reason

@@ -15,8 +15,8 @@ from .binradar_feedback_capture import (
 )
 from .binradar_feedback_bundle import VERSION, observed_class, write_row
 from .binradar_taosc_predicates import (
-    CACHED_SNAPSHOT_VERSION, REGISTER_TO_VAR, load_runtime_predicates,
-    parse_cached_snapshots, load_runtime_observation, empty_runtime_observation,
+    CACHED_SNAPSHOT_VERSION, REGISTER_TO_VAR, RUNTIME_MANIFEST_NAME,
+    load_runtime_manifest, parse_cached_snapshots, empty_runtime_observation,
 )
 
 
@@ -90,11 +90,21 @@ def _require_concrete_capture(headers):
               "Existing verifier totals cannot reconstruct input/trace observations.")
 
 
+def _case_records(run_dir, channel, identity):
+    records = read_case(run_dir, channel, identity["case"])
+    first = next(records, None)
+    if first is None:
+        return
+    if first != identity:
+        raise ValueError("feedback capture/input checksum mismatch")
+    yield from records
+
+
 class _Writer:
-    def __init__(self, request, root, stream, selected):
+    def __init__(self, request, root, stream, selected, observation):
         self.request, self.root, self.stream = request, Path(root), stream
         self.selected = selected
-        self.observation = load_runtime_observation(self.root / "brpatches.json") if (self.root / "brpatches.json").is_file() else empty_runtime_observation()
+        self.observation = observation
         self.counts = {patch: {domain: [0] * len(BINS) for domain in ("concrete", "mutation")}
                        for patch in selected}
         self.totals = {"inputs": 0, "traces": 0, "observations": 0, "predicates": 0, "excluded": 0}
@@ -187,22 +197,13 @@ class _Writer:
                     digest = file_sha256(source)
                     relative = self.input_files.get(digest)
                 baseline = _baseline(row)
-                channel_records = {}
-                for channel, header in headers.items():
-                    records = list(read_case(self.request.run_dir, channel, case)) if header else []
-                    if records:
-                        first = records[0]
-                        if (first != {"kind": "input", "case": case, "file": filename, "sha256": digest}
-                                or any(item["kind"] == "input" for item in records[1:])):
-                            raise ValueError("feedback capture/input checksum mismatch")
-                    channel_records[channel] = records[1:]
-                baseline_records = channel_records["baseline"]
-                if baseline_records:
-                    if (len(baseline_records) != 1 or baseline_records[0]["kind"] != "trace"
-                            or baseline_records[0]["representative"] != 0
-                            or baseline_records[0]["members"] != "none"):
+                identity = {"kind": "input", "case": case, "file": filename, "sha256": digest}
+                baseline_records = _case_records(self.request.run_dir, "baseline", identity)
+                recorded = next(baseline_records, None)
+                if recorded is not None:
+                    if (recorded["kind"] != "trace" or recorded["representative"] != 0
+                            or recorded["members"] != "none" or next(baseline_records, None) is not None):
                         raise ValueError("invalid feedback baseline capture")
-                    recorded = baseline_records[0]
                     if any(recorded[field] != baseline[field] for field in (
                             "outcome", "fault_valid", "fault_addr", "fault_source", "hits", "branches")):
                         raise ValueError("feedback baseline differs from published minimizer result")
@@ -230,9 +231,9 @@ class _Writer:
                 self.trace(key, baseline, source=state_source)
                 observed, usable, skipped = set(), set(), set()
                 keys = {baseline["key"]}
-                for trace in channel_records["verifier"]:
+                for trace in _case_records(self.request.run_dir, "verifier", identity):
                     members = set(decode_ids(trace["members"], universe=self.selected))
-                    if members & (observed | skipped):
+                    if not members.isdisjoint(observed) or not members.isdisjoint(skipped):
                         raise ValueError("duplicate concrete feedback candidate observation")
                     if trace["kind"] == "skip":
                         skipped.update(members)
@@ -341,22 +342,21 @@ def write_classification(request, root, pairs, reference):
     selected = set(request.candidate_ids)
     candidate_ranges = encode_ids(request.candidate_ids)
     tids = {}
-    manifest = root / "brpatches.json"
+    manifest = root / RUNTIME_MANIFEST_NAME
     family = "unsupported"
-    if manifest.exists():
-        family_enum, predicates = load_runtime_predicates(manifest)
-        family = family_enum.value
-        raw = json.loads(manifest.read_text())
-        for item in raw["predicates"]:
-            if item["source_line"] < 1:
-                raise ValueError("invalid Taosc physical source line")
-            tids[item["id"]] = item["source_line"]
-        if not selected <= predicates.keys():
-            raise ValueError("feedback selected candidates missing from manifest")
     from .observation_plan import load_observation_binding
     observation = load_observation_binding(Path(request.workdir))
-    if manifest.exists() and load_runtime_observation(manifest) != observation:
-        raise ValueError("feedback runtime observation plan mismatch")
+    binding = empty_runtime_observation()
+    if manifest.exists():
+        table = load_runtime_manifest(manifest)
+        family = table.family.value
+        binding = table.observation
+        if binding != observation:
+            raise ValueError("feedback runtime observation plan mismatch")
+        if not selected <= table.predicates.keys():
+            raise ValueError("feedback selected candidates missing from manifest")
+        tids = table.source_lines
+        del table
     plan = Path(request.workdir) / "observation-plan.json"
     if plan.is_file():
         shutil.copyfile(plan, root / plan.name)
@@ -376,7 +376,9 @@ def write_classification(request, root, pairs, reference):
                 raise ValueError("feedback capture observation binding mismatch")
             if set(decode_ids(header["candidates"])) != selected:
                 raise ValueError("feedback capture candidate universe mismatch")
-            if any(header.get(name) != files.get(name) for name in ("brpatches.json", "binradar.env")):
+            if (header.get("brpatches.json") is not None
+                    or any(header.get(name) != files.get(name)
+                           for name in (RUNTIME_MANIFEST_NAME, "binradar.env"))):
                 raise ValueError("feedback capture manifest/configuration mismatch")
             original_hash = header["context"].get("original_sha256")
             if original_hash is not None and original_hash != file_sha256(request.original_binary):
@@ -387,11 +389,12 @@ def write_classification(request, root, pairs, reference):
     mutation_context = json.loads(mutation_path.read_text()) if mutation_path.exists() else None
     if mutation_context is not None:
         if (mutation_context.get("version") != VERSION
+                or mutation_context.get("brpatches.json") is not None
                 or mutation_context.get("observation") != observation
                 or set(decode_ids(mutation_context["candidates"])) != selected
                 or mutation_context["input_sha256"] != file_sha256(request.poc_source)
                 or any(mutation_context.get(name) != files.get(name)
-                       for name in ("brpatches.json", "binradar.env"))):
+                       for name in (RUNTIME_MANIFEST_NAME, "binradar.env"))):
             raise ValueError("mutation feedback execution context mismatch")
     terminal_hard_rejects = set()
     terminal_path = Path(request.run_dir) / "verifier.br"
@@ -431,7 +434,7 @@ def write_classification(request, root, pairs, reference):
     }
     (root / "metadata.json").write_text(json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n")
     with (root / "feedback.sbsv").open("w", encoding="utf-8") as stream:
-        writer = _Writer(request, root, stream, selected)
+        writer = _Writer(request, root, stream, selected, binding)
         writer.emit("feedback", **{"version": VERSION, "candidates": candidate_ranges,
                     "metadata": "metadata.json", "metadata-sha256": file_sha256(root / "metadata.json"),
                     "bins": ",".join(BINS), "semantics": "observed"})

@@ -875,12 +875,13 @@ def test_runtime_predicate_manifest_round_trip(tmp_path):
                                    predicates.CWE805SizePredicate(
                                        4, predicates.StackCell(16, 3))),
     ]
-    path = tmp_path / "brpatches.json"
+    path = tmp_path / "brpatches.sbsv"
     predicates.write_runtime_predicates(
         path, predicates.PredicateFamily.CWE805_ERM, selected)
-    family, loaded = predicates.load_runtime_predicates(path)
-    assert family is predicates.PredicateFamily.CWE805_ERM
-    assert loaded == {record.runtime_id: record.parsed for record in selected}
+    manifest = predicates.load_runtime_manifest(path)
+    assert manifest.family is predicates.PredicateFamily.CWE805_ERM
+    assert manifest.predicates == {record.runtime_id: record.parsed for record in selected}
+    assert manifest.source_lines == {1: 7, 2: 9}
 
 
 @pytest.mark.parametrize("defect,error_text", [

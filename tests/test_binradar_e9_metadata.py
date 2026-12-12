@@ -637,7 +637,7 @@ def test_cwe805_cached_build_accepts_zero_for_register_predicates(
     assert env["BRCACHE_STACK_SIZE"] == "0"
     family, loaded = (
         binradar_setup.binradar_taosc_predicates.load_runtime_predicates(
-            workdir / "brpatches.json"))
+            workdir / "brpatches.sbsv"))
     assert family is binradar_setup.PredicateFamily.CWE805_ERM
     assert set(loaded) == {1, 2}
 
@@ -709,7 +709,7 @@ def test_verifier_cache_runs_one_representative_per_branch_vector(tmp_path):
         predicates.PredicateRecord(3, 3, "p3", "=v1p0"),
     ]
     predicates.write_runtime_predicates(
-        workdir / "brpatches.json",
+        workdir / "brpatches.sbsv",
         predicates.PredicateFamily.GENERIC_ERM,
         selected,
     )
@@ -784,7 +784,7 @@ def test_cached_artifact_skips_single_predicate_and_removes_stale_files(
     workdir = tmp_path / "workdir"
     workdir.mkdir()
     (workdir / "imginfo.brcached").write_bytes(b"stale")
-    (workdir / "brpatches.json").write_text("{}")
+    (workdir / "brpatches.sbsv").write_bytes(b"stale")
     binradar_env = {
         "BINARY": "imginfo",
         "PATCH_LOC": "0x410735",
@@ -802,7 +802,7 @@ def test_cached_artifact_skips_single_predicate_and_removes_stale_files(
         workdir, tmp_path, binradar_env,
         binradar_setup.PredicateFamily.GENERIC_ERM, None, selected)
     assert not (workdir / "imginfo.brcached").exists()
-    assert not (workdir / "brpatches.json").exists()
+    assert not (workdir / "brpatches.sbsv").exists()
     assert "BRCACHED_E9_EXCLUDE_RANGES" not in binradar_env
     assert "BRCACHE_STACK_SIZE" not in binradar_env
 

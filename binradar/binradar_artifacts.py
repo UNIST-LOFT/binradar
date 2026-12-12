@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import binradar_verifier
+from .binradar_taosc_predicates import RUNTIME_MANIFEST_NAME
 
 
 @dataclass(frozen=True)
@@ -54,7 +55,7 @@ def resolve_candidate_set(
 
     root = Path(workdir)
     coverage = binradar_verifier.load_cached_predicate_set(
-        root / "brpatches.json",
+        root / RUNTIME_MANIFEST_NAME,
         root / f"{env['BINARY']}.brcached",
         env.get("BINRADAR_PATCH_KIND", ""),
         int(env.get("BRCACHE_STACK_SIZE", "0"), 0),
@@ -118,7 +119,7 @@ class ArtifactSet:
 
     @property
     def manifest(self) -> str:
-        return str(Path(self.workdir) / "brpatches.json")
+        return str(Path(self.workdir) / RUNTIME_MANIFEST_NAME)
 
     def requires_cache(self, patches: Sequence[int]) -> bool:
         return any(patch > self.compiled_total for patch in patches)

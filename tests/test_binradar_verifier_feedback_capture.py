@@ -86,9 +86,55 @@ def test_ordered_whole_vector_groups_yield_resume_and_global_skips(tmp_path, mon
     assert calls == [1]
     assert len(verifier.capture_journal.records) == 1
     assert verifier.capture_journal.skips == [
-        (7, "input", [2], "not-run-global-reject"),
-        (7, "input", [4], "not-run-global-reject")]
+        (7, "input", [2, 4], "not-run-global-reject")]
     assert verifier.total_evidences == {1: 1, 2: 0, 3: 1, 4: 0}
+
+
+def test_interrupted_skip_batch_commits_consumed_prefix(tmp_path, monkeypatch):
+    verifier = make_verifier(tmp_path, monkeypatch, patches=(1, 2, 3, 4))
+    sweep = verifier_module.ConcreteInputSweep(4)
+    testcase = verifier_module.Testcase(7, "input", "ok", 0, [1])
+    monkeypatch.setattr(verifier_module.time, "monotonic", lambda: 2 if sweep.remaining == 2 else 0)
+    with pytest.raises(verifier_module._VerifierTimeout):
+        verifier._test_testcase_quantum((1, 2, 3, 4), testcase, sweep, {4}, deadline=1)
+    assert list(sweep.pending_indices()) == [2, 3]
+    assert verifier.capture_journal.skips == [(7, "input", [1, 2], "not-run-global-reject")]
+
+
+def test_skip_commit_crossing_deadline_does_not_consume_next_child(tmp_path, monkeypatch):
+    verifier = make_verifier(tmp_path, monkeypatch, patches=(1, 2, 3))
+    sweep = verifier_module.ConcreteInputSweep(3)
+    testcase = verifier_module.Testcase(7, "input", "ok", 0, [1])
+    journal = verifier.capture_journal
+    monkeypatch.setattr(verifier_module.time, "monotonic", lambda: 2 if journal.skips else 0)
+    with pytest.raises(verifier_module._VerifierTimeout):
+        verifier._test_testcase_quantum((1, 2, 3), testcase, sweep, {3}, deadline=1)
+    assert list(sweep.pending_indices()) == [2]
+    assert journal.skips == [(7, "input", [1, 2], "not-run-global-reject")]
+
+
+def test_cached_scan_flushes_skip_runs_before_active_matches(tmp_path, monkeypatch):
+    patches = (1, 2, 3, 4, 5, 6)
+    verifier = make_verifier(tmp_path, monkeypatch, patches=patches)
+    verifier.cache_family = verifier_module.PredicateFamily.GENERIC_ERM
+    verifier.cached_predicates = {1: "=p0p0", 4: "=p0p0"}
+    snapshots = [verifier_module.CachedSnapshot(0, 1, (0,) * 16)]
+    monkeypatch.setattr(verifier, "run_testcase_cached", lambda patch, case: (
+        probe(hits=1), verifier_module.BinRadarCachedRun(patch, snapshots)))
+    testcase = verifier_module.Testcase(7, "input", "ok", 0, [1])
+    sweep = verifier_module.ConcreteInputSweep(len(patches))
+    journal = verifier.capture_journal
+    match = verifier._cached_matches
+
+    def check_match(*args):
+        assert journal.skips == [(7, "input", [2, 3], "not-run-global-reject")]
+        return match(*args)
+
+    monkeypatch.setattr(verifier, "_cached_matches", check_match)
+    verifier._test_testcase_quantum(patches, testcase, sweep, {1, 4})
+    assert [row[2] for row in journal.skips] == [[2, 3], [5, 6]]
+    assert [row["members"] for row in journal.records] == [[1, 4]]
+    assert sweep.remaining == 0
 
 
 @pytest.mark.parametrize("branch,baseline,outcome,observation,hard", [

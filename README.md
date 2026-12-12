@@ -25,6 +25,13 @@ git submodule update --init --recursive
 uv sync --locked
 ```
 
+When upgrading, rebuild the tracer and rerun setup for cached workdirs, including
+patch-zero generation. The runtime table is now `brpatches.sbsv` (v3); old JSON
+manifests and evidence bound to them cannot be renamed or reused as v3. Keep old
+runs intact and regenerate dependent captures and prepared datasets separately.
+Concrete feedback now uses per-case `.sbsv` journals; readers can still read
+legacy `.jsonl` journals when no SBSV file exists.
+
 Verify the CLI installation:
 ```sh
 uv run binradar --help

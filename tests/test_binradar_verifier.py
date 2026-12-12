@@ -159,7 +159,7 @@ def _identity_runner(tmp_path, entries=None, *, artifact="brpatched"):
     from binradar.binradar_taosc_predicates import write_runtime_predicates, PredicateFamily
     publish_artifact_observations(binary, original)
     if artifact == "brcached":
-        write_runtime_predicates(tmp_path / "brpatches.json", PredicateFamily.GENERIC_ERM, [])
+        write_runtime_predicates(tmp_path / "brpatches.sbsv", PredicateFamily.GENERIC_ERM, [])
     data = {"version": 1,
             "artifact-sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
             "original-sha256": hashlib.sha256(original.read_bytes()).hexdigest(),
@@ -286,7 +286,7 @@ def test_cached_runner_rejects_incomplete_or_wrong_identity_capture(tmp_path, mo
     text_id = 1 if defect == "text-id" else 0
     monkeypatch.setattr(runner, "_test_with_capture", lambda *args, **kwargs: (
         observed, f"[patch] [id {text_id}] [br 0]\n".encode(), raw))
-    predicates.write_runtime_predicates(tmp_path / "brpatches.json", predicates.PredicateFamily.GENERIC_ERM, [])
+    predicates.write_runtime_predicates(tmp_path / "brpatches.sbsv", predicates.PredicateFamily.GENERIC_ERM, [])
     actual, cached = runner.test_with_cached(5, "=p0p0", "input")
     assert actual is observed
     assert cached is None

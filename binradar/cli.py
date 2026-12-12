@@ -21,6 +21,7 @@ from . import binradar_baseline
 from . import binradar_config
 from . import binradar_feedback
 from .binradar_feedback_capture import write_mutation_context
+from .binradar_taosc_predicates import RUNTIME_MANIFEST_NAME
 from . import binradar_fuzzer
 from . import binradar_minimizer
 from . import binradar_pipeline
@@ -2670,7 +2671,7 @@ def main():
     elif candidate_set.status == "all-expanded":
         logger.info(
             f"--target-patches all: the .brcached artifact and "
-            f"brpatches.json cover all {candidate_set.filtered_total} "
+            f"{RUNTIME_MANIFEST_NAME} cover all {candidate_set.filtered_total} "
             f"setup-filter survivors; running the full set (the .brpatched "
             f"artifact compiles only the top "
             f"{candidate_set.compiled_total})")

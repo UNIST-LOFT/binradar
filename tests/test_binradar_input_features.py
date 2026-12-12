@@ -19,7 +19,17 @@ from binradar import binradar_verifier as verifier
 from binradar.binradar_taosc_predicates import (
     CACHED_SNAPSHOT_HEADER as HEADER, CACHED_SNAPSHOT_MAGIC as MAGIC,
     CACHED_SNAPSHOT_REGS as REGS, CACHED_SNAPSHOT_CLAMPS as CLAMPS,
+    PredicateFamily, PredicateRecord, parse_predicate_descriptor, write_runtime_predicates,
 )
+
+
+def _write_manifest(workdir, kind="generic-erm", descriptors=("p0", "p1"), *, observation=None):
+    path = workdir / "brpatches.sbsv"
+    write_runtime_predicates(
+        path, PredicateFamily(kind),
+        [PredicateRecord(idx, idx, descriptor, parse_predicate_descriptor(descriptor))
+         for idx, descriptor in enumerate(descriptors, start=1)], observation)
+    return path
 
 
 def _record(*, flags=0, branch=0, patch_id=0, stack=b""):
@@ -44,11 +54,7 @@ def runner(tmp_path, monkeypatch):
             "original-sha256": hashlib.sha256(original).hexdigest(),
             "instructions": [{"relocated": 0x9000, "original": 0x1000}],
         }))
-    (tmp_path / "brpatches.json").write_text(json.dumps({
-        "version": 2, "observation": {"schema_version": 1, "count": 0, "plan_sha256": "0" * 64, "plan_crc32": 0}, "kind": "generic-erm", "predicates": [
-            {"id": 1, "source_line": 1, "descriptor": "p0"},
-            {"id": 2, "source_line": 2, "descriptor": "p1"}],
-    }))
+    _write_manifest(tmp_path)
     from binradar.observation_plan import publish_artifact_observations
     for suffix in ("brpatched", "brcached"):
         publish_artifact_observations(tmp_path / ("target." + suffix), tmp_path / "target.orig")
@@ -62,14 +68,25 @@ def runner(tmp_path, monkeypatch):
 
 
 def test_cached_admission_rejects_full_plan_identity_mismatch(runner):
-    manifest = Path(runner.dir) / "brpatches.json"
-    data = json.loads(manifest.read_text())
-    data["observation"] = {"schema_version": 1, "count": 1, "plan_sha256": "a" * 64, "plan_crc32": 19}
-    manifest.write_text(json.dumps(data))
+    manifest = _write_manifest(Path(runner.dir), observation={
+        "schema_version": 1, "count": 1, "plan_sha256": "a" * 64, "plan_crc32": 19,
+    })
     admitted = verifier.load_cached_predicate_set(manifest, Path(runner.cached_binary()),
         runner.patch_kind, runner.brcache_stack_size, [1])
     assert admitted.predicates is None
     assert "observation plan hash mismatch" in admitted.reason
+
+
+def test_cached_execution_rechecks_replaced_manifest_before_launch(runner):
+    table = Path(runner.dir) / "brpatches.sbsv"
+    admitted = verifier.load_cached_predicate_set(
+        table, Path(runner.cached_binary()), runner.patch_kind, 0, [1])
+    assert admitted.predicates is not None
+    _write_manifest(Path(runner.dir), observation={
+        "schema_version": 1, "count": 1, "plan_sha256": "a" * 64, "plan_crc32": 19,
+    })
+    with pytest.raises(ValueError, match="observation plan hash mismatch"):
+        runner.test_with_cached(1, admitted.predicates[1], "input")
 
 
 def test_cached_admission_rejects_artifact_binding_mismatch(runner):
@@ -77,7 +94,7 @@ def test_cached_admission_rejects_artifact_binding_mismatch(runner):
     data = json.loads(sidecar.read_text())
     data["artifact_sha256"] = "f" * 64
     sidecar.write_text(json.dumps(data))
-    admitted = verifier.load_cached_predicate_set(Path(runner.dir) / "brpatches.json",
+    admitted = verifier.load_cached_predicate_set(Path(runner.dir) / "brpatches.sbsv",
         Path(runner.cached_binary()), runner.patch_kind, runner.brcache_stack_size, [1])
     assert admitted.predicates is None
     assert "identity mismatch" in admitted.reason
@@ -235,7 +252,7 @@ def test_missing_candidate_resolves_capability_once(runner, monkeypatch):
     with features.BaselineFeatureCollector(runner, [3]) as collector:
         assert collector.binary.endswith(".brpatched")
         assert collector.patch_reason.startswith("missing-runtime-patch-ids")
-        (Path(runner.dir) / "brpatches.json").unlink()
+        (Path(runner.dir) / "brpatches.sbsv").unlink()
         result = collector.run("input")
         assert result.coverage_reason == "none"
 
@@ -290,10 +307,7 @@ def test_neutral_capture_requires_family_and_exact_stack(
         runner, monkeypatch, kind, descriptor, flags, stack, reason):
     runner.patch_kind = kind
     runner.brcache_stack_size = 8
-    (Path(runner.dir) / "brpatches.json").write_text(json.dumps({
-        "version": 2, "observation": {"schema_version": 1, "count": 0, "plan_sha256": "0" * 64, "plan_crc32": 0}, "kind": kind, "predicates": [
-            {"id": 1, "source_line": 1, "descriptor": descriptor}],
-    }))
+    _write_manifest(Path(runner.dir), kind, [descriptor])
     _child(runner, monkeypatch, capture=_record(flags=flags, stack=stack))
     with features.BaselineFeatureCollector(runner, [1]) as collector:
         result = collector.run("input")
