@@ -1431,7 +1431,7 @@ def test_real_resident_protocol_reports_ready_after_finish(
     "missing-oracle", "unsupported-boundary", "unsupported-external-state", "timeout", "predicate-trap",
     "predicate-trap-timeout", "predicate-trap-unsupported", "corrupt-predicate-trap",
     "corrupt-text-predicate-trap", "many-hits-normal", "many-hits-timeout",
-    "many-hits-predicate-trap",
+    "many-hits-predicate-trap", "site-miss-limit", "site-miss-disabled",
 ])
 def test_real_resident_ignored_observations_never_admit_capture_or_cache(tmp_path, failure):
     """A harmless instrumented guest retains a real global mutation.
@@ -1455,6 +1455,9 @@ typedef unsigned long word;
 /* Concrete nonzero scalars are not primitive mutation sources without taint.
  * A zero word is admitted by the existing null-pointer observation lane. */
 volatile word observed_value = 0;
+#ifdef REPLAY_SITE_MISS
+volatile word extra_sources[3];
+#endif
 static long host_call(long number, long a, long b, long c) {
     long result;
     __asm__ volatile("syscall" : "=a"(result)
@@ -1500,6 +1503,11 @@ __asm__(
     "mov (%rsp),%rdi\nlea 16(%rsp,%rdi,8),%rdi\ncall prepare\nud2\n"
     "replay_entry:\nmov %rdi,%r12\nmov %rsi,%r13\nmov %rdx,%r14\n"
     "mov observed_value(%rip),%r15\n"
+#ifdef REPLAY_SITE_MISS
+    /* Observe several independent globals, but never visit the patch. */
+    "mov extra_sources(%rip),%rax\nmov extra_sources+8(%rip),%rax\n"
+    "mov extra_sources+16(%rip),%rax\nud2\n"
+#endif
     "mov %rax,branch_record+40(%rip)\nmov %rbx,branch_record+48(%rip)\n"
     "mov %rcx,branch_record+56(%rip)\nmov %rdx,branch_record+64(%rip)\n"
     "mov %rsi,branch_record+72(%rip)\nmov %rdi,branch_record+80(%rip)\n"
@@ -1567,6 +1575,9 @@ __asm__(
     guest = tmp_path / "ignored-replay"
     command = ["cc", "-nostdlib", "-static", "-no-pie", "-fno-stack-protector",
                "-fno-builtin", "-O0", "-o", str(guest), str(source)]
+    site_miss = failure.startswith("site-miss-")
+    if site_miss:
+        command.insert(1, "-DREPLAY_SITE_MISS")
     if failure == "missing-oracle":
         command.insert(1, "-DREPLAY_NO_ORACLE")
     if failure == "unsupported-boundary":
@@ -1612,12 +1623,29 @@ __asm__(
         "BINRADAR_REPLAY_SERVER": "1", "BINRADAR_REPLAY_DIR": str(replay_dir),
         "BRCACHE_STACK_SIZE": "8",
     }
+    if site_miss:
+        env["BINRADAR_REPLAY_NO_OBSERVATION_LIMIT"] = "1" if failure == "site-miss-limit" else "0"
     (tmp_path / "feedback").mkdir()
     with binradar_runtime.PhaseSession("binradar", 30) as session:
         session.shared_memory(env, include_patch_key=True)
         executor = session.start_tracer(
             mode="binradar", env=env, workdir=str(tmp_path), rundir=str(tmp_path),
             binary=str(guest), test_cmd="", testcase="/dev/null", replay_mode=True)
+        if site_miss:
+            baseline = executor.run()
+            assert not baseline.terminal and baseline.remaining_plans > 1, log.read_text()
+            miss = executor.run()
+            assert miss.attempt_result == binradar_runtime.AttemptResult.NO_OBSERVATION
+            assert miss.remaining_plans == baseline.remaining_plans - 1
+            expected = (binradar_runtime.StopReason.NO_OBSERVATION_LIMIT
+                        if failure == "site-miss-limit" else binradar_runtime.StopReason.CONTINUE)
+            assert miss.stop_reason == expected
+            assert executor.finish_generation() == {
+                "mutation_ids": [], "retained_mutations": 0, "remaining_plans": miss.remaining_plans}
+            executor.shutdown_replay()
+            assert executor.process.wait(timeout=10) == 0
+            assert not list((tmp_path / "feedback").glob("*.brch"))
+            return
         generation_runs = 0
         for _ in range(8):
             summary = executor.run()

@@ -326,6 +326,21 @@ def test_setup_rejects_non_native_replay_child_timeout(tmp_path, value):
         binradar_setup.create_binradar_env(tmp_path, config, workdir)
 
 
+@pytest.mark.parametrize("value", ["", "-1", "+1", " 1", "1 ", "1.5", "0x10", "2147483648",
+                                   "18446744073709551616"])
+def test_generation_rejects_invalid_replay_miss_limit_before_build(tmp_path, value):
+    configdir, workdir = _concrete_subject(tmp_path)
+    (configdir / "patch-format").write_text("ERM generic")
+    (configdir / "destinations").write_text("401040\n")
+    (configdir / "stack-size").write_text("0")
+    with (configdir / "config.env").open("a") as stream:
+        stream.write(f'BINRADAR_REPLAY_NO_OBSERVATION_LIMIT="{value}"\n')
+    with pytest.raises(ValueError, match="BINRADAR_REPLAY_NO_OBSERVATION_LIMIT"):
+        binradar_setup._generate_binradar(configdir, workdir)
+    assert not (workdir / "generate-binradar.env").exists()
+    assert not (workdir / "benign.brcached").exists()
+
+
 def test_setup_rejects_fractional_forkserver_child_cap(tmp_path):
     workdir, _ = _prepare_workdir(tmp_path, "")
     config = tmp_path / "config.env"
@@ -617,6 +632,7 @@ def test_generate_binradar_builds_patchless_capture(
         stream.write('BRPATCHED_E9_EXCLUDE_RANGES="stale"\n'
                      'BRCACHED_E9_RELOCATED_CALL_JUMPS="stale"\n'
                      'TAOSC_TOTAL_PATCHES="99"\n'
+                     'BINRADAR_REPLAY_NO_OBSERVATION_LIMIT="65"\n'
                      'BINRADAR_CONCRETE_INPUT_SCHEDULE="stale"\n')
     protected = {
         "binradar.env": b"existing ordinary environment",
@@ -641,6 +657,7 @@ def test_generate_binradar_builds_patchless_capture(
     assert saved["BINRADAR_GENERATE_CONCRETE"] == "0"
     assert saved["BINRADAR_FEEDBACK_MODE"] == "1"
     assert saved["BRCACHE_STACK_SIZE"] == str(stack_size)
+    assert saved["BINRADAR_REPLAY_NO_OBSERVATION_LIMIT"] == "65"
     assert all(saved[key] == "0" for key in (
         "TOTAL_PATCHES", "BRPATCHED_TOTAL_PATCHES", "FILTER_TOTAL_PATCHES"))
     assert not {"BRPATCHED_E9_EXCLUDE_RANGES", "TAOSC_TOTAL_PATCHES",

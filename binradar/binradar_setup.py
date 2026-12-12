@@ -28,6 +28,7 @@ from .observation_plan import (
 )
 from .binradar_config import (
     resolve_concrete_input_schedule,
+    resolve_replay_no_observation_limit,
     validate_original_baseline,
 )
 from . import binradar_verifier
@@ -1749,6 +1750,7 @@ def _prepare_original_settings(
         configdir: Path, workdir: Path, env: Dict[str, str],
         patch_location_file: Path) -> None:
     _validate_setup_timeouts(env)
+    resolve_replay_no_observation_limit(env)
     for key in ("POC_INPUT", "POC_DIR", "BINARY", "TEST_CMD"):
         if key not in env or (key != "TEST_CMD" and not env[key].strip()):
             raise ValueError(f"{key} not found or empty in config.env")

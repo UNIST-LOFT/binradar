@@ -207,6 +207,7 @@ def test_controlled_environment_keeps_policy_and_drops_descriptors():
         "BINRADAR_PATCH_CACHE_ENABLE": "1",
         "BINRADAR_PATCH_SHM_KEY": "0x1234",
         "BINRADAR_PATCH_CNT": "30",
+        "BINRADAR_REPLAY_NO_OBSERVATION_LIMIT": "65",
         "BINRADAR_EVIDENCE_FILE": "/w/binradar.br",
         "BINRADAR_TRACER_LOG_FILE": "/w/binradar-tracer-msg.log",
         "BINRADAR_PROBE_FILE": "/w/probe.sbsv",
@@ -228,6 +229,7 @@ def test_controlled_environment_keeps_policy_and_drops_descriptors():
                 "BINRADAR_PATCH_FD_R", "PATCH_CACHED_FD",
                 "BINRADAR_PATCH_CACHE_ENABLE", "BINRADAR_PATCH_SHM_KEY",
                 "BINRADAR_PATCH_CNT", "BINRADAR_EVIDENCE_FILE",
+                "BINRADAR_REPLAY_NO_OBSERVATION_LIMIT",
                 "BINRADAR_TRACER_LOG_FILE", "BINRADAR_PROBE_FILE",
                 "AFL_QEMU_INST_RANGES", "TAOSC_PRED"):
         assert key not in env, key

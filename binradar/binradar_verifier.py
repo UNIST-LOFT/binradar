@@ -1040,6 +1040,7 @@ class BinRadarQemuRunner:
     def get_env_for_exec(self, patch_id: str, patch_fd: Optional[int] = None,
                          binary: Optional[str] = None) -> Dict[str, str]:
         env = os.environ.copy()
+        env.pop("BINRADAR_REPLAY_NO_OBSERVATION_LIMIT", None)
         # env["LC_ALL"] = "C"
         env["AFL_USE_QASAN"] = "1"
         selected_binary = binary if binary is not None else self.patched_binary()

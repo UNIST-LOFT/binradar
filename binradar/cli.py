@@ -1201,6 +1201,7 @@ class BinRadarExecutor:
         tracer_env["BINRADAR_REPLAY_SERVER"] = "0"
         tracer_env.pop("BINRADAR_REPLAY_CANCEL_FD", None)
         tracer_env.pop("BINRADAR_REPLAY_DIR", None)
+        tracer_env.pop("BINRADAR_REPLAY_NO_OBSERVATION_LIMIT", None)
         tracer_env["BINRADAR_OSPREY_ENABLE"] = "0"
         # The probe runs the unpatched original binary; a mutated scalar would
         # corrupt the fault-address observation this path exists to produce.

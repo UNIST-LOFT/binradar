@@ -9,6 +9,7 @@ from . import binradar_utils
 from . import binradar_verifier
 
 FORKSERVER_CHILD_TIMEOUT_DEFAULT = 900
+REPLAY_NO_OBSERVATION_LIMIT_DEFAULT = 64
 SYMBOLIC_MUTATION_MODE_DEFAULT = "off"
 SYMBOLIC_MUTATION_MODES = ("off", "shadow", "boundary")
 # Concrete testcase ordering is independent of symbolic mutation scheduling.
@@ -136,11 +137,20 @@ def parse_bounded_unsigned_decimal(name: str, value: object,
     if not text or not all(character in "0123456789" for character in text):
         raise ValueError(
             f"invalid {name} {value!r}; expected an unsigned decimal integer")
-    parsed = int(text, 10)
-    if parsed > maximum:
+    # Check the range before integer conversion, including values longer
+    # than Python's decimal conversion limit and arbitrary leading zeroes.
+    digits = text.lstrip("0") or "0"
+    bound = str(maximum)
+    if len(digits) > len(bound) or (len(digits) == len(bound) and digits > bound):
         raise ValueError(
-            f"{name} {parsed} exceeds the supported maximum {maximum}")
-    return parsed
+            f"{name} {digits} exceeds the supported maximum {maximum}")
+    return int(digits, 10)
+
+
+def resolve_replay_no_observation_limit(env: Mapping[str, str]) -> int:
+    key = "BINRADAR_REPLAY_NO_OBSERVATION_LIMIT"
+    return parse_bounded_unsigned_decimal(
+        key, env.get(key, REPLAY_NO_OBSERVATION_LIMIT_DEFAULT), 2 ** 31 - 1)
 
 
 def resolve_symbolic_budgets(
@@ -230,6 +240,7 @@ class RunConfig:
     generate_binradar: bool = False
     replay_server: bool = False
     replay_child_timeout: int = 60
+    replay_no_observation_limit: int = REPLAY_NO_OBSERVATION_LIMIT_DEFAULT
 
     def __post_init__(self) -> None:
         if self.replay_server and not self.generate_binradar:
@@ -345,6 +356,7 @@ class RunConfig:
             replay_server=env.get("BINRADAR_REPLAY_SERVER", "0") == "1",
             forkserver_child_timeout=child_timeout,
             replay_child_timeout=replay_timeout,
+            replay_no_observation_limit=resolve_replay_no_observation_limit(env),
             qemu_exec_timeout=binradar_utils.parse_positive_timeout(
                 "BINRADAR_QEMU_EXEC_TIMEOUT", env.get(
                     "BINRADAR_QEMU_EXEC_TIMEOUT",
@@ -401,6 +413,9 @@ def build_base_environment(config: RunConfig, plt_info_file: str) -> dict[str, s
         environment["SOLVER_TIMEOUT"] = str(int(config.timeout * 1000))
     environment.update(config.retained_environment)
     environment["BINRADAR_REPLAY_SERVER"] = "1" if config.replay_server else "0"
+    if config.replay_server:
+        environment["BINRADAR_REPLAY_NO_OBSERVATION_LIMIT"] = str(
+            config.replay_no_observation_limit)
     if config.generate_binradar:
         environment.update({
             "BINRADAR_GENERATE_BINRADAR": "1",
@@ -418,6 +433,7 @@ def build_worker_environment(
     """Build the config consumed by verifier, minimizer, and fuzzer workers."""
     environment = dict(dynamic_environment)
     environment.pop("BINRADAR_REPLAY_CHILD_TIMEOUT", None)
+    environment.pop("BINRADAR_REPLAY_NO_OBSERVATION_LIMIT", None)
     environment.update({
         "BINRADAR_OUTDIR": config.outdir,
         "BINRADAR_TIMEOUT": str(config.timeout),
@@ -468,6 +484,9 @@ def build_phase_environment(
     environment = dict(
         os.environ if inherited_environment is None else inherited_environment)
     environment.update(base_environment)
+    if (mode != "binradar" or base_environment.get("BINRADAR_REPLAY_SERVER") != "1"
+            or "BINRADAR_REPLAY_NO_OBSERVATION_LIMIT" not in base_environment):
+        environment.pop("BINRADAR_REPLAY_NO_OBSERVATION_LIMIT", None)
     # Only resident BINRADAR startup enables this, after ordinary preflight.
     environment["BINRADAR_REPLAY_SERVER"] = "0"
     environment.pop("BINRADAR_REPLAY_CANCEL_FD", None)

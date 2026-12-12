@@ -62,6 +62,45 @@ def test_get_env_gates_osprey_by_mode(monkeypatch, executor, mode, expected_ospr
         assert env["E9_RELOCATED_CALL_JUMPS"] == ""
 
 
+@pytest.mark.parametrize("value,expected", [(None, 64), ("0", 0), ("065", 65),
+                                             ("2147483647", 2147483647)])
+@pytest.mark.parametrize("resident", [False, True])
+def test_replay_miss_limit_is_frozen_only_for_resident_generation(
+        executor, monkeypatch, value, expected, resident):
+    instance, run_dir = executor
+    key = "BINRADAR_REPLAY_NO_OBSERVATION_LIMIT"
+    monkeypatch.setenv(key, "999")
+    env = dict(instance.config, BINRADAR_OUTDIR=str(run_dir / "out"),
+               BINRADAR_TIMEOUT="60", POC_INPUT="poc", BINRADAR_GENERATE_BINRADAR="1",
+               BINRADAR_PATCH_KIND="generic-erm", BINRADAR_REPLAY_SERVER=str(int(resident)))
+    if value is not None:
+        env[key] = value
+    config = binradar_config.RunConfig.from_environment(instance.workdir, env)
+    env[key] = "123"
+    instance.config = binradar_config.build_base_environment(config, "unused-plt")
+    assert config.replay_no_observation_limit == expected
+    assert key not in binradar_config.build_worker_environment(config, instance.config)
+    for mode in ("binradar", "directed", "fuzzolic", "probe"):
+        phase = _phase_env(instance, mode, run_dir)
+        if resident and mode == "binradar":
+            assert phase[key] == str(expected)
+        else:
+            assert key not in phase
+
+
+@pytest.mark.parametrize("value", ["", "-1", "+1", " 1", "1 ", "1.5", "0x10", "1_0", "１２",
+                                   "2147483648", "18446744073709551616"])
+def test_invalid_replay_miss_limit_fails_before_executor_preparation(tmp_path, value):
+    key = "BINRADAR_REPLAY_NO_OBSERVATION_LIMIT"
+    env = {"BINRADAR_OUTDIR": str(tmp_path / "out"), "BINRADAR_TIMEOUT": "60",
+           "BINARY": "bin", "POC_INPUT": "poc", "TEST_CMD": "@@", "PATCH_LOC": "0x1000",
+           "BINRADAR_GENERATE_BINRADAR": "1", "BINRADAR_PATCH_KIND": "generic-erm",
+           "BINRADAR_REPLAY_SERVER": "1", key: value}
+    with pytest.raises(ValueError, match=key):
+        binradar.BinRadarExecutor.from_env(str(tmp_path), env)
+    assert not (tmp_path / "out").exists()
+
+
 def test_binradar_disables_trace_artifact(executor):
     instance, run_dir = executor
     env = _phase_env(instance, "binradar", run_dir)
@@ -150,9 +189,11 @@ def test_probe_tracer_cannot_inherit_osprey(monkeypatch, tmp_path):
     monkeypatch.setattr(binradar.binradar_utils, "execute", execute)
     monkeypatch.setenv("BINRADAR_OSPREY_ENABLE", "1")
     monkeypatch.setenv("BINRADAR_MEMCHECK_POLICY", "wrong")
+    monkeypatch.setenv("BINRADAR_REPLAY_NO_OBSERVATION_LIMIT", "1")
 
     instance.run_probe()
 
+    assert "BINRADAR_REPLAY_NO_OBSERVATION_LIMIT" not in captured
     assert captured["BINRADAR_FORKSERVER_ENABLE"] == "0"
     assert captured["BINRADAR_OSPREY_ENABLE"] == "0"
     assert captured["BINRADAR_TRACE_FILE"] == "none"
