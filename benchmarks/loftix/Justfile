@@ -230,13 +230,13 @@ post-patch-list workdir=selected_patch_workdir argfile="exp.list":
         sys.exit('No selected ERM subjects to run')
     print(*eligible, sep='\n')
 
-# Run one stage for the selected ERM cohort. Provider calls require the explicit llm stage.
+# Run one stage for the selected ERM cohort. Only llm and paired authorize provider calls.
 [positional-arguments]
 post-patch stage workdir=selected_patch_workdir argfile="exp.list" jobs="1" plan_run=(workdir + "/out/observations"):
     #!/usr/bin/env bash
     set -euo pipefail
     stage=$1; work=$2; argfile=$3; jobs=$4; plan_run=$5
-    case "$stage" in plan|no-llm|llm) ;; *) echo 'Expected stage: plan, no-llm or llm' >&2; exit 2 ;; esac
+    case "$stage" in plan|no-llm|llm|paired) ;; *) echo 'Expected stage: plan, no-llm, llm or paired' >&2; exit 2 ;; esac
     [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { echo 'jobs must be a positive integer' >&2; exit 2; }
     case "/$plan_run/" in //*|*/../*) echo 'plan_run must be relative to each subject' >&2; exit 2 ;; esac
     subjects=$(just --justfile {{quote(justfile())}} post-patch-list "$work" "$argfile")

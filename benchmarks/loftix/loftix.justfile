@@ -99,8 +99,8 @@ post-patch stage workdir=selected_patch_workdir plan_run=(workdir + "/out/observ
     [[ -f "$work/patch-selection.json" ]] || { echo "Missing selection: $work/patch-selection.json" >&2; exit 1; }
     case "$stage" in
         plan) exec just binradar-plan-observations "$work" "$plan_run" ;;
-        no-llm|llm) exec just _run-synthesis "$stage" "$work" "$plan_run/observation-analysis/observation-plan.json" "post-patch-$stage" ;;
-        *) echo 'Expected stage: plan, no-llm or llm' >&2; exit 2 ;;
+        no-llm|llm|paired) exec just _run-synthesis "$stage" "$work" "$plan_run/observation-analysis/observation-plan.json" "post-patch-$stage" ;;
+        *) echo 'Expected stage: plan, no-llm, llm or paired' >&2; exit 2 ;;
     esac
 
 _run-synthesis mode workdir observation_plan run_prefix="":
@@ -114,7 +114,7 @@ _run-synthesis mode workdir observation_plan run_prefix="":
     elif [[ ! -e "$work/patch-selection.json" ]]; then args+=(--concrete-run "$work/out/br-gen-con"); fi
     prefix={{quote(run_prefix)}}
     if [[ -n "$prefix" ]]; then args+=(--run-prefix "$prefix"); fi
-    if [[ {{mode}} == llm ]]; then args+=(--rea /gnu/store/mwqz9kghrpy1jh2ny7xj2p3yw5m4slsj-taosc-llm-rea-6.8.0/bin/rea --session-feedback --provider-env "$project/.env" --pi-sdk-root "$project/thirdparty/pi"); fi
+    if [[ {{mode}} == llm || {{mode}} == paired ]]; then args+=(--rea /gnu/store/mwqz9kghrpy1jh2ny7xj2p3yw5m4slsj-taosc-llm-rea-6.8.0/bin/rea --session-feedback --provider-env "$project/.env" --pi-sdk-root "$project/thirdparty/pi"); fi
     exec uv run --project "$project" taosc-llm-run "${args[@]}"
 
 

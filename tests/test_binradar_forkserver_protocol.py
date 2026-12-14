@@ -1150,6 +1150,9 @@ def resident_audit_guest(tmp_path):
             ".data\n.balign 8\n"
             "null_path: .asciz \"/dev/null\"\n"
             "input_path: .asciz \"input\"\n"
+            f'named_path: .asciz "{tmp_path}/input"\n'
+            f'alias_path: .asciz "{tmp_path}/alias"\n'
+            f'dotted_path: .asciz "{tmp_path}/./input"\n'
             "output_path: .asciz \"output\"\n"
             "iov: .quad buffer, 1\n"
             "\n.bss\n.balign 8\nbuffer: .skip 256\n"
@@ -1228,7 +1231,7 @@ def test_real_generation_entrypoint_flood_preserves_exact_exit_count(
 @pytest.mark.parametrize("number,args,reason", [
     (186, (), "process-or-thread-identity"),
     (234, ("$-1", "$-1", "$0"), "thread-directed-signal"),
-    (257, ("$-100", "$null_path", "$0"), "post-snapshot-path-lookup"),
+    (257, ("$-100", "$output_path", "$0"), "open-failed"),
     (5, ("$2", "$after_stat"), "unaudited-fd"),
 ])
 def test_real_resident_audit_identifies_external_observations(
@@ -1251,9 +1254,117 @@ def test_real_resident_unsupported_syscall_flood_logs_only_first(resident_audit_
         {"retained": "0", "status": "unavailable", "reason": "no-retained-mutations"}]
 
 
-def _audit_open(path, flags=0):
-    return (_audit_guest_syscall(2, f"${path}", f"${flags}", "$384") +
-            "test %rax, %rax\njs audit_fail\nmov %rax, %r12\n")
+def _audit_open(path, flags=0, *, dirfd=None):
+    args = (f"${path}", f"${flags}", "$384")
+    call = (_audit_guest_syscall(2, *args) if dirfd is None else
+            _audit_guest_syscall(257, f"${dirfd}", *args))
+    return call + "test %rax, %rax\njs audit_fail\nmov %rax, %r12\n"
+
+
+@pytest.mark.parametrize("dirfd", [None, -100], ids=["open", "openat"])
+def test_real_resident_audit_reopens_named_input_and_null(
+        tmp_path, resident_audit_guest, dirfd):
+    testcase = tmp_path / "input"
+    testcase.write_bytes(b"immutable input")
+    os.utime(testcase, ns=(1_000_000_000, 2_000_000_000))
+    # The lowest free FD is reused for three distinct open descriptions.
+    # The second input open must start at zero but still project snapshot atime.
+    body = (_audit_open("named_path", os.O_CLOEXEC, dirfd=dirfd) +
+            "mov %r12, %r14\n" +
+            _audit_guest_syscall(5, "%r12", "$before_stat", result=0) +
+            _audit_guest_syscall(0, "%r12", "$buffer", "$1", result=1) +
+            _audit_guest_syscall(3, "%r12", result=0) +
+            _audit_open("null_path", os.O_RDWR | os.O_CREAT | os.O_TRUNC, dirfd=dirfd) +
+            "cmp %r12, %r14\njne audit_fail\n" +
+            _audit_guest_syscall(1, "%r12", "$buffer", "$1", result=1) +
+            _audit_guest_syscall(0, "%r12", "$buffer", "$1", result=0) +
+            _audit_guest_syscall(16, "%r12", "$0x5401", "$buffer", result=-25) +
+            _audit_guest_syscall(3, "%r12", result=0) +
+            _audit_open("named_path", dirfd=dirfd) +
+            "cmp %r12, %r14\njne audit_fail\n" +
+            _audit_guest_syscall(8, "%r12", "$0", "$1", result=0) +
+            _audit_guest_syscall(0, "%r12", "$buffer", "$1", result=1) +
+            "cmpb $105, buffer(%rip)\njne audit_fail\n" +
+            _audit_guest_syscall(5, "%r12", "$after_stat", result=0) +
+            "mov $before_stat, %rsi\nmov $after_stat, %rdi\n"
+            "mov $18, %ecx\ncld\nrepe cmpsq\njne audit_fail\n" +
+            _audit_guest_syscall(1, "%r12", "$buffer", "$1", result=-9) +
+            _audit_guest_syscall(3, "%r12", result=0))
+    text = resident_audit_guest("", body, testcase=str(testcase))
+    _assert_resident_audit_supported(text)
+    assert not _audit_log_events(text, "replay", "restore-failed")
+
+
+@pytest.mark.parametrize("kind", [
+    "hardlink", "symlink", "configured-symlink", "relative", "dotted", "unrelated",
+    "writable", "nonblocking", "unknown-flag", "dirfd", "null-alias",
+])
+def test_real_resident_audit_rejects_open_aliases_and_flags(
+        tmp_path, resident_audit_guest, kind):
+    testcase = tmp_path / "input"
+    testcase.write_bytes(b"immutable input")
+    alias = tmp_path / "alias"
+    path = "alias_path"
+    flags = 0
+    if kind == "hardlink":
+        alias.hardlink_to(testcase)
+    elif kind in ("symlink", "configured-symlink", "null-alias"):
+        alias.symlink_to("/dev/null" if kind == "null-alias" else testcase)
+        if kind == "configured-symlink":
+            testcase = alias
+    elif kind == "unrelated":
+        alias.write_bytes(b"unrelated mutable output")
+    else:
+        path = {"relative": "input_path", "dotted": "dotted_path"}.get(kind, "named_path")
+        # The unknown bit is discarded by QEMU's target-to-host translation;
+        # accepting the host F_GETFL value alone would incorrectly admit it.
+        flags = {"writable": os.O_RDWR, "nonblocking": os.O_NONBLOCK,
+                 "unknown-flag": 0x40000000}.get(kind, 0)
+    body = _audit_open(path, flags, dirfd=17 if kind == "dirfd" else -100)
+    text = resident_audit_guest("", body, testcase=str(testcase))
+    violations = _audit_log_events(text, "replay", "unsupported-syscall")
+    assert [int(row["nr"]) for row in violations] == [257], text
+    assert int(violations[0]["ret"]) >= 0
+
+
+def test_real_resident_audit_rechecks_closed_path_after_child(
+        tmp_path, resident_audit_guest):
+    testcase = tmp_path / "input"
+    testcase.write_bytes(b"immutable input")
+    body = (_audit_open("named_path") +
+            _audit_guest_syscall(3, "%r12", result=0) +
+            _audit_guest_syscall(82, "$named_path", "$alias_path", result=0))
+    text = resident_audit_guest("", body, testcase=str(testcase))
+    # The child's unsupported rename is independent of the parent's check
+    # after wait. No subsequent syscall or CASE is needed to notice the loss.
+    assert _audit_log_events(text, "replay", "unsupported-syscall")[0]["nr"] == "82"
+    assert _audit_log_events(text, "replay", "restore-failed")[0]["reason"] == "named-testcase-changed"
+
+
+@pytest.mark.parametrize("kind,number,result", [
+    ("stale", 0, -9), ("read", 0, -14), ("stat", 5, -14), ("seek", 8, -22),
+    ("setfd", 72, 0), ("setfl", 72, 0), ("rebind", 33, None),
+])
+def test_real_resident_audit_rejects_invalid_reopened_fd_operations(
+        tmp_path, resident_audit_guest, kind, number, result):
+    testcase = tmp_path / "input"
+    testcase.write_bytes(b"immutable input")
+    body = _audit_open("named_path")
+    if kind == "stale":
+        body += _audit_guest_syscall(3, "%r12", result=0)
+    if kind == "rebind":
+        body += "mov %r12, %r14\n" + _audit_open("null_path")
+    args = {"stale": ("$buffer", "$1"), "read": ("$0", "$1"), "stat": ("$0",),
+            "seek": ("$-1", "$0"), "setfd": ("$2", "$1"), "setfl": ("$4", "$0x800"),
+            "rebind": ("%r14",)}
+    body += _audit_guest_syscall(number, "%r12", *args[kind], result=result)
+    if kind == "rebind":
+        body += "cmp %r14, %rax\njne audit_fail\n"
+    # A later genuine allowed open must not erase the earlier violation.
+    body += _audit_open("null_path")
+    text = resident_audit_guest("", body, testcase=str(testcase))
+    violations = _audit_log_events(text, "replay", "unsupported-syscall")
+    assert [int(row["nr"]) for row in violations] == [number], text
 
 
 @pytest.mark.parametrize("number,args", [
@@ -1558,6 +1669,7 @@ def test_real_resident_protocol_reports_ready_after_finish(
     "predicate-trap-timeout", "predicate-trap-unsupported", "corrupt-predicate-trap",
     "corrupt-text-predicate-trap", "many-hits-normal", "many-hits-timeout",
     "many-hits-predicate-trap", "site-miss-limit", "site-miss-disabled",
+    "reopen-replaced", "reopen-content", "reopen-symlink",
 ])
 def test_real_resident_ignored_observations_never_admit_capture_or_cache(tmp_path, failure):
     """A harmless instrumented guest retains a real global mutation.
@@ -1581,6 +1693,9 @@ typedef unsigned long word;
 /* Concrete nonzero scalars are not primitive mutation sources without taint.
  * A zero word is admitted by the existing null-pointer observation lane. */
 volatile word observed_value = 0;
+#ifdef REPLAY_TESTCASE
+const char testcase_path[] = REPLAY_TESTCASE;
+#endif
 #ifdef REPLAY_SITE_MISS
 volatile word extra_sources[3];
 #endif
@@ -1642,11 +1757,20 @@ __asm__(
     "mov %r10,branch_record+120(%rip)\nmov %r11,branch_record+128(%rip)\n"
     "mov %r12,branch_record+136(%rip)\nmov %r13,branch_record+144(%rip)\n"
     "mov %r14,branch_record+152(%rip)\nmov %r15,branch_record+160(%rip)\n"
+#ifdef REPLAY_TESTCASE
+    /* Both generation and CASE must read the first byte from a fresh FD.
+     * Nothing remains open in the child when it emits its capture. */
+    "mov $257,%eax\nmov $-100,%edi\nlea testcase_path(%rip),%rsi\nxor %edx,%edx\nsyscall\n"
+    "test %rax,%rax\njs replay_fail\nmov %rax,%rdi\n"
+    "xor %eax,%eax\nsub $8,%rsp\nmov %rsp,%rsi\nmov $1,%edx\nsyscall\n"
+    "cmp $1,%rax\njne replay_fail\ncmpb $105,(%rsp)\njne replay_fail\nadd $8,%rsp\n"
+    "mov $3,%eax\nsyscall\ntest %rax,%rax\njnz replay_fail\n"
+#endif
 #ifdef REPLAY_TRAP
     "mov (%r14),%eax\nmov %eax,branch_record+8(%rip)\n"
     "add $48,%al\nmov %al,patch_row+12(%rip)\n"
     "cmpl $0,(%r14)\nje replay_emit\n"
-#ifdef REPLAY_MANY_HITS
+#if defined(REPLAY_MANY_HITS) || defined(REPLAY_TESTCASE)
     "movl $1,branch_record+12(%rip)\nmovb $49,patch_row+19(%rip)\n"
 #endif
     "cmpb $47,16(%r14)\njne replay_emit\n" /* /p1p0, not guard-first AND */
@@ -1670,7 +1794,7 @@ __asm__(
 #endif
 #ifdef REPLAY_TRAP
     "cmpl $0,(%r14)\nje replay_exit\n"
-#ifdef REPLAY_MANY_NORMAL
+#if defined(REPLAY_MANY_NORMAL) || defined(REPLAY_TESTCASE)
     "xor %edi,%edi\nmov $60,%eax\nsyscall\n"
 #elif defined(REPLAY_CORRUPT)
     "mov $1,%eax\nmov %r13,%rdi\nlea branch_record(%rip),%rsi\nmov $1,%edx\nsyscall\n"
@@ -1701,6 +1825,13 @@ __asm__(
     guest = tmp_path / "ignored-replay"
     command = ["cc", "-nostdlib", "-static", "-no-pie", "-fno-stack-protector",
                "-fno-builtin", "-O0", "-o", str(guest), str(source)]
+    reopen = failure.startswith("reopen-")
+    testcase = Path("/dev/null")
+    if reopen:
+        testcase = tmp_path / "data" / "input"
+        testcase.parent.mkdir()
+        testcase.write_bytes(b"immutable input")
+        command[1:1] = ["-DREPLAY_TRAP", f'-DREPLAY_TESTCASE="{testcase}"']
     site_miss = failure.startswith("site-miss-")
     if site_miss:
         command.insert(1, "-DREPLAY_SITE_MISS")
@@ -1739,7 +1870,7 @@ __asm__(
         "BINRADAR_REPLAY_CHILD_TIMEOUT": "1",
         "BINRADAR_MEMCHECK_ENABLE": "1",
         "BINRADAR_TRACE_FILE": "none", "BINRADAR_TRACER_LOG_FILE": str(log),
-        "SYMBOLIC_INJECT_INPUT_MODE": "FROM_FILE", "SYMBOLIC_TESTCASE_NAME": "/dev/null",
+        "SYMBOLIC_INJECT_INPUT_MODE": "FROM_FILE", "SYMBOLIC_TESTCASE_NAME": str(testcase),
         "BINRADAR_PATCH_CNT": "0", "BINRADAR_PATCH_CACHE_ENABLE": "1",
         "BINRADAR_PATCH_MANIFEST": str(manifest),
         "BINRADAR_EVIDENCE_FILE": str(tmp_path / "binradar.br"),
@@ -1754,7 +1885,7 @@ __asm__(
         session.shared_memory(env, include_patch_key=True)
         executor = session.start_tracer(
             mode="binradar", env=env, workdir=str(tmp_path), rundir=str(tmp_path),
-            binary=str(guest), test_cmd="", testcase="/dev/null", replay_mode=True)
+            binary=str(guest), test_cmd="", testcase=str(testcase), replay_mode=True)
         if site_miss:
             baseline = executor.run()
             assert not baseline.terminal and baseline.remaining_plans > 1, log.read_text()
@@ -1803,6 +1934,42 @@ __asm__(
         assert info["mutation_ids"], log.read_text()
         assert info["retained_mutations"] == len(info["mutation_ids"]) == summary.retained_mutations
         before = set(replay_dir.iterdir()) if replay_dir.exists() else set()
+        if reopen:
+            mutation = info["mutation_ids"][0]
+            for candidate, source, outcome in (
+                    ("p0", "cache", binradar_runtime.ReplayOutcome.TARGET_CRASH),
+                    ("p1", "executed", binradar_runtime.ReplayOutcome.NORMAL),
+                    ("p1", "cache", binradar_runtime.ReplayOutcome.NORMAL)):
+                result = executor.request_replay_case(mutation, candidate, 5)
+                assert result.source == source and result.outcome == outcome, log.read_text()
+                assert result.capture is not None
+            admitted = set(replay_dir.iterdir())
+            if failure == "reopen-symlink":
+                # Same inode and metadata through a different parent binding.
+                # Restoring the name after detection must not restore trust.
+                saved = testcase.parent.rename(tmp_path / "original")
+                testcase.parent.symlink_to(saved, target_is_directory=True)
+            elif failure == "reopen-replaced":
+                replacement = tmp_path / "replacement"
+                replacement.write_bytes(testcase.read_bytes())
+                replacement.replace(testcase)
+            else:
+                testcase.write_bytes(b"different bytes")
+            for candidate in ("p1", "p0", "Op1p0"):
+                result = executor.request_replay_case(mutation, candidate, 5)
+                assert result.outcome == binradar_runtime.ReplayOutcome.IGNORED
+                assert result.reason == binradar_runtime.ReplayReason.UNSUPPORTED_EXTERNAL_STATE
+                assert result.source == "executed" and result.capture is None
+                if failure == "reopen-symlink" and candidate == "p1":
+                    testcase.parent.unlink()
+                    saved.rename(testcase.parent)
+            assert set(replay_dir.iterdir()) == admitted
+            executor.shutdown_replay()
+            assert executor.process.wait(timeout=10) == 0
+            text = log.read_text()
+            assert len(_audit_log_events(text, "forkserver", "wait-child")) == generation_runs + 1
+            assert _audit_log_events(text, "replay", "restore-failed")[0]["reason"] == "named-testcase-changed"
+            return
         trapping = failure.startswith("predicate-trap")
         corrupt = failure.startswith("corrupt-")
         descriptor = "/p1p0" if trapping or corrupt else "p1"
