@@ -467,6 +467,27 @@ def output_cli(tmp_path, monkeypatch):
     return workdir, invoke
 
 
+@pytest.mark.parametrize("flags,baseline,child", [
+    ([], 900, 60), (["--forkserver-child-timeout", "60"], 60, 60),
+    (["--forkserver-child-timeout", "121"], 121, 121),
+])
+def test_generation_cli_cap_controls_baseline_and_mutations(
+        output_cli, monkeypatch, flags, baseline, child):
+    workdir, invoke = output_cli
+    if flags:
+        with (workdir / "generate-binradar.env").open("a") as config:
+            config.write('BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP="47"\n')
+    budgets = []
+
+    def collect(executor):
+        config = executor.run_config
+        budgets.append((config.forkserver_baseline_timeout, config.forkserver_child_timeout))
+
+    monkeypatch.setattr(binradar.BinRadarExecutor, "run_binradar", collect)
+    invoke("--generate-binradar", *flags)
+    assert budgets == [(baseline, child)]
+
+
 @pytest.mark.parametrize("mode", [
     [], ["--seq"], ["--fuzzer-only"], ["--generate-concrete"],
     ["--generate-concrete", "--seq"], ["--generate-binradar"],

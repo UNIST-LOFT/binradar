@@ -89,8 +89,10 @@ __attribute__((noinline)) void replay_entry(void) {
     /* The ordinary program read preserves the existing primitive mutation lane. */
     volatile word mutation_source = observed_value;
     (void)mutation_source;
-    if (mode == 8) raw(39, 0, 0, 0); /* Unrelated getpid never gains a capability. */
+    if (mode == 8) raw(110, 0, 0, 0); /* getppid is not a virtual self ID. */
     struct stat st;
+    if (mode == 9) raw(5, channel[0], (long)&st, 0); /* Right FD, wrong PC. */
+    if (mode == 10) brobs_probe_syscall(5, other[0], (long)&st, 0);
     if (brobs_probe_syscall(5, channel[0], (long)&st, 0) ||
         brobs_probe_syscall(72, channel[0], F_GETFD, 0) != FD_CLOEXEC ||
         brobs_probe_syscall(72, channel[1], F_GETFL, 0) != (O_WRONLY | O_NONBLOCK)) finish(95);
@@ -189,6 +191,10 @@ def observation_native(tmp_path):
             "BINRADAR_BROBS_PC": f"{pc:x}", "BINRADAR_BROBS_COUNT": "1",
             "BINRADAR_BROBS_CRC32": "1234", "BINRADAR_BROBS_SHA256": "a" * 64,
         }
+        if mode == 7:
+            # Guest stderr is a sink. Observe the subsequent write syscall on
+            # QEMU's private diagnostic stream, not its discarded payload.
+            env["QEMU_STRACE"] = "1"
         with binradar_runtime.PhaseSession("binradar", 20) as session:
             session.shared_memory(env, include_patch_key=True)
             executor = session.start_tracer(mode="binradar", env=env,
@@ -248,8 +254,10 @@ def test_real_observation_channel_rejects_noncapability_operations(observation_n
         executor.shutdown_replay()
 
 
-def test_real_observation_channel_does_not_admit_unrelated_syscalls(observation_native):
-    with observation_native(8) as (executor, log, _):
+@pytest.mark.parametrize("mode,nr", [(8, 110), (9, 5), (10, 5)],
+                         ids=["getppid", "non-thunk-stat", "unbound-pipe-stat"])
+def test_real_observation_channel_does_not_admit_unrelated_syscalls(observation_native, mode, nr):
+    with observation_native(mode) as (executor, log, _):
         summary = executor.run()
         for _ in range(4):
             if summary.retained_mutations or summary.terminal:
@@ -261,7 +269,7 @@ def test_real_observation_channel_does_not_admit_unrelated_syscalls(observation_
         assert result.outcome == binradar_runtime.ReplayOutcome.IGNORED
         assert result.reason == binradar_runtime.ReplayReason.UNSUPPORTED_EXTERNAL_STATE
         assert result.capture is None
-        assert "[unsupported-syscall] [nr 39]" in log.read_text()
+        assert f"[unsupported-syscall] [nr {nr}]" in log.read_text()
         executor.shutdown_replay()
 
 
@@ -329,7 +337,7 @@ def test_real_cancelled_scalar_never_leaks_into_next_replay_child(observation_na
         deadline = time.monotonic() + 1.5
         try:
             while time.monotonic() < deadline:
-                if "brobs pending scalar" in executor._stderr_diagnostics():
+                if "write(2," in executor._stderr_diagnostics():
                     break
                 time.sleep(0.01)
             else:

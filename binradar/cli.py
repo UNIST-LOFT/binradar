@@ -948,9 +948,7 @@ class BinRadarExecutor:
         return plt_info
 
     def resolved_poc_input(self) -> str:
-        if os.path.isabs(self.poc_input):
-            return self.poc_input
-        return os.path.join(self.workdir, self.poc_input)
+        return binradar_config.resolve_poc_input(self.workdir, self.poc_input)
 
     def set_run_dir(self, run_prefix: str = "run", use_last_run_id: bool = False, resume_phase: BinRadarPhase = BinRadarPhase.ALL):
         del resume_phase
@@ -1092,7 +1090,8 @@ class BinRadarExecutor:
         for path in identity_paths:
             if os.path.exists(path):
                 identity_runner.tracer_instruction_pairs(path)
-        timeout = deadline.remaining(float(self.forkserver_child_timeout))
+        timeout = deadline.remaining(float(phase_environment.get(
+            "BINRADAR_FORKSERVER_BASELINE_TIMEOUT", self.forkserver_child_timeout)))
         if timeout <= 0:
             logger.warning(
                 "[binradar] [baseline] [skipped] [reason non-positive "
@@ -1151,7 +1150,8 @@ class BinRadarExecutor:
         self._check_replay_shutdown()
         if not os.path.exists(self.artifacts.original):
             sys.exit("ERROR: binary does not exist.")
-        if not os.path.exists(self.resolved_poc_input()):
+        testcase = self.resolved_poc_input()
+        if not os.path.exists(testcase):
             sys.exit("ERROR: input does not exist.")
         probe_file = os.path.join(self.run_dir, "probe-results.sbsv")
         if os.path.exists(probe_file):
@@ -1174,7 +1174,7 @@ class BinRadarExecutor:
         config = self._worker_environment()
         self.save_progress(f"[probe] [start] [prefix {self.run_prefix}] [id {self.run_id}]")
         probe_runner = binradar_verifier.BinRadarQemuRunner.from_env(self.workdir, config)
-        probe_result = probe_runner.test_with_original(self.resolved_poc_input())
+        probe_result = probe_runner.test_with_original(testcase)
         self._check_replay_shutdown()
         if probe_result is None:
             logger.info("[PROBE] Failed to get probe result. Check if patch location is set or qemu_stacktrace is available.")
@@ -1196,9 +1196,13 @@ class BinRadarExecutor:
         # Preserve the original tracer reference for artifact preflight
         # diagnostics. BINRADAR uses its own committed unmutated baseline;
         # QASAN's concrete address remains a separate observation.
-        tracer_cmd = [paths.TRACER_BIN, self.artifacts.original] + shlex.split(
-            self.test_cmd.replace("@@", self.resolved_poc_input()))
+        tracer_cmd = [paths.TRACER_BIN, self.artifacts.original,
+                      *binradar_runtime.tracer_arguments(self.test_cmd, testcase)]
         tracer_env = os.environ.copy()
+        tracer_env.pop("BINRADAR_TRACER_STDERR_FD", None)
+        tracer_env.pop("BINRADAR_FORKSERVER_BASELINE_TIMEOUT", None)
+        tracer_env["QEMU_RAND_SEED"] = self.config.get(
+            "QEMU_RAND_SEED", tracer_env.get("QEMU_RAND_SEED", "1"))
         tracer_env["BINRADAR_FORKSERVER_ENABLE"] = "0"
         tracer_env["BINRADAR_REPLAY_SERVER"] = "0"
         tracer_env.pop("BINRADAR_REPLAY_CANCEL_FD", None)
@@ -1234,7 +1238,7 @@ class BinRadarExecutor:
         probe_timeout = self.probe_tracer_timeout
         diagnostics = ProbeTraceDiagnostics(
             self.run_dir, command=tracer_cmd, cwd=self.workdir,
-            environment=tracer_env, testcase=self.resolved_poc_input(),
+            environment=tracer_env, testcase=testcase,
             timeout=probe_timeout)
         tracer_started = time.monotonic()
         try:
@@ -1318,7 +1322,7 @@ class BinRadarExecutor:
         file_trace_runner = binradar_verifier.BinRadarQemuRunner.from_env(
             self.workdir, config)
         file_trace_result = file_trace_runner.test_with_file_trace(
-            self.resolved_poc_input(),
+            testcase,
             patch_func_entry=probe_result.patch_func_entry,
             verbose=True)
         if file_trace_result is None:
@@ -2004,8 +2008,10 @@ class BinRadarExecutor:
             effective_child_timeout = int(binradar_env.get(
                 "BINRADAR_FORKSERVER_CHILD_TIMEOUT",
                 self.forkserver_child_timeout))
-            forkserver_margin = (
-                read_timeout - effective_child_timeout - analyze_margin)
+            effective_baseline_timeout = int(binradar_env.get(
+                "BINRADAR_FORKSERVER_BASELINE_TIMEOUT", effective_child_timeout))
+            forkserver_margin = (read_timeout - analyze_margin -
+                                 max(effective_child_timeout, effective_baseline_timeout))
             memcheck_value = binradar_env.get("BINRADAR_MEMCHECK_ENABLE")
             memcheck = ("true" if memcheck_value == "1" else
                         "false" if memcheck_value == "0" else "unknown")
@@ -2097,6 +2103,7 @@ class BinRadarExecutor:
                 f"[child-peak-rss-kib {child_peak_rss_kib}] "
                 f"[forkserver-read-timeout {read_timeout:g}] "
                 f"[forkserver-child-timeout {effective_child_timeout}] "
+                f"[forkserver-baseline-timeout {effective_baseline_timeout}] "
                 f"[forkserver-margin {forkserver_margin:g}]")
 
         if timed_out:
@@ -2494,9 +2501,10 @@ def main():
     parser.add_argument(
         "--symbolic-deadline-ms", dest="symbolic_deadline_ms", default=None,
         help=("symbolic boundary advisor emergency deadline in milliseconds "
-              "for the BinRadar tracer phase (default: 100, or "
-              "BINRADAR_SYMBOLIC_DEADLINE_MS from binradar.env); 0 disables "
-              "the guard and is not a production setting"))
+              "for the BinRadar tracer phase (default: 0, or "
+              "BINRADAR_SYMBOLIC_DEADLINE_MS from binradar.env); 0 uses only "
+              "deterministic work/byte budgets; a positive deadline may "
+              "make plans depend on host load"))
     parser.add_argument("--less-strict", action="store_true",
         help=("continue when optional evidence phases (fuzzolic, directed, "
               "fuzzer, binradar, or feedback) fail; final output records the "
@@ -2509,9 +2517,11 @@ def main():
                         default=None,
                         help=("per-child cap in seconds for directed/binradar; "
                               "overrides BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP "
-                              "from binradar.env (default: 900). The effective "
-                              "cap is bounded by the 1800s attempt budget and "
-                              "a positive phase timeout"))
+                              "in the selected environment for both baseline "
+                              "and mutations. Default: 900 for preflight, "
+                              "attempt 1 and ordinary runs; 60 for later "
+                              "--generate-binradar attempts. Bounded by the "
+                              "1800s attempt budget and a positive phase timeout"))
     # The following argument is for experiments and debugging
     parser.add_argument("--run-single-phase", default="", 
         choices=SINGLE_PHASE_NAMES, help="run a specific phase")
@@ -2551,7 +2561,7 @@ def main():
         elif not args.output and args.run_id not in ("n", "new"):
             parser.error("--generate-concrete requires --run-single-phase to reuse a run")
 
-    workdir = os.path.abspath(args.workdir)
+    workdir = os.path.realpath(args.workdir)
     if not os.path.exists(workdir):
         sys.exit(f"ERROR: workdir {workdir} does not exist.")
 

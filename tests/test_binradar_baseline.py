@@ -201,6 +201,8 @@ def test_controlled_environment_keeps_policy_and_drops_descriptors():
         # phase descriptors and destinations that must not leak
         "BINRADAR_FORKSERVER_CTRL_R": "7",
         "BINRADAR_FORKSERVER_STAT_W": "8",
+        "BINRADAR_FORKSERVER_BASELINE_TIMEOUT": "900",
+        "QEMU_RAND_SEED": "",
         "PATCH_FD": "9",
         "BINRADAR_PATCH_FD_R": "10",
         "PATCH_CACHED_FD": "11",
@@ -222,6 +224,8 @@ def test_controlled_environment_keeps_policy_and_drops_descriptors():
     # Checker policy is pinned even when inherited configuration disagrees.
     assert env["BINRADAR_MEMCHECK_ENABLE"] == "1"
     assert env["PLT_INFO_FILE"] == "/w/plt_info.txt"
+    assert env["QEMU_RAND_SEED"] == ""
+    assert "BINRADAR_FORKSERVER_BASELINE_TIMEOUT" not in env
     assert env["SYMBOLIC_INJECT_INPUT_MODE"] == "FROM_FILE"
     assert env["E9_EXCLUDE_RANGES"] == "0x6ffff000-0x70005000"
     assert env["E9_RELOCATED_CALL_JUMPS"] == "0x6ffffff6:0x4d60a5:0x4d60aa"
@@ -548,6 +552,8 @@ def test_baseline_validation_saves_each_artifact_in_actual_run(tmp_path, monkeyp
     tracer = tmp_path / "tracer"
     tracer.write_text(
         f"#!{sys.executable}\nimport os, sys\n"
+        "path = os.environ['SYMBOLIC_TESTCASE_NAME']\n"
+        "assert sys.argv[5:] == ['two words', path, '--input=' + path]\n"
         f"os.write(2, {_log(NORMAL_ROW).encode()!r})\n"
         "os.write(2, sys.argv[4].encode())\n")
     tracer.chmod(0o700)
@@ -556,10 +562,12 @@ def test_baseline_validation_saves_each_artifact_in_actual_run(tmp_path, monkeyp
         tracer_instruction_pairs=lambda _path: "",
         tracer_original_entrypoint=lambda _path: "",
         e9_metadata_for_binary=lambda _path: ("", []))
+    testcase = str(workdir / "guest's input")
     result = binradar_baseline.validate_patch_zero_baseline(
-        str(workdir), {}, rundir=str(rundir), original=str(workdir / "guest.orig"),
+        str(workdir), {"SYMBOLIC_TESTCASE_NAME": testcase},
+        rundir=str(rundir), original=str(workdir / "guest.orig"),
         probe_reference=REFERENCE, selected_binary=str(workdir / "guest.brcached"),
-        test_cmd="", testcase="poc", timeout=5, identity_runner=runner,
+        test_cmd='"two words" @@ --input="@@"', testcase=testcase, timeout=5, identity_runner=runner,
         probe_policy=binradar_verifier.MEMCHECK_POLICY)
     for suffix in ("orig", "brpatched", "brcached"):
         assert result.check(f".{suffix}").status is binradar_baseline.BaselineStatus.NORMAL

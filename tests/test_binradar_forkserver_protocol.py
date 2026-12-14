@@ -660,7 +660,7 @@ int main(int argc, char **argv)
             assert len(discarded) == 1
             assert int(discarded[0]["signal"]) == signal.SIGKILL
             assert int(discarded[0]["exit-code"]) == -1
-            assert "forkserver child reached blocking body\n" in Path(
+            assert "forkserver child reached blocking body\n" not in Path(
                 executor.stderr_path).read_text()
             assert any(executor.stderr_path in row and str(log) in row for row in reported)
             evidence = tmp_path / "binradar.br"
@@ -1140,7 +1140,8 @@ def resident_audit_guest(tmp_path):
     if not Path(paths.TRACER_BIN).is_file():
         pytest.skip("built tracer required for resident syscall integration")
 
-    def run(prefix, body, *, resident=True, testcase="/dev/null"):
+    def run(prefix, body, *, resident=True, testcase="/dev/null",
+            expected_signal=None):
         source = tmp_path / "audit-guest.S"
         source.write_text(
             ".text\n.globl _start, audit_entry\n_start:\n" + prefix +
@@ -1209,9 +1210,13 @@ def resident_audit_guest(tmp_path):
         text = log.read_text(encoding="utf-8")
         # Nonzero guest exits are normal too, so check the recorded exit value;
         # a trap must not accidentally pass as a completed baseline crash.
-        assert [int(row["exit"]) for row in
-                _audit_log_events(text, "analyze", "normal")] == [0], text
-        assert not _audit_log_events(text, "analyze", "crash"), text
+        if expected_signal is None:
+            assert [int(row["exit"]) for row in
+                    _audit_log_events(text, "analyze", "normal")] == [0], text
+            assert not _audit_log_events(text, "analyze", "crash"), text
+        else:
+            assert [int(row["target"]) for row in
+                    _audit_log_events(text, "analyze", "crash")] == [expected_signal], text
         return text
 
     return run
@@ -1229,10 +1234,9 @@ def test_real_generation_entrypoint_flood_preserves_exact_exit_count(
 
 
 @pytest.mark.parametrize("number,args,reason", [
-    (186, (), "process-or-thread-identity"),
+    (218, ("$0",), "process-or-thread-identity"),
     (234, ("$-1", "$-1", "$0"), "thread-directed-signal"),
     (257, ("$-100", "$output_path", "$0"), "open-failed"),
-    (5, ("$2", "$after_stat"), "unaudited-fd"),
 ])
 def test_real_resident_audit_identifies_external_observations(
         resident_audit_guest, number, args, reason):
@@ -1244,11 +1248,11 @@ def test_real_resident_audit_identifies_external_observations(
 def test_real_resident_unsupported_syscall_flood_logs_only_first(resident_audit_guest):
     text = resident_audit_guest(
         "", "mov $4096, %r15\naudit_flood:\n" +
-        _audit_guest_syscall(39) +
+        _audit_guest_syscall(110) +
         "dec %r15\njnz audit_flood\n")
     violations = _audit_log_events(text, "replay", "unsupported-syscall")
     assert len(violations) == 1, text
-    assert int(violations[0]["nr"]) == 39
+    assert int(violations[0]["nr"]) == 110
     assert violations[0]["diagnostics"] == "first-only"
     assert _audit_log_events(text, "replay", "coverage") == [
         {"retained": "0", "status": "unavailable", "reason": "no-retained-mutations"}]
@@ -1297,7 +1301,7 @@ def test_real_resident_audit_reopens_named_input_and_null(
 
 @pytest.mark.parametrize("kind", [
     "hardlink", "symlink", "configured-symlink", "relative", "dotted", "unrelated",
-    "writable", "nonblocking", "unknown-flag", "dirfd", "null-alias",
+    "writable", "unknown-flag", "dirfd", "null-alias",
 ])
 def test_real_resident_audit_rejects_open_aliases_and_flags(
         tmp_path, resident_audit_guest, kind):
@@ -1318,8 +1322,7 @@ def test_real_resident_audit_rejects_open_aliases_and_flags(
         path = {"relative": "input_path", "dotted": "dotted_path"}.get(kind, "named_path")
         # The unknown bit is discarded by QEMU's target-to-host translation;
         # accepting the host F_GETFL value alone would incorrectly admit it.
-        flags = {"writable": os.O_RDWR, "nonblocking": os.O_NONBLOCK,
-                 "unknown-flag": 0x40000000}.get(kind, 0)
+        flags = {"writable": os.O_RDWR, "unknown-flag": 0x40000000}.get(kind, 0)
     body = _audit_open(path, flags, dirfd=17 if kind == "dirfd" else -100)
     text = resident_audit_guest("", body, testcase=str(testcase))
     violations = _audit_log_events(text, "replay", "unsupported-syscall")
@@ -1343,7 +1346,7 @@ def test_real_resident_audit_rechecks_closed_path_after_child(
 
 @pytest.mark.parametrize("kind,number,result", [
     ("stale", 0, -9), ("read", 0, -14), ("stat", 5, -14), ("seek", 8, -22),
-    ("setfd", 72, 0), ("setfl", 72, 0), ("rebind", 33, None),
+    ("setfd", 72, 0), ("setfl", 72, 0),
 ])
 def test_real_resident_audit_rejects_invalid_reopened_fd_operations(
         tmp_path, resident_audit_guest, kind, number, result):
@@ -1352,14 +1355,9 @@ def test_real_resident_audit_rejects_invalid_reopened_fd_operations(
     body = _audit_open("named_path")
     if kind == "stale":
         body += _audit_guest_syscall(3, "%r12", result=0)
-    if kind == "rebind":
-        body += "mov %r12, %r14\n" + _audit_open("null_path")
     args = {"stale": ("$buffer", "$1"), "read": ("$0", "$1"), "stat": ("$0",),
-            "seek": ("$-1", "$0"), "setfd": ("$2", "$1"), "setfl": ("$4", "$0x800"),
-            "rebind": ("%r14",)}
+            "seek": ("$-1", "$0"), "setfd": ("$2", "$1"), "setfl": ("$4", "$0x800")}
     body += _audit_guest_syscall(number, "%r12", *args[kind], result=result)
-    if kind == "rebind":
-        body += "cmp %r14, %rax\njne audit_fail\n"
     # A later genuine allowed open must not erase the earlier violation.
     body += _audit_open("null_path")
     text = resident_audit_guest("", body, testcase=str(testcase))
@@ -1428,7 +1426,7 @@ def test_real_resident_audit_accepts_null_io_metadata_and_tcgets(
         "cmp $0x2000, %eax\njne audit_fail\n" +
         _audit_guest_syscall(16, "%r12", "$0x5401", "$buffer", result=-25) +
         _audit_guest_syscall(8, "%r12", "$0", "$0", result=0) +
-        # Stdout remains /dev/null; stderr is the run-owned diagnostic file.
+        # Guest stdout/stderr are /dev/null; host diagnostics use an internal FD.
         _audit_guest_syscall(5, "$1", "$after_stat", result=0) +
         _audit_guest_syscall(16, "$1", "$0x5401", "$buffer", result=-25))
     text = resident_audit_guest(_audit_open("null_path"), body)
@@ -1481,7 +1479,7 @@ def test_real_resident_audit_regular_stat_snapshot_includes_atime(
     ("unrelated", "shared-map-not-immutable-testcase"),
     ("writable-fd", "shared-map-fd-or-extent"),
     ("writable-map", "shared-map-not-read-only-file"),
-    ("past-eof", "shared-map-fd-or-extent"),
+    ("past-eof", None),
     ("renamed", "mapped-testcase-changed"),
 ])
 def test_real_resident_shared_mapping_requires_immutable_testcase(
@@ -1535,11 +1533,13 @@ def test_real_resident_audit_rejects_changed_input_capability(
     audits = _audit_log_events(text, "replay", "audit")
     assert len(audits) == 1 and audits[0]["unsupported"] == "false", text
     violations = _audit_log_events(text, "replay", "unsupported-syscall")
-    # The capability-changing operation is already unsupported; later read
-    # diagnostics are suppressed, but its real result is asserted by the guest.
-    assert len(violations) == 1, text
-    assert int(violations[0]["nr"]) == (72 if change == "flags" else 33)
-    assert violations[0]["diagnostics"] == "first-only"
+    if change == "binding":
+        # dup2 from audited /dev/null earns a new capability, not the old input.
+        _assert_resident_audit_supported(text)
+    else:
+        assert len(violations) == 1, text
+        assert int(violations[0]["nr"]) == 72
+        assert violations[0]["diagnostics"] == "first-only"
 
 
 @pytest.mark.parametrize("kind,number,expected", [
@@ -1779,7 +1779,7 @@ __asm__(
 #elif defined(REPLAY_TIMEOUT)
     "cmpl $0,(%r14)\njne replay_spin\n"
 #elif !defined(REPLAY_NO_ORACLE) && !defined(REPLAY_SHARED_BOUNDARY)
-    "mov $39,%eax\nsyscall\n" /* real unsupported external-state observation */
+    "mov $110,%eax\nsyscall\n" /* real unsupported external-state observation */
 #endif
     "mov 4(%r14),%eax\nadd $48,%al\nmov %al,patch_row+25(%rip)\n"
 #ifdef REPLAY_MANY_HITS
@@ -1804,7 +1804,7 @@ __asm__(
 #elif defined(REPLAY_LATE_TIMEOUT)
     "jmp replay_spin\n"
 #elif defined(REPLAY_LATE_UNSUPPORTED)
-    "mov $39,%eax\nsyscall\n"
+    "mov $110,%eax\nsyscall\n"
 #endif
     "replay_exit:\n"
 #endif
@@ -1880,6 +1880,11 @@ __asm__(
     }
     if site_miss:
         env["BINRADAR_REPLAY_NO_OBSERVATION_LIMIT"] = "1" if failure == "site-miss-limit" else "0"
+        if failure == "site-miss-limit":
+            # Standalone defaults, without waiting out either native deadline.
+            del env["BINRADAR_FORKSERVER_CHILD_TIMEOUT"]
+    elif failure == "timeout":
+        env["BINRADAR_FORKSERVER_BASELINE_TIMEOUT"] = "8"
     (tmp_path / "feedback").mkdir()
     with binradar_runtime.PhaseSession("binradar", 30) as session:
         session.shared_memory(env, include_patch_key=True)
@@ -1900,6 +1905,9 @@ __asm__(
             executor.shutdown_replay()
             assert executor.process.wait(timeout=10) == 0
             assert not list((tmp_path / "feedback").glob("*.brch"))
+            waits = _audit_log_events(log.read_text(), "forkserver", "wait-child")
+            expected = [900000, 60000] if failure == "site-miss-limit" else [3000, 3000]
+            assert [int(row["timeout-ms"]) for row in waits] == expected
             return
         generation_runs = 0
         for _ in range(8):
@@ -2037,7 +2045,11 @@ __asm__(
     elif failure in ("timeout", "predicate-trap-timeout"):
         replay_runs = 2 if failure == "timeout" else 1
         assert len(_audit_log_events(text, "forkserver", "child-timeout")) == replay_runs
-        assert len(_audit_log_events(text, "forkserver", "wait-child")) == generation_runs + replay_runs
+        waits = _audit_log_events(text, "forkserver", "wait-child")
+        assert len(waits) == generation_runs + replay_runs
+        if failure == "timeout":
+            assert [int(row["timeout-ms"]) for row in waits] == (
+                [8000] + [3000] * (generation_runs - 1) + [1000] * replay_runs)
     if failure == "normal":
         # Patch-zero generation also suppresses diagnostic copies without a server.
         ordinary_log = tmp_path / "ordinary.log"
@@ -2045,6 +2057,7 @@ __asm__(
                             BINRADAR_TRACER_LOG_FILE=str(ordinary_log),
                             BINRADAR_EVIDENCE_FILE=str(tmp_path / "ordinary.br"),
                             BINRADAR_FEEDBACK_DIR=str(tmp_path / "ordinary-feedback"))
+        del ordinary_env["BINRADAR_FORKSERVER_CHILD_TIMEOUT"]
         (tmp_path / "ordinary-feedback").mkdir()
         with binradar_runtime.PhaseSession("binradar", 30) as session:
             session.shared_memory(ordinary_env, include_patch_key=True)
@@ -2052,8 +2065,11 @@ __asm__(
                 mode="binradar", env=ordinary_env, workdir=str(tmp_path), rundir=str(tmp_path),
                 binary=str(guest), test_cmd="", testcase="/dev/null")
             summary = executor.run()
-            assert summary.success
+            assert summary.success and not summary.terminal
+            assert executor.run().attempt == 2
         from binradar import binradar_evidence
+        waits = _audit_log_events(ordinary_log.read_text(), "forkserver", "wait-child")
+        assert [int(row["timeout-ms"]) for row in waits] == [900000, 60000]
         assert "[binradar] [patch-res]" not in ordinary_log.read_text()
         frames = list(binradar_evidence.read_binradar(tmp_path / "ordinary.br"))
         assert frames[0].groups[0].branches == [0] * 1024

@@ -981,8 +981,9 @@ def test_advisor_profile_metrics_and_budget_traceability(tmp_path):
     assert legacy["profile"] == {}
 
 
+@pytest.mark.parametrize("baseline", [None, 900])
 def test_stop_row_reports_effective_budgets_and_forkserver_margin(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, baseline):
     """The terminal row carries the trial telemetry P4a requires.
 
     Latency, honest child RSS, configured budgets, effective child timeout and
@@ -998,11 +999,12 @@ def test_stop_row_reports_effective_budgets_and_forkserver_margin(
     executor = _binradar_loop_executor(tmp_path)
     executor.symbolic_budgets = binradar_config.SymbolicBudgets(
         max_work=500000, max_bytes=1048576, deadline_ms=500)
-    executor._phase_environment = lambda *a, **k: {
-        # The phase timeout lowers the requested 900-second cap to 60 seconds;
-        # terminal telemetry must report this effective value.
-        "BINRADAR_FORKSERVER_CHILD_TIMEOUT": "60",
-    }
+    # Ordinary phase-clamped children and generation mutations both use 60;
+    # a separate full baseline must also be reflected in the margin.
+    phase = {"BINRADAR_FORKSERVER_CHILD_TIMEOUT": "60"}
+    if baseline is not None:
+        phase["BINRADAR_FORKSERVER_BASELINE_TIMEOUT"] = str(baseline)
+    executor._phase_environment = lambda *a, **k: phase
     child_usage = iter([
         SimpleNamespace(ru_maxrss=4096),
         SimpleNamespace(ru_maxrss=4096),
@@ -1025,6 +1027,8 @@ def test_stop_row_reports_effective_budgets_and_forkserver_margin(
     # phase-local peak is not knowable and must not reuse 4096 as if measured.
     assert "[child-peak-rss-kib unknown]" in row
     assert "[forkserver-child-timeout 60]" in row
+    assert f"[forkserver-baseline-timeout {baseline or 60}]" in row
+    assert f"[forkserver-margin {1800 - (baseline or 60)}]" in row
     # No tracer log was written, so the profile attribution is unknown.
     assert "[advisor-stop-reason unknown]" in row
     assert "[advisor-would-submit-families unknown]" in row
@@ -1044,7 +1048,10 @@ def _host_stderr_executor(tmp_path, *, forkserver, source, replay=False):
         str(workdir), str(rundir), "guest", "", "poc",
         binradar_runtime.Deadline.from_timeout(5),
         registry=binradar_runtime.ProcessRegistry(), replay_mode=replay)
-    executor.command = [sys.executable, "-c", source]
+    executor.command = [sys.executable, "-c",
+                        "import os\n"
+                        "diagnostic = int(os.environ['BINRADAR_TRACER_STDERR_FD'])\n"
+                        "assert diagnostic > 2\n" + source]
     return executor
 
 
@@ -1059,8 +1066,8 @@ def test_real_tracer_stderr_survives_host_abort(tmp_path, forkserver):
     source = (
         "import os, resource, signal\n"
         "resource.setrlimit(resource.RLIMIT_CORE, (0, 0))\n"
-        "os.write(2, b'x' * (256 * 1024))\n"
-        f"os.write(2, {assertion.encode()!r})\n"
+        "os.write(diagnostic, b'x' * (256 * 1024))\n"
+        f"os.write(diagnostic, {assertion.encode()!r})\n"
         "os.kill(os.getpid(), signal.SIGABRT)\n")
     executor = _host_stderr_executor(tmp_path, forkserver=forkserver, source=source)
     try:
@@ -1095,14 +1102,12 @@ def test_guest_stderr_seek_cannot_move_host_log(tmp_path, forkserver):
     from pathlib import Path
 
     source = (
-        "import errno, os\n"
-        "os.write(2, b'HEAD\\n')\n"
-        "try: os.lseek(2, 1 << 38, os.SEEK_SET)\n"
-        "except OSError as error:\n"
-        " assert error.errno == errno.ESPIPE\n"
-        " os.write(2, b'ESPIPE\\n')\n"
-        "else: raise AssertionError('stderr must be a pipe')\n"
-        "os.write(2, b'TAIL\\n')\n")
+        "os.write(diagnostic, b'HEAD\\n')\n"
+        "assert os.path.samestat(os.fstat(2), os.stat('/dev/null'))\n"
+        "assert os.lseek(2, 1 << 38, os.SEEK_SET) == 0\n"
+        "os.write(2, b'guest output')\n"
+        "os.close(2)\n"
+        "os.write(diagnostic, b'TAIL\\n')\n")
     executor = _host_stderr_executor(tmp_path, forkserver=forkserver, source=source)
     try:
         if forkserver:
@@ -1115,8 +1120,45 @@ def test_guest_stderr_seek_cannot_move_host_log(tmp_path, forkserver):
     finally:
         executor.stop()
     log = Path(executor.stderr_path)
-    assert log.read_bytes() == b"HEAD\nESPIPE\nTAIL\n"
-    assert log.stat().st_size == 17
+    assert log.read_bytes() == b"HEAD\nTAIL\n"
+    assert "BINRADAR_TRACER_STDERR_FD" not in executor.env
+
+
+@pytest.mark.parametrize("configured,inherited,expected", [
+    (None, None, "1"), (None, "7", "7"), ("37", "7", "37"),
+    (None, "", ""), ("", "7", ""),
+])
+def test_tracer_seed_and_diagnostic_authority(tmp_path, configured, inherited, expected):
+    settings = {
+        "BINRADAR_OUTDIR": str(tmp_path), "BINRADAR_TIMEOUT": "120",
+        "BINARY": "bin", "POC_INPUT": "poc", "TEST_CMD": "@@",
+        "PATCH_LOC": "0x1234", "TOTAL_PATCHES": "0",
+    }
+    if configured is not None:
+        settings["QEMU_RAND_SEED"] = configured
+    config = binradar_config.RunConfig.from_environment(str(tmp_path), settings)
+    ambient = {"BINRADAR_TRACER_STDERR_FD": "2"}
+    if inherited is not None:
+        ambient["QEMU_RAND_SEED"] = inherited
+    phase = binradar_config.build_phase_environment(
+        "fuzzolic", str(tmp_path), binradar_config.build_base_environment(config, "plt"),
+        binradar_config.PhaseEnvironmentConfig(120, 60, False, 0),
+        inherited_environment=ambient)
+    assert phase["QEMU_RAND_SEED"] == expected
+    assert "BINRADAR_TRACER_STDERR_FD" not in phase
+    executor = _host_stderr_executor(
+        tmp_path, forkserver=False,
+        source="os.write(diagnostic, b'seed:' + os.environ['QEMU_RAND_SEED'].encode())\n")
+    if configured is not None or inherited is not None:
+        executor.env.update(phase)
+    executor.env["BINRADAR_TRACER_STDERR_FD"] = "2"
+    try:
+        executor.start()
+        executor.run()
+    finally:
+        executor.stop()
+    assert executor._stderr_log.diagnostics()[0] == b"seed:" + expected.encode()
+    assert "BINRADAR_TRACER_STDERR_FD" not in executor.env
 
 
 @pytest.mark.parametrize("forkserver,replay", [(False, False), (True, False), (True, True)])
@@ -1130,7 +1172,7 @@ def test_tracer_stderr_flood_retains_bounded_head_and_error_tail(
         "import os\n"
         "data = b'START\\n' + b'h' * 8192 + b'm' * (256 * 1024) + b't' * 8192 + b'ERROR-END\\n'\n"
         "while data:\n"
-        " data = data[os.write(2, data):]\n"
+        " data = data[os.write(diagnostic, data):]\n"
         "raise SystemExit(7)\n")
     executor = _host_stderr_executor(
         tmp_path, forkserver=forkserver, replay=replay, source=source)
@@ -1163,10 +1205,10 @@ def test_tracer_startup_interruption_closes_drain_and_descendants(
         "import os, signal, time\n"
         "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
         "if os.fork() == 0:\n"
-        " os.write(2, b'DESCENDANT-READY\\n')\n"
+        " os.write(diagnostic, b'DESCENDANT-READY\\n')\n"
         " time.sleep(60)\n"
         "else:\n"
-        " os.write(2, b'STARTUP-PARTIAL\\n')\n"
+        " os.write(diagnostic, b'STARTUP-PARTIAL\\n')\n"
         " time.sleep(60)\n")
     executor = _host_stderr_executor(tmp_path, forkserver=True, source=source)
     executor.forkserver_init_timeout = 0.1
@@ -1393,7 +1435,7 @@ def test_resident_replay_cancellation_keeps_stderr_drain_owned(tmp_path, monkeyp
         "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
         "ctrl = int(os.environ['BINRADAR_FORKSERVER_CTRL_R'])\n"
         "stat = int(os.environ['BINRADAR_FORKSERVER_STAT_W'])\n"
-        "os.write(2, b'REPLAY-START\\n' + b'x' * 65536 + b'REPLAY-TAIL\\n')\n"
+        "os.write(diagnostic, b'REPLAY-START\\n' + b'x' * 65536 + b'REPLAY-TAIL\\n')\n"
         f"banner = struct.pack('<I', {binradar_runtime.REPLAY_HANDSHAKE_EXPECTED})\n"
         "os.write(stat, banner)\n"
         "assert len(os.read(ctrl, 4)) == 4\n"
@@ -1424,6 +1466,7 @@ def test_tracer_spawn_failure_releases_stderr_and_transport(tmp_path, forkserver
         with pytest.raises(RuntimeError) as failure:
             executor.start()
         assert executor.stderr_path in str(failure.value)
+        assert "BINRADAR_TRACER_STDERR_FD" not in executor.env
         assert set(os.listdir("/proc/self/fd")) == before
         assert executor.transport is None
         assert not executor._stderr_log._thread.is_alive()

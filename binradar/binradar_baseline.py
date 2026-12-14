@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import shlex
 import signal
 import subprocess
 import time
@@ -132,7 +131,7 @@ def _controlled_environment(config: Dict[str, str], *,
             # forkserver control/status and patch channels
             "BINRADAR_FORKSERVER_CTRL_R", "BINRADAR_FORKSERVER_STAT_W",
             "BINRADAR_FORKSERVER_ENABLE", "BINRADAR_FORKSERVER_CHILD_TIMEOUT",
-            "BINRADAR_FORKSERVER_ITERATION_TIMEOUT",
+            "BINRADAR_FORKSERVER_BASELINE_TIMEOUT", "BINRADAR_FORKSERVER_ITERATION_TIMEOUT",
             "BINRADAR_REPLAY_NO_OBSERVATION_LIMIT",
             "BINRADAR_PATCH_FD_R", "PATCH_FD", "BINRADAR_PATCH_CACHED_FD_R",
             "PATCH_CACHED_FD", "BRCACHE_MAX_BYTES", "BINRADAR_PATCH_SHM_KEY",
@@ -178,8 +177,9 @@ def _run_tracer(workdir: str, binary: str, environment: Dict[str, str],
                 stderr_path: str):
     """Run the real tracer once on `binary` and return its execution result.
     """
-    command = [paths.TRACER_BIN, "-symbolic", "-d", "page", binary] + shlex.split(
-        test_cmd.replace("@@", testcase))
+    from .binradar_runtime import PROCESS_REGISTRY, tracer_arguments
+    command = [paths.TRACER_BIN, "-symbolic", "-d", "page", binary,
+               *tracer_arguments(test_cmd, testcase)]
     patch_rfd = patch_wfd = None
     env = dict(environment)
     env["NO_EXTERNAL_SOLVER"] = "1"
@@ -201,7 +201,6 @@ def _run_tracer(workdir: str, binary: str, environment: Dict[str, str],
             os.close(patch_wfd)
         raise RuntimeError(
             f"Could not start baseline tracer; stderr {stderr_path}: {exc}") from exc
-    from .binradar_runtime import PROCESS_REGISTRY
     pgid = PROCESS_REGISTRY.register(process)
     reader = None
     try:

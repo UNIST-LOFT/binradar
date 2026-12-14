@@ -810,6 +810,12 @@ class _BoundedStderr:
                     self.error = exc
 
 
+def tracer_arguments(test_cmd: str, testcase: str):
+    """Parse template quoting before inserting the literal testcase path."""
+    for argument in shlex.split(test_cmd):
+        yield argument.replace("@@", testcase)
+
+
 class TracerExecutor:
     forkserver_init_timeout = 1800.0
     forkserver_timeout = 1800.0
@@ -828,8 +834,8 @@ class TracerExecutor:
             binary: str, test_cmd: str, testcase: str, deadline: Deadline,
             registry: ProcessRegistry = PROCESS_REGISTRY,
             replay_mode: bool = False):
-        self.command = [paths.TRACER_BIN, "-symbolic", "-d", "page", binary] + \
-            shlex.split(test_cmd.replace("@@", testcase))
+        self.command = [paths.TRACER_BIN, "-symbolic", "-d", "page", binary,
+                        *tracer_arguments(test_cmd, testcase)]
         self.mode = mode
         self.replay_mode = replay_mode
         self.retained_mutations = 0
@@ -956,16 +962,20 @@ class TracerExecutor:
         self._process_cleanup_started = False
         self._process_cleanup_done = False
         self._stderr_log = _BoundedStderr(self.stderr_path)
-        pass_fds = ()
+        pass_fds = [self._stderr_log.writer]
         if self.forkserver_mode:
             self.transport = ForkserverTransport(self.env, self.mode,
                                                  replay_mode=self.replay_mode)
             self.transport.setup()
-            pass_fds = self.transport.pass_fds()
+            pass_fds.extend(self.transport.pass_fds())
+        # Also cover direct launches without a phase environment. Only the
+        # tracer inherits the diagnostic writer; guest fds 1 and 2 are sinks.
+        self.env.setdefault("QEMU_RAND_SEED", "1")
+        self.env["BINRADAR_TRACER_STDERR_FD"] = str(self._stderr_log.writer)
         try:
             self.process = subprocess.Popen(
                 self.command, stdout=subprocess.DEVNULL,
-                stderr=self._stderr_log.writer, cwd=self.workdir, env=self.env,
+                stderr=subprocess.DEVNULL, cwd=self.workdir, env=self.env,
                 pass_fds=pass_fds, start_new_session=True)
             self.pgid = self.registry.register(self.process)
         except OSError as exc:
@@ -973,6 +983,7 @@ class TracerExecutor:
                 f"[TRACER] [{self.mode}] Could not start tracer: {exc}; "
                 f"{self._stderr_diagnostics()}") from exc
         finally:
+            self.env.pop("BINRADAR_TRACER_STDERR_FD", None)
             self._stderr_log.close_writer()
         if not self.forkserver_mode:
             logger.info(

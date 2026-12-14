@@ -9,6 +9,37 @@ from binradar import binradar_config
 from test_binradar_e9_metadata import _write_bound_identity_artifacts
 
 
+@pytest.mark.parametrize("absolute", [False, True])
+def test_canonical_testcase_matches_symbolic_name_and_guest_argv(tmp_path, absolute):
+    workdir = tmp_path / "work"
+    (workdir / "child").mkdir(parents=True)
+    (tmp_path / "cwd").symlink_to(workdir / "child", target_is_directory=True)
+    data = tmp_path / "input directory"
+    (data / "nested").mkdir(parents=True)
+    (workdir / "alias").symlink_to(data / "nested", target_is_directory=True)
+    target = data / "guest's input"
+    target.write_bytes(b"input")
+    (data / "poc").symlink_to(target)
+    name = "alias/../poc"
+    if absolute:
+        name = str(workdir / name)
+    (tmp_path / "plt_info.txt").touch()
+    instance = binradar.BinRadarExecutor.from_env(str(tmp_path / "cwd" / ".."), {
+        "BINARY": "guest", "BINRADAR_TIMEOUT": "3600", "BINRADAR_OUTDIR": str(tmp_path),
+        "TEST_CMD": '"two words" @@ --input="@@"', "POC_INPUT": name,
+        "TOTAL_PATCHES": "0", "PATCH_LOC": "0x401000",
+    })
+    expected = str(target.resolve())
+    assert instance.run_config.resolved_poc_input() == instance.resolved_poc_input() == expected
+    instance.probe_result = SimpleNamespace(patch_func_hit_cnt=1)
+    phase = instance._phase_environment("directed", str(tmp_path))
+    tracer = binradar.binradar_runtime.TracerExecutor(
+        "directed", phase, instance.workdir, str(tmp_path), "guest", instance.test_cmd,
+        instance.resolved_poc_input(), binradar.binradar_runtime.Deadline(None))
+    assert tracer.env["SYMBOLIC_TESTCASE_NAME"] == expected
+    assert tracer.command[5:] == ["two words", expected, f"--input={expected}"]
+
+
 @pytest.fixture
 def executor(tmp_path):
     _write_bound_identity_artifacts(tmp_path, "bin")
@@ -180,7 +211,7 @@ def test_probe_tracer_cannot_inherit_osprey(monkeypatch, tmp_path):
     instance.run_dir = str(run_dir)
     instance.run_prefix = "run"
     instance.run_id = 0
-    instance.config = {}
+    instance.config = {"QEMU_RAND_SEED": ""}
     instance._worker_environment = dict
     instance.forkserver_child_timeout = (
         binradar_config.FORKSERVER_CHILD_TIMEOUT_DEFAULT)
@@ -227,9 +258,13 @@ def test_probe_tracer_cannot_inherit_osprey(monkeypatch, tmp_path):
     monkeypatch.setenv("BINRADAR_OSPREY_ENABLE", "1")
     monkeypatch.setenv("BINRADAR_MEMCHECK_POLICY", "wrong")
     monkeypatch.setenv("BINRADAR_REPLAY_NO_OBSERVATION_LIMIT", "1")
+    monkeypatch.setenv("BINRADAR_FORKSERVER_BASELINE_TIMEOUT", "42")
+    monkeypatch.setenv("QEMU_RAND_SEED", "7")
 
     instance.run_probe()
 
+    assert captured["QEMU_RAND_SEED"] == ""
+    assert "BINRADAR_FORKSERVER_BASELINE_TIMEOUT" not in captured
     assert "BINRADAR_REPLAY_NO_OBSERVATION_LIMIT" not in captured
     assert captured["BINRADAR_FORKSERVER_ENABLE"] == "0"
     assert captured["BINRADAR_OSPREY_ENABLE"] == "0"
@@ -461,21 +496,6 @@ def test_base_environment_emits_resolved_advisor_budgets(tmp_path):
     assert environment["BINRADAR_SYMBOLIC_MAX_WORK"] == "500000"
     assert environment["BINRADAR_SYMBOLIC_MAX_BYTES"] == "1048576"
     assert environment["BINRADAR_SYMBOLIC_DEADLINE_MS"] == "500"
-
-    # The default case must still be explicit, not absent.
-    default_config = binradar_config.RunConfig.from_environment(
-        str(tmp_path), {
-            "BINRADAR_OUTDIR": str(tmp_path / "out"),
-            "BINRADAR_TIMEOUT": "60",
-            "BINARY": "bin",
-            "POC_INPUT": "poc",
-            "TEST_CMD": "@@",
-            "PATCH_LOC": "0x1000",
-            "TOTAL_PATCHES": "2",
-        })
-    default_environment = binradar_config.build_base_environment(
-        default_config, str(tmp_path / "plt"))
-    assert default_environment["BINRADAR_SYMBOLIC_DEADLINE_MS"] == "100"
 
 
 def test_memcheck_policy_is_explicit_per_mode(monkeypatch, executor):

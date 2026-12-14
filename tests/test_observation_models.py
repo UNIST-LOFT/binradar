@@ -893,13 +893,17 @@ def test_declined_or_zero_scan_keeps_subsequent_scalar_fault_seed(tmp_path, mode
                    r["reason"] == "unsupported-bulk-count-fault-seed" for r in records)
 
 
-def test_ordinary_dispatch_logging_preserves_real_stderr_and_syscall_results(tmp_path, model_access_guest):
+@pytest.mark.parametrize("debug", [False, True])
+def test_ordinary_dispatch_logging_preserves_real_stderr_and_syscall_results(tmp_path, model_access_guest, debug):
     guest, table, _ = model_access_guest
     env = {"PATH": os.environ["PATH"], "BINRADAR_FORKSERVER_ENABLE": "0",
            "BINRADAR_OSPREY_ENABLE": "0", "BINRADAR_MEMCHECK_ENABLE": "0",
            "BINRADAR_TRACE_FILE": "none", "PLT_INFO_FILE": str(table),
            "BINRADAR_TRACER_LOG_FILE": str(tmp_path / "tracer.log"), "MALLOC_PERTURB_": "0"}
+    if debug:
+        env["BINRADAR_TRACER_DEBUG"] = "1"
     result = subprocess.run([paths.TRACER_BIN, "-d", "page", str(guest), "0", "normal"],
                             env=env, capture_output=True, timeout=15, check=False)
     assert result.returncode == 0, result.stderr
-    assert b"[run] [pc " in result.stderr and b"guest-stderr\n" in result.stderr
+    assert (b"[run] [pc " in result.stderr) is debug
+    assert b"guest-stderr\n" in result.stderr

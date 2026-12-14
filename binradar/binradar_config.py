@@ -9,6 +9,7 @@ from . import binradar_utils
 from . import binradar_verifier
 
 FORKSERVER_CHILD_TIMEOUT_DEFAULT = 900
+GENERATION_CHILD_TIMEOUT_DEFAULT = 60
 REPLAY_NO_OBSERVATION_LIMIT_DEFAULT = 64
 SYMBOLIC_MUTATION_MODE_DEFAULT = "off"
 SYMBOLIC_MUTATION_MODES = ("off", "shadow", "boundary")
@@ -32,7 +33,7 @@ REPRESENTATIVE_BUDGET_DEFAULT = 0
 REPRESENTATIVE_BUDGET_MAX = 2 ** 64 - 1
 SYMBOLIC_MAX_WORK_DEFAULT = 1_000_000
 SYMBOLIC_MAX_BYTES_DEFAULT = 16 * 1024 * 1024
-SYMBOLIC_DEADLINE_MS_DEFAULT = 100
+SYMBOLIC_DEADLINE_MS_DEFAULT = 0
 # The tracer guards the deadline by adding the span to the monotonic clock.
 # A span that cannot leave room for that sum is unrepresentable, and the
 # tracer clamps to this same ceiling; both sides must agree, so a larger
@@ -214,6 +215,11 @@ class SymbolicBudgets:
         }
 
 
+def resolve_poc_input(workdir: str, poc_input: str) -> str:
+    """Use the same canonical name for guest argv and the replay audit."""
+    return os.path.realpath(os.path.join(workdir, poc_input))
+
+
 @dataclass(frozen=True)
 class RunConfig:
     """Immutable options resolved before executor startup has side effects."""
@@ -234,6 +240,7 @@ class RunConfig:
     less_strict: bool
     feedback_mode: bool
     forkserver_child_timeout: int
+    forkserver_baseline_timeout: int
     symbolic_mutation_mode: str
     symbolic_schedule: str
     mutation_portfolio: str
@@ -287,10 +294,13 @@ class RunConfig:
         feedback_mode = generate_binradar or env.get("BINRADAR_FEEDBACK_MODE", "0") == "1"
         if generate_concrete:
             validate_original_baseline(input_schedule, feedback_mode)
-        child_timeout = int(env.get(
-            "BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP",
-            str(FORKSERVER_CHILD_TIMEOUT_DEFAULT)))
-        if child_timeout <= 0:
+        # Only observation-only mutation children get the short default.
+        # An explicit cap (even 60) applies to preflight and attempt 1 too.
+        cap_key = "BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP"
+        baseline_timeout = int(env.get(cap_key, FORKSERVER_CHILD_TIMEOUT_DEFAULT))
+        child_timeout = (GENERATION_CHILD_TIMEOUT_DEFAULT
+                         if generate_binradar and cap_key not in env else baseline_timeout)
+        if baseline_timeout <= 0:
             raise ValueError(
                 "BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP must be positive")
 
@@ -305,6 +315,8 @@ class RunConfig:
         binradar_utils.e9_metadata_keys(prefix)
 
         retained = {}
+        if "QEMU_RAND_SEED" in env:
+            retained["QEMU_RAND_SEED"] = env["QEMU_RAND_SEED"]
         if not generate_concrete:
             capture_limit = resolve_brcache_max_capture_bytes(env)
             if capture_limit is not None:
@@ -347,7 +359,7 @@ class RunConfig:
                     "mixed mutation portfolio requires a nonzero "
                     "representative budget")
         return cls(
-            workdir=os.path.abspath(workdir),
+            workdir=os.path.realpath(workdir),
             outdir=os.path.abspath(env["BINRADAR_OUTDIR"]),
             timeout=int(env["BINRADAR_TIMEOUT"]),
             binary=env["BINARY"],
@@ -370,6 +382,7 @@ class RunConfig:
             generate_binradar=generate_binradar,
             replay_server=env.get("BINRADAR_REPLAY_SERVER", "0") == "1",
             forkserver_child_timeout=child_timeout,
+            forkserver_baseline_timeout=baseline_timeout,
             replay_child_timeout=replay_timeout,
             replay_no_observation_limit=resolve_replay_no_observation_limit(env),
             qemu_exec_timeout=binradar_utils.parse_positive_timeout(
@@ -401,9 +414,7 @@ class RunConfig:
         )
 
     def resolved_poc_input(self) -> str:
-        if os.path.isabs(self.poc_input):
-            return self.poc_input
-        return os.path.join(self.workdir, self.poc_input)
+        return resolve_poc_input(self.workdir, self.poc_input)
 
 
 def build_base_environment(config: RunConfig, plt_info_file: str) -> dict[str, str]:
@@ -434,6 +445,7 @@ def build_base_environment(config: RunConfig, plt_info_file: str) -> dict[str, s
     if config.generate_binradar:
         environment.update({
             "BINRADAR_GENERATE_BINRADAR": "1",
+            "BINRADAR_FORKSERVER_BASELINE_TIMEOUT": str(config.forkserver_baseline_timeout),
             "BINRADAR_GENERATE_CONCRETE": "0",
             "BINRADAR_FEEDBACK_MODE": "1",
             "TOTAL_PATCHES": "0",
@@ -447,6 +459,7 @@ def build_worker_environment(
         config: RunConfig, dynamic_environment: Mapping[str, str]) -> dict[str, str]:
     """Build the config consumed by verifier, minimizer, and fuzzer workers."""
     environment = dict(dynamic_environment)
+    environment.pop("BINRADAR_FORKSERVER_BASELINE_TIMEOUT", None)
     environment.pop("BINRADAR_REPLAY_CHILD_TIMEOUT", None)
     environment.pop("BINRADAR_REPLAY_NO_OBSERVATION_LIMIT", None)
     environment.update({
@@ -500,6 +513,10 @@ def build_phase_environment(
     environment = dict(
         os.environ if inherited_environment is None else inherited_environment)
     environment.update(base_environment)
+    # Include standalone artifact preflight in the same AT_RANDOM policy.
+    environment.setdefault("QEMU_RAND_SEED", "1")
+    environment.pop("BINRADAR_TRACER_STDERR_FD", None)
+    environment.pop("BINRADAR_FORKSERVER_BASELINE_TIMEOUT", None)
     # Only a configured cached artifact may override the embedded BRCH limit.
     environment.pop("BRCACHE_MAX_CAPTURE_BYTES", None)
     environment.pop("BRCACHE_MAX_BYTES", None)
@@ -596,12 +613,13 @@ def build_phase_environment(
     iteration_timeout = int(forkserver_read_timeout - forkserver_analyze_margin)
     if iteration_timeout <= 0:
         raise RuntimeError("forkserver response timeout must leave a positive attempt budget")
-    child_timeout = min(phase.forkserver_child_timeout, iteration_timeout)
-    if phase.timeout > 0:
-        child_timeout = min(child_timeout, phase.timeout)
+    budget = min(iteration_timeout, phase.timeout) if phase.timeout > 0 else iteration_timeout
+    if mode == "binradar" and base_environment.get("BINRADAR_GENERATE_BINRADAR") == "1":
+        baseline_timeout = int(base_environment["BINRADAR_FORKSERVER_BASELINE_TIMEOUT"])
+        environment["BINRADAR_FORKSERVER_BASELINE_TIMEOUT"] = str(min(baseline_timeout, budget))
 
     environment["BINRADAR_FORKSERVER_ENABLE"] = "1"
-    environment["BINRADAR_FORKSERVER_CHILD_TIMEOUT"] = str(int(child_timeout))
+    environment["BINRADAR_FORKSERVER_CHILD_TIMEOUT"] = str(min(phase.forkserver_child_timeout, budget))
     environment["BINRADAR_FORKSERVER_ITERATION_TIMEOUT"] = str(iteration_timeout)
     if mode == "directed":
         environment["BINRADAR_REVERSE_DIRECTED"] = (
