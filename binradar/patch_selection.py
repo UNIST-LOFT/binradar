@@ -840,8 +840,16 @@ def select(args) -> int:
                       "destination": f"0x{destination:x}", "originals": original_proof,
                       "artifacts": artifacts, "stage": marker,
                       "setup": {"TOTAL_PATCHES": setup["TOTAL_PATCHES"]}}
+            # Zero survivors alone can mean the repair fired but jumped to
+            # a bad destination. Only a proven non-firing site rules out all.
+            site_rejected = False
             if setup["TOTAL_PATCHES"] == "0":
                 result = {"status": "rejected", "reason": "setup_rejected"}
+                if (family == "Single CWE-805"
+                        and setup.get("BRPATCHED_CWE805_SITE") == "direct-jump"):
+                    site_rejected = True
+                    record["setup"].update(site="direct-jump", rejection_scope="site",
+                                           skipped_destinations=len(metadata["destinations"]) - index - 1)
             else:
                 result = _evaluate(trial, execution_metadata, rows, originals,
                                    args.workers, scratch / name)
@@ -853,6 +861,8 @@ def select(args) -> int:
             _atomic_json(trial / "evaluation.json", record)
             record["evaluation"] = _reference(staging, trial / "evaluation.json")
             trial_records.append(record)
+            if site_rejected:
+                break
             if result["status"] == "accepted":
                 selected = {"trial": trial, "record": record, "destination": destination,
                             "format": family, "marker": marker, "artifacts": artifacts}

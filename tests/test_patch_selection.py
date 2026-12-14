@@ -749,9 +749,42 @@ def test_saved_selection_cannot_bypass_normal_fire_policy(
         selector.load_patch_selection(output)
 
 
-def test_selector_tries_next_destination_after_setup_rejection(
-        tmp_path, monkeypatch, single_subject):
+@pytest.mark.parametrize("count", [64, 23])
+def test_rejected_cwe805_direct_jump_stops_after_one_setup(
+        tmp_path, monkeypatch, single_subject, count):
     subject_dir, source, run = single_subject
+    _write(source / "weakness", "CWE-805\n")
+    _write(source / "patch-format", "Single CWE-805\n")
+    _write(source / "destinations", "".join(f"{0x401a1f + i:x}\n" for i in range(count)))
+    backend = FakeBackend(tmp_path, setup_rejected={"401a1f"})
+    _install(monkeypatch, backend)
+
+    def setup(*args):
+        return {**backend.setup(*args), "BRPATCHED_CWE805_SITE": "direct-jump"}
+
+    monkeypatch.setattr(selector, "_setup", setup)
+    output = tmp_path / "patch"
+    selector.select(_select_args(subject_dir, source, run, output))
+    saved = selector.load_patch_selection(output)
+    assert saved["selection"] == "erm" and saved["patch_format"] == "ERM CWE-805"
+    assert saved["patch_destination"] == "0x401a1f"
+    assert len(backend.setups) == 1
+    assert [stage[1] for stage in backend.stages] == ["Single CWE-805", "ERM CWE-805"]
+    assert all(artifact == "fixture.orig" for artifact, _, _ in backend.observations)
+    trial, = saved["trials"]
+    assert (trial["status"], trial["reason"]) == ("rejected", "setup_rejected")
+    proof = json.loads((output / trial["evaluation"]["path"]).read_text())
+    assert proof["setup"] == {"TOTAL_PATCHES": "0", "site": "direct-jump",
+                              "rejection_scope": "site", "skipped_destinations": count - 1}
+    assert not (output / "fixture.brpatched").exists()
+
+
+@pytest.mark.parametrize("weakness", ["CWE-823", "CWE-805"])
+def test_selector_tries_next_destination_after_setup_rejection(
+        tmp_path, monkeypatch, single_subject, weakness):
+    subject_dir, source, run = single_subject
+    _write(source / "weakness", weakness + "\n")
+    _write(source / "patch-format", f"Single {weakness}\n")
     output = tmp_path / "patch"
     backend = FakeBackend(tmp_path, setup_rejected={"401a1f"})
     _install(monkeypatch, backend)

@@ -1875,6 +1875,7 @@ def test_exact_noncall_instruction_map(tmp_path, instruction):
         "instructions": [{"relocated": relocated_pc, "original": 0x401000}],
     }
     assert result.relocated_calls == ()
+    assert not result.patch_is_direct_jump
     assert all(row["relocated"] != relocated_pc + 1 for row in payload["instructions"])
 
 
@@ -1924,7 +1925,7 @@ def test_unproved_instruction_semantics_are_omitted(tmp_path, defect):
     assert json.loads(Path(str(patched) + ".e9map.json").read_text())["instructions"] == []
 
 
-@pytest.mark.parametrize("opcode", [b"\xe9", b"\x0f\x85"])
+@pytest.mark.parametrize("opcode", [b"\xe9", b"\x0f\x82", b"\x0f\x85"])
 def test_relocated_direct_branch_preserves_target(tmp_path, opcode):
     import json
     target = 0x402100
@@ -1932,7 +1933,8 @@ def test_relocated_direct_branch_preserves_target(tmp_path, opcode):
     moved = opcode + struct.pack("<i", target - 0x54b000 - len(opcode) - 4)
     original, metadata, patched, pc = _write_instruction_artifacts(
         tmp_path, instruction, relocated=moved)
-    binradar_setup.extract_e9_runtime_metadata(patched, metadata, original, 0x401000)
+    runtime = binradar_setup.extract_e9_runtime_metadata(patched, metadata, original, 0x401000)
+    assert runtime.patch_is_direct_jump
     assert json.loads(Path(str(patched) + ".e9map.json").read_text())["instructions"] == [
         {"relocated": pc, "original": 0x401000}]
 
@@ -2086,7 +2088,8 @@ def test_conditional_copy_proves_fall_through_until_return(tmp_path, defect):
             + (b'\xc3' if defect != 'return' else b'\xc2\x08\x00'))
     original, metadata, patched = _write_block_copy_artifacts(
         tmp_path, original_run, copy, site_length=2, suffix='brcached')
-    calls, pairs = binradar_setup._extract_instruction_relocations(patched, metadata, original, 0x401000)
+    calls, pairs, direct_jump = binradar_setup._extract_instruction_relocations(patched, metadata, original, 0x401000)
+    assert direct_jump
     expected = [(0x54b000, 0x401000), (0x54b006, 0x401002),
                 (0x54b00c, 0x401008), (0x54b012, 0x40100a)]
     assert not calls
@@ -2110,7 +2113,8 @@ def test_long_copied_run_ends_in_emulated_call(tmp_path, pie, defect):
         head = head[:-1] + b'\x02'
     original, metadata, patched = _write_block_copy_artifacts(
         tmp_path, original_run, head + tail, site_length=3, suffix='brcached')
-    calls, pairs = binradar_setup._extract_instruction_relocations(patched, metadata, original, 0x401000)
+    calls, pairs, direct_jump = binradar_setup._extract_instruction_relocations(patched, metadata, original, 0x401000)
+    assert not direct_jump
     if defect:
         assert not pairs and not calls
     else:

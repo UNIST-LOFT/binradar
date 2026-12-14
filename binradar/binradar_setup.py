@@ -384,6 +384,8 @@ class E9RuntimeMetadata:
 
     exclude_ranges: Tuple[AddressRange, ...]
     relocated_calls: Tuple[Tuple[int, int, int], ...]
+    # The original selected instruction, not an E9 entry or copied exit.
+    patch_is_direct_jump: bool = False
 
     def exclude_ranges_str(self) -> str:
         return serialize_exclude_ranges(self.exclude_ranges)
@@ -1235,14 +1237,15 @@ def _extract_instruction_relocations(patched_binary: Path, metadata_path: Path,
     return ([(binradar_utils.e9_encoded_address(pc), original, ret)
              for pc, original, ret in sorted(set(calls))],
             [(binradar_utils.e9_encoded_address(pc), original)
-             for pc, original in sorted(owners.items())])
+             for pc, original in sorted(owners.items())],
+            _direct_jump_target(original_cache[patch_addr][2]) is not None)
 
 
 def extract_relocated_call_jumps(brpatched_binary: Path, metadata_path: Path,
                                   original_binary: Path, patch_addr: int
                                   ) -> List[Tuple[int, int, int]]:
     """Extract exact executed call-emulation jumps for tracer stack handling."""
-    calls, _ = _extract_instruction_relocations(
+    calls, _, _ = _extract_instruction_relocations(
         brpatched_binary, metadata_path, original_binary, patch_addr)
     return calls
 
@@ -1431,9 +1434,10 @@ def extract_e9_runtime_metadata(
 
     relocated_calls: Tuple[Tuple[int, int, int], ...] = ()
     instruction_pairs = []
+    patch_is_direct_jump = False
     if metadata_path is not None and original_binary is not None \
             and patch_addr is not None:
-        call_jumps, instruction_pairs = _extract_instruction_relocations(
+        call_jumps, instruction_pairs, patch_is_direct_jump = _extract_instruction_relocations(
             patched_binary,
             metadata_path,
             original_binary,
@@ -1448,7 +1452,7 @@ def extract_e9_runtime_metadata(
 
     if original_binary is not None:
         _persist_instruction_map(patched_binary, original_binary, instruction_pairs)
-    return E9RuntimeMetadata(exclude_ranges, relocated_calls)
+    return E9RuntimeMetadata(exclude_ranges, relocated_calls, patch_is_direct_jump)
 
 
 def prepare_patch(
@@ -1473,6 +1477,7 @@ def prepare_patch(
     for record in predicates.records:
         binradar_taosc_predicates.validate_predicate_observations(record.parsed, observation["count"])
     binradar_env["BINRADAR_PATCH_KIND"] = family.value
+    binradar_env.pop("BRPATCHED_CWE805_SITE", None)
     patch_format = read_patch_format(workdir)
     if patch_format is not None:
         print(f"Taosc patch-format: {patch_format} -> {family.value}")
@@ -1557,6 +1562,10 @@ def prepare_patch(
             binradar_env, "brpatched",
             metadata.exclude_ranges_str(), metadata.relocated_calls_str())
         publish_artifact_observations(brpatched_binary, original_binary)
+        # A direct jump has no memory operand. jnz receives width zero and
+        # cannot select any repair destination, independently of the PoC.
+        if metadata.patch_is_direct_jump:
+            binradar_env["BRPATCHED_CWE805_SITE"] = "direct-jump"
         print(f"Using CWE-805 direct call-site patch at "
               f"{binradar_env['PATCH_LOC']} (candidate id 1)")
         build_cached_artifact(

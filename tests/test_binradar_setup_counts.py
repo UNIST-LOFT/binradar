@@ -387,7 +387,8 @@ def test_patch_format_erm_generic_classifies_generic(tmp_path, monkeypatch):
     assert env["TAOSC_TOTAL_PATCHES"] == "2"
 
 
-def test_patch_format_single_cwe805_classifies_direct(tmp_path, monkeypatch):
+@pytest.mark.parametrize("direct_jump", [False, True])
+def test_patch_format_single_cwe805_classifies_direct(tmp_path, monkeypatch, direct_jump):
     """patch-format 'Single CWE-805' drives the CWE805-direct family."""
     workdir = tmp_path / "workdir"
     trace = workdir / "trace"
@@ -397,10 +398,13 @@ def test_patch_format_single_cwe805_classifies_direct(tmp_path, monkeypatch):
     (trace / "crash.address").write_text("410735")
     workdir, env = _prepare_workdir(tmp_path, None)
     (workdir / "patch-format").write_text("Single CWE-805\n")
+    env["BRPATCHED_CWE805_SITE"] = "direct-jump"  # stale settings are not evidence
     monkeypatch.setattr(binradar_setup.subprocess, "run", _fake_run([]))
-    _patch_extract(monkeypatch)
+    metadata = binradar_setup.E9RuntimeMetadata((), (), patch_is_direct_jump=direct_jump)
+    monkeypatch.setattr(binradar_setup, "extract_e9_runtime_metadata", lambda *a, **kw: metadata)
 
     binradar_setup.prepare_patch(tmp_path, workdir, env, binradar_setup.load_setup_predicates(workdir))
+    assert env.get("BRPATCHED_CWE805_SITE") == ("direct-jump" if direct_jump else None)
     assert env["PATCH_TYPE"] == "CWE805-direct"
     assert env["TAOSC_TOTAL_PATCHES"] == "1"
 
