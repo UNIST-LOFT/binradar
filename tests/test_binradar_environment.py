@@ -101,6 +101,43 @@ def test_invalid_replay_miss_limit_fails_before_executor_preparation(tmp_path, v
     assert not (tmp_path / "out").exists()
 
 
+@pytest.mark.parametrize("value", ["", "0", "67108865", "1_000", "0x10", "1" * 5000],
+                         ids=["empty", "zero", "over-cap", "separator", "hex", "oversized"])
+def test_invalid_brcache_budget_fails_before_runtime_setup(executor, value):
+    instance, run_dir = executor
+    env = dict(instance.config, BINRADAR_OUTDIR=str(run_dir / "out"),
+               BINRADAR_TIMEOUT="60", POC_INPUT="poc", TOTAL_PATCHES="2",
+               BINRADAR_PATCH_KIND="CWE805-erm", BRCACHE_MAX_CAPTURE_BYTES=value)
+    with pytest.raises(ValueError, match="BRCACHE_MAX_CAPTURE_BYTES"):
+        binradar_config.RunConfig.from_environment(instance.workdir, env)
+
+
+@pytest.mark.parametrize("resident", [False, True])
+@pytest.mark.parametrize("configured,expected", [(None, None), ("0008192", "8192"),
+                                                 ("67108864", "67108864")])
+def test_brcache_limit_only_reaches_cached_phase(
+        executor, monkeypatch, resident, configured, expected):
+    instance, run_dir = executor
+    key = "BRCACHE_MAX_CAPTURE_BYTES"
+    monkeypatch.setenv(key, "111")
+    monkeypatch.setenv("BRCACHE_MAX_BYTES", "222")
+    env = dict(instance.config, BINRADAR_OUTDIR=str(run_dir / "out"),
+               BINRADAR_TIMEOUT="60", POC_INPUT="poc", BINRADAR_GENERATE_BINRADAR="1",
+               BINRADAR_PATCH_KIND="CWE805-erm", BINRADAR_REPLAY_SERVER=str(int(resident)),
+               BRCACHED_E9_EXCLUDE_RANGES="0x70000000-0x70001000")
+    if configured is not None:
+        env[key] = configured
+    config = binradar_config.RunConfig.from_environment(instance.workdir, env)
+    instance.config = binradar_config.build_base_environment(config, "unused-plt")
+    cached = binradar_artifacts.ArtifactSelection(
+        instance.artifacts.cached, "brcached", True, True, "patch zero")
+    phase = instance._phase_environment("binradar", str(run_dir), cached)
+    assert phase.get("BRCACHE_MAX_BYTES") == expected and key not in phase
+    for mode in ("binradar", "directed", "fuzzolic", "probe"):
+        uncached = _phase_env(instance, mode, run_dir)
+        assert "BRCACHE_MAX_BYTES" not in uncached and key not in uncached
+
+
 def test_binradar_disables_trace_artifact(executor):
     instance, run_dir = executor
     env = _phase_env(instance, "binradar", run_dir)

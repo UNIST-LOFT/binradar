@@ -204,6 +204,7 @@ def test_controlled_environment_keeps_policy_and_drops_descriptors():
         "PATCH_FD": "9",
         "BINRADAR_PATCH_FD_R": "10",
         "PATCH_CACHED_FD": "11",
+        "BRCACHE_MAX_BYTES": "67108864",
         "BINRADAR_PATCH_CACHE_ENABLE": "1",
         "BINRADAR_PATCH_SHM_KEY": "0x1234",
         "BINRADAR_PATCH_CNT": "30",
@@ -226,7 +227,7 @@ def test_controlled_environment_keeps_policy_and_drops_descriptors():
     assert env["E9_RELOCATED_CALL_JUMPS"] == "0x6ffffff6:0x4d60a5:0x4d60aa"
     # descriptors and destinations stripped
     for key in ("BINRADAR_FORKSERVER_CTRL_R", "BINRADAR_FORKSERVER_STAT_W",
-                "BINRADAR_PATCH_FD_R", "PATCH_CACHED_FD",
+                "BINRADAR_PATCH_FD_R", "PATCH_CACHED_FD", "BRCACHE_MAX_BYTES",
                 "BINRADAR_PATCH_CACHE_ENABLE", "BINRADAR_PATCH_SHM_KEY",
                 "BINRADAR_PATCH_CNT", "BINRADAR_EVIDENCE_FILE",
                 "BINRADAR_REPLAY_NO_OBSERVATION_LIMIT",

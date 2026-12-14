@@ -147,6 +147,18 @@ def parse_bounded_unsigned_decimal(name: str, value: object,
     return int(digits, 10)
 
 
+def resolve_brcache_max_capture_bytes(env: Mapping[str, str]) -> str | None:
+    """Canonical guest decimal, bounded by binradar-cache.h's 64 MiB reader."""
+    key = "BRCACHE_MAX_CAPTURE_BYTES"
+    if key not in env:
+        return None  # Leave the embedded writer's default intact.
+    limit = parse_bounded_unsigned_decimal(key, env[key], 64 * 1024 * 1024)
+    if not limit:
+        raise ValueError(f"{key} must be positive")
+    # The guest uses strtoull(..., 0); do not pass through leading zeroes.
+    return str(limit)
+
+
 def resolve_replay_no_observation_limit(env: Mapping[str, str]) -> int:
     key = "BINRADAR_REPLAY_NO_OBSERVATION_LIMIT"
     return parse_bounded_unsigned_decimal(
@@ -294,6 +306,9 @@ class RunConfig:
 
         retained = {}
         if not generate_concrete:
+            capture_limit = resolve_brcache_max_capture_bytes(env)
+            if capture_limit is not None:
+                retained["BRCACHE_MAX_CAPTURE_BYTES"] = capture_limit
             for artifact in binradar_utils.E9_METADATA_PREFIXES:
                 ranges_key, calls_key = binradar_utils.e9_metadata_keys(artifact)
                 for key in (ranges_key, calls_key):
@@ -465,6 +480,7 @@ class PhaseEnvironmentConfig:
     e9_relocated_instructions: str = ""
     e9_original_entrypoint: str = ""
     observation_environment: tuple[tuple[str, str], ...] = ()
+    cache_enabled: bool = False
 
 
 def phase_log_file(mode: str, run_dir: str) -> str:
@@ -484,6 +500,13 @@ def build_phase_environment(
     environment = dict(
         os.environ if inherited_environment is None else inherited_environment)
     environment.update(base_environment)
+    # Only a configured cached artifact may override the embedded BRCH limit.
+    environment.pop("BRCACHE_MAX_CAPTURE_BYTES", None)
+    environment.pop("BRCACHE_MAX_BYTES", None)
+    if mode == "binradar" and phase.cache_enabled:
+        limit = base_environment.get("BRCACHE_MAX_CAPTURE_BYTES")
+        if limit is not None:
+            environment["BRCACHE_MAX_BYTES"] = limit
     if (mode != "binradar" or base_environment.get("BINRADAR_REPLAY_SERVER") != "1"
             or "BINRADAR_REPLAY_NO_OBSERVATION_LIMIT" not in base_environment):
         environment.pop("BINRADAR_REPLAY_NO_OBSERVATION_LIMIT", None)

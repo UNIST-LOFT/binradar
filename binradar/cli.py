@@ -1055,6 +1055,7 @@ class BinRadarExecutor:
                 e9_relocated_instructions=relocated_instructions,
                 e9_original_entrypoint=original_entrypoint,
                 observation_environment=observation_environment,
+                cache_enabled=artifact is not None and artifact.cache_enabled,
             ),
             forkserver_read_timeout=(
                 binradar_runtime.TracerExecutor.forkserver_response_timeout()),

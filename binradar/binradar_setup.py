@@ -27,6 +27,7 @@ from .observation_plan import (
     publish_artifact_observations,
 )
 from .binradar_config import (
+    resolve_brcache_max_capture_bytes,
     resolve_concrete_input_schedule,
     resolve_replay_no_observation_limit,
     validate_original_baseline,
@@ -1752,6 +1753,10 @@ def _prepare_original_settings(
         patch_location_file: Path) -> None:
     _validate_setup_timeouts(env)
     resolve_replay_no_observation_limit(env)
+    env.pop("BRCACHE_MAX_BYTES", None)
+    capture_limit = resolve_brcache_max_capture_bytes(env)
+    if capture_limit is not None:
+        env["BRCACHE_MAX_CAPTURE_BYTES"] = capture_limit
     for key in ("POC_INPUT", "POC_DIR", "BINARY", "TEST_CMD"):
         if key not in env or (key != "TEST_CMD" and not env[key].strip()):
             raise ValueError(f"{key} not found or empty in config.env")
@@ -1789,6 +1794,7 @@ def create_binradar_env(configdir: Path, config_path: Path, workdir: Path) -> Di
         env = load_env(env_path)
         env.pop("E9_EXCLUDE_RANGES", None)
         env.pop("E9_RELOCATED_CALL_JUMPS", None)
+        env.pop("BRCACHE_MAX_CAPTURE_BYTES", None)
         for key in tuple(env):
             if key.startswith("PREFILTER_"):
                 env.pop(key)
@@ -1846,6 +1852,8 @@ def _generate_binradar(configdir: Path, workdir: Path) -> None:
     # counts, E9 map, selected family, or generation schedule.
     env = load_env(configdir / "config.env")
     for key in tuple(env):
+        if key == "BRCACHE_MAX_CAPTURE_BYTES":
+            continue
         if (key.startswith(("BRPATCHED_", "BRCACHED_", "BRCACHE_", "PREFILTER_",
                             "BINRADAR_GENERATE_", "BINRADAR_GENERATION_"))
                 or key in {"E9_EXCLUDE_RANGES", "E9_RELOCATED_CALL_JUMPS",
@@ -1901,6 +1909,7 @@ def _generate_concrete(configdir: Path, workdir: Path) -> None:
     configdir = configdir.resolve()
     workdir = workdir.resolve()
     env = load_env(configdir / "config.env")
+    env.pop("BRCACHE_MAX_CAPTURE_BYTES", None)
     schedule = resolve_concrete_input_schedule(None, env)
     validate_original_baseline(
         schedule, env.get("BINRADAR_FEEDBACK_MODE", "0") == "1")

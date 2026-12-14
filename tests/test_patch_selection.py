@@ -1037,14 +1037,42 @@ def test_case_timeout_preserves_gap_and_continues_across_chunks(
         assert proof["summary"]["repaired"] == 1 and (False, "3_target") in seen
 
 
-def test_timeout_trial_does_not_prevent_later_destination_acceptance(
-        tmp_path, monkeypatch, single_subject):
+@pytest.mark.parametrize("weakness,case_id,expected", [
+    ("CWE-805", 3, "ERM CWE-805"), ("CWE-617", 0, "ERM generic")])
+def test_candidate_diagnostic_overflow_falls_back_without_using_a_prefix(
+        tmp_path, monkeypatch, other_subject, weakness, case_id, expected):
+    subject_dir, source, run = other_subject
+    _append_case(run, 3, "3_normal", b"another control", exit_info="ok", fault="0")
+    _write(source / "weakness", weakness + "\n")
+    _write(source / "patch-format", f"Single {weakness}\n")
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    def observe(*args, **kwargs):
+        if kwargs["artifact"].endswith(".brpatched") and Path(args[2]).name.startswith(f"{case_id}_"):
+            raise selector.ExecutionUnavailable("observation-diagnostic-limit")
+        return backend.observe(*args, **kwargs)
+    monkeypatch.setattr(selector, "observe", observe)
+    output = tmp_path / "patch"
+    selector.select(_select_args(subject_dir, source, run, output))
+    saved = selector.load_patch_selection(output)
+    assert saved["selection"] == "erm" and saved["patch_format"] == expected
+    assert [trial["status"] for trial in saved["trials"]] == ["unavailable", "unavailable"]
+    for trial in saved["trials"]:
+        proof = json.loads((output / trial["evaluation"]["path"]).read_text())
+        gap = proof["observations"][case_id]
+        assert gap["candidate"] is None and gap["reason"] == "observation-diagnostic-limit"
+        assert proof["summary"]["required_unavailable"] == 1
+
+
+@pytest.mark.parametrize("reason", ["timeout", "observation-diagnostic-limit"])
+def test_unavailable_trial_does_not_prevent_later_destination_acceptance(
+        tmp_path, monkeypatch, single_subject, reason):
     subject_dir, source, run = single_subject
     backend = FakeBackend(tmp_path)
     _install(monkeypatch, backend)
     def observe(*args, **kwargs):
         if kwargs["artifact"].endswith(".brpatched") and Path(args[0]).name.endswith("0x401a1f"):
-            raise selector.ExecutionUnavailable("timeout")
+            raise selector.ExecutionUnavailable(reason)
         return backend.observe(*args, **kwargs)
     monkeypatch.setattr(selector, "observe", observe)
     output = tmp_path / "patch"
@@ -1054,15 +1082,16 @@ def test_timeout_trial_does_not_prevent_later_destination_acceptance(
     assert [trial["status"] for trial in saved["trials"]] == ["unavailable", "accepted"]
 
 
-def test_known_rejection_after_timeout_is_not_unknown_or_acceptance(
-        tmp_path, monkeypatch, single_subject):
+@pytest.mark.parametrize("reason", ["timeout", "observation-diagnostic-limit"])
+def test_known_rejection_after_gap_is_not_unknown_or_acceptance(
+        tmp_path, monkeypatch, single_subject, reason):
     subject_dir, source, run = single_subject
     backend = FakeBackend(tmp_path, mode="new-crash")
     _install(monkeypatch, backend)
     monkeypatch.setattr(selector, "_CHUNK", 1)
     def observe(*args, **kwargs):
         if kwargs["artifact"].endswith(".brpatched") and Path(args[2]).name == "0_first":
-            raise selector.ExecutionUnavailable("timeout")
+            raise selector.ExecutionUnavailable(reason)
         return backend.observe(*args, **kwargs)
     monkeypatch.setattr(selector, "observe", observe)
     output = tmp_path / "patch"
@@ -1074,9 +1103,14 @@ def test_known_rejection_after_timeout_is_not_unknown_or_acceptance(
     assert [case["status"] for case in proof["observations"]] == ["unavailable", "rejected"]
 
 
-@pytest.mark.parametrize("original", [False, True])
-@pytest.mark.parametrize("error", [RuntimeError("timeout"), selector.ExecutionUnavailable("missing-capture")])
-def test_non_timeout_execution_errors_remain_fatal_on_diagnostic_cases(
+@pytest.mark.parametrize("original,error", [
+    (True, selector.ExecutionUnavailable("observation-diagnostic-limit")),
+    (False, RuntimeError("observation-diagnostic-limit")),
+    (True, RuntimeError("timeout")), (False, RuntimeError("timeout")),
+    (True, selector.ExecutionUnavailable("missing-capture")),
+    (False, selector.ExecutionUnavailable("missing-capture")),
+])
+def test_operational_execution_errors_remain_fatal_on_diagnostic_cases(
         tmp_path, monkeypatch, other_subject, original, error):
     subject_dir, source, run = other_subject
     backend = FakeBackend(tmp_path)
@@ -1092,16 +1126,17 @@ def test_non_timeout_execution_errors_remain_fatal_on_diagnostic_cases(
     assert not output.exists()
 
 
-@pytest.mark.parametrize("damage", ["repair-gap", "drop-gap", "scope", "required-timeout",
-                                    "summary", "policy", "old-schema"])
-def test_saved_diagnostic_timeout_cannot_hide_required_gaps(
-        tmp_path, monkeypatch, other_subject, damage):
+@pytest.mark.parametrize("reason", ["timeout", "observation-diagnostic-limit"])
+@pytest.mark.parametrize("damage", ["repair-gap", "drop-gap", "scope", "required-gap",
+                                    "unknown-reason", "summary", "policy", "old-schema"])
+def test_saved_diagnostic_gap_cannot_hide_required_gaps(
+        tmp_path, monkeypatch, other_subject, damage, reason):
     subject_dir, source, run = other_subject
     backend = FakeBackend(tmp_path)
     _install(monkeypatch, backend)
     def observe(*args, **kwargs):
         if kwargs["artifact"].endswith(".brpatched") and Path(args[2]).name == "2_other":
-            raise selector.ExecutionUnavailable("timeout")
+            raise selector.ExecutionUnavailable(reason)
         return backend.observe(*args, **kwargs)
     monkeypatch.setattr(selector, "observe", observe)
     output = tmp_path / "patch"
@@ -1115,8 +1150,10 @@ def test_saved_diagnostic_timeout_cannot_hide_required_gaps(
         proof["observations"].pop()
     elif damage == "scope":
         proof["observations"][2]["scope"] = "normal"
-    elif damage == "required-timeout":
-        proof["observations"][1].update(candidate=None, status="unavailable", reason="timeout")
+    elif damage == "unknown-reason":
+        proof["observations"][2]["reason"] = "missing-capture"
+    elif damage == "required-gap":
+        proof["observations"][1].update(candidate=None, status="unavailable", reason=reason)
         proof["summary"].update(preserved=0, unavailable=2, required_unavailable=1)
     elif damage == "summary":
         proof["summary"]["unavailable"] = 0

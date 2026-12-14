@@ -412,7 +412,7 @@ def test_original_qasan_environment_does_not_inherit_patched_controls(
         "AFL_QEMU_INST_START", "AFL_QEMU_INST_END", "E9_EXCLUDE_RANGES",
         "E9_RELOCATED_CALL_JUMPS", "E9_RELOCATED_INSTRUCTIONS",
         "PATCH_FD", "PATCH_CACHED_FD", "TAOSC_PRED", "BRCACHE_STACK_SIZE",
-        "__AFL_SHM_ID",
+        "BRCACHE_MAX_BYTES", "BRCACHE_MAX_CAPTURE_BYTES", "__AFL_SHM_ID",
     )
     for key in (*inherited, *observation_plan.RUNTIME_ENVIRONMENT_KEYS):
         monkeypatch.setenv(key, "inherited")

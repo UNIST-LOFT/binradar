@@ -813,6 +813,33 @@ def test_cached_shm_selection_republishes_for_each_forked_child(tmp_path, cwe805
         assert libc.shmctl(shmid, 0, None) == 0
 
 
+def test_cwe805_capture_budget_preserves_long_complete_vectors(tmp_path):
+    from binradar import binradar_config as config
+
+    executable = _build_cached_runtime_test(tmp_path, True)
+    record_size = 40 + 256 * 16 + 16 * 8 + 1184
+    header = binradar_taosc_predicates.CACHED_SNAPSHOT_HEADER
+    phase = config.PhaseEnvironmentConfig(60, 60, False, 0, cache_enabled=True)
+    for limit, hits in ((None, 1539), (str(record_size), 1), ("67108864", 10000)):
+        settings = {"BRCACHE_STACK_SIZE": "1184"}
+        if limit is not None:
+            settings["BRCACHE_MAX_CAPTURE_BYTES"] = limit
+        env = config.build_phase_environment("binradar", str(tmp_path), settings, phase,
+                                             inherited_environment={})
+        env.update(PATCH_ID="0", TAOSC_PRED="p0")
+        with (tmp_path / "capture.brch").open("w+b") as capture:
+            subprocess.run([executable, "capture-loop"], env=env, stdout=capture,
+                           check=True, timeout=5)
+            truncated = hits < 10000
+            assert capture.tell() == hits * record_size + (header.size if truncated else 0)
+            capture.seek((hits - 1) * record_size)
+            snapshots, error = binradar_taosc_predicates.parse_cached_snapshots(
+                capture.read(record_size))
+            assert error is None and snapshots[0].branch == 0
+            if truncated:
+                assert header.unpack(capture.read())[5] & 1  # TRUNCATED, not a usable prefix
+
+
 def test_cached_runtime_captures_generic_and_CWE805_states(tmp_path):
     predicates = binradar_setup.binradar_taosc_predicates
 

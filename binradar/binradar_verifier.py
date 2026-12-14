@@ -972,6 +972,7 @@ class BinRadarQemuRunner:
     e9_metadata: Dict[str, Tuple[str, List[str]]]
     patch_kind: str
     brcache_stack_size: int
+    brcache_max_bytes: Optional[str] = None
     exec_timeout: float
     run_results: Optional[binradar_utils.ExecutionResult]
     def __init__(self, dir: str, binary: str, test_cmd: str, patch_loc: str,
@@ -997,8 +998,10 @@ class BinRadarQemuRunner:
         env = binradar_utils.load_env(os.path.join(dir, "binradar.env"))
         return BinRadarQemuRunner.from_env(dir, env)
     
-    @staticmethod
-    def from_env(dir: str, env: Dict[str, str]) -> "BinRadarQemuRunner":
+    @classmethod
+    def from_env(cls, dir: str, env: Dict[str, str]) -> "BinRadarQemuRunner":
+        from .binradar_config import resolve_brcache_max_capture_bytes
+
         e9_metadata: Dict[str, Tuple[str, List[str]]] = {}
         for artifact in binradar_utils.E9_METADATA_PREFIXES:
             exclude_ranges, relocated_calls_str = \
@@ -1011,7 +1014,7 @@ class BinRadarQemuRunner:
                               for field in record.split(":")]
                     records.append(":".join(fields))
             e9_metadata[artifact] = (exclude_ranges, records)
-        return BinRadarQemuRunner(
+        runner = cls(
             dir=dir,
             binary=env["BINARY"],
             test_cmd=env["TEST_CMD"],
@@ -1024,6 +1027,8 @@ class BinRadarQemuRunner:
                 env.get("BINRADAR_QEMU_EXEC_TIMEOUT",
                         binradar_utils.QEMU_EXEC_TIMEOUT_DEFAULT)),
         )
+        runner.brcache_max_bytes = resolve_brcache_max_capture_bytes(env)
+        return runner
 
     def e9_metadata_for_binary(self, binary_path: str) -> Tuple[str, List[str]]:
         """(exclude_ranges, relocated-call records) of the artifact the
@@ -1041,6 +1046,8 @@ class BinRadarQemuRunner:
                          expected_binding: Optional[dict] = None) -> Dict[str, str]:
         env = os.environ.copy()
         env.pop("BINRADAR_REPLAY_NO_OBSERVATION_LIMIT", None)
+        env.pop("BRCACHE_MAX_CAPTURE_BYTES", None)
+        env.pop("BRCACHE_MAX_BYTES", None)
         # env["LC_ALL"] = "C"
         env["AFL_USE_QASAN"] = "1"
         selected_binary = binary if binary is not None else self.patched_binary()
@@ -1353,6 +1360,10 @@ class BinRadarQemuRunner:
                 pass_fds.append(cache_wfd)
             if extra_env is not None:
                 env.update(extra_env)
+            env.pop("BRCACHE_MAX_CAPTURE_BYTES", None)
+            env.pop("BRCACHE_MAX_BYTES", None)
+            if capture_cached and self.brcache_max_bytes is not None:
+                env["BRCACHE_MAX_BYTES"] = self.brcache_max_bytes
             proc = subprocess.Popen(
                 command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 cwd=self.dir, start_new_session=True, pass_fds=tuple(pass_fds),

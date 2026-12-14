@@ -9,7 +9,7 @@ without running synthesis.
 A trial requires complete target/normal evidence at the original collection
 site: target crashes must become normal with a fired repair branch, and normal
 inputs must stay normal. Producer non-target crashes are diagnostic only.
-Per-input timeouts remain unavailable without stopping other observations;
+Per-input timeouts and candidate diagnostic overflows remain unavailable;
 required gaps prevent Single acceptance, not later trials or ERM preparation.
 Other execution failures and artifact changes remain operational errors.
 
@@ -52,6 +52,7 @@ _COMMON_FILES = (
 _ENVIRONMENT_FILES = ("generate-concrete.env",)
 _SELECTION = "patch-selection.json"
 _ACCEPTANCE_POLICY = "target-normal-v2"
+_CANDIDATE_GAPS = ("timeout", "observation-diagnostic-limit")
 _DIAGNOSTIC_LIMIT = 1024 * 1024
 _CHUNK = 64
 _PUBLISHED_SINGLE = ("patched", "brpatched", "brpatched.json")
@@ -629,12 +630,14 @@ def _observe_original(workdir: Path, metadata: dict, row: dict, directory: Path)
 
 
 def _candidate_verdict(scope: str, original_available: bool, candidate: dict | None,
-                       target_fault: int) -> tuple[str, str | None]:
+                       target_fault: int, gap_reason: str | None) -> tuple[str, str | None]:
     """Shared live/saved admission; missing required observations cannot pass."""
     if not original_available:
         return "unavailable", "original-timeout"
     if candidate is None:
-        return "unavailable", "timeout"
+        if gap_reason not in _CANDIDATE_GAPS:
+            raise SelectionError("selected-site candidate proof has an unknown gap reason")
+        return "unavailable", gap_reason
     if scope == "other-crash":
         return "diagnostic", "non-target-crash"
     if candidate["outcome"] == "crash":
@@ -660,18 +663,20 @@ def _observe_candidate(workdir: Path, metadata: dict, row: dict, original: dict,
     scope = _case_scope(row, metadata["target_fault"])
     available = original["status"] == "observed"
     candidate = None
+    gap_reason = None
     if available:
         artifact = f"{metadata['binary']}.brpatched"
         try:
             observation = observe(workdir, _settings(metadata), row["path"],
                                   artifact=artifact, directory=directory, patch_id=1)
         except RuntimeError as error:
-            if not isinstance(error, ExecutionUnavailable) or str(error) != "timeout":
+            if not isinstance(error, ExecutionUnavailable) or str(error) not in _CANDIDATE_GAPS:
                 raise SelectionError(f"case {row['id']} candidate observation unavailable: {error}") from error
+            gap_reason = str(error)
         else:
             _checked_observation(observation, workdir, artifact, row)
             candidate = _compact(observation)
-    status, reason = _candidate_verdict(scope, available, candidate, metadata["target_fault"])
+    status, reason = _candidate_verdict(scope, available, candidate, metadata["target_fault"], gap_reason)
     record = {"id": row["id"], "input_sha256": row["sha256"], "scope": scope,
               "original": _compact(original), "candidate": candidate, "status": status}
     if reason is not None:
@@ -710,7 +715,7 @@ def _evaluate(workdir: Path, metadata: dict, rows: list[dict], originals: list[d
                 lambda item: _observe_candidate(workdir, metadata, item[0], item[1], directory),
                 batch))
             observations.extend(results)
-            # A proved rejection may stop a trial; timeout alone never does.
+            # A proved rejection may stop a trial; an evidence gap alone never does.
             if any(result["status"] == "rejected" for result in results):
                 return _evaluation_result(observations)
     return _evaluation_result(observations)
@@ -1095,7 +1100,8 @@ def _authenticate_reobservation(value: dict, evaluation: dict, rows: list[dict],
                         or len(branches) != hits
                         or any(type(branch) is not int or branch not in (0, 1) for branch in branches)))):
                 raise SelectionError("selected-site candidate proof has an unknown identity")
-        status, reason = _candidate_verdict(scope, available, patched, value["target"]["fault_addr"])
+        status, reason = _candidate_verdict(
+            scope, available, patched, value["target"]["fault_addr"], case.get("reason"))
         if case.get("status") != status or case.get("reason") != reason:
             raise SelectionError("selected-site candidate proof verdict disagrees with its observations")
     result = _evaluation_result(observations)

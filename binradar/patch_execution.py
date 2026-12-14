@@ -221,10 +221,7 @@ def observe(workdir: Path, environment: dict, input_path: Path, *, artifact: str
                 originals[artifact + '.json'] = _copy(
                     workdir / (artifact + '.json'), work / (artifact + '.json'))
             input_hash = _copy(input_path, work / '.observation-input')
-            configured = verifier.BinRadarQemuRunner.from_env(str(work), settings)
-            runner = _FixedRunner(
-                configured.dir, configured.binary, configured.test_cmd, configured.patch_loc,
-                {}, configured.patch_kind, configured.brcache_stack_size, configured.exec_timeout)
+            runner = _FixedRunner.from_env(str(work), settings)
             runner.observed_artifact = artifact if artifact != original else None
             runner.observed_metadata = ('', [])
             if artifact != original:

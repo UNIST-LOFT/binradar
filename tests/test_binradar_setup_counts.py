@@ -333,6 +333,20 @@ def test_generation_rejects_invalid_replay_miss_limit_before_build(tmp_path, val
     assert not (workdir / "benign.brcached").exists()
 
 
+@pytest.mark.parametrize("value", ["", "0", "-1", "+1", " 1", "1.5", "0x10", "67108865"])
+def test_generation_rejects_invalid_capture_budget_before_build(tmp_path, value):
+    configdir, workdir = _concrete_subject(tmp_path)
+    (configdir / "patch-format").write_text("ERM generic")
+    (configdir / "destinations").write_text("401040\n")
+    (configdir / "stack-size").write_text("0")
+    with (configdir / "config.env").open("a") as stream:
+        stream.write(f'BRCACHE_MAX_CAPTURE_BYTES="{value}"\n')
+    with pytest.raises(ValueError, match="BRCACHE_MAX_CAPTURE_BYTES"):
+        binradar_setup._generate_binradar(configdir, workdir)
+    assert not (workdir / "generate-binradar.env").exists()
+    assert not (workdir / "benign.brcached").exists()
+
+
 def test_setup_rejects_fractional_forkserver_child_cap(tmp_path):
     workdir, _ = _prepare_workdir(tmp_path, "")
     config = tmp_path / "config.env"
@@ -510,6 +524,22 @@ def test_generate_concrete_cli_isolated_environment(tmp_path, monkeypatch):
         assert (workdir / name).read_bytes() == data
 
 
+def test_capture_override_does_not_leak_into_original_or_survive_removal(tmp_path):
+    configdir, workdir = _concrete_subject(tmp_path)
+    key = "BRCACHE_MAX_CAPTURE_BYTES"
+    config = configdir / "config.env"
+    original = config.read_text()
+    config.write_text(original + f'{key}="67108864"\n')
+    binradar_setup._generate_concrete(configdir, workdir)
+    assert key not in binradar_setup.load_env(workdir / "generate-concrete.env")
+    (workdir / "patch-location").write_text("401040")
+    env = binradar_setup.create_binradar_env(configdir, config, workdir)
+    assert env[key] == "67108864"
+    binradar_setup.save_env(env, workdir / "binradar.env")
+    config.write_text(original)
+    assert key not in binradar_setup.create_binradar_env(configdir, config, workdir)
+
+
 def test_generate_concrete_requires_no_patch_artifacts(tmp_path, monkeypatch):
     configdir, workdir = _concrete_subject(tmp_path)
     _forbid_patch_setup(monkeypatch)
@@ -624,6 +654,9 @@ def test_generate_binradar_builds_patchless_capture(
         stream.write('BRPATCHED_E9_EXCLUDE_RANGES="stale"\n'
                      'BRCACHED_E9_RELOCATED_CALL_JUMPS="stale"\n'
                      'TAOSC_TOTAL_PATCHES="99"\n'
+                     'BRCACHE_MAX_CAPTURE_BYTES="067108864"\n'
+                     'BRCACHE_MAX_BYTES="1"\n'
+                     'BRCACHE_STACK_SIZE="stale"\n'
                      'BINRADAR_REPLAY_NO_OBSERVATION_LIMIT="65"\n'
                      'BINRADAR_CONCRETE_INPUT_SCHEDULE="stale"\n')
     protected = {
@@ -649,6 +682,8 @@ def test_generate_binradar_builds_patchless_capture(
     assert saved["BINRADAR_GENERATE_CONCRETE"] == "0"
     assert saved["BINRADAR_FEEDBACK_MODE"] == "1"
     assert saved["BRCACHE_STACK_SIZE"] == str(stack_size)
+    assert saved["BRCACHE_MAX_CAPTURE_BYTES"] == "67108864"
+    assert "BRCACHE_MAX_BYTES" not in saved
     assert saved["BINRADAR_REPLAY_NO_OBSERVATION_LIMIT"] == "65"
     assert all(saved[key] == "0" for key in (
         "TOTAL_PATCHES", "BRPATCHED_TOTAL_PATCHES", "FILTER_TOTAL_PATCHES"))

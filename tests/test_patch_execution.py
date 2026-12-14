@@ -307,6 +307,20 @@ def test_wrapper_failure_never_becomes_guest_normal(tmp_path, monkeypatch, stder
         observation._capture(_runner(), 'fixture.orig', 0, {}, tmp_path)
 
 
+@pytest.mark.parametrize('channel', ['stderr', 'PATCH_FD'])
+def test_oversized_candidate_diagnostics_never_supply_partial_evidence(tmp_path, channel):
+    import sys
+
+    runner = _runner()
+    runner.exec_timeout = 5
+    runner.get_qemu_stacktrace_command_for_binary = lambda *_: [
+        sys.executable, '-c',
+        'import os, sys; fd = 2 if sys.argv[1] == "stderr" else int(os.environ["PATCH_FD"]); '
+        'os.write(fd, b"x" * (1024 * 1024 + 1))', channel]
+    with pytest.raises(ExecutionUnavailable, match='^observation-diagnostic-limit$'):
+        observation._capture(runner, 'fixture.brpatched', 1, {}, tmp_path)
+
+
 def test_partial_normal_control_rows_do_not_override_timeout(tmp_path, monkeypatch):
     _process(monkeypatch, stderr=_control(), timeout=True)
     with pytest.raises(ExecutionUnavailable, match='timeout'):

@@ -195,6 +195,18 @@ static int check_shm_reuse(void)
 
 int main(int argc, char **argv)
 {
+	if (argc == 2 && strcmp(argv[1], "capture-loop") == 0) {
+		uint8_t stack[1184] = {0};
+		struct STATE state = {.rsp = (int64_t)(uintptr_t)stack};
+		if (cache_stack_size != sizeof(stack)) return 40;
+		cache_fd = 1;
+		patch_fd = -1;
+		for (int i = 0; i < 10000; ++i) {
+			state.rax = i;
+			if (dest(&state) != NULL) return 41;
+		}
+		return 0;
+	}
 	if (argc == 2)
 		return strcmp(argv[1], "shm-reuse") == 0
 			? check_shm_reuse() : check_frozen_environment(argv[1]);

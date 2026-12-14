@@ -690,6 +690,23 @@ def test_verifier_capture_drains_text_and_cached_channels(tmp_path, monkeypatch)
     assert cached_data == b"BRCH-snapshot"
 
 
+@pytest.mark.parametrize("configured,expected", [(None, b"unset"), ("0008192", b"8192")])
+def test_concrete_cache_capture_uses_only_validated_budget(tmp_path, monkeypatch, configured, expected):
+    _write_bound_identity_artifacts(tmp_path)
+    monkeypatch.setenv("BRCACHE_MAX_BYTES", "1")
+    settings = {"BINARY": "nm", "TEST_CMD": "@@", "PATCH_LOC": "0x400000",
+                "BRCACHED_E9_EXCLUDE_RANGES": "0x70000000-0x70001000"}
+    if configured is not None:
+        settings["BRCACHE_MAX_CAPTURE_BYTES"] = configured
+    runner = binradar.binradar_verifier.BinRadarQemuRunner.from_env(str(tmp_path), settings)
+    emit = ("import os; os.write(int(os.environ['PATCH_CACHED_FD']), "
+            "os.getenv('BRCACHE_MAX_BYTES', 'unset').encode())")
+    monkeypatch.setattr(runner, "get_qemu_stacktrace_command_for_binary",
+                        lambda *_: [sys.executable, "-c", emit])
+    _, _, data = runner._test_with_capture(runner.cached_binary(), "0", "input", capture_cached=True)
+    assert data == expected
+
+
 def test_verifier_cache_runs_one_representative_per_branch_vector(tmp_path):
     workdir = tmp_path / "workdir"
     run_dir = tmp_path / "run"
