@@ -72,7 +72,12 @@ _parallel-subjects mode log_name run_id jobs argfile *cmd:
         done
         joblog="$log_dir/$run_id.tsv"
         results="$log_dir/$run_id"
-        mkdir -p "$results"
+        mkdir "$results"
+        # Hand this invocation's joblog to the experiment, never a moving latest.tsv.
+        if [[ -n "${BINRADAR_EXPERIMENT_LOGS:-}" ]]; then
+            ln -sT "$PWD/$joblog" "$BINRADAR_EXPERIMENT_LOGS/$log_name.tsv"
+            unset BINRADAR_EXPERIMENT_LOGS
+        fi
         ln -sfn "$run_id.tsv" "$log_dir/latest.tsv"
         ln -sfn "$run_id" "$log_dir/latest"
     else
@@ -243,6 +248,49 @@ post-patch stage workdir=selected_patch_workdir argfile="exp.list" jobs="1" plan
     printf '%s\n' "$subjects" | just --justfile {{quote(justfile())}} _parallel-subjects \
         run "post-patch-$stage" "" "$jobs" - \
         just --justfile '{}/Justfile' post-patch "$stage" "$work" "$plan_run"
+
+# Fresh exp.list campaign; runs independent no-LLM and LLM jobs (provider requests).
+[positional-arguments]
+experiment-taosc-llm workdir="workdir" patchdir=(workdir + "-patch") plan=(patchdir / "out/observations"):
+    #!/usr/bin/env bash
+    set -euo pipefail
+    i=$1; w=$2; p=$3
+    for path in "$i" "$w" "$p"; do
+        case "/$path/" in //*|*/../*) echo 'Experiment paths must be relative to each subject' >&2; exit 2 ;; esac
+    done
+    batch=(just --justfile {{quote(justfile())}})
+    tmp=$(mktemp -d)
+    trap 'rm -rf -- "$tmp"' EXIT
+    subjects="$tmp/subjects.list"
+    awk 'NF && !seen[$0]++' exp.list > "$subjects"
+    failed=0
+    # A failed init may have left an older, complete corpus. Never feed it to br-gen-con.
+    advance() {
+        local name=$1 rc=0
+        shift
+        BINRADAR_EXPERIMENT_LOGS="$tmp" "${batch[@]}" "$@" || rc=$?
+        echo "$name: exit $rc" >&2
+        # GNU Parallel uses 1..101 for failed jobs; don't advance on interruption or a missing log.
+        (( rc <= 101 )) && [[ -s "$tmp/$name.tsv" ]] || exit 1
+        if (( rc )); then failed=1; fi
+        subjects="$tmp/$name.list"
+        "${batch[@]}" success "$name" "$subjects" "$tmp/$name.tsv"
+        [[ -s "$subjects" ]] || { echo "No successful subjects after $name" >&2; exit 1; }
+    }
+    advance taosc-init run taosc-init "$i" "$subjects" 50
+    advance br-gen-con run br-gen-con "$i" "$subjects" 50
+    advance binradar-select-patch binradar-select-patch "$i" "$subjects" 50 "$i/out/br-gen-con" --output "$w"
+    advance post-patch-plan post-patch plan "$w" "$subjects" 50 "$p"
+
+    "${batch[@]}" post-patch no-llm "$w" "$subjects" 50 "$p" &
+    no_pid=$!
+    "${batch[@]}" post-patch llm "$w" "$subjects" 3 "$p" &
+    llm_pid=$!
+    no_rc=0; llm_rc=0
+    wait "$no_pid" || no_rc=$?
+    wait "$llm_pid" || llm_rc=$?
+    echo "post-patch-no-llm: exit $no_rc; post-patch-llm: exit $llm_rc" >&2
+    (( failed == 0 && no_rc == 0 && llm_rc == 0 ))
 
 build-all:
     just run-all "just build"

@@ -88,7 +88,16 @@ just post-patch llm workdir-patch
 ```
 
 #### Batch cohort (`benchmarks/loftix`)
-Edit `exp.list` to choose target subjects (one `<project>/<cve>` per line), then run each stage:
+Edit `exp.list` to choose subjects (one `<project>/<cve>` per line). For a **fresh**
+Loftix campaign, run `just experiment-taosc-llm workdir-trial-01` from `benchmarks/loftix/`.
+This runs init through preparation and launches independent no-LLM and LLM synthesis
+for successfully prepared ERMs. It **makes provider requests** using the
+[taosc-llm configuration](utils/taosc-llm/README.md#setup). It does not run FINAL.
+A failed subject is excluded from later stages and makes the overall exit nonzero.
+
+For smaller batches, existing artifacts or a shared live corpus, use the stages
+separately instead. Start at the first unfinished stage; do not replace a concrete
+corpus referenced by an existing selection.
 ```sh
 cd benchmarks/loftix
 
@@ -108,6 +117,8 @@ just post-patch-list workdir-patch exp.list
 just post-patch plan   workdir-patch exp.list 4
 just post-patch no-llm workdir-patch exp.list 4
 just post-patch llm    workdir-patch exp.list 2
+# Or replace the two synthesis commands with a matched run:
+# just post-patch paired workdir-patch exp.list 2
 ```
 
 Batch logs are written under `benchmarks/loftix/logs/`. To aggregate synthesis
@@ -115,8 +126,8 @@ results, see [`utils/taosc-llm/README.md`](utils/taosc-llm/README.md#result-coll
 
 #### ARVO cohort (`benchmarks/arvo`)
 
-The same subject and batch commands are available under
-[`benchmarks/arvo`](benchmarks/arvo), independently of the Loftix cohort.
+Use the individual subject and batch stages under [`benchmarks/arvo`](benchmarks/arvo),
+independently of the Loftix cohort. `experiment-taosc-llm` is Loftix-only.
 Recipes resolve local Guix packages through `LOFTIX_ARVO_PATH` (default
 `/home/shhan/code/loftix`); set it to an empty string after channel publication.
 Direct Python commands instead require `GUIX_PACKAGE_PATH` explicitly.
@@ -182,7 +193,7 @@ wrappers with identical behavior. From another directory, use `uv run --project 
 |---|---|
 | `binradar` (`binradar.py`) | Run verification (`PROBE` -> `FUZZOLIC`/`DIRECTED`/`FUZZER`/`BINRADAR` + streaming `MINIMIZER`/`VERIFIER` -> `FINAL`) or corpus generation (`--generate-concrete`, `--generate-binradar`). |
 | `binradar-setup` (`binradar-setup.py`) | Classify patch family, build `.brpatched`/`.brcached` + E9 metadata, run POC behavioral filter, write `binradar.env`. |
-| `binradar-select-patch` (`binradar-select-patch.py`) | Synthesizer-independent Single-first selector: consumes `taosc-init` + `br-gen-con` and publishes fresh `*-patch` with schema-4 `patch-selection.json`. |
+| `binradar-select-patch` (`binradar-select-patch.py`) | Synthesizer-independent Single-first selector: consumes `taosc-init` + `br-gen-con` and publishes fresh `*-patch` with schema-5 `patch-selection.json`. |
 | `binradar-plan-observations` (`binradar-plan-observations.py`) | Offline fault-to-patch tracer analysis producing `observation-plan.json` (registers, globals, deref chains, heap metadata). |
 | `binradar-collect-results` (`binradar-collect-results.py`) | Aggregate `binradar` or external-fuzzer (`sdfuzz`) evaluation runs across `exp.list` (`log`/`csv`/`tsv`). |
 | `binradar-evaluation` (`binradar-evaluation.py`) | Evaluate filtered patches against an external fuzzer's `queue/` and `crashes/`. |
