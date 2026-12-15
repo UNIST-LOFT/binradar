@@ -132,14 +132,15 @@ Recipes resolve local Guix packages through `LOFTIX_ARVO_PATH` (default
 `/home/shhan/code/loftix`); set it to an empty string after channel publication.
 Direct Python commands instead require `GUIX_PACKAGE_PATH` explicitly.
 
-`exp.list` contains the registered cohort; `exp.tier1.list` / `exp.tier2.list`
-partition CVE matching confidence, and `exp.cli.list` / `exp.harness.list`
-partition executable modes. Each subject has one byte-identical Loftix PoC
-and `arvo-meta.json` with matching evidence and measured verification status.
-Registration does not imply E2E readiness: inspect `verification.taosc_init_status`
-before concrete generation. `alpha12_no_jump` retains a valid reproducer but
-cannot proceed with incomplete init artifacts. Tracer fault-reference mismatch,
-access-PC agreement, and unchecked fix contrast remain separate fields.
+`exp.list` contains the enabled cohort. Each enabled subject has one
+byte-identical Loftix PoC preserved under its original filename, a `config.env`,
+and no `arvo-meta.json`. The remaining `skip.config.env` subjects are disabled
+placeholders; the `exp.tier1.list` / `exp.tier2.list` and
+`exp.cli.list` / `exp.harness.list` lists describe that earlier placeholder
+catalog and do not partition the enabled `exp.list` cohort.
+Registration does not imply E2E readiness: run `taosc-init` and inspect its
+artifacts before concrete generation. Tracer fault-reference mismatch,
+access-PC agreement, and unchecked fix contrast remain separate checks.
 
 ```sh
 cd benchmarks/arvo
