@@ -1,4 +1,4 @@
-"""Stable paths for one Linux generation process, not a filesystem sandbox."""
+"""Private Linux mount views for generation and concrete workers, not a sandbox."""
 
 import ctypes
 import os
@@ -14,8 +14,26 @@ _MS_REC = 16384
 _MS_PRIVATE = 1 << 18
 
 
-def _private_bind(source: Path) -> None:
-    """Enter once in the single-threaded CLI, before spawning any workers."""
+_MS_REMOUNT = 32
+_MS_RDONLY = 1
+_MS_NOSUID = 2
+_MS_NODEV = 4
+_MS_NOEXEC = 8
+
+
+def _mount(source, target, flags, filesystem=None, data=None):
+    mount = ctypes.CDLL(None, use_errno=True).mount
+    mount.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+                      ctypes.c_ulong, ctypes.c_char_p)
+    if mount(os.fsencode(source) if source else None, os.fsencode(target), filesystem, flags, data):
+        error = ctypes.get_errno()
+        raise OSError(error, f"mount: {os.strerror(error)}", str(target))
+
+
+def unshare() -> None:
+    """Enter once in a single-threaded process, before spawning any children."""
+    if not _TARGET.is_dir() or _TARGET.is_symlink():
+        raise ValueError(f"requires an existing non-symlink directory {_TARGET}")
     libc = ctypes.CDLL(None, use_errno=True)
     uid, gid = os.geteuid(), os.getegid()
     if libc.unshare(_CLONE_NEWUSER | _CLONE_NEWNS) != 0:
@@ -26,13 +44,29 @@ def _private_bind(source: Path) -> None:
     Path("/proc/self/uid_map").write_text(f"{uid} {uid} 1\n")
     Path("/proc/self/setgroups").write_text("deny\n")
     Path("/proc/self/gid_map").write_text(f"{gid} {gid} 1\n")
-    mount = libc.mount
-    mount.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
-                      ctypes.c_ulong, ctypes.c_void_p)
-    if mount(None, b"/", None, _MS_REC | _MS_PRIVATE, None) != 0:
-        raise OSError(ctypes.get_errno(), "make mount propagation private")
-    if mount(os.fsencode(source), os.fsencode(_TARGET), None, _MS_BIND, None) != 0:
-        raise OSError(ctypes.get_errno(), "bind generation workdir", str(source))
+    _mount(None, "/", _MS_REC | _MS_PRIVATE)
+
+
+def tmpfs(target: Path) -> None:
+    _mount("tmpfs", target, _MS_NOSUID | _MS_NODEV, b"tmpfs", b"mode=0700")
+
+
+def readonly(target: Path) -> None:
+    # MS_BIND changes only this mount, never the backing filesystem. A user
+    # namespace cannot relax inherited noexec/nosuid/nodev restrictions.
+    flags = _MS_BIND | _MS_REMOUNT | _MS_RDONLY | _MS_NOSUID | _MS_NODEV
+    if os.statvfs(target).f_flag & os.ST_NOEXEC:
+        flags |= _MS_NOEXEC
+    _mount(None, target, flags)
+
+
+def bind(source: Path, target: Path) -> None:
+    _mount(source, target, _MS_BIND)
+
+
+def _private_bind(source: Path) -> None:
+    unshare()
+    bind(source, _TARGET)
 
 
 def enter(workdir: str, outdir: str, env: dict[str, str]) -> str:
@@ -40,8 +74,6 @@ def enter(workdir: str, outdir: str, env: dict[str, str]) -> str:
     source = Path(workdir).resolve(strict=True)
     output = Path(outdir)
     destination = output.resolve()
-    if not _TARGET.is_dir() or _TARGET.is_symlink():
-        raise ValueError(f"requires an existing non-symlink directory {_TARGET}")
     if (source.is_relative_to(_TARGET) or _TARGET.is_relative_to(source)
             or output.is_relative_to(_TARGET) or destination.is_relative_to(_TARGET)
             or output.parent.resolve().is_relative_to(_TARGET)):
