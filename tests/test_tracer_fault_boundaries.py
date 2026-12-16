@@ -186,6 +186,22 @@ def test_guest_instruction_fetch_fault_is_not_engine_failure(tmp_path, address):
     assert _audit_log_events(log.read_text(), "snapshot", "crash")
 
 
+@pytest.mark.parametrize("load", ["mov (%rsp),%rax", "mov (%rsp),%eax"])
+def test_symbolic_dead_load_preserves_next_live_load(tmp_path, load):
+    # The first load must execute (it can fault), but the second overwrites
+    # its result within the same TB. Only the instrumentation needs that value.
+    guest = _assemble(tmp_path, f"push $37\npush $19\n{load}\n"
+                      "mov 8(%rsp),%rax\nmov %eax,%edi\nmov $60,%eax\nsyscall\n")
+    result = subprocess.run([paths.TRACER_BIN, "-symbolic", str(guest)], env={
+        "PATH": os.environ["PATH"], "NO_EXTERNAL_SOLVER": "1",
+        "SYMBOLIC_INJECT_INPUT_MODE": "FROM_FILE", "SYMBOLIC_TESTCASE_NAME": "/dev/null",
+        "BINRADAR_FORKSERVER_ENABLE": "0", "BINRADAR_OSPREY_ENABLE": "1",
+        "BINRADAR_TRACE_FILE": "none",
+        "BINRADAR_TRACER_LOG_FILE": str(tmp_path / "tracer.log"),
+    }, capture_output=True, timeout=10)
+    assert result.returncode == 37, result.stderr
+
+
 def test_instrumented_simd_block_splits_without_offset_assertion(tmp_path):
     # One branch-free basic block, longer than a fully instrumented host TB.
     guest = _assemble(tmp_path, "pxor %xmm0,%xmm0\n.rept 200\n"

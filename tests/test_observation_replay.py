@@ -264,11 +264,8 @@ def test_real_observation_channel_does_not_admit_unrelated_syscalls(observation_
                 break
             summary = executor.run()
         info = executor.finish_generation()
-        assert info["mutation_ids"], log.read_text()
-        result = executor.request_replay_case(info["mutation_ids"][0], "o0", 5)
-        assert result.outcome == binradar_runtime.ReplayOutcome.IGNORED
-        assert result.reason == binradar_runtime.ReplayReason.UNSUPPORTED_EXTERNAL_STATE
-        assert result.capture is None
+        assert info["mutation_ids"] == [] and info["retained_mutations"] == 0
+        assert "[retain-skip]" in log.read_text() and "[reason unsupported-external-state]" in log.read_text()
         assert f"[unsupported-syscall] [nr {nr}]" in log.read_text()
         executor.shutdown_replay()
 

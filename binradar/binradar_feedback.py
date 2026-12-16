@@ -82,7 +82,7 @@ _MUTATION_SCHEMA = (
     "[size: int] [value: str] [target-extent: int]")
 
 
-def _validate_mutation_pair(reference, pair, iteration, group, parser, binding) -> None:
+def _validate_mutation_pair(reference, pair, iteration, group, parser, binding, *, capture=None) -> None:
     snapshot_path, sidecar_path = pair
     with open(sidecar_path, "r", encoding="utf-8") as sidecar:
         line = sidecar.readline()
@@ -129,8 +129,9 @@ def _validate_mutation_pair(reference, pair, iteration, group, parser, binding) 
             writes += 1
         if writes != header["mutation-writes"]:
             raise ValueError(f"Incomplete mutation writes: {sidecar_path}")
-    with open(snapshot_path, "rb") as snapshot_file:
-        capture = snapshot_file.read()
+    if capture is None:
+        with open(snapshot_path, "rb") as snapshot_file:
+            capture = snapshot_file.read()
     snapshots, error = parse_cached_snapshots(
         capture, expected_observation_count=binding["count"],
         expected_observation_plan_crc32=binding["plan_crc32"])
@@ -214,7 +215,7 @@ def _committed_mutation_pairs(
     for frame in binradar_evidence.read_binradar(evidence_path):
         for group in frame.groups:
             pair = candidates.pop((frame.iteration, group.representative), None)
-            if pair is not None:
+            if pair is not None and not frame.external_unsupported:
                 _validate_mutation_pair(reference, pair, frame.iteration, group, parser, binding)
                 pairs.append(pair)
     for pair in candidates.values():

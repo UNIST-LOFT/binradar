@@ -1,5 +1,6 @@
 """Freestanding x86-64 guests exercising the real resident syscall boundary."""
 
+import ctypes
 import os
 import shlex
 import signal
@@ -187,6 +188,128 @@ def test_regular_readonly_open_modifiers(tmp_path, resident_audit_guest, flags):
 def test_resident_statat_rejects_nonempty_path_even_on_audited_fd(resident_audit_guest):
     body = call(262, "$2", "$null_path", "$after_stat", "$0x1000", result=0)
     _refused(resident_audit_guest("", body), 262, "post-snapshot-path-lookup")
+
+
+def test_resident_readlink_bound_nonlinks_preserve_output(tmp_path, resident_audit_guest):
+    testcase = tmp_path / "input"
+    testcase.write_bytes(b"immutable input")
+    body = ("movq $123,buffer(%rip)\n" +
+            call(89, "$named_path", "$buffer", "$8", result=-22) +
+            call(89, "$null_path", "$buffer", "$8", result=-22) +
+            "cmpq $123,buffer(%rip)\njne audit_fail\n")
+    _assert_resident_audit_supported(resident_audit_guest("", body, testcase=str(testcase)))
+
+
+@pytest.mark.parametrize("kind", ["relative", "dotted", "hardlink", "unrelated", "redirect"])
+def test_resident_readlink_einval_requires_exact_binding(
+        tmp_path, monkeypatch, resident_audit_guest, kind):
+    testcase = tmp_path / "input"
+    testcase.write_bytes(b"immutable input")
+    path = "alias_path"
+    if kind == "hardlink":
+        (tmp_path / "alias").hardlink_to(testcase)
+    elif kind == "unrelated":
+        (tmp_path / "alias").write_bytes(b"mutable")
+    elif kind == "redirect":
+        prefix = tmp_path / "root"
+        redirected = prefix / testcase.relative_to("/")
+        redirected.parent.mkdir(parents=True)
+        redirected.write_bytes(b"other")
+        _audit_launcher(tmp_path, monkeypatch, "-L", str(prefix))
+        path = "named_path"
+    else:
+        path = "input_path" if kind == "relative" else "dotted_path"
+    body = call(89, f"${path}", "$buffer", "$8", result=-22)
+    _refused(resident_audit_guest("", body, testcase=str(testcase)),
+             89, "post-snapshot-path-lookup")
+
+
+@pytest.mark.parametrize("path,buf,size,result", [
+    ("$named_path", "$buffer", 0, -22), ("$named_path", "$0", 8, -14),
+    ("$0", "$buffer", 8, -14), ("$output_path", "$buffer", 8, -2),
+    ("$alias_path", "$buffer", 8, 5),
+])
+def test_resident_readlink_rejects_other_results_and_zero_count(
+        tmp_path, resident_audit_guest, path, buf, size, result):
+    testcase = tmp_path / "input"
+    testcase.write_bytes(b"immutable input")
+    (tmp_path / "alias").symlink_to("input")
+    body = call(89, path, buf, f"${size}", result=result)
+    if result > 0:
+        body += "cmpb $105,buffer(%rip)\njne audit_fail\n"
+    _refused(resident_audit_guest("", body, testcase=str(testcase)),
+             89, "readlink-not-nonlink")
+
+
+def _audit_launcher(tmp_path, monkeypatch, *options, seed=None):
+    # Override the launcher's seed default at the native process boundary.
+    launch = tmp_path / "audit-qemu"
+    setting = "unset QEMU_RAND_SEED" if seed is None else f"export QEMU_RAND_SEED={shlex.quote(seed)}"
+    cmd = shlex.join([str(paths.TRACER_BIN), *options])
+    launch.write_text(f'#!/bin/sh\n{setting}\nexec {cmd} "$@"\n')
+    launch.chmod(0o700)
+    monkeypatch.setattr(paths, "TRACER_BIN", str(launch))
+
+
+def _guest_rng_words(seed):
+    # Independent GLib stream: the ELF loader draws 16 bytes for AT_RANDOM
+    # before this freestanding guest enters the resident forkserver.
+    glib = ctypes.CDLL("libglib-2.0.so.0")
+    glib.g_rand_new_with_seed_array.restype = ctypes.c_void_p
+    glib.g_rand_int.restype = ctypes.c_uint32
+    words = (ctypes.c_uint32 * 2)(seed & 0xffffffff, seed >> 32)
+    rng = ctypes.c_void_p(glib.g_rand_new_with_seed_array(words, 2))
+    try:
+        return [glib.g_rand_int(rng) for _ in range(8)][4:]
+    finally:
+        glib.g_rand_free(rng)
+
+
+@pytest.mark.parametrize("seed,options,effective", [
+    ("0", (), 0), ("7", ("-seed", "0x123456789"), 0x123456789),
+])
+def test_resident_getrandom_uses_advancing_seeded_guest_stream(
+        tmp_path, monkeypatch, resident_audit_guest, seed, options, effective):
+    _audit_launcher(tmp_path, monkeypatch, *options, seed=seed)
+    words = _guest_rng_words(effective)
+    body = "movb $91,buffer(%rip)\nmovb $91,buffer+9(%rip)\n"
+    for index in (0, 2):
+        expected = words[index] | (words[index + 1] << 32)
+        body += (call(318, "$buffer+1", "$8", "$1", result=8) +
+                 f"movabs ${expected:#x},%r12\ncmp %r12,buffer+1(%rip)\njne audit_fail\n")
+    body += "cmpb $91,buffer(%rip)\njne audit_fail\ncmpb $91,buffer+9(%rip)\njne audit_fail\n"
+    _assert_resident_audit_supported(resident_audit_guest("", body))
+
+
+@pytest.mark.parametrize("seed,options,size,flags,result", [
+    (None, (), 8, 1, 8), ("", (), 8, 1, 8), ("7", ("-seed", ""), 8, 1, 8),
+    ("7", (), 7, 1, 7), ("7", (), 8, 0, 8), ("7", (), 8, 0x100000001, 8),
+    ("7", (), 8, 0x80000000, -22),
+])
+def test_resident_host_getrandom_never_earns_reuse(
+        tmp_path, monkeypatch, resident_audit_guest, seed, options, size, flags, result):
+    _audit_launcher(tmp_path, monkeypatch, *options, seed=seed)
+    body = call(318, "$buffer", f"${size}", f"${flags}", result=result)
+    _refused(resident_audit_guest("", body), 318, "host-getrandom")
+
+
+@pytest.mark.parametrize("unbacked", [False, True])
+def test_resident_seeded_getrandom_preserves_copy_faults(
+        tmp_path, monkeypatch, resident_audit_guest, unbacked):
+    _audit_launcher(tmp_path, monkeypatch, seed="1")
+    testcase = tmp_path / "input"
+    testcase.write_bytes(b"i")
+    body, dest = "", "$0"
+    if unbacked:
+        # The writable private mapping passes page permission checks but
+        # its second page has no backing. Copy-out must not fault in QEMU.
+        body = (opened("named_path") + _map(8192, flags=2) +
+                "test %rax,%rax\njs audit_fail\nlea 4096(%rax),%r14\n" +
+                call(10, "%r14", "$4096", "$3", result=0))
+        dest = "%r14"
+    body += call(318, dest, "$8", "$1", result=-14)
+    _refused(resident_audit_guest("", body, testcase=str(testcase)),
+             318, "getrandom-not-complete")
 
 
 def test_resident_null_modifiers_preserve_append_status(resident_audit_guest):

@@ -1935,6 +1935,22 @@ __asm__(
                 assert (reference is None) == (failure == "missing-oracle")
                 assert not list((tmp_path / "feedback").glob("*.brch"))
                 return
+            if failure == "unsupported-external-state" and summary.attempt > 1:
+                from binradar import binradar_evidence
+                assert summary.retained_mutations == 0
+                info = executor.finish_generation()
+                assert info["mutation_ids"] == [] and info["retained_mutations"] == 0
+                executor.shutdown_replay()
+                assert executor.process.wait(timeout=10) == 0
+                frames = list(binradar_evidence.read_binradar(tmp_path / "binradar.br"))
+                assert [frame.external_unsupported for frame in frames] == [False, True]
+                assert frames[1].timeout_excluded and frames[1].groups[0].branches == [0]
+                assert len(list((tmp_path / "feedback").glob("*.brch"))) == 1
+                assert not replay_dir.exists() or not list(replay_dir.iterdir())
+                text = log.read_text()
+                assert _audit_log_events(text, "replay", "unsupported-syscall")
+                assert len(_audit_log_events(text, "forkserver", "wait-child")) == generation_runs
+                return
             if summary.retained_mutations:
                 break
             assert not summary.terminal, log.read_text()
@@ -1942,6 +1958,8 @@ __asm__(
         assert info["mutation_ids"], log.read_text()
         assert info["retained_mutations"] == len(info["mutation_ids"]) == summary.retained_mutations
         before = set(replay_dir.iterdir()) if replay_dir.exists() else set()
+        neutral = tmp_path / "feedback" / f"iteration-{info['mutation_ids'][0]:08d}-patch-00000000.brch"
+        assert any(path.samefile(neutral) for path in before)
         if reopen:
             mutation = info["mutation_ids"][0]
             for candidate, source, outcome in (
@@ -2040,7 +2058,7 @@ __asm__(
             text.split("[forkserver] [wait-child]")[generation_runs + 1:])
         assert len(replay_text.encode()) < 16384
         assert replay_text.count("[replay] [case]") >= len(requests)
-    if failure in ("unsupported-external-state", "predicate-trap-unsupported"):
+    if failure == "predicate-trap-unsupported":
         assert _audit_log_events(text, "replay", "unsupported-syscall")
     elif failure in ("timeout", "predicate-trap-timeout"):
         replay_runs = 2 if failure == "timeout" else 1

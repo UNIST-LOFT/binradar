@@ -68,6 +68,7 @@ BINRADAR_GROUP_BRANCH_NULL = 1 << 0
 # v4 iteration frame flags certify the native timeout-discard commit gate.
 # Historical unflagged frames remain readable, but cannot authorize reuse.
 BINRADAR_ITERATION_TIMEOUT_EXCLUDED = 1 << 0
+BINRADAR_ITERATION_EXTERNAL_UNSUPPORTED = 1 << 1
 
 OUTCOME_NORMAL = 1
 OUTCOME_CRASH = 2
@@ -133,6 +134,7 @@ class BinradarIteration:
     iteration: int
     groups: list[BinradarGroup]
     timeout_excluded: bool = False
+    external_unsupported: bool = False
 
 
 def _frame_crc(record_type: int, flags: int, payload: bytes) -> int:
@@ -515,12 +517,18 @@ def read_binradar(path: os.PathLike[str] | str) -> Generator[BinradarIteration, 
     previous_iteration = 0
     for record_type, flags, payload in _open_frames(
             path, EvidenceKind.BINRADAR, allow_truncated_tail=True):
-        allowed_flags = BINRADAR_ITERATION_TIMEOUT_EXCLUDED if version == 4 else 0
+        allowed_flags = (BINRADAR_ITERATION_TIMEOUT_EXCLUDED |
+                         BINRADAR_ITERATION_EXTERNAL_UNSUPPORTED) if version == 4 else 0
         if record_type != RecordType.BINRADAR_ITERATION or flags & ~allowed_flags:
             raise EvidenceError("unexpected BINRADAR evidence frame")
         iteration = dataclasses.replace(
             _parse_binradar_iteration(payload, version),
-            timeout_excluded=bool(flags & BINRADAR_ITERATION_TIMEOUT_EXCLUDED))
+            timeout_excluded=bool(flags & BINRADAR_ITERATION_TIMEOUT_EXCLUDED),
+            external_unsupported=bool(flags & BINRADAR_ITERATION_EXTERNAL_UNSUPPORTED))
+        if iteration.external_unsupported and (
+                not iteration.timeout_excluded or iteration.iteration <= 1
+                or len(iteration.groups) != 1 or iteration.groups[0].members != [0]):
+            raise EvidenceError("unexpected BINRADAR external-state diagnostic frame")
         if contiguous:
             if iteration.iteration != previous_iteration + 1:
                 raise EvidenceError("BINRADAR iterations are not contiguous")

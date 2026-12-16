@@ -132,7 +132,7 @@ def test_v4_timeout_exclusion_is_authenticated_not_inferred_from_crash(tmp_path,
         list(binradar_evidence.read_binradar(path))
 
 
-@pytest.mark.parametrize("version,flags", [(4, 2), (3, 1), (2, 1), (1, 1)])
+@pytest.mark.parametrize("version,flags", [(4, 2), (4, 3), (4, 4), (3, 1), (2, 1), (1, 1)])
 def test_timeout_exclusion_flag_rejects_unknown_or_historical_semantics(tmp_path, version, flags):
     path = tmp_path / "bad-proof.br"
     payload = struct.pack("<II", 1, 1) + _group(0, 1, 0, [0], [0])
