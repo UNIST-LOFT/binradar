@@ -109,12 +109,18 @@ post-patch stage workdir=selected_patch_workdir plan_run=(workdir + "/out/observ
 
 _run-synthesis mode workdir observation_plan prepared_run="":
     #!/usr/bin/env bash
-    set -eu
+    set -eux
     work={{quote(workdir)}}
     plan={{quote(observation_plan)}}
     prepared={{quote(prepared_run)}}
     project={{quote(FUZZOLIC_ROOT + "/utils/taosc-llm")}}
     args=(--subject "$PWD" --workdir "$work" --mode {{mode}})
+    case "${TAOSC_LLM_MOUNT_NAMESPACE:-0}" in
+        0) ;;
+        1) args+=(--mount-namespace) ;;
+        *) echo 'TAOSC_LLM_MOUNT_NAMESPACE must be 0 or 1' >&2; exit 2 ;;
+    esac
+    unset TAOSC_LLM_MOUNT_NAMESPACE
     if [[ -n "$prepared" ]]; then args+=(--prepared-run "$prepared" --run-prefix "post-patch-{{mode}}");
     elif [[ -n "$plan" ]]; then args+=(--observation-plan "$plan");
     elif [[ ! -e "$work/patch-selection.json" ]]; then args+=(--concrete-run "$work/out/br-gen-con"); fi

@@ -136,6 +136,67 @@ def test_binradar_generation_rejects_incompatible_modes_before_output(
     assert not (tmp_path / "out").exists()
 
 
+@pytest.mark.parametrize("mode", [[], ["--generate-concrete"],
+                                  ["--generate-binradar", "--run-single-phase", "probe"]])
+def test_namespace_only_applies_to_fresh_mutation_generation(output_cli, capsys, mode):
+    workdir, invoke = output_cli
+    with pytest.raises(SystemExit) as failure:
+        invoke("--mount-namespace", *mode)
+    assert failure.value.code == 2 and "--mount-namespace requires" in capsys.readouterr().err
+    assert not (workdir / "out").exists()
+
+
+def test_denied_mount_never_replaces_output_or_runs_on_host(output_cli, tmp_path, monkeypatch, capsys):
+    from binradar import _mount_namespace
+
+    workdir, invoke = output_cli
+    (workdir / "poc").write_bytes(b"guest")
+    output = tmp_path / "existing"
+    output.mkdir()
+    marker = output / "preserve"
+    marker.write_bytes(b"host")
+
+    def refuse(source):
+        raise PermissionError("mount permission denied")
+
+    target = tmp_path / "mount"
+    target.mkdir()
+    monkeypatch.setattr(_mount_namespace, "_TARGET", target)
+    monkeypatch.setattr(_mount_namespace, "_private_bind", refuse)
+    invoke_args = ["--generate-binradar", "--mount-namespace", "--output", str(output)]
+    with pytest.raises(SystemExit) as failure:
+        invoke(*invoke_args)
+    assert failure.value.code == 2 and "mount permission denied" in capsys.readouterr().err
+    assert marker.read_bytes() == b"host"
+
+
+@pytest.mark.parametrize("invalid", ["workdir", "ancestor", "external-input", "mount-target"])
+def test_namespace_rejection_preserves_host_output(output_cli, tmp_path, capsys, invalid, monkeypatch):
+    from binradar import _mount_namespace
+
+    target = tmp_path / "mount"
+    target.mkdir()
+    monkeypatch.setattr(_mount_namespace, "_TARGET", target)
+    monkeypatch.setattr(_mount_namespace, "_private_bind", lambda source: pytest.fail("unsafe mount admitted"))
+    workdir, invoke = output_cli
+    (workdir / "poc").write_bytes(b"guest")
+    output = tmp_path / "existing"
+    output.mkdir()
+    marker = output / "marker"
+    marker.write_bytes(b"host")
+    if invalid == "external-input":
+        (workdir / "poc").unlink()
+        (workdir / "poc").symlink_to(marker)
+    elif invalid == "mount-target":
+        output = target / "binradar-test-output"
+    else:
+        output = workdir if invalid == "workdir" else tmp_path
+    with pytest.raises(SystemExit) as failure:
+        invoke("--generate-binradar", "--mount-namespace", "--output", str(output))
+    assert failure.value.code == 2 and "--mount-namespace:" in capsys.readouterr().err
+    assert marker.read_bytes() == b"host" and (workdir / "poc").exists()
+
+
 def test_binradar_generation_config_forces_baseline_feedback_and_retains_cache(tmp_path):
     from dataclasses import replace
 

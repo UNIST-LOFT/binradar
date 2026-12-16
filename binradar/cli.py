@@ -2444,6 +2444,9 @@ def main():
         help=("load generate-binradar.env and capture cached patch-0 "
               "program-state mutation feedback; runs PROBE then BINRADAR"))
     parser.add_argument(
+        "--mount-namespace", action="store_true",
+        help="bind a fresh --generate-binradar workdir at /mnt in private Linux user/mount namespaces")
+    parser.add_argument(
         "--replay-server", action="store_true",
         help=("keep the --generate-binradar snapshot alive for local "
               "status and predicate replay requests on <rundir>/replay.sock"))
@@ -2533,6 +2536,9 @@ def main():
         parser.error(
             "--fuzzer-only cannot be combined with --run-single-phase or --seq")
 
+    if args.mount_namespace and (not args.generate_binradar or args.run_single_phase):
+        parser.error("--mount-namespace requires fresh --generate-binradar, without --run-single-phase")
+
     if args.replay_server:
         if not args.generate_binradar:
             parser.error("--replay-server requires --generate-binradar")
@@ -2573,6 +2579,8 @@ def main():
         if not patch_kind:
             parser.error("generate-binradar.env is missing BINRADAR_PATCH_KIND metadata")
         if patch_kind not in ("generic-erm", "CWE805-erm"):
+            if args.mount_namespace:
+                parser.error("--mount-namespace requires a supported ERM generation artifact")
             if args.replay_server:
                 parser.error("--replay-server requires a supported ERM generation artifact")
             if not env.get("BINRADAR_GENERATION_PATCH_FORMAT", "").strip():
@@ -2594,7 +2602,6 @@ def main():
         except ValueError as exc:
             parser.error(str(exc))
     env["BINRADAR_TIMEOUT"] = str(args.timeout)
-    env["BINRADAR_WORKDIR"] = os.path.abspath(workdir)
     env["BINRADAR_FUZZY"] = "1" if args.fuzzy else "0"
     env["BINRADAR_REVERSE_DIRECTED"] = "1" if args.reverse_directed else "0"
     env["BINRADAR_DISABLE_BINRADAR"] = "1" if (
@@ -2690,6 +2697,13 @@ def main():
     if args.output != "":
         outdir = os.path.abspath(args.output)
     env["BINRADAR_OUTDIR"] = outdir
+    if args.mount_namespace:
+        from . import _mount_namespace
+        try:
+            workdir = _mount_namespace.enter(workdir, outdir, env)
+        except (OSError, ValueError) as exc:
+            parser.error(f"--mount-namespace: {exc}")
+    env["BINRADAR_WORKDIR"] = workdir
     os.chdir(workdir)
 
     if args.output:
