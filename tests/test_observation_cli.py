@@ -88,7 +88,7 @@ stack_end:
     return guests
 
 
-def _command(tmp_path, guest, symbols):
+def _command(tmp_path, guest, symbols, *, require_stability=True):
     crash, normal = tmp_path / "crash", tmp_path / "normal"
     crash.write_bytes(b"\0")
     normal.write_bytes(b"\1")
@@ -96,7 +96,22 @@ def _command(tmp_path, guest, symbols):
             "--patch-location", hex(symbols["patch_site"]),
             "--fault-reference", hex(symbols["fault_site"]),
             "--crash-input", str(crash), "--normal-input", str(normal),
-            "--output-dir", str(tmp_path / "plan"), "--timeout", "5"]
+            "--output-dir", str(tmp_path / "plan"),
+            *(["--require-stability"] if require_stability else []), "--timeout", "5"]
+
+
+def test_default_planner_collects_only_primary_snapshots(tmp_path, observation_guests):
+    guest, symbols = observation_guests[False]
+    result = subprocess.run(_command(tmp_path, guest, symbols, require_stability=False),
+                            cwd=ROOT, capture_output=True, text=True, timeout=10)
+    plan = json.loads((tmp_path / 'plan/observation-plan.json').read_text())
+    assert result.returncode == 0 and plan['analysis_status'] == 'ok', (plan, result.stderr)
+    assert plan['slots'] and plan['analysis_completeness'] == 'partial'
+    assert all([attempt['perturb'] for attempt in case['attempts']] == [85]
+               for case in plan['collection']['cases'])
+    assert {path.name for path in (tmp_path / 'plan/traces').glob('*.jsonl')} == {
+        'probe-085.jsonl', '0000-085.jsonl', '0001-085.jsonl'}
+    assert any(row['code'] == 'stability_not_checked' for row in plan['diagnostics'])
 
 
 @pytest.mark.parametrize("post_read", [False, True])
@@ -1532,8 +1547,9 @@ def synthetic_collection(tmp_path, monkeypatch):
     monkeypatch.setattr(planner, "_TraceBudget", TrackedBudget)
     monkeypatch.setattr(planner, "_MAX_TRACE_BYTES", 1024 * 1024)
 
-    def run(hook, *, workers=2, case_timeout=None, timeout=3, extra=0, probe=None, concrete=False):
-        command = _command(tmp_path, binary, symbols)[3:]
+    def run(hook, *, workers=2, case_timeout=None, timeout=3, extra=0, probe=None, concrete=False,
+            require_stability=True):
+        command = _command(tmp_path, binary, symbols, require_stability=require_stability)[3:]
         command[-1] = str(timeout)
         command += ["--workers", str(workers)]
         if case_timeout is not None:
@@ -1597,6 +1613,43 @@ def synthetic_collection(tmp_path, monkeypatch):
         return status, plan, admitted
 
     return run, execute
+
+
+@pytest.mark.parametrize('defect', ['none', 'missing', 'different', 'signal', 'incomplete'])
+def test_default_retains_only_complete_exact_finding_after_timeout(synthetic_collection, defect):
+    run, _ = synthetic_collection
+    launches = []
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        launches.append((prefix.name, environment['MALLOC_PERTURB_']))
+        result = publish()
+        if prefix.name == '0000-085':
+            path = scratch / 'trace.jsonl'
+            records = _trace_records(path)
+            if defect == 'missing':
+                records = [row for row in records if row['kind'] != 'fault']
+            elif defect == 'different':
+                records[-2]['pc'] += 1
+            elif defect == 'signal':
+                records[-2]['fault_kind'] = 'signal-8'
+            elif defect == 'incomplete':
+                records.pop()
+            path.write_text(''.join(json.dumps(row) + '\n' for row in records))
+            raise subprocess.TimeoutExpired('collection deadline after finding', allowance)
+        return result
+
+    status, plan, admitted = run(worker, require_stability=False)
+    assert status == 0
+    case = plan['collection']['cases'][0]
+    assert all(seed == '85' for _, seed in launches)
+    assert not any('retry' in name for name, _ in launches)
+    if defect == 'none':
+        assert case['status'] == 'partial' and case['reason'] == 'post_finding_timeout'
+        assert case['attempts'][0]['process_outcome'] == 'unavailable'
+        assert ('target_crash:0', 85) in admitted
+    else:
+        assert case['status'] == 'excluded'
+        assert ('target_crash:0', 85) not in admitted
 
 
 @pytest.mark.parametrize("workers", [1, 2, 3, 4])

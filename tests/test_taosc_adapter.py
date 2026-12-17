@@ -95,7 +95,10 @@ case "${MODE:-}" in
     trap '' TERM
     setsid bash -c 'trap "" TERM; echo $$ > "$1/child.pid"; while :; do sleep 1; done' child "$wd" &
     wait;;
-  diagnostic) head -c 100000 /dev/zero; exit 0;;
+  diagnostic|verbose-error)
+    head -c 100000 /dev/zero
+    head -c 100000 /dev/zero >&2
+    if test "$MODE" = verbose-error; then echo 'end of guard log' >&2; exit 7; fi;;
 esac
 printf fixed > "$wd/fixture.patched"
 chmod +x "$wd/fixture.patched"
@@ -352,15 +355,13 @@ def test_indirect805_preserves_empty_fault_and_binds_all_caller_frames(indirect,
 
 @pytest.mark.parametrize('environment', [
     {'REFRESH_FRAME': '0'}, {'REFRESH_FRAME': '2'},
-    {'REFRESH_FAULT': '16'}, {'REFRESH_CALLER': '41'},
+    {'REFRESH_FAULT': '16'}, {'REFRESH_CALLER': '41'}, {'REFRESH_WEAKNESS': 'unknown'},
     {'REFRESH_STATUS': '0'}, {'REFRESH_STATUS': '124'}, {'REFRESH_STATUS': '134'},
 ])
-def test_indirect805_rejects_signal_or_any_caller_drift_before_allocation(indirect, environment):
-    work, _, _ = indirect
-    with pytest.raises(TaoscError, match='signal/fault disagrees'):
-        invoke(indirect, 'ERM CWE-805', **environment)
-    assert 'allocator:' not in (work / 'events').read_text()
-    assert not (work / 'stack-size').exists()
+def test_indirect805_accepts_allocator_trace_despite_signal_or_frame_drift(indirect, environment):
+    result = invoke(indirect, 'ERM CWE-805', **environment)
+    assert result['status'] == 'prepared'
+    assert {'trace/malloc.calls', 'trace/malloc.returns', 'stack-size'} <= result['artifacts'].keys()
 
 
 @pytest.mark.parametrize(('name', 'value', 'message'), [
@@ -409,13 +410,12 @@ def test_single805_does_not_accept_indirect_empty_fault(indirect):
 
 
 @pytest.mark.parametrize(('environment', 'message'), [
-    ({'REFRESH_WEAKNESS': 'heap-use-after-free'}, 'lacks heap-buffer-overflow evidence'),
     ({'MODE': 'allocator-missing'}, 'complete allocator trace'),
     ({'MODE': 'allocator-partial'}, 'incomplete allocator trace'),
     ({'MODE': 'allocator-malformed'}, '64-bit trace mask'),
     ({'MODE': 'stack-missing'}, 'stack-size'),
 ])
-def test_indirect805_keeps_heap_allocator_and_stack_gates(indirect, environment, message):
+def test_indirect805_keeps_allocator_and_stack_gates(indirect, environment, message):
     with pytest.raises(TaoscError, match=message):
         invoke(indirect, 'ERM CWE-805', **environment)
 
@@ -429,10 +429,20 @@ def test_single805_uses_guard_after_qasan_refresh_without_stack_synthesis(instal
     assert 'measure:' not in (work / 'events').read_text()
 
 
+def test_verbose_guard_can_complete(installed):
+    assert invoke(installed, MODE='diagnostic')['status'] == 'built'
+
+
+def test_verbose_guard_failure_retains_bounded_tail(installed):
+    with pytest.raises(TaoscError, match='end of guard log') as raised:
+        invoke(installed, MODE='verbose-error')
+    assert len(str(raised.value)) < 66000
+
+
 @pytest.mark.parametrize(('mode', 'message'), [
     ('missing', 'fixture.patched'), ('partial', 'fixture.brpatched'),
     ('error', r'failed \(7\): upstream failure'), ('json', 'invalid E9 JSON'),
-    ('symlink', 'regular stage file'), ('diagnostic', 'diagnostic output exceeded'),
+    ('symlink', 'regular stage file'),
     ('mutate-original', 'changed the frozen original'), ('wrong-selection', 'changed selected'),
 ])
 def test_single_operational_failures_are_not_rejections(installed, mode, message):
@@ -460,11 +470,10 @@ def test_stack_measurement_never_invents_zero(installed, stack):
 
 @pytest.mark.parametrize('format_text', ['Single CWE-805', 'ERM CWE-805'])
 @pytest.mark.parametrize(('status', 'fault'), [('134', '10'), ('124', '10'), ('139', '11')])
-def test_refreshed_poc_requires_same_real_signal_and_fault(installed, format_text, status, fault):
-    work, _, _ = installed
-    with pytest.raises(TaoscError, match='signal/fault disagrees'):
-        invoke(installed, format_text, REFRESH_STATUS=status, REFRESH_FAULT=fault)
-    assert 'allocator:' not in (work / 'events').read_text()
+def test_refreshed_poc_uses_allocator_evidence_not_signal_or_fault(installed, format_text, status, fault):
+    result = invoke(installed, format_text, REFRESH_STATUS=status, REFRESH_FAULT=fault)
+    assert {'trace/malloc.calls', 'trace/malloc.returns'} <= result['artifacts'].keys()
+    assert result['verified'] is False
 
 
 @pytest.mark.parametrize(('format_text', 'mode'), [

@@ -6,12 +6,11 @@ destinations; accepted Single artifacts come from ``taosc-guard``. Otherwise
 upstream helpers prepare a supported ERM family for a downstream synthesizer,
 without running synthesis.
 
-A trial requires complete target/normal evidence at the original collection
-site: target crashes must become normal with a fired repair branch, and normal
-inputs must stay normal. Producer non-target crashes are diagnostic only.
-Per-input timeouts and candidate diagnostic overflows remain unavailable;
-required gaps prevent Single acceptance, not later trials or ERM preparation.
-Other execution failures and artifact changes remain operational errors.
+Available target observations must become normal with a fired repair branch,
+and available normal controls must stay normal without repair activation.
+At least one target must be reproduced and repaired. Case-local drift and
+execution gaps remain unavailable, not passing evidence. Single failures cannot
+prevent ERM preparation. Source identity changes still fail publication.
 
 The source preparation and concrete run stay immutable. The caller names a
 fresh output workdir; the selector copies only common inputs under a private
@@ -38,7 +37,7 @@ import tempfile
 
 from .binradar_taosc_predicates import RUNTIME_MANIFEST_NAME
 from .native_exec import ExecutionUnavailable
-from .patch_execution import observe
+from .patch_execution import _file_digest, observe
 from .process_supervisor import RunnerInterrupted, RunnerTimeout, Supervisor
 
 
@@ -52,7 +51,6 @@ _COMMON_FILES = (
 _ENVIRONMENT_FILES = ("generate-concrete.env",)
 _SELECTION = "patch-selection.json"
 _ACCEPTANCE_POLICY = "target-normal-v2"
-_CANDIDATE_GAPS = ("timeout", "observation-diagnostic-limit")
 _DIAGNOSTIC_LIMIT = 1024 * 1024
 _CHUNK = 64
 _PUBLISHED_SINGLE = ("patched", "brpatched", "brpatched.json")
@@ -553,9 +551,8 @@ def _compact(observation: dict) -> dict | None:
 
 def _checked_observation(observation: dict, workdir: Path, artifact: str, row: dict) -> str:
     """Reject unusable observations even when a backend forgets to raise."""
-    if (observation.get("artifact_sha256") != _sha256(workdir / artifact)
-            or observation.get("input_sha256") != row["sha256"]
-            or _sha256(row["path"]) != row["sha256"]):
+    if (observation.get("artifact_sha256") != _file_digest(workdir / artifact)
+            or observation.get("input_sha256") != row["sha256"]):
         raise SelectionError(f"observation identity changed for case {row['id']}")
     outcome = observation.get("outcome", {})
     kind = outcome.get("outcome")
@@ -598,32 +595,23 @@ def _observe_original(workdir: Path, metadata: dict, row: dict, directory: Path)
     try:
         observation = observe(workdir, _settings(metadata), row["path"],
                               artifact=artifact, directory=directory)
-    except RuntimeError as error:
-        if isinstance(error, ExecutionUnavailable) and str(error) == "timeout":
-            if (_sha256(workdir / artifact) != metadata["original_sha256"]
-                    or _sha256(row["path"]) != row["sha256"]):
-                raise SelectionError(f"observation identity changed for case {row['id']}") from error
-            return {"status": "unavailable", "reason": "timeout", "scope": scope,
-                    "artifact_sha256": metadata["original_sha256"],
-                    "input_sha256": row["sha256"], "target_crash": False,
-                    "outcome": None, "patch_hits": None, "branches": None, "probe": None}
-        raise SelectionError(f"case {row['id']} original observation unavailable: {error}") from error
-    observed = _checked_observation(observation, workdir, artifact, row)
+        _checked_observation(observation, workdir, artifact, row)
+    except RunnerInterrupted:
+        raise
+    except (RuntimeError, OSError, ValueError) as error:
+        return {"status": "unavailable", "reason": str(error), "scope": scope,
+                "artifact_sha256": metadata["original_sha256"],
+                "input_sha256": row["sha256"], "target_crash": False,
+                "outcome": None, "patch_hits": None, "branches": None, "probe": None}
     if observation["artifact_sha256"] != metadata["original_sha256"]:
         raise SelectionError(f"original artifact identity drifted for case {row['id']}")
     diagnostics = _original_diagnostics(row, observation)
-    if scope != "other-crash":
-        data = row["original"]
-        if "original-outcome-drift" in diagnostics:
-            raise SelectionError(f"original outcome drifted for case {row['id']}: "
-                                 f"{data['exit']} -> {observed}")
-        if "original-fault-drift" in diagnostics:
-            raise SelectionError(f"original fault drifted for case {row['id']}: "
-                                 f"expected 0x{data['fault-addr']:x} ({data['fault-addr']}), "
-                                 f"observed 0x{observation['outcome']['fault_addr']:x} "
-                                 f"({observation['outcome']['fault_addr']})")
-        if "original-site-miss" in diagnostics:
-            raise SelectionError(f"original no longer reaches the site for case {row['id']}")
+    if scope != "other-crash" and diagnostics:
+        return {"status": "unavailable", "reason": diagnostics[0], "scope": scope,
+                "artifact_sha256": metadata["original_sha256"],
+                "input_sha256": row["sha256"], "target_crash": False,
+                "outcome": None, "patch_hits": None, "branches": None, "probe": None,
+                "diagnostics": diagnostics}
     observation.update(status="observed", scope=scope, target_crash=scope == "target",
                        diagnostics=diagnostics)
     return observation
@@ -633,10 +621,10 @@ def _candidate_verdict(scope: str, original_available: bool, candidate: dict | N
                        target_fault: int, gap_reason: str | None) -> tuple[str, str | None]:
     """Shared live/saved admission; missing required observations cannot pass."""
     if not original_available:
-        return "unavailable", "original-timeout"
+        return "unavailable", gap_reason or "original-unavailable"
     if candidate is None:
-        if gap_reason not in _CANDIDATE_GAPS:
-            raise SelectionError("selected-site candidate proof has an unknown gap reason")
+        if not isinstance(gap_reason, str) or not gap_reason:
+            raise SelectionError("selected-site candidate proof lacks a gap reason")
         return "unavailable", gap_reason
     if scope == "other-crash":
         return "diagnostic", "non-target-crash"
@@ -663,19 +651,24 @@ def _observe_candidate(workdir: Path, metadata: dict, row: dict, original: dict,
     scope = _case_scope(row, metadata["target_fault"])
     available = original["status"] == "observed"
     candidate = None
-    gap_reason = None
+    gap_reason = None if available else "original-" + original["reason"].removeprefix("original-")
     if available:
         artifact = f"{metadata['binary']}.brpatched"
         try:
             observation = observe(workdir, _settings(metadata), row["path"],
                                   artifact=artifact, directory=directory, patch_id=1)
-        except RuntimeError as error:
-            if not isinstance(error, ExecutionUnavailable) or str(error) not in _CANDIDATE_GAPS:
-                raise SelectionError(f"case {row['id']} candidate observation unavailable: {error}") from error
+        except RunnerInterrupted:
+            raise
+        except (RuntimeError, OSError, ValueError) as error:
             gap_reason = str(error)
         else:
-            _checked_observation(observation, workdir, artifact, row)
-            candidate = _compact(observation)
+            try:
+                _checked_observation(observation, workdir, artifact, row)
+                candidate = _compact(observation)
+            except (SelectionError, KeyError, TypeError) as error:
+                return {"id": row["id"], "input_sha256": row["sha256"], "scope": scope,
+                        "original": _compact(original), "candidate": None,
+                        "status": "rejected", "reason": "invalid-observation", "detail": str(error)}
     status, reason = _candidate_verdict(scope, available, candidate, metadata["target_fault"], gap_reason)
     record = {"id": row["id"], "input_sha256": row["sha256"], "scope": scope,
               "original": _compact(original), "candidate": candidate, "status": status}
@@ -698,8 +691,6 @@ def _evaluation_result(observations: list[dict]) -> dict:
     if rejected is not None:
         return {**result, "status": "rejected", "reason": rejected["reason"],
                 "rejected_id": rejected["id"]}
-    if summary["required_unavailable"]:
-        return {**result, "status": "unavailable", "reason": "required-observations-unavailable"}
     if not summary["repaired"]:
         return {**result, "status": "unavailable", "reason": "no-target-repair"}
     return {**result, "status": "accepted"}
@@ -783,11 +774,11 @@ def select(args) -> int:
     source = args.workdir.resolve(strict=True)
     run = args.concrete_run.resolve(strict=True)
     output = args.output.parent.resolve() / args.output.name
-    if output.is_symlink() or os.path.lexists(output):
+    if output.is_symlink() or (os.path.lexists(output) and (not args.overwrite or not output.is_dir())):
         raise SelectionError(f"output already exists: {output}")
-    if output == source or output.is_relative_to(source):
+    if output == source or output.is_relative_to(source) or source.is_relative_to(output):
         raise SelectionError("output must be outside the immutable source workdir")
-    if output.is_relative_to(run):
+    if output.is_relative_to(run) or run.is_relative_to(output):
         raise SelectionError("output must be outside the immutable concrete run")
     metadata = _metadata(source)
     source_artifacts = _source_references(source, metadata["binary"])
@@ -831,10 +822,23 @@ def select(args) -> int:
             name = f"{index:03d}-{family.removeprefix('Single ').lower()}-0x{destination:x}"
             trial = trials_dir / name
             _candidate_copy(staging, trial, metadata)
-            marker = _stage(trial, family, metadata["location_text"],
-                            f"0x{destination:x}", args.timeout, environment)
-            setup = _setup(trial, args.setup_timeout, environment)
-            artifacts = _trial_artifacts(trial, metadata["binary"])
+            try:
+                marker = _stage(trial, family, metadata["location_text"],
+                                f"0x{destination:x}", args.timeout, environment)
+                setup = _setup(trial, args.setup_timeout, environment)
+                artifacts = _trial_artifacts(trial, metadata["binary"])
+            except RunnerInterrupted:
+                raise
+            except (RuntimeError, OSError, ValueError) as error:
+                record = {"schema_version": 2, "acceptance_policy": _ACCEPTANCE_POLICY,
+                          "family": family, "location": metadata["location_text"],
+                          "destination": f"0x{destination:x}", "originals": original_proof,
+                          "status": "unavailable", "reason": "trial-preparation-unavailable",
+                          "detail": str(error)}
+                _atomic_json(trial / "evaluation.json", record)
+                record["evaluation"] = _reference(staging, trial / "evaluation.json")
+                trial_records.append(record)
+                continue
             record = {"schema_version": 2, "acceptance_policy": _ACCEPTANCE_POLICY,
                       "family": family, "location": metadata["location_text"],
                       "destination": f"0x{destination:x}", "originals": original_proof,
@@ -851,12 +855,20 @@ def select(args) -> int:
                     record["setup"].update(site="direct-jump", rejection_scope="site",
                                            skipped_destinations=len(metadata["destinations"]) - index - 1)
             else:
-                result = _evaluate(trial, execution_metadata, rows, originals,
-                                   args.workers, scratch / name)
-            if _trial_artifacts(trial, metadata["binary"]) != artifacts:
-                raise SelectionError("trial artifacts changed during evaluation")
+                try:
+                    result = _evaluate(trial, execution_metadata, rows, originals,
+                                       args.workers, scratch / name)
+                except RunnerInterrupted:
+                    raise
+                except (RuntimeError, OSError, ValueError) as error:
+                    result = {"status": "rejected", "reason": "trial-observation-invalid",
+                              "detail": str(error)}
+            if result.get("reason") == "normal_repair_fired":
+                site_rejected = True
+                record["setup"].update(rejection_scope="site",
+                                       skipped_destinations=len(metadata["destinations"]) - index - 1)
             if result["status"] != "rejected" and marker.get("guard_status") != 0:
-                raise SelectionError("upstream guard failed without independent rejection evidence")
+                result = {**result, "status": "rejected", "reason": "upstream-guard-failed"}
             record.update(result)
             _atomic_json(trial / "evaluation.json", record)
             record["evaluation"] = _reference(staging, trial / "evaluation.json")
@@ -945,7 +957,7 @@ def select(args) -> int:
         current = _concrete(run, metadata)
         if {key: value for key, value in current.items() if key != "rows"} != source_concrete:
             raise SelectionError("source concrete evidence changed during selection")
-        _publish_directory(staging, output)
+        _publish_directory(staging, output, overwrite=args.overwrite)
         print(json.dumps({"selection": selection["selection"], "output": str(output),
                           "patch_format": format_text, "patch_destination": f"0x{destination:x}",
                           "observation_timeout": f"{observation_timeout:g}",
@@ -960,8 +972,19 @@ def select(args) -> int:
         shutil.rmtree(scratch, ignore_errors=True)
 
 
-def _publish_directory(staging: Path, output: Path) -> None:
-    """Linux atomic no-replace rename, including an empty concurrent output."""
+def _publish_directory(staging: Path, output: Path, *, overwrite=False) -> None:
+    """Publish a completed selection, retaining the old result until replacement."""
+    if overwrite and output.exists():
+        backup = Path(tempfile.mkdtemp(prefix=f".{output.name}.previous-", dir=output.parent))
+        backup.rmdir()
+        output.replace(backup)
+        try:
+            staging.replace(output)
+        except BaseException:
+            backup.replace(output)
+            raise
+        shutil.rmtree(backup)
+        return
     import ctypes
 
     libc = ctypes.CDLL(None, use_errno=True)
@@ -1033,7 +1056,8 @@ def _authenticate_originals(evidence: dict, rows: list[dict], *, target: dict,
                 or original.get("artifact_sha256") != original_sha256):
             raise SelectionError("selected-site original evidence input or artifact identity disagrees")
         if original.get("status") == "unavailable":
-            if (original.get("reason") != "timeout" or original.get("target_crash") is not False
+            if (not isinstance(original.get("reason"), str) or not original["reason"]
+                    or original.get("target_crash") is not False
                     or any(key not in original or original[key] is not None for key in
                            ("outcome", "patch_hits", "branches", "probe"))):
                 raise SelectionError("selected-site unavailable original evidence contains an outcome")
@@ -1122,8 +1146,8 @@ def _authenticate_reobservation(value: dict, evaluation: dict, rows: list[dict],
         raise SelectionError("selected-site proof lacks a target repair or has inconsistent totals")
 
 
-def load_patch_selection(workdir: Path) -> dict:
-    """Authenticate the published selection and its concrete corpus reference."""
+def load_patch_selection(workdir: Path, *, strict_verify: bool = False) -> dict:
+    """Load an owned selection; explicitly opt into whole-source authentication."""
     path = Path(workdir) / _SELECTION
     value = _read_json(path)
     schema, policy = value.get("schema_version"), value.get("acceptance_policy")
@@ -1152,6 +1176,38 @@ def load_patch_selection(workdir: Path) -> dict:
     if concrete.get("path") != value.get("concrete_run"):
         raise SelectionError("concrete path disagrees with concrete_run")
     run = Path(str(value.get("concrete_run", "")))
+    if not strict_verify:
+        artifacts = value.get("artifacts")
+        if (not isinstance(artifacts, dict) or not isinstance(value.get("source"), dict)
+                or value.get("source_concrete") != concrete or not run.is_absolute()
+                or value.get("verified") is not False or value.get("binradar_verification") != "not_run"):
+            raise SelectionError("selection lacks source identities or claims verification")
+        required = {f"{binary}.orig", "config.env", "patch-format", "patch-location",
+                    "patch-destination", "generate-concrete.env", "original-evidence.json"}
+        if value["selection"] == "single":
+            required.update((f"{binary}.brpatched", f"{binary}.brpatched.json", "evaluation.json"))
+            publication = value.get("publication", {})
+            if (publication.get("kind") != "single-patch" or publication.get("status") != "published"
+                    or publication.get("verified") is not False
+                    or publication.get("artifact") != artifacts.get(f"{binary}.brpatched")):
+                raise SelectionError("single selection lacks a fixed publication")
+        else:
+            required.add("stack-size")
+        for name in required:
+            reference = artifacts.get(name)
+            if not isinstance(reference, dict) or reference.get("path") != name:
+                raise SelectionError(f"selection lacks required artifact: {name}")
+            if not (Path(workdir) / name).is_file():
+                raise SelectionError(f"selected artifact is missing: {name}")
+        if format_text in ("Single CWE-805", "ERM CWE-805"):
+            _allocator_files(Path(workdir))
+        if not isinstance(value.get("trials"), list):
+            raise SelectionError("selection lacks trial verdicts")
+        if value["selection"] == "erm":
+            size = int((Path(workdir) / "stack-size").read_text().strip(), 0)
+            if not 0 <= size <= 1048576:
+                raise SelectionError("invalid selected stack-size")
+        return value
     rows = _authenticate_corpus(concrete, run, binary)
     if ((schema == 5 or "normal_controls" in value)
             and (type(value.get("normal_controls")) is not int
@@ -1281,8 +1337,11 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="subject directory containing config.env; defaults to cwd")
     parser.add_argument("--workdir", type=Path, required=True,
                         help="completed upstream taosc-init workdir")
-    parser.add_argument("--concrete-run", type=Path, required=True,
-                        help="completed original-only br-gen-con producer")
+    parser.add_argument("--concrete-run", type=Path,
+                        help="completed original-only br-gen-con producer (required for selection)")
+    parser.add_argument("--strict-verify", action="store_true",
+                        help="verify an existing --workdir selection and all source/corpus hashes, without execution")
+    parser.add_argument("--overwrite", action="store_true", help="replace the explicit or default selected output")
     parser.add_argument("--output", type=Path,
                         help="fresh output workdir; default sibling <WORKDIR>-patch")
     parser.add_argument("--timeout", type=float, default=900,
@@ -1298,7 +1357,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     cwd = Path(os.getcwd())
     args.subject = Path(os.path.abspath(args.subject.expanduser() if args.subject else cwd))
     args.workdir = Path(os.path.abspath(args.workdir.expanduser()))
-    args.concrete_run = Path(os.path.abspath(args.concrete_run.expanduser()))
+    if not args.strict_verify and args.concrete_run is None:
+        parser.error("--concrete-run is required for selection")
+    if args.strict_verify and args.overwrite:
+        parser.error("--strict-verify cannot overwrite a selection")
+    if args.concrete_run is not None:
+        args.concrete_run = Path(os.path.abspath(args.concrete_run.expanduser()))
     args.output = (Path(os.path.abspath(args.output.expanduser())) if args.output is not None
                    else args.workdir.with_name(args.workdir.name + "-patch"))
     if not 1 <= args.workers <= 32:
@@ -1316,6 +1380,10 @@ def parse_args(argv=None) -> argparse.Namespace:
 def main(argv=None) -> int:
     args = parse_args(argv)
     try:
+        if args.strict_verify:
+            value = load_patch_selection(args.workdir, strict_verify=True)
+            print(json.dumps({"selection": value["selection"], "status": "selection_valid", "verified": False}))
+            return 0
         return select(args)
     except RunnerInterrupted as error:
         print(f"binradar-select-patch: {error}", file=sys.stderr)

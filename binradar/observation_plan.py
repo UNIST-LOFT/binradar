@@ -485,8 +485,9 @@ def publish_artifact_observations(artifact: Path, original: Path) -> None:
 
 
 def artifact_observation_environment(artifact: Path, *, original: Path | None = None,
-                                     expected_binding: dict | None = None) -> dict[str, str]:
-    """Validate selected artifact/plan hashes before enabling native authority."""
+                                     expected_binding: dict | None = None,
+                                     known_digests: dict[str, str] | None = None) -> dict[str, str]:
+    """Check the plan and probe against binary identities, reusing trusted local digests by basename."""
     artifact = Path(artifact)
     if artifact.suffix == ".orig":
         return cleared_observation_environment()
@@ -495,8 +496,13 @@ def artifact_observation_environment(artifact: Path, *, original: Path | None = 
     plan, binding = _workdir_plan(artifact.parent)
     if expected_binding is not None and binding != expected_binding:
         raise ValueError("runtime observation plan hash mismatch")
-    if (sidecar.get("schema_version") != 1 or sidecar.get("artifact_sha256") != _sha256(artifact)
-            or sidecar.get("original_sha256") != _sha256(original)
+    def digest(path: Path) -> str:
+        if known_digests is not None and path.name in known_digests:
+            return known_digests[path.name]
+        return _sha256(path)
+
+    if (sidecar.get("schema_version") != 1 or sidecar.get("artifact_sha256") != digest(artifact)
+            or sidecar.get("original_sha256") != digest(original)
             or any(sidecar.get(key) != binding[key] for key in ("count", "plan_sha256", "plan_crc32"))):
         raise ValueError("observation artifact/original/plan identity mismatch")
     if binding["count"]:

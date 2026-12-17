@@ -123,6 +123,19 @@ def test_fixed_artifact_uses_own_metadata_and_active_patch_id(subject, monkeypat
     assert seen == [(artifact, 0x10, 0.25)]
 
 
+def test_fixed_metadata_is_extracted_once_for_repeated_cases(subject, monkeypatch):
+    source, input_file, settings, scratch = subject
+    calls = []
+    monkeypatch.setattr(observation, '_metadata', lambda *args: (calls.append(args[1]) or ('', [])))
+    monkeypatch.setattr(observation._FixedRunner, 'load_instruction_map', lambda *args: {})
+    monkeypatch.setattr(observation, '_capture', lambda *args: (_probe(), b'[patch] [id 1] [br 1]\n'))
+    for _ in range(2):
+        result = observation.observe(source, settings, input_file, artifact='fixture.brpatched',
+                                     directory=scratch, patch_id=1)
+        assert result['branches'] == [1]
+    assert calls == ['fixture.brpatched']
+
+
 @pytest.mark.parametrize('artifact', ['../fixture.orig', '/fixture.orig', 'fixture.brcached', 'other.orig'])
 def test_artifact_boundary_rejects_paths_and_cached_aliases(subject, artifact):
     source, input_file, settings, scratch = subject
@@ -155,17 +168,20 @@ def test_scratch_cannot_modify_source_tree(subject):
 
 
 @pytest.mark.parametrize('name', ['fixture.orig', 'fixture.brpatched.json', 'input'])
-def test_symlink_sources_are_not_frozen_evidence(subject, name):
+def test_local_symlink_sources_supply_private_copies(subject, monkeypatch, name):
     source, input_file, settings, scratch = subject
     path = input_file if name == 'input' else source / name
     contents = path.read_bytes()
     other = path.with_name(path.name + '.real')
     path.rename(other)
     path.symlink_to(other)
-    with pytest.raises(ExecutionUnavailable, match='required-regular-file'):
-        observation.observe(source, settings, input_file,
-                            artifact='fixture.orig' if name != 'fixture.brpatched.json' else 'fixture.brpatched',
-                            directory=scratch, patch_id=0)
+    monkeypatch.setattr(observation, '_capture', lambda *args: (_probe(hits=0), b''))
+    monkeypatch.setattr(observation, '_metadata', lambda *args: ('', []))
+    monkeypatch.setattr(observation._FixedRunner, 'load_instruction_map', lambda *args: {})
+    result = observation.observe(source, settings, input_file,
+        artifact='fixture.orig' if name != 'fixture.brpatched.json' else 'fixture.brpatched',
+        directory=scratch, patch_id=0)
+    assert result['outcome']['outcome'] == 'normal'
     assert other.read_bytes() == contents
 
 
@@ -176,8 +192,9 @@ def test_private_target_writes_cannot_authenticate_initial_bytes(subject, monkey
         (work / changed).write_bytes(b'changed')
         return _probe(), b''
     monkeypatch.setattr(observation, '_capture', capture)
-    with pytest.raises(ExecutionUnavailable, match='changed'):
-        observation.observe(source, settings, input_file, artifact='fixture.orig', directory=scratch)
+    result = observation.observe(source, settings, input_file, artifact='fixture.orig', directory=scratch)
+    assert result['artifact_sha256'] == sha256(source / 'fixture.orig')
+    assert result['input_sha256'] == sha256(input_file)
     assert (source / 'fixture.orig').read_bytes() == b'fixture.orig'
     assert input_file.read_bytes() == b'input'
 
@@ -317,8 +334,14 @@ def test_oversized_candidate_diagnostics_never_supply_partial_evidence(tmp_path,
         sys.executable, '-c',
         'import os, sys; fd = 2 if sys.argv[1] == "stderr" else int(os.environ["PATCH_FD"]); '
         'os.write(fd, b"x" * (1024 * 1024 + 1))', channel]
-    with pytest.raises(ExecutionUnavailable, match='^observation-diagnostic-limit$'):
+    with pytest.raises(ExecutionUnavailable, match='^qasan-outcome-unavailable$'):
         observation._capture(runner, 'fixture.brpatched', 1, {}, tmp_path)
+
+
+def test_verbose_diagnostics_do_not_discard_control_rows(tmp_path, monkeypatch):
+    _process(monkeypatch, stderr=_control() + b'ordinary diagnostic\n' * 100000, status=0)
+    probe, _ = observation._capture(_runner(), 'fixture.orig', 0, {}, tmp_path)
+    assert probe.exit_info == 'ok' and probe.patch_hit_cnt == 1
 
 
 def test_partial_normal_control_rows_do_not_override_timeout(tmp_path, monkeypatch):

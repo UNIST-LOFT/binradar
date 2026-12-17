@@ -13,7 +13,9 @@ no protocol version, hash, digest, manifest or session token: the endpoint
 already selects the resident run, and the native tracer performs the
 authoritative parsing and lowering of the running family's grammar.  The
 service maps caller IDs to request-local work and never lets a caller ID become
-a native index.
+a native index. Ready status reports ``mutation_ids``. An optional array of
+those IDs in ``evaluate`` restricts work to their intersection with the retained
+plans, preserving native order. Omitting it requests every retained plan.
 
 Guest execution stays in the existing tracer/solver runtime.  This module only
 frames requests, serializes evaluation admission, streams case rows from the
@@ -124,8 +126,15 @@ def parse_request(data: bytes) -> dict[str, object]:
         _reject_extra_keys(request, {"op"})
         return {"op": "shutdown"}
     if op == "evaluate":
-        _reject_extra_keys(request, {"op", "patches"})
-        return {"op": "evaluate", "patches": parse_patches(request.get("patches"))}
+        _reject_extra_keys(request, {"op", "patches", "mutation_ids"})
+        request["patches"] = parse_patches(request.get("patches"))
+        if "mutation_ids" in request:
+            ids = request["mutation_ids"]
+            if (not isinstance(ids, list) or not ids
+                    or any(type(item) is not int or not 0 < item <= 0xffffffff for item in ids)
+                    or len(set(ids)) != len(ids)):
+                raise ReplayProtocolError("mutation_ids must be a non-empty array of unique positive uint32 IDs")
+        return request
     raise ReplayProtocolError(f"unknown op {op!r}")
 
 
@@ -395,7 +404,10 @@ class ReplayServer:
 
     def _status(self) -> dict[str, object]:
         with self._lock:
-            return self.progress.snapshot()
+            status = self.progress.snapshot()
+            if self.progress.state in ("ready", "evaluating"):
+                status["mutation_ids"] = self._mutation_ids
+            return status
 
     def _fail(self, message: str) -> None:
         with self._lock:
@@ -462,14 +474,15 @@ class ReplayServer:
         else:
             patches = request["patches"]
             assert isinstance(patches, list)
-            self._evaluate(connection, patches)
+            self._evaluate(connection, patches, request.get("mutation_ids"))
 
     @staticmethod
     def _send(connection: socket.socket, payload: dict[str, object]) -> None:
         connection.sendall(json.dumps(payload, separators=(",", ":"))
                            .encode("utf-8") + b"\n")
 
-    def _evaluate(self, connection: socket.socket, patches: list[Patch]) -> None:
+    def _evaluate(self, connection: socket.socket, patches: list[Patch],
+                  selected: list[int] | None = None) -> None:
         # Reservation covers both source/native validation and execution.  No
         # second request can pass a stale ready check while lowering a batch.
         with self._lock:
@@ -489,6 +502,9 @@ class ReplayServer:
                 self._batch_cancel = cancelled
                 self._evaluation_connection = connection
                 mutation_ids = self._mutation_ids
+                if selected is not None:
+                    requested = set(selected)
+                    mutation_ids = [item for item in mutation_ids if item in requested]
         if error is not None:
             self._send(connection, {"error": error})
             return

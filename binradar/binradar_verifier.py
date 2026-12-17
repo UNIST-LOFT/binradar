@@ -503,6 +503,7 @@ def load_cached_predicate_set(manifest: Path, cached_binary: Path,
 class BinRadarProbeResult:
     current_line_parser: sbsv.parser = sbsv.parser()
     current_line_parser.add_schema(PROBE_RESULT_SCHEMA_V4)
+    current_line_parser.add_schema("[main-image] [load-bias: hex]")
     v3_oracle_line_parser: sbsv.parser = sbsv.parser()
     v3_oracle_line_parser.add_schema(PROBE_RESULT_SCHEMA_V3 + " " + CONCRETE_ORACLE_FIELDS)
     v3_oracle_line_parser.add_schema("[file-trace] [need-file-hook: bool]")
@@ -527,7 +528,9 @@ class BinRadarProbeResult:
             concrete_oracle: Optional[str] = None,
             concrete_fault_valid: bool = False,
             raw_fault_addr: Optional[int] = None,
-            concrete_fault_source: str = "unavailable"):
+            concrete_fault_source: str = "unavailable",
+            load_bias: Optional[int] = None):
+        self.load_bias = load_bias
         self.patch_loc = patch_loc
         self.patch_func_entry = patch_func_entry
         self.stacktrace = stacktrace
@@ -572,6 +575,7 @@ class BinRadarProbeResult:
     def get_parser() -> sbsv.parser:
         parser = sbsv.parser()
         parser.add_schema("[patch-info] [set: bool] [location: hex]")
+        parser.add_schema("[main-image] [load-bias: hex]")
         parser.add_schema("[exit] [result: str]")
         parser.add_schema("[qemu-exit] [kind: str] [detail: str]")
         # symbol is nullable: the stacktrace probe emits an empty [symbol ]
@@ -625,6 +629,20 @@ class BinRadarProbeResult:
             patch_cov_info = result["patch-cov"][-1]
             patch_hit_cnt = patch_cov_info["hits"]
         
+        # New peers convert main-image fault/owner PCs to ELF coordinates.
+        # Coverage is reported at the actual runtime hook, independently of
+        # the ELF patch-info argument. Never assume a fixed PIE address.
+        images = result["main-image"]
+        load_bias = None
+        if images:
+            load_bias = images[-1]["load-bias"]
+            if (len(images) != 1 or not result["patch-cov"]
+                    or not 0 <= load_bias <= 0xffffffffffffffff - patch_loc
+                    or patch_cov_info["location"] != patch_loc + load_bias
+                    or patch_cov_info["covered"] != (patch_hit_cnt > 0)):
+                logger.error("QASAN main image and patch coverage disagree")
+                return None
+
         patch_funcs = list()
         if len(result["patch-func"]) != 0:
             patch_funcs = result["patch-func"]
@@ -656,6 +674,7 @@ class BinRadarProbeResult:
 
         return BinRadarProbeResult(
             patch_loc=patch_loc,
+            load_bias=load_bias,
             patch_func_entry=patch_func_entry,
             stacktrace=stacktrace,
             exit_info=exit_result,
@@ -727,6 +746,8 @@ if version in (3, 4) else False),
                     raw_fault_addr=_row_field(probe_info, "raw-fault-addr", probe_info["fault-addr"]),
                     concrete_fault_source=_row_field(probe_info, "concrete-fault-source", "unavailable"),
         )
+        if version == 4 and result["main-image"]:
+            probe_result.load_bias = result["main-image"][-1]["load-bias"]
         probe_result.need_file_hook = result["file-trace"][-1]["need-file-hook"]
         probe_result._probe_serialization_version = version or 1
         return probe_result
@@ -1046,6 +1067,7 @@ class BinRadarQemuRunner:
                          expected_binding: Optional[dict] = None) -> Dict[str, str]:
         env = os.environ.copy()
         env.pop("BINRADAR_REPLAY_NO_OBSERVATION_LIMIT", None)
+        env.pop("BINRADAR_REPLAY_STRICT_AUDIT", None)
         env.pop("BRCACHE_MAX_CAPTURE_BYTES", None)
         env.pop("BRCACHE_MAX_BYTES", None)
         # env["LC_ALL"] = "C"

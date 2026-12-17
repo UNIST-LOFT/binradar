@@ -93,6 +93,29 @@ def test_get_env_gates_osprey_by_mode(monkeypatch, executor, mode, expected_ospr
         assert env["E9_RELOCATED_CALL_JUMPS"] == ""
 
 
+@pytest.mark.parametrize("configured,inherited", [(None, None), (None, "1"), ("0", "1"), ("1", None)])
+@pytest.mark.parametrize("resident", [False, True])
+def test_strict_audit_only_reaches_resident_generation(
+        executor, monkeypatch, configured, inherited, resident):
+    instance, run_dir = executor
+    key = "BINRADAR_REPLAY_STRICT_AUDIT"
+    monkeypatch.delenv(key, raising=False)
+    if inherited is not None:
+        monkeypatch.setenv(key, inherited)
+    env = dict(instance.config, BINRADAR_OUTDIR=str(run_dir / "out"),
+               BINRADAR_TIMEOUT="60", POC_INPUT="poc", BINRADAR_GENERATE_BINRADAR="1",
+               BINRADAR_PATCH_KIND="generic-erm", BINRADAR_REPLAY_SERVER=str(int(resident)))
+    if configured is not None:
+        env[key] = configured
+    config = binradar_config.RunConfig.from_environment(instance.workdir, env)
+    instance.config = binradar_config.build_base_environment(config, "unused-plt")
+    assert key not in binradar_config.build_worker_environment(config, instance.config)
+    for mode in ("binradar", "directed", "fuzzolic", "probe"):
+        phase = _phase_env(instance, mode, run_dir)
+        expected = configured if configured is not None else inherited
+        assert phase.get(key) == (expected if resident and mode == "binradar" else None)
+
+
 @pytest.mark.parametrize("value,expected", [(None, 64), ("0", 0), ("065", 65),
                                              ("2147483647", 2147483647)])
 @pytest.mark.parametrize("resident", [False, True])
@@ -258,6 +281,7 @@ def test_probe_tracer_cannot_inherit_osprey(monkeypatch, tmp_path):
     monkeypatch.setenv("BINRADAR_OSPREY_ENABLE", "1")
     monkeypatch.setenv("BINRADAR_MEMCHECK_POLICY", "wrong")
     monkeypatch.setenv("BINRADAR_REPLAY_NO_OBSERVATION_LIMIT", "1")
+    monkeypatch.setenv("BINRADAR_REPLAY_STRICT_AUDIT", "1")
     monkeypatch.setenv("BINRADAR_FORKSERVER_BASELINE_TIMEOUT", "42")
     monkeypatch.setenv("QEMU_RAND_SEED", "7")
 
@@ -266,6 +290,7 @@ def test_probe_tracer_cannot_inherit_osprey(monkeypatch, tmp_path):
     assert captured["QEMU_RAND_SEED"] == ""
     assert "BINRADAR_FORKSERVER_BASELINE_TIMEOUT" not in captured
     assert "BINRADAR_REPLAY_NO_OBSERVATION_LIMIT" not in captured
+    assert "BINRADAR_REPLAY_STRICT_AUDIT" not in captured
     assert captured["BINRADAR_FORKSERVER_ENABLE"] == "0"
     assert captured["BINRADAR_OSPREY_ENABLE"] == "0"
     assert captured["BINRADAR_TRACE_FILE"] == "none"

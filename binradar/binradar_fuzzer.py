@@ -82,6 +82,7 @@ class TargetedSimpleFuzzer(BinRadarFuzzer):
     def start(self) -> subprocess.Popen:
         env = os.environ.copy()
         env.pop("BINRADAR_REPLAY_NO_OBSERVATION_LIMIT", None)
+        env.pop("BINRADAR_REPLAY_STRICT_AUDIT", None)
         from .observation_plan import cleared_observation_environment
         env.update(cleared_observation_environment())
         env["LC_ALL"] = "C"
@@ -110,6 +111,7 @@ class AFLppFuzzer(BinRadarFuzzer):
     def start(self) -> subprocess.Popen:
         env = os.environ.copy()
         env.pop("BINRADAR_REPLAY_NO_OBSERVATION_LIMIT", None)
+        env.pop("BINRADAR_REPLAY_STRICT_AUDIT", None)
         from .observation_plan import cleared_observation_environment
         env.update(cleared_observation_environment())
         # env["LC_ALL"] = "C"

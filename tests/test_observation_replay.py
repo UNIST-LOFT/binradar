@@ -185,6 +185,7 @@ def observation_native(tmp_path):
             "BINRADAR_EVIDENCE_FILE": str(tmp_path / "binradar.br"),
             "BINRADAR_FEEDBACK_DIR": str(feedback),
             "BINRADAR_REPLAY_SERVER": "1", "BINRADAR_REPLAY_DIR": str(tmp_path / "replay"),
+            "BINRADAR_REPLAY_STRICT_AUDIT": "1" if mode in (1, 2, 3, 4, 8, 9, 10) else "0",
             "BRCACHE_STACK_SIZE": "0", "TEST_BROBS_MODE": str(mode),
             # Trusted test supervisor binds this exact readonly text instruction.
             "E9_EXCLUDE_RANGES": f"0x{pc - 8:x}-0x{pc + 3:x}",

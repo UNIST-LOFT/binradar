@@ -662,6 +662,7 @@ def test_generate_binradar_builds_patchless_capture(
                      'BRCACHE_MAX_BYTES="1"\n'
                      'BRCACHE_STACK_SIZE="stale"\n'
                      'BINRADAR_REPLAY_NO_OBSERVATION_LIMIT="65"\n'
+                     'BINRADAR_REPLAY_STRICT_AUDIT="1"\n'
                      'BINRADAR_CONCRETE_INPUT_SCHEDULE="stale"\n')
     protected = {
         "binradar.env": b"existing ordinary environment",
@@ -689,6 +690,7 @@ def test_generate_binradar_builds_patchless_capture(
     assert saved["BRCACHE_MAX_CAPTURE_BYTES"] == "67108864"
     assert "BRCACHE_MAX_BYTES" not in saved
     assert saved["BINRADAR_REPLAY_NO_OBSERVATION_LIMIT"] == "65"
+    assert saved["BINRADAR_REPLAY_STRICT_AUDIT"] == "1"
     assert all(saved[key] == "0" for key in (
         "TOTAL_PATCHES", "BRPATCHED_TOTAL_PATCHES", "FILTER_TOTAL_PATCHES"))
     assert not {"BRPATCHED_E9_EXCLUDE_RANGES", "TAOSC_TOTAL_PATCHES",

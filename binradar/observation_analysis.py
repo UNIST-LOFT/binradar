@@ -664,6 +664,10 @@ def _parse_run(run, patch_location, fault_reference, check=lambda: None, *, reco
         raise _Reject("incomplete_capture")
     if records[-1].get("status") != "ok":
         raise _Reject(str(records[-1].get("status", "incomplete_capture")))
+    if "stopped_at_finding" in records[-1] and (
+            records[-1]["stopped_at_finding"] is not True or mode != "full"
+            or stability_only or run["outcome"] != "target_crash"):
+        raise _Reject("malformed_trace")
     sampling = None
     if "sampling" in records[-1]:
         sampling = records[-1]["sampling"]
@@ -1307,13 +1311,15 @@ def _separation(visits, values, indexes):
 
 def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                       patch_location: int, fault_reference: int,
-                      max_slots: int = 64,
+                      max_slots: int = 64, require_stability: bool = False,
                       allocator_returns: set[int] | None = None,
                       deadline: float | None = None,
                       checkpoint: Callable[[dict], None] | None = None) -> dict:
     """Discover bounded fault-slice ingredients, including admissible K=0 plans.
 
-    Both perturbations are required per case. Scalar-GPR collisions and
+    Seed 85 is required per case. A supplied partner checks stability; without
+    one, discovery is partial or excluded if require_stability is set.
+    Scalar-GPR collisions and
     case-weighted population separation rank paths, never gate slicing.
     Direct-fault bounds and varying direct values remain fallback ingredients
     without measured separation. Constant scalar/global paths with complete
@@ -1330,8 +1336,8 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
     plans are explicitly partial. Neither callback nor deadline renews a budget.
     stability_only=True is restricted to perturbation 170 or alternate 51:
     completed patch snapshots validate values, never supply fault slices or
-    outcome labels. Each case has primary 85 and exactly one stability partner;
-    the actual perturbation identity is never relabelled.
+    outcome labels. Each case has at most one stability partner; the actual
+    perturbation identity is never relabelled.
     Sampled captures explicitly limit discovery. Unpaired primary fault windows
     can discover paths, but only common-hit snapshots validate and rank them.
     A run may replace records with records_loader, a zero-argument callable
@@ -1360,7 +1366,13 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
         plan["unresolved_origins"].sort(key=lambda item: (
             item["case_id"], item["perturb"], item["hit_id"], item["origin"], item["reason"], item["pc"]))
 
+    unchecked_stability = False
+
     def finish():
+        # Missing perturbation checks limit the published evidence, but do
+        # not turn fully observed constant values into unsampled contrasts.
+        if unchecked_stability:
+            plan.update(analysis_completeness="partial", discovery_complete=False)
         order_unresolved()
         if checkpoint is not None:
             checkpoint(plan)
@@ -1439,6 +1451,8 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                 records = run.get("records")
             try:
                 parsed = _parse_run(run, patch_location, fault_reference, check, records=records)
+                if records[-1].get("stopped_at_finding"):
+                    limited("stopped_at_finding", case_id=case, perturb=perturb)
                 if perturb == 51:
                     limited("perturb_dependent_reachability", case_id=case, perturb=perturb)
                 for visit in parsed:
@@ -1454,6 +1468,10 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                     stability_cases.add(case)
             except (_Reject, KeyError, TypeError, ValueError, AttributeError, OverflowError) as error:
                 reason = error.code if isinstance(error, _Reject) else "malformed_trace"
+                if (not require_stability and perturb in (51, 170)
+                        and run.get("stability_only") is True):
+                    diagnose("stability_unavailable", case_id=case, perturb=perturb, reason=reason)
+                    continue
                 excluded_cases.setdefault(case, reason)
                 parsed = []
             if loader is not None:
@@ -1473,7 +1491,12 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
         for case, replays in by_case.items():
             reason = excluded_cases.get(case)
             if reason is None:
-                if set(replays) not in ({85, 170}, {51, 85}):
+                if not require_stability and len(replays) == 1 and 85 in replays:
+                    unchecked_stability = True
+                    diagnose("stability_not_checked", case_id=case, perturb=85)
+                    primary_discovery = left = replays[85]
+                    right = ()
+                elif set(replays) not in ({85, 170}, {51, 85}):
                     reason = "missing_perturbation_run"
                 else:
                     partner = 170 if 170 in replays else 51
@@ -1502,8 +1525,8 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                 excluded_cases[case] = reason
                 limited(reason, case_id=case)
                 continue
-            # Unpaired primary windows may discover paths, but only actual
-            # common-hit snapshots supply stability checks and population votes.
+            # In paired cases only actual common-hit snapshots supply stability
+            # checks and votes. A primary alone contributes its own visits once.
             discovery_visits.extend(primary_discovery)
             discovery_visits.extend(right)
             visits.extend(left)

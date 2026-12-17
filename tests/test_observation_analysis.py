@@ -73,6 +73,24 @@ def _plan(runs=None, **kwargs):
                              fault_reference=FAULT, **kwargs)
 
 
+@pytest.mark.parametrize('partner_failure', ['absent', 'timeout', 'snapshot-capacity', 'patch-not-reached'])
+def test_primary_discovery_survives_unavailable_stability(partner_failure):
+    runs = _corpus()
+    if partner_failure == 'absent':
+        runs = [run for run in runs if run['perturb'] == 85]
+    else:
+        for run in runs:
+            if run['perturb'] == 170:
+                run['stability_only'] = True
+                run['records'][-1]['status'] = partner_failure
+    plan = _plan(runs)
+    assert plan['analysis_status'] == 'ok' and plan['slots']
+    assert plan['analysis_completeness'] == 'partial' and not plan['discovery_complete']
+    strict = _plan(runs, require_stability=True)
+    assert not strict['slots']
+    assert strict['analysis_status'] not in ('ok', 'no_additional_separating_slot')
+
+
 @pytest.mark.parametrize("unsupported", ["all", "target", "normal"])
 def test_unhooked_dso_metadata_is_rejected_without_losing_payload(unsupported):
     def builder(crash, perturb):
@@ -1228,7 +1246,7 @@ def test_perturbation_rejects_initialized_but_inconsistent_values():
 def test_incomplete_or_unsupported_evidence_never_emits_partial_plan(mutation, reason):
     runs = _corpus()
     mutation(runs)
-    plan = _plan(runs)
+    plan = _plan(runs, require_stability=True)
     assert plan["analysis_status"] == reason
     assert plan["slots"] == []
     assert {"code": reason} in plan["diagnostics"]
@@ -1252,11 +1270,11 @@ def test_perturbation_mismatch_excludes_only_affected_case(mismatch):
     else:
         extra[1]["records"][1]["hit_id"] = 1
         reason = "perturbation_visit_mismatch"
-    plan = _plan(runs + extra)
+    plan = _plan(runs + extra, require_stability=True)
     assert plan["analysis_status"] == "ok"
     assert plan["slots"] == _plan(runs)["slots"]
     assert {"code": reason, "case_id": "unstable"} in plan["diagnostics"]
-    assert plan == _plan(list(reversed(runs + extra)))
+    assert plan == _plan(list(reversed(runs + extra)), require_stability=True)
 
 
 @pytest.mark.parametrize("defect,reason", [
@@ -2544,14 +2562,14 @@ def test_malformed_sampling_excludes_affected_case_only(field, value):
         replay["records"][3]["hit_id"] = value
     else:
         replay["records"][-1]["sampling"][field] = value
-    plan = _plan(runs + malformed)
+    plan = _plan(runs + malformed, require_stability=True)
     assert plan["analysis_status"] == "ok"
     assert plan["slots"] == _plan(runs)["slots"]
     assert {"code": "malformed_trace", "case_id": "malformed"} in plan["diagnostics"]
     assert plan["discovery_complete"] is False
     # A preceding successful sampled seed must not replace the actual failure
     # reason with snapshot_sampling when this is the only target case.
-    rejected = _plan(malformed)
+    rejected = _plan(malformed, require_stability=True)
     assert rejected["analysis_status"] == "malformed_trace"
     assert rejected["slots"] == []
 
@@ -3304,7 +3322,7 @@ def test_geometric_sampling_requires_explicit_snapshot_only_metadata(defect):
         runs[0]["records"][-1]["sampling"]["policy"] = "geometric"
     else:
         runs[0]["records"][3]["hit_id"] = 2048
-    plan = _plan(runs)
+    plan = _plan(runs, require_stability=True)
     assert plan["slots"] == []
     assert plan["analysis_status"] == "malformed_trace"
     assert {"code": "malformed_trace", "case_id": "crash"} in plan["diagnostics"]

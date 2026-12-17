@@ -1141,7 +1141,7 @@ def resident_audit_guest(tmp_path):
         pytest.skip("built tracer required for resident syscall integration")
 
     def run(prefix, body, *, resident=True, testcase="/dev/null",
-            expected_signal=None):
+            expected_signal=None, strict_audit=True):
         source = tmp_path / "audit-guest.S"
         source.write_text(
             ".text\n.globl _start, audit_entry\n_start:\n" + prefix +
@@ -1151,6 +1151,7 @@ def resident_audit_guest(tmp_path):
             ".data\n.balign 8\n"
             "null_path: .asciz \"/dev/null\"\n"
             "input_path: .asciz \"input\"\n"
+            f'dir_path: .asciz "{tmp_path}"\n'
             f'named_path: .asciz "{tmp_path}/input"\n'
             f'alias_path: .asciz "{tmp_path}/alias"\n'
             f'dotted_path: .asciz "{tmp_path}/./input"\n'
@@ -1186,6 +1187,7 @@ def resident_audit_guest(tmp_path):
             "BINRADAR_PATCH_MANIFEST": str(manifest),
             "BINRADAR_EVIDENCE_FILE": str(tmp_path / "binradar.br"),
             "BINRADAR_REPLAY_SERVER": "1" if resident else "0",
+            "BINRADAR_REPLAY_STRICT_AUDIT": "1" if strict_audit else "0",
             "BINRADAR_REPLAY_DIR": str(tmp_path / "replay"),
             "BRCACHE_STACK_SIZE": "0",
         }
@@ -1876,6 +1878,7 @@ __asm__(
         "BINRADAR_EVIDENCE_FILE": str(tmp_path / "binradar.br"),
         "BINRADAR_FEEDBACK_DIR": str(tmp_path / "feedback"),
         "BINRADAR_REPLAY_SERVER": "1", "BINRADAR_REPLAY_DIR": str(replay_dir),
+        "BINRADAR_REPLAY_STRICT_AUDIT": "1",
         "BRCACHE_STACK_SIZE": "8",
     }
     if site_miss:

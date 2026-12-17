@@ -577,7 +577,7 @@ def _read_trace(path: Path, remaining: int) -> tuple[list[dict], int]:
     return records, remaining - size
 
 
-def _replay_fault(records: list[dict], result: int, patch_location: int,
+def _replay_fault(records: list[dict], result: int | None, patch_location: int,
                   target_pc: int | None = None) -> dict | None:
     patch = next((index for index, record in enumerate(records)
                   if record.get("kind") == "patch" and record.get("pc") == patch_location), None)
@@ -603,6 +603,14 @@ def _replay_fault(records: list[dict], result: int, patch_location: int,
             raise AnalysisError("invalid native signal identity") from error
         if not 1 <= number < signal.NSIG or result not in (-number, 128 + number):
             raise AnalysisError("native signal and process outcome disagree")
+    if result is None:
+        # No guest exit is available: only an admitted, post-patch provenance
+        # fault ending the captured window can stand on its own. In particular
+        # never infer signal delivery or normal completion from the trace.
+        if (len(faults) != 1 or faults[0] is not records[-2]
+                or faults[0]["pc"] != target_pc or not faults[0]["fault_kind"]):
+            raise AnalysisError("missing exact post-patch target finding")
+        return faults[0]
     if result < 0 and not signals:
         raise AnalysisError(f"worker terminated by signal {-result} without native signal identity")
     exact = next((record for record in reversed(faults) if record["pc"] == target_pc), None)
@@ -651,7 +659,7 @@ def _completed_snapshot_miss(records: list[dict], result: int) -> bool:
     return True
 
 
-def _records_loader(path: Path, allowance: int, *, result: int, patch_location: int,
+def _records_loader(path: Path, allowance: int, *, result: int | None, patch_location: int,
                     target_pc: int, outcome: str, stability_only: bool, excluded_global_ranges):
     """Keep compressed evidence, never a closure over decoded event lists."""
     def identity():
@@ -760,7 +768,8 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
         root = Path(temporary)
         # All worker paths have equal byte length, including the probe's path.
         # Scratch contents are reset between replays, never shared concurrently.
-        workers = min(args.workers, 2 * len(selected))
+        seeds = (85, 170) if args.require_stability else (85,)
+        workers = min(args.workers, len(seeds) * len(selected))
         width = max(2, len(str(workers - 1)))
         scratches = [root / f"run-{index:0{width}d}" for index in range(workers)]
         for scratch in scratches:
@@ -797,6 +806,12 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
             stability_only = not oracle and perturb in (51, 170)
             mode = "oracle" if oracle else "snapshot" if stability_only or case["outcome"] == "normal" else "full"
             trace_allowance = lease.partner if stability_only else lease.primary
+            stop_mode = "0"
+            if stop_at_finding and mode != "snapshot":
+                if not args.require_stability:
+                    stop_mode = "2"  # Publish the exact finding and stop the worker.
+                elif mode == "full":
+                    stop_mode = "1"  # Strict mode retains terminal-signal arbitration.
             environment.update(BINRADAR_OBS_PATCH_LOC=hex(args.patch_location),
                                BINRADAR_OBS_TRACE_FILE=str(scratch / "trace.jsonl"),
                                BINRADAR_OBS_DIAGNOSTICS_FILE=str(scratch / "diagnostics.jsonl"),
@@ -804,7 +819,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                                BINRADAR_OBS_MAX_TRACE_BYTES=f"{trace_allowance:09d}",
                                BINRADAR_OBS_FAULT_PC=hex(reference),
                                BINRADAR_OBS_MODE=mode,
-                               BINRADAR_OBS_STOP_AT_FINDING=str(int(mode == "full" and stop_at_finding)),
+                               BINRADAR_OBS_STOP_AT_FINDING=stop_mode,
                                BINRADAR_OBS_REQUIRED_HIT=f"{required_hit:020d}",
                                # Equal byte lengths preserve the initial guest stack layout.
                                BINRADAR_OBS_PADDING="0" * (8 - len(mode)),
@@ -816,6 +831,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                            allowance_seconds=max(0.0, allowance), trace_limit_bytes=trace_allowance)
             source, destination = scratch / "trace.jsonl", prefix.with_suffix(".jsonl")
             records = []
+            timeout_error = None
             try:
                 try:
                     if allowance <= 0:
@@ -823,6 +839,11 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                     result = _run_worker([tracer, "-d", "page", "subject.orig", *arguments],
                                          scratch, environment, allowance, prefix)
                     attempt["returncode"] = result
+                except subprocess.TimeoutExpired as error:
+                    if mode != "full" and not (oracle and stop_mode == "2"):
+                        raise
+                    timeout_error = error
+                    result = None
                 finally:
                     attempt["elapsed_seconds"] = time.monotonic() - started
                     attempt["telemetry"] = _read_telemetry(scratch / "diagnostics.jsonl")
@@ -831,11 +852,20 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                         raise _SharedFailure("guest modified original/input during analysis")
                 try:
                     records, _ = _read_trace(source, trace_allowance)
-                except AnalysisError:
+                except AnalysisError as error:
+                    if timeout_error is not None:
+                        raise timeout_error from error
                     if result != 0:
                         attempt["reason"] = "process_error"
                     raise
                 status = records[-1].get("status")
+                if "stopped_at_finding" in records[-1]:
+                    if (records[-1]["stopped_at_finding"] is not True or stop_mode != "2"
+                            or result not in (0, None) or records[0].get("capture_mode") != mode):
+                        raise AnalysisError("invalid native finding stop")
+                    if result is not None:
+                        attempt["worker_returncode"] = attempt.pop("returncode")
+                        result = None
                 if status != "ok":
                     if status == "trace-byte-capacity":
                         trace_budget.exhausted = True
@@ -863,7 +893,9 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                 records[0]["excluded_global_ranges"] = excluded_global_ranges
                 try:
                     fault = _replay_fault(records, result, args.patch_location, reference)
-                except AnalysisError:
+                except AnalysisError as error:
+                    if timeout_error is not None:
+                        raise timeout_error from error
                     attempt["reason"] = "process_error"
                     raise
                 terminal = next((row for row in reversed(records)
@@ -878,6 +910,9 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                 hits = [row["hit_id"] for row in records if row.get("kind") == "patch"
                         and type(row.get("hit_id")) is int]
                 attempt["snapshot_hits"] = hits
+                if result is None and (not hits or type(fault.get("hit_id")) is not int
+                                       or fault["hit_id"] != hits[-1]):
+                    raise AnalysisError("target finding lacks its actual patch hit")
                 if case["outcome"] == "target_crash" and not stability_only and not oracle:
                     fault_hit = fault.get("hit_id") if fault is not None else None
                     if fault_hit is None and hits:
@@ -902,7 +937,11 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                     attempt["reason"] = "normal_target_fault"
                     raise AnalysisError(f"normal input reproduced target fault {hex(reference)}")
                 lease.retain(source, destination, trace_allowance)
-                attempt["status"] = "complete"
+                if result is None:
+                    attempt.update(status="partial", process_outcome="unavailable",
+                                   reason="post_finding_timeout" if timeout_error else "stopped_at_finding")
+                else:
+                    attempt["status"] = "complete"
                 if oracle:
                     return None, fault
                 loader = _records_loader(destination, trace_allowance, result=result,
@@ -985,6 +1024,9 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
             del probed
             plan["native_fault_reference"] = plan["fault_reference"] = hex(reference)
             probe["fault_reference"] = hex(reference)
+            if probe["status"] == "partial":
+                plan["diagnostics"].append({"code": probe["reason"], "case_id": probe["case_id"],
+                                            "phase": "native_probe"})
             if reference != args.fault_reference:
                 plan["diagnostics"].append({"code": "native_fault_reference_mismatch",
                                             "supplied": hex(args.fault_reference), "native": hex(reference),
@@ -1034,7 +1076,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                         loader, _ = replay(scratch, case, perturb, prefix, attempt,
                                            deadline - time.monotonic(), reference, pair["lease"],
                                            deadline=deadline, stop_at_finding=False)
-                    if time.monotonic() >= deadline:
+                    if attempt["status"] != "partial" and time.monotonic() >= deadline:
                         raise subprocess.TimeoutExpired("native replay seed", attempt["allowance_seconds"])
                     return {"case_id": case["case_id"], "outcome": case["outcome"],
                             "perturb": perturb, "stability_only": perturb in (51, 170),
@@ -1076,7 +1118,10 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                 return 51 if pair["attempts"].get(170, {}).get("completed_site_miss") else 170
 
             def missing_seeds(pair):
-                return [seed for seed in (85, stability_seed(pair)) if seed not in pair["runs"]]
+                if pair is None:
+                    return seeds
+                required = (85, stability_seed(pair)) if args.require_stability else seeds
+                return [seed for seed in required if seed not in pair["runs"]]
 
             def retryable(pair, state):
                 # Display diagnoses prioritize useful non-timeout reasons. Retry
@@ -1096,7 +1141,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
 
             def finish_pair(index, interrupted=False):
                 pair, state = pairs[index], states[index]
-                complete = not interrupted and 85 in pair["runs"] and pair["stability_seed"] in pair["runs"]
+                complete = not interrupted and not missing_seeds(pair)
                 state["attempts"].sort(key=lambda attempt: (attempt["pass"], attempt["perturb"]))
                 if interrupted:
                     if state.get("stability_fallback", {}).get("status") == "running":
@@ -1115,14 +1160,19 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                         authenticate(captured)
                     release_pair(pair, keep=True)
                     state.pop("reason", None)
+                    primary = pair["runs"][85]["attempt"]
+                    if primary["status"] == "partial":
+                        state.update(status="partial", reason=primary["reason"])
+                        case_diagnostics[index].append({"code": primary["reason"], "case_id": state["case_id"],
+                                                        "perturb": 85, "pass": primary["pass"]})
                     completed[index] = [{key: run[key] for key in
                                          ("case_id", "outcome", "perturb", "stability_only", "records_loader")}
-                                        for run in (pair["runs"][85], pair["runs"][pair["stability_seed"]])]
+                                        for run in sorted(pair["runs"].values(), key=lambda run: run["stability_only"])]
                     counts["completed"] += 1
                 else:
                     state["reason"] = reason
                     state.setdefault("retry_history", []).append({"pass": pair["pass"], "reason": reason})
-                    if (not interrupted and pair["pass"] == 1 and args.case_timeout is None
+                    if (args.require_stability and not interrupted and pair["pass"] == 1 and args.case_timeout is None
                             and retryable(pair, state)):
                         for captured in pair["runs"].values():
                             authenticate(captured)
@@ -1193,7 +1243,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
 
             def width_for(index):
                 old = queued.get(index)
-                missing = missing_seeds(old) if old else [85, 170]
+                missing = missing_seeds(old)
                 # An alternate needs the primary's actual hit; a retained 170
                 # miss must not launch 51 concurrently with a recovering 85.
                 concurrent = workers > 1 and selected[index]["outcome"] == "target_crash" and 51 not in missing
@@ -1237,7 +1287,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                         started = time.monotonic()
                         seed_cap = _FIRST_PASS_SECONDS if pass_number == 1 else _RETRY_PASS_SECONDS
                         old = queued.get(index)
-                        missing = missing_seeds(old) if old else [85, 170]
+                        missing = missing_seeds(old)
                         # Deferring 51 until 85 recovers does not turn a
                         # concurrent target pair into two renewed case budgets.
                         parallel_pair = workers > 1 and case["outcome"] == "target_crash"
@@ -1311,11 +1361,11 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                                 fallback["reason"] = diagnostic["reason"]
                         if diagnostic is not None:
                             case_diagnostics[index].append(diagnostic)
-                        if (pair["width"] == 1 and perturb == 85 and captured is not None
+                        if (args.require_stability and pair["width"] == 1 and perturb == 85 and captured is not None
                                 and stability_seed(pair) == 170 and 170 not in pair["runs"]):
                             pair["pending"] += 1
                             futures[pool.submit(seed_worker, index, 170)] = (index, 170)
-                        if pair["pending"] == 0 and not alternate(index) and not alignment(index):
+                        if not pair["pending"] and (not args.require_stability or not alternate(index) and not alignment(index)):
                             finish_pair(index)
             finally:
                 if pairs or queued:
@@ -1393,6 +1443,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
         analysis = plan_observations(runs, artifact_orig_sha256=digest,
                                      patch_location=args.patch_location, fault_reference=reference,
                                      max_slots=args.max_slots, allocator_returns=allocator_returns,
+                                     require_stability=args.require_stability,
                                      deadline=budget.expires - min(.1, budget.seconds / 100),
                                      checkpoint=checkpoint)
         checkpoint(analysis)
@@ -1403,7 +1454,9 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
 def _collection_partial(collection):
     if collection["status"] in ("budget_exhausted", "total_budget_exhausted", "trace_capacity_exhausted"):
         return True
-    return any("stability_fallback" in state
+    if collection.get("representative_probe", {}).get("status") == "partial":
+        return True
+    return any(state.get("status") == "partial" or "stability_fallback" in state
                or state.get("stability_alignment", {}).get("status") == "partial"
                or state.get("status") == "excluded" and any(
                    token in state.get("reason", "") for token in ("timeout", "budget", "capacity"))
@@ -1426,11 +1479,13 @@ def main(argv: list[str] | None = None) -> int:
                              "collection reserves min(60, timeout/4) seconds for analysis")
     parser.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1),
                         help="parallel replay workers (default: up to 4 CPUs)")
+    parser.add_argument("--require-stability", action="store_true",
+                        help="require paired seed 85 and 170 (51 after a site miss), with timeout retries; "
+                             "default: one seed-85 pass per case")
     parser.add_argument("--case-timeout", type=float,
-                        help="hard seconds per input shared by both seeds, within the total budget; "
-                             "default: 60 seconds per seed (120 serial pair/60 concurrent pair), "
-                             "timeout-only retries after fresh work at 300 per seed (600 serial/300 concurrent); "
-                             "explicit values disable retries and also bound the representative probe")
+                        help="hard seconds per input within the total budget (default: 60 per seed); "
+                             "explicit values also cap the probe, cover both seeds in paired mode "
+                             "and disable the paired 300-second per-seed retry")
     parser.add_argument("--max-events", type=int, default=2000000)
     parser.add_argument("--max-slots", type=int, default=64)
     args = parser.parse_args(argv)
@@ -1462,7 +1517,8 @@ def main(argv: list[str] | None = None) -> int:
     plan["collection"].update(status="not_started", analysis_reserve_seconds=budget.analysis_reserve,
                               budget_seconds=args.timeout - budget.analysis_reserve,
                               first_pass_seconds=args.case_timeout if args.case_timeout is not None else _FIRST_PASS_SECONDS,
-                              retry_pass_seconds=_RETRY_PASS_SECONDS if args.case_timeout is None else None)
+                              require_stability=args.require_stability,
+                              retry_pass_seconds=_RETRY_PASS_SECONDS if args.require_stability and args.case_timeout is None else None)
     try:
         with budget:
             _collect(args, output, plan, budget)

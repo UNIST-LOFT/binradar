@@ -418,6 +418,7 @@ def test_original_qasan_environment_does_not_inherit_patched_controls(
         monkeypatch.setenv(key, "inherited")
     monkeypatch.setenv("UNRELATED_SETTING", "preserved")
     monkeypatch.setenv("BINRADAR_REPLAY_NO_OBSERVATION_LIMIT", "1")
+    monkeypatch.setenv("BINRADAR_REPLAY_STRICT_AUDIT", "1")
     runner = binradar_verifier.BinRadarQemuRunner(
         str(tmp_path), "fixture", "@@", "0x1000",
         e9_metadata={"brpatched": ("0x2000-0x3000", []),
@@ -435,6 +436,7 @@ def test_original_qasan_environment_does_not_inherit_patched_controls(
     assert env["AFL_USE_QASAN"] == "1"
     assert env["UNRELATED_SETTING"] == "preserved"
     assert "BINRADAR_REPLAY_NO_OBSERVATION_LIMIT" not in env
+    assert "BINRADAR_REPLAY_STRICT_AUDIT" not in env
     if artifact == "original":
         assert all(key not in env for key in inherited)
     else:

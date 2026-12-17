@@ -315,6 +315,8 @@ class RunConfig:
         binradar_utils.e9_metadata_keys(prefix)
 
         retained = {}
+        if env.get("BINRADAR_REPLAY_SERVER") == "1" and "BINRADAR_REPLAY_STRICT_AUDIT" in env:
+            retained["BINRADAR_REPLAY_STRICT_AUDIT"] = env["BINRADAR_REPLAY_STRICT_AUDIT"]
         if "QEMU_RAND_SEED" in env:
             retained["QEMU_RAND_SEED"] = env["QEMU_RAND_SEED"]
         if not generate_concrete:
@@ -462,6 +464,7 @@ def build_worker_environment(
     environment.pop("BINRADAR_FORKSERVER_BASELINE_TIMEOUT", None)
     environment.pop("BINRADAR_REPLAY_CHILD_TIMEOUT", None)
     environment.pop("BINRADAR_REPLAY_NO_OBSERVATION_LIMIT", None)
+    environment.pop("BINRADAR_REPLAY_STRICT_AUDIT", None)
     environment.update({
         "BINRADAR_OUTDIR": config.outdir,
         "BINRADAR_TIMEOUT": str(config.timeout),
@@ -524,8 +527,10 @@ def build_phase_environment(
         limit = base_environment.get("BRCACHE_MAX_CAPTURE_BYTES")
         if limit is not None:
             environment["BRCACHE_MAX_BYTES"] = limit
-    if (mode != "binradar" or base_environment.get("BINRADAR_REPLAY_SERVER") != "1"
-            or "BINRADAR_REPLAY_NO_OBSERVATION_LIMIT" not in base_environment):
+    resident = mode == "binradar" and base_environment.get("BINRADAR_REPLAY_SERVER") == "1"
+    if not resident:
+        environment.pop("BINRADAR_REPLAY_STRICT_AUDIT", None)
+    if not resident or "BINRADAR_REPLAY_NO_OBSERVATION_LIMIT" not in base_environment:
         environment.pop("BINRADAR_REPLAY_NO_OBSERVATION_LIMIT", None)
     # Only resident BINRADAR startup enables this, after ordinary preflight.
     environment["BINRADAR_REPLAY_SERVER"] = "0"

@@ -82,7 +82,7 @@ _MUTATION_SCHEMA = (
     "[size: int] [value: str] [target-extent: int]")
 
 
-def _validate_mutation_pair(reference, pair, iteration, group, parser, binding, *, capture=None) -> None:
+def _validate_mutation_pair(reference, pair, iteration, group, parser, binding):
     snapshot_path, sidecar_path = pair
     with open(sidecar_path, "r", encoding="utf-8") as sidecar:
         line = sidecar.readline()
@@ -129,9 +129,7 @@ def _validate_mutation_pair(reference, pair, iteration, group, parser, binding, 
             writes += 1
         if writes != header["mutation-writes"]:
             raise ValueError(f"Incomplete mutation writes: {sidecar_path}")
-    if capture is None:
-        with open(snapshot_path, "rb") as snapshot_file:
-            capture = snapshot_file.read()
+    capture = Path(snapshot_path).read_bytes()
     snapshots, error = parse_cached_snapshots(
         capture, expected_observation_count=binding["count"],
         expected_observation_plan_crc32=binding["plan_crc32"])
@@ -146,11 +144,14 @@ def _validate_mutation_pair(reference, pair, iteration, group, parser, binding, 
             or branches != pair_branches or branches != committed
             or any(snapshot.patch_id != group.representative for snapshot in snapshots)):
         raise ValueError(f"Invalid or inconsistent BRCH pair {snapshot_path}: {error or 'vector/count/id mismatch'}")
+    return dict(header.data), capture, snapshots
 
 
-def _committed_mutation_pairs(
-        request: FeedbackExportRequest,
-        reference: binradar_verifier.TracerFaultReference | None) -> list[tuple[str, str]]:
+def _committed_mutation_pairs(request: FeedbackExportRequest, reference) -> list[tuple[str, str]]:
+    return [item[0] for item in _validated_mutations(request, reference)]
+
+
+def _validated_mutations(request: FeedbackExportRequest, reference, *, evidence_path=None, frames=None):
     """Preflight without changing source or the previous export.
 
     A split rename or truncated final evidence frame is an interruption remnant,
@@ -158,7 +159,7 @@ def _committed_mutation_pairs(
     """
     directory = os.path.join(request.run_dir, "binradar-feedback")
     if not os.path.isdir(directory):
-        return []
+        return
     version_parser = sbsv.parser()
     version_parser.add_schema("[binradar-feedback] [version: int]")
     names = set()
@@ -197,13 +198,14 @@ def _committed_mutation_pairs(
         candidates[int(match[1]), int(match[2])] = (
             os.path.join(directory, peer), os.path.join(directory, name))
     if not candidates:
-        return []
+        return
     if request.poc_memcheck_policy != binradar_verifier.MEMCHECK_POLICY:
         raise ValueError("Mutation feedback requires current memcheck policy; use a fresh run")
     parser = sbsv.parser()
     parser.add_schema(_FEEDBACK_SCHEMA)
     parser.add_schema(_MUTATION_SCHEMA)
-    evidence_path = os.path.join(request.run_dir, "binradar.br")
+    if evidence_path is None:
+        evidence_path = os.path.join(request.run_dir, "binradar.br")
     if binradar_evidence.evidence_version(evidence_path, binradar_evidence.EvidenceKind.BINRADAR) != 4:
         raise ValueError("Mutation feedback requires canonical BINRADAR v4 evidence; use a fresh run")
     from .observation_plan import load_observation_binding
@@ -211,16 +213,19 @@ def _committed_mutation_pairs(
     binding = load_observation_binding(Path(request.workdir))
     if binding != load_runtime_observation(Path(request.workdir) / RUNTIME_MANIFEST_NAME):
         raise ValueError("mutation feedback observation plan binding mismatch")
-    pairs = []
-    for frame in binradar_evidence.read_binradar(evidence_path):
+    strict_audit = os.environ.get("BINRADAR_REPLAY_STRICT_AUDIT") == "1"
+    if frames is None:
+        frames = binradar_evidence.read_binradar(evidence_path)
+    for frame in frames:
         for group in frame.groups:
             pair = candidates.pop((frame.iteration, group.representative), None)
-            if pair is not None and not frame.external_unsupported:
-                _validate_mutation_pair(reference, pair, frame.iteration, group, parser, binding)
-                pairs.append(pair)
+            if pair is not None and not (strict_audit and frame.external_unsupported):
+                data, raw, snapshots = _validate_mutation_pair(
+                    reference, pair, frame.iteration, group, parser, binding)
+                yield pair, frame, group, data, raw, snapshots
+                del raw, snapshots
     for pair in candidates.values():
         logger.warning(f"[FEEDBACK] Skipping pair without a committed representative: {pair[1]}")
-    return pairs
 
 
 def export_feedback(request: FeedbackExportRequest) -> None:

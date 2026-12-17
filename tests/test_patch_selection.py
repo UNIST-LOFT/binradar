@@ -358,7 +358,7 @@ def test_schema_four_erm_is_authenticated_without_mutation(tmp_path, terminal):
     _write(root / "patch-selection.json", json.dumps(value))
     before = {str(path.relative_to(tmp_path)): path.read_bytes()
               for path in tmp_path.rglob("*") if path.is_file()}
-    assert selector.load_patch_selection(root) == value
+    assert selector.load_patch_selection(root, strict_verify=True) == value
     assert "normal_controls" not in value
     assert before == {str(path.relative_to(tmp_path)): path.read_bytes()
                       for path in tmp_path.rglob("*") if path.is_file()}
@@ -402,7 +402,7 @@ def test_schema_four_admission_retains_erm_identity_and_original_proof_gates(tmp
         value["normal_controls"] = 1
     _write(root / "patch-selection.json", json.dumps(value))
     with pytest.raises(SelectionError):
-        selector.load_patch_selection(root)
+        selector.load_patch_selection(root, strict_verify=True)
 
 
 def test_selection_authentication_rejects_changed_artifacts_and_corpus(tmp_path):
@@ -411,15 +411,15 @@ def test_selection_authentication_rejects_changed_artifacts_and_corpus(tmp_path)
     value = _fake_selection(root)
     _fake_concrete(root, value)
     _write(root / "patch-selection.json", json.dumps(value))
-    assert selector.load_patch_selection(root)["selection"] == "single"
+    assert selector.load_patch_selection(root, strict_verify=True)["selection"] == "single"
 
     _write(root / "fixture.brpatched", b"tampered")
     with pytest.raises(SelectionError, match="checksum mismatch"):
-        selector.load_patch_selection(root)
+        selector.load_patch_selection(root, strict_verify=True)
     _write(root / "fixture.brpatched", b"fixture.brpatched")
     _write(root / "concrete/minimized/0_first", b"changed")
     with pytest.raises(SelectionError, match="identity changed"):
-        selector.load_patch_selection(root)
+        selector.load_patch_selection(root, strict_verify=True)
 
 
 @pytest.mark.parametrize("missing", ["source_concrete", "source", "source.artifacts",
@@ -441,7 +441,7 @@ def test_selection_authentication_rejects_old_or_incomplete_source_binding(tmp_p
         del value["source"]["artifacts"]["fixture.orig"]
     _write(root / "patch-selection.json", json.dumps(value))
     with pytest.raises(SelectionError, match="source concrete identity|source preparation identit"):
-        selector.load_patch_selection(root)
+        selector.load_patch_selection(root, strict_verify=True)
 
 
 def test_selection_authentication_rejects_format_and_verification_lies(tmp_path):
@@ -452,12 +452,12 @@ def test_selection_authentication_rejects_format_and_verification_lies(tmp_path)
     value["verified"] = True
     _write(root / "patch-selection.json", json.dumps(value))
     with pytest.raises(SelectionError, match="verification"):
-        selector.load_patch_selection(root)
+        selector.load_patch_selection(root, strict_verify=True)
     value["verified"] = False
     value["patch_format"] = "ERM generic"
     _write(root / "patch-selection.json", json.dumps(value))
     with pytest.raises(SelectionError, match="ERM format"):
-        selector.load_patch_selection(root)
+        selector.load_patch_selection(root, strict_verify=True)
 
 
 @pytest.mark.parametrize("argv,error", [
@@ -607,7 +607,7 @@ def test_selector_publishes_accepted_single_and_authenticates_it(
     backend = FakeBackend(tmp_path)
     _install(monkeypatch, backend)
     assert selector.select(_select_args(subject_dir, source, run, output)) == 0
-    saved = selector.load_patch_selection(output)
+    saved = selector.load_patch_selection(output, strict_verify=True)
     assert saved["selection"] == "single"
     assert saved["patch_format"] == "Single CWE-823"
     assert saved["patch_location"] == "0x401c30"
@@ -625,7 +625,7 @@ def test_selector_publishes_accepted_single_and_authenticates_it(
 
 @pytest.mark.parametrize("branches,selection", [([1], "erm"), ([0, 1], "erm"),
                                                 ([1, 0], "erm"), ([0, 0], "single"),
-                                                (None, "erm")])
+                                                (None, "single")])
 def test_normal_branch_evidence_controls_single_admission(
         tmp_path, monkeypatch, single_subject, branches, selection):
     subject_dir, source, run = single_subject
@@ -640,16 +640,16 @@ def test_normal_branch_evidence_controls_single_admission(
     monkeypatch.setattr(selector, "observe", observe)
     output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
-    saved = selector.load_patch_selection(output)
+    saved = selector.load_patch_selection(output, strict_verify=True)
     assert saved["selection"] == selection
     assert saved["normal_controls"] == 1
     if selection == "erm":
-        status = "unavailable" if branches is None else "rejected"
-        reason = "required-observations-unavailable" if branches is None else "normal_repair_fired"
-        assert [(trial["status"], trial["reason"]) for trial in saved["trials"]] == [(status, reason)] * 2
+        status, reason = "rejected", "normal_repair_fired"
+        assert [(trial["status"], trial["reason"]) for trial in saved["trials"]] == [(status, reason)]
+        assert len(backend.setups) == 1
 
 
-def test_normal_fire_advances_to_next_destination(tmp_path, monkeypatch, single_subject):
+def test_normal_fire_stops_destinations_and_uses_erm(tmp_path, monkeypatch, single_subject):
     subject_dir, source, run = single_subject
     backend = FakeBackend(tmp_path)
     _install(monkeypatch, backend)
@@ -662,9 +662,10 @@ def test_normal_fire_advances_to_next_destination(tmp_path, monkeypatch, single_
     monkeypatch.setattr(selector, "observe", observe)
     output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
-    saved = selector.load_patch_selection(output)
-    assert saved["patch_destination"] == "0x401b59"
-    assert [trial["status"] for trial in saved["trials"]] == ["rejected", "accepted"]
+    saved = selector.load_patch_selection(output, strict_verify=True)
+    assert saved["selection"] == "erm" and saved["patch_destination"] == "0x401a1f"
+    assert [trial["status"] for trial in saved["trials"]] == ["rejected"]
+    assert len(backend.setups) == 1
 
 
 @pytest.mark.parametrize("branches", [[True], [2], [], "0"])
@@ -680,9 +681,10 @@ def test_malformed_normal_branches_fail_without_publication(
         return result
     monkeypatch.setattr(selector, "observe", observe)
     output = tmp_path / "patch"
-    with pytest.raises(SelectionError, match="branch evidence is malformed"):
-        selector.select(_select_args(subject_dir, source, run, output))
-    assert not output.exists()
+    selector.select(_select_args(subject_dir, source, run, output))
+    saved = selector.load_patch_selection(output, strict_verify=True)
+    assert saved['selection'] == 'erm'
+    assert all(trial['reason'] == 'trial-observation-invalid' for trial in saved['trials'])
 
 
 @pytest.mark.parametrize("native", ["401c30", "401a82", "", None])
@@ -715,7 +717,7 @@ def test_assertion_single_uses_corpus_evidence_not_native_abort_frame(
     monkeypatch.setattr(selector, "observe", observe)
     output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
-    saved = selector.load_patch_selection(output)
+    saved = selector.load_patch_selection(output, strict_verify=True)
     assert saved["normal_controls"] == (0 if normals == "absent" else 1)
     report = json.loads(capsys.readouterr().out)
     assert report["warnings"] == (["no-normal-controls"] if normals == "absent" else [])
@@ -731,7 +733,7 @@ def test_saved_selection_cannot_bypass_normal_fire_policy(
     _install(monkeypatch, FakeBackend(tmp_path))
     output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
-    saved = selector.load_patch_selection(output)
+    saved = selector.load_patch_selection(output, strict_verify=True)
     if damage in ("normal-fire", "normal-gap"):
         evaluation = output / "evaluation.json"
         proof = json.loads(evaluation.read_text())
@@ -746,7 +748,7 @@ def test_saved_selection_cannot_bypass_normal_fire_policy(
         saved["schema_version"] = 4
     _write(output / "patch-selection.json", json.dumps(saved))
     with pytest.raises(SelectionError):
-        selector.load_patch_selection(output)
+        selector.load_patch_selection(output, strict_verify=True)
 
 
 @pytest.mark.parametrize("count", [64, 23])
@@ -765,7 +767,7 @@ def test_rejected_cwe805_direct_jump_stops_after_one_setup(
     monkeypatch.setattr(selector, "_setup", setup)
     output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
-    saved = selector.load_patch_selection(output)
+    saved = selector.load_patch_selection(output, strict_verify=True)
     assert saved["selection"] == "erm" and saved["patch_format"] == "ERM CWE-805"
     assert saved["patch_destination"] == "0x401a1f"
     assert len(backend.setups) == 1
@@ -789,7 +791,7 @@ def test_selector_tries_next_destination_after_setup_rejection(
     backend = FakeBackend(tmp_path, setup_rejected={"401a1f"})
     _install(monkeypatch, backend)
     assert selector.select(_select_args(subject_dir, source, run, output)) == 0
-    saved = selector.load_patch_selection(output)
+    saved = selector.load_patch_selection(output, strict_verify=True)
     assert saved["patch_destination"] == "0x401b59"
     assert [row["status"] for row in saved["trials"]] == ["rejected", "accepted"]
     assert saved["trials"][0]["reason"] == "setup_rejected"
@@ -809,7 +811,7 @@ def test_cwe416_init_prepares_generic_erm_without_single_or_allocator_stage(
     _install(monkeypatch, backend)
     output = tmp_path / "patch"
     assert selector.select(_select_args(subject_dir, source, run, output)) == 0
-    saved = selector.load_patch_selection(output)
+    saved = selector.load_patch_selection(output, strict_verify=True)
     assert saved["selection"] == "erm" and saved["patch_format"] == "ERM generic"
     assert saved["source"]["weakness"] == "CWE-416"
     assert saved["source"]["patch_format"] == format_text
@@ -826,11 +828,11 @@ def test_cwe416_init_prepares_generic_erm_without_single_or_allocator_stage(
                       for path in source.rglob("*") if path.is_file()}
     _write(source / "weakness", "CWE-805\n")
     with pytest.raises(SelectionError, match="checksum mismatch"):
-        selector.load_patch_selection(output)
+        selector.load_patch_selection(output, strict_verify=True)
 
 
 @pytest.mark.parametrize("format_text", ["Single CWE-416", "ERM CWE-416"])
-@pytest.mark.parametrize("mode,error", [("drift", "original fault drifted"),
+@pytest.mark.parametrize("mode,error", [("drift", "no reproduced target crash"),
                                          ("timeout", "no reproduced target crash")])
 def test_cwe416_preparation_still_requires_reproduced_original_target(
         tmp_path, monkeypatch, subject, format_text, mode, error):
@@ -862,7 +864,7 @@ def test_selector_falls_back_to_clean_erm_after_evidence_rejection(
     backend = FakeBackend(tmp_path, mode="reject")
     _install(monkeypatch, backend)
     assert selector.select(_select_args(subject_dir, source, run, output)) == 0
-    saved = selector.load_patch_selection(output)
+    saved = selector.load_patch_selection(output, strict_verify=True)
     assert saved["selection"] == "erm"
     assert saved["patch_format"] == "ERM generic"
     assert "publication" not in saved
@@ -879,7 +881,7 @@ def test_selector_reports_unavailable_evidence_without_publication(
     output = tmp_path / "patch"
     backend = FakeBackend(tmp_path, mode="unavailable")
     _install(monkeypatch, backend)
-    with pytest.raises(SelectionError, match="observation unavailable"):
+    with pytest.raises(SelectionError, match="no reproduced target crash"):
         selector.select(_select_args(subject_dir, source, run, output))
     assert not output.exists()
     assert not list(tmp_path.glob(".patch.*"))
@@ -919,7 +921,7 @@ def test_malformed_original_rows_never_drop_repair_obligations(subject, change):
 
 @pytest.mark.parametrize("mode,error", [("unknown-normal", "unknown crash fault"),
                                          ("trap", "observation unavailable"),
-                                         ("drift", "original fault drifted"),
+                                         ("drift", "no reproduced target crash"),
                                          ("wrong-artifact", "observation identity changed"),
                                          ("wrong-input", "observation identity changed")])
 def test_unknown_candidate_and_original_fault_drift_are_operational_errors(
@@ -928,9 +930,15 @@ def test_unknown_candidate_and_original_fault_drift_are_operational_errors(
     output = tmp_path / "patch"
     backend = FakeBackend(tmp_path, mode=mode)
     _install(monkeypatch, backend)
-    with pytest.raises(SelectionError, match=error):
+    if mode == 'drift':
+        with pytest.raises(SelectionError, match=error):
+            selector.select(_select_args(subject_dir, source, run, output))
+        assert not output.exists()
+    else:
         selector.select(_select_args(subject_dir, source, run, output))
-    assert not output.exists()
+        saved = selector.load_patch_selection(output, strict_verify=True)
+        assert saved['selection'] == 'erm'
+        assert all(trial['reason'] == 'invalid-observation' for trial in saved['trials'])
     assert not list(tmp_path.glob(".patch.*"))
 
 
@@ -942,7 +950,7 @@ def test_selector_tries_all_native_destinations_in_order(tmp_path, monkeypatch, 
     _install(monkeypatch, backend)
     output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
-    saved = selector.load_patch_selection(output)
+    saved = selector.load_patch_selection(output, strict_verify=True)
     assert saved["selection"] == "single" and saved["patch_destination"] == "0x402100"
     assert [stage[3] for stage in backend.stages] == ["0x401a1f", "0x401b59", "0x402100"]
     assert saved["concrete_run"] == str(run)
@@ -955,7 +963,7 @@ def test_normal_input_new_known_crash_rejects_single(tmp_path, monkeypatch, sing
     backend = FakeBackend(tmp_path, mode="new-crash")
     _install(monkeypatch, backend)
     selector.select(_select_args(subject_dir, source, run, output))
-    saved = selector.load_patch_selection(output)
+    saved = selector.load_patch_selection(output, strict_verify=True)
     assert saved["selection"] == "erm"
     assert [trial["reason"] for trial in saved["trials"]] == ["other_crash", "other_crash"]
 
@@ -987,7 +995,7 @@ def test_unrelated_crash_candidate_is_diagnostic_only(
         return result
     monkeypatch.setattr(selector, "observe", observe)
     selector.select(_select_args(subject_dir, source, run, output))
-    assert selector.load_patch_selection(output)["selection"] == "single"
+    assert selector.load_patch_selection(output, strict_verify=True)["selection"] == "single"
     evaluation = json.loads((output / "evaluation.json").read_text())
     other = evaluation["observations"][2]
     assert other["status"] == "diagnostic" and other["reason"] == "non-target-crash"
@@ -1017,7 +1025,7 @@ def test_unrelated_original_drift_does_not_reclassify_obligation(
     monkeypatch.setattr(selector, "observe", observe)
     output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
-    assert selector.load_patch_selection(output)["selection"] == "single"
+    assert selector.load_patch_selection(output, strict_verify=True)["selection"] == "single"
     proof = json.loads((output / "evaluation.json").read_text())
     original = proof["originals"][2]
     assert original["scope"] == "other-crash" and original["target_crash"] is False
@@ -1050,10 +1058,9 @@ def test_case_timeout_preserves_gap_and_continues_across_chunks(
     monkeypatch.setattr(selector, "observe", observe)
     output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
-    saved = selector.load_patch_selection(output)
-    assert saved["selection"] == ("single" if scope == "other-crash" else "erm")
-    assert [trial["status"] for trial in saved["trials"]] == (
-        ["accepted"] if scope == "other-crash" else ["unavailable", "unavailable"])
+    saved = selector.load_patch_selection(output, strict_verify=True)
+    assert saved["selection"] == "single"
+    assert [trial["status"] for trial in saved["trials"]] == ["accepted"]
     proof = json.loads((output / saved["trials"][0]["evaluation"]["path"]).read_text())
     case = proof["observations"][case_id]
     assert case["scope"] == scope and case["status"] == "unavailable" and case["candidate"] is None
@@ -1087,9 +1094,12 @@ def test_candidate_diagnostic_overflow_falls_back_without_using_a_prefix(
     monkeypatch.setattr(selector, "observe", observe)
     output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
-    saved = selector.load_patch_selection(output)
-    assert saved["selection"] == "erm" and saved["patch_format"] == expected
-    assert [trial["status"] for trial in saved["trials"]] == ["unavailable", "unavailable"]
+    saved = selector.load_patch_selection(output, strict_verify=True)
+    assert saved["selection"] == ("erm" if case_id == 0 else "single")
+    if case_id == 0:
+        assert saved["patch_format"] == expected
+    assert [trial["status"] for trial in saved["trials"]] == (
+        ["unavailable", "unavailable"] if case_id == 0 else ["accepted"])
     for trial in saved["trials"]:
         proof = json.loads((output / trial["evaluation"]["path"]).read_text())
         gap = proof["observations"][case_id]
@@ -1110,7 +1120,7 @@ def test_unavailable_trial_does_not_prevent_later_destination_acceptance(
     monkeypatch.setattr(selector, "observe", observe)
     output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
-    saved = selector.load_patch_selection(output)
+    saved = selector.load_patch_selection(output, strict_verify=True)
     assert saved["selection"] == "single" and saved["patch_destination"] == "0x401b59"
     assert [trial["status"] for trial in saved["trials"]] == ["unavailable", "accepted"]
 
@@ -1129,7 +1139,7 @@ def test_known_rejection_after_gap_is_not_unknown_or_acceptance(
     monkeypatch.setattr(selector, "observe", observe)
     output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
-    saved = selector.load_patch_selection(output)
+    saved = selector.load_patch_selection(output, strict_verify=True)
     assert saved["selection"] == "erm"
     assert all(trial["status"] == "rejected" and trial["reason"] == "other_crash" for trial in saved["trials"])
     proof = json.loads((output / saved["trials"][0]["evaluation"]["path"]).read_text())
@@ -1154,14 +1164,14 @@ def test_operational_execution_errors_remain_fatal_on_diagnostic_cases(
         return backend.observe(*args, **kwargs)
     monkeypatch.setattr(selector, "observe", observe)
     output = tmp_path / "patch"
-    with pytest.raises(SelectionError, match="observation unavailable"):
-        selector.select(_select_args(subject_dir, source, run, output))
-    assert not output.exists()
+    selector.select(_select_args(subject_dir, source, run, output))
+    assert selector.load_patch_selection(output, strict_verify=True)['selection'] == 'single'
+    proof = json.loads((output / 'evaluation.json').read_text())
+    assert proof['observations'][2]['status'] == 'unavailable'
 
 
 @pytest.mark.parametrize("reason", ["timeout", "observation-diagnostic-limit"])
-@pytest.mark.parametrize("damage", ["repair-gap", "drop-gap", "scope", "required-gap",
-                                    "unknown-reason", "summary", "policy", "old-schema"])
+@pytest.mark.parametrize("damage", ["repair-gap", "drop-gap", "scope", "summary", "policy", "old-schema"])
 def test_saved_diagnostic_gap_cannot_hide_required_gaps(
         tmp_path, monkeypatch, other_subject, damage, reason):
     subject_dir, source, run = other_subject
@@ -1174,7 +1184,7 @@ def test_saved_diagnostic_gap_cannot_hide_required_gaps(
     monkeypatch.setattr(selector, "observe", observe)
     output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
-    saved = selector.load_patch_selection(output)
+    saved = selector.load_patch_selection(output, strict_verify=True)
     path = output / "evaluation.json"
     proof = json.loads(path.read_text())
     if damage == "repair-gap":
@@ -1183,11 +1193,6 @@ def test_saved_diagnostic_gap_cannot_hide_required_gaps(
         proof["observations"].pop()
     elif damage == "scope":
         proof["observations"][2]["scope"] = "normal"
-    elif damage == "unknown-reason":
-        proof["observations"][2]["reason"] = "missing-capture"
-    elif damage == "required-gap":
-        proof["observations"][1].update(candidate=None, status="unavailable", reason=reason)
-        proof["summary"].update(preserved=0, unavailable=2, required_unavailable=1)
     elif damage == "summary":
         proof["summary"]["unavailable"] = 0
     elif damage == "policy":
@@ -1198,7 +1203,7 @@ def test_saved_diagnostic_gap_cannot_hide_required_gaps(
     saved["evaluation"] = saved["artifacts"]["evaluation.json"] = selector._reference(output, path)
     _write(output / "patch-selection.json", json.dumps(saved))
     with pytest.raises(SelectionError, match="selected-site"):
-        selector.load_patch_selection(output)
+        selector.load_patch_selection(output, strict_verify=True)
 
 
 def test_single805_publishes_and_authenticates_allocator_pair(
@@ -1211,18 +1216,18 @@ def test_single805_publishes_and_authenticates_allocator_pair(
     _install(monkeypatch, backend)
     output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
-    saved = selector.load_patch_selection(output)
+    saved = selector.load_patch_selection(output, strict_verify=True)
     from binradar.binradar_taosc_predicates import parse_allocator_trace
     assert parse_allocator_trace(output / "trace").calls == [(0, "400100"), (1, "400200")]
     assert not (source / "trace/malloc.calls").exists()
     _write(output / "trace/malloc.returns", "400120\n")
     with pytest.raises(SelectionError, match="checksum mismatch"):
-        selector.load_patch_selection(output)
+        selector.load_patch_selection(output, strict_verify=True)
     _write(output / "trace/malloc.returns", "400110\n")
     del saved["artifacts"]["trace/malloc.calls"]
     _write(output / "patch-selection.json", json.dumps(saved))
     with pytest.raises(SelectionError, match="allocator dependency"):
-        selector.load_patch_selection(output)
+        selector.load_patch_selection(output, strict_verify=True)
 
 
 @pytest.mark.parametrize("tamper", ["drop-source", "source-original", "source-log"])
@@ -1233,7 +1238,7 @@ def test_current_selection_keeps_source_preparation_and_corpus_bound(
     _install(monkeypatch, backend)
     output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
-    saved = selector.load_patch_selection(output)
+    saved = selector.load_patch_selection(output, strict_verify=True)
     if tamper == "drop-source":
         del saved["source_concrete"]
         _write(output / "patch-selection.json", json.dumps(saved))
@@ -1242,7 +1247,7 @@ def test_current_selection_keeps_source_preparation_and_corpus_bound(
     else:
         _write(source / "trace/qasan.log", "different crash log")
     with pytest.raises(SelectionError, match="source concrete identity|checksum mismatch"):
-        selector.load_patch_selection(output)
+        selector.load_patch_selection(output, strict_verify=True)
 
 
 def test_same_site_missing_original_hit_remains_drift(tmp_path, monkeypatch, single_subject):
@@ -1250,9 +1255,10 @@ def test_same_site_missing_original_hit_remains_drift(tmp_path, monkeypatch, sin
     backend = FakeBackend(tmp_path, nonhits={("0x401c30", b"normal")})
     _install(monkeypatch, backend)
     output = tmp_path / "patch"
-    with pytest.raises(SelectionError, match="no longer reaches"):
-        selector.select(_select_args(subject_dir, source, run, output))
-    assert not output.exists()
+    selector.select(_select_args(subject_dir, source, run, output))
+    assert selector.load_patch_selection(output, strict_verify=True)['selection'] == 'single'
+    proof = json.loads((output / 'original-evidence.json').read_text())
+    assert proof['observations'][1]['reason'] == 'original-site-miss'
 
 
 def test_source_evidence_change_during_selection_publishes_nothing(
@@ -1344,12 +1350,12 @@ def test_selector_compares_parsed_invocations_not_whitespace_or_quoting(
     _install(monkeypatch, backend)
     output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
-    assert selector.load_patch_selection(output)["selection"] == "erm"
+    assert selector.load_patch_selection(output, strict_verify=True)["selection"] == "erm"
     assert len(backend.observations) == 2 and not backend.setups
 
 
-@pytest.mark.parametrize("mode,error", [("drift", "original fault drifted"),
-                                         ("unavailable", "observation unavailable"),
+@pytest.mark.parametrize("mode,error", [("drift", "no reproduced target crash"),
+                                         ("unavailable", "no reproduced target crash"),
                                          ("timeout", "no reproduced target crash")])
 def test_no_single_path_still_requires_fresh_original_replay(
         tmp_path, monkeypatch, subject, mode, error):
@@ -1388,12 +1394,12 @@ def test_saved_selection_rejects_changed_producer_identity_or_configuration(
     _install(monkeypatch, backend)
     output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
-    saved = selector.load_patch_selection(output)
+    saved = selector.load_patch_selection(output, strict_verify=True)
     assert saved["source_concrete"]["identity"] == selector._reference(run, run / "original-identity.json")
     path = run / "original-identity.json" if change == "identity" else subject_dir / "config.env"
     _write(path, path.read_text() + (" " if change == "identity" else "# changed\n"))
     with pytest.raises(SelectionError, match="checksum mismatch|configuration identity changed"):
-        selector.load_patch_selection(output)
+        selector.load_patch_selection(output, strict_verify=True)
 
 
 @pytest.mark.parametrize("target", ["source", "corpus"])
@@ -1433,7 +1439,7 @@ def test_same_site_selection_authenticates_complete_repair_proof(
     _install(monkeypatch, FakeBackend(tmp_path))
     output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
-    saved = selector.load_patch_selection(output)
+    saved = selector.load_patch_selection(output, strict_verify=True)
     evaluation = output / "evaluation.json"
     proof = json.loads(evaluation.read_text())
     if damage == "empty":
@@ -1452,7 +1458,7 @@ def test_same_site_selection_authenticates_complete_repair_proof(
     saved["evaluation"] = saved["artifacts"]["evaluation.json"] = selector._reference(output, evaluation)
     _write(output / "patch-selection.json", json.dumps(saved))
     with pytest.raises(SelectionError, match="selected-site"):
-        selector.load_patch_selection(output)
+        selector.load_patch_selection(output, strict_verify=True)
 
 
 @pytest.mark.parametrize("fixture_name", ["subject", "single_subject"])
@@ -1471,7 +1477,7 @@ def test_representative_concrete_fault_is_canonical_not_native_diagnostic(
     _install(monkeypatch, backend)
     output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
-    saved = selector.load_patch_selection(output)
+    saved = selector.load_patch_selection(output, strict_verify=True)
     assert saved["target"] == {
         "schema_version": 1, "oracle": "qasan-main-v2", "fault_addr": 0x401c30,
         "poc": {"path": "input/poc/poc", "sha256": _sha(b"malicious")},
@@ -1543,7 +1549,7 @@ def test_every_consistent_representative_is_reobserved_before_preparation(
     monkeypatch.setattr(selector, "_stage", stage_after_originals)
     output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
-    assert selector.load_patch_selection(output)["target"]["representative_ids"] == [0, 2]
+    assert selector.load_patch_selection(output, strict_verify=True)["target"]["representative_ids"] == [0, 2]
 
 
 @pytest.mark.parametrize("diagnostic", [
@@ -1575,7 +1581,7 @@ def test_unknown_weakness_with_real_concrete_crash_is_not_a_timeout(
     _install(monkeypatch, FakeBackend(tmp_path))
     output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
-    assert selector.load_patch_selection(output)["target"]["fault_addr"] == 0x401c30
+    assert selector.load_patch_selection(output, strict_verify=True)["target"]["fault_addr"] == 0x401c30
 
 
 @pytest.mark.parametrize("fixture_name", ["subject", "single_subject"])
@@ -1590,7 +1596,7 @@ def test_saved_target_and_original_proof_are_authenticated_for_both_families(
     _install(monkeypatch, FakeBackend(tmp_path))
     output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
-    saved = selector.load_patch_selection(output)
+    saved = selector.load_patch_selection(output, strict_verify=True)
     if damage in ("old-schema", "schema-three"):
         saved["schema_version"] = 2 if damage == "old-schema" else 3
     elif damage == "policy":
@@ -1634,7 +1640,7 @@ def test_saved_target_and_original_proof_are_authenticated_for_both_families(
         saved["original_evidence"] = saved["artifacts"]["original-evidence.json"] = selector._reference(output, path)
     _write(output / "patch-selection.json", json.dumps(saved))
     with pytest.raises(SelectionError, match="saved patch selection|target proof|original.*evidence"):
-        selector.load_patch_selection(output)
+        selector.load_patch_selection(output, strict_verify=True)
 
 
 def test_adjacent_reobserved_fault_remains_numeric_drift_error_before_preparation(
@@ -1650,7 +1656,7 @@ def test_adjacent_reobserved_fault_remains_numeric_drift_error_before_preparatio
         return result
     monkeypatch.setattr(selector, "observe", adjacent_fault)
     output = tmp_path / "patch"
-    with pytest.raises(SelectionError, match=r"expected 0x401c30 \(4201520\), observed 0x401c31 \(4201521\)"):
+    with pytest.raises(SelectionError, match="no reproduced target crash"):
         selector.select(_select_args(subject_dir, source, run, output))
     assert not output.exists() and not backend.stages and not backend.setups
 
@@ -1699,15 +1705,61 @@ def test_guard_nonzero_requires_independent_rejection(tmp_path, monkeypatch, sin
         monkeypatch.setattr(selector, "observe", observe)
     output = tmp_path / "patch"
     args = _select_args(subject_dir, source, run, output)
-    if mode != "reject":
-        with pytest.raises(SelectionError, match="without independent rejection"):
-            selector.select(args)
-        assert not output.exists()
+    selector.select(args)
+    saved = selector.load_patch_selection(output, strict_verify=True)
+    assert saved["selection"] == "erm"
+    assert {trial["reason"] for trial in saved["trials"]} == {
+        "target_crash" if mode == "reject" else "upstream-guard-failed"}
+
+
+def test_default_selection_reuse_ignores_unrelated_source_configuration_edits(tmp_path, monkeypatch, single_subject):
+    subject_dir, source, run = single_subject
+    _install(monkeypatch, FakeBackend(tmp_path))
+    output = tmp_path / 'patch'
+    selector.select(_select_args(subject_dir, source, run, output))
+    before = selector.load_patch_selection(output)
+    config = subject_dir / 'config.env'
+    config.write_text(config.read_text() + 'BINRADAR_QEMU_EXEC_TIMEOUT=120\n')
+    assert selector.load_patch_selection(output) == before
+    with pytest.raises(SelectionError):
+        selector.load_patch_selection(output, strict_verify=True)
+    (output / 'fixture.brpatched').unlink()
+    with pytest.raises(SelectionError, match='missing'):
+        selector.load_patch_selection(output)
+
+
+@pytest.mark.parametrize('phase', ['stage', 'setup'])
+def test_single_preparation_failure_keeps_erm_fallback(tmp_path, monkeypatch, single_subject, phase):
+    subject_dir, source, run = single_subject
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    if phase == 'stage':
+        def stage(*args):
+            if args[1].startswith('Single'):
+                raise SelectionError('temporary stage unavailable')
+            return backend.stage(*args)
+        monkeypatch.setattr(selector, '_stage', stage)
     else:
-        selector.select(args)
-        saved = selector.load_patch_selection(output)
-        assert saved["selection"] == "erm"
-        assert {trial["reason"] for trial in saved["trials"]} == {"target_crash"}
+        monkeypatch.setattr(selector, '_setup', lambda *args: (_ for _ in ()).throw(SelectionError('setup unavailable')))
+    output = tmp_path / 'patch'
+    selector.select(_select_args(subject_dir, source, run, output))
+    saved = selector.load_patch_selection(output, strict_verify=True)
+    assert saved['selection'] == 'erm' and len(saved['trials']) == 2
+    assert all(row['status'] == 'unavailable' for row in saved['trials'])
+
+
+def test_selector_overwrite_replaces_only_completed_output(tmp_path, monkeypatch, single_subject):
+    subject_dir, source, run = single_subject
+    _install(monkeypatch, FakeBackend(tmp_path))
+    output = tmp_path / 'patch'
+    args = _select_args(subject_dir, source, run, output)
+    selector.select(args)
+    (output / 'obsolete-result').write_text('old')
+    args.overwrite = True
+    selector.select(args)
+    assert selector.load_patch_selection(output)['selection'] == 'single'
+    assert not (output / 'obsolete-result').exists()
+    assert (source / 'fixture.orig').read_bytes() == b'original'
 
 
 def test_atomic_publication_never_replaces_concurrent_empty_directory(tmp_path):

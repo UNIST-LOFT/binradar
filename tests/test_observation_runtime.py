@@ -394,6 +394,8 @@ def test_runtime_identity_rejects_plan_artifact_and_original_changes(tmp_path, r
     artifact = work / "fixture.brcached"
     environment = artifact_observation_environment(artifact)
     assert environment["BINRADAR_BROBS_COUNT"] == "3"
+    with pytest.raises(ValueError, match="identity mismatch"):
+        artifact_observation_environment(artifact, known_digests={artifact.name: "0" * 64})
     original = work / "fixture.orig"
     original.write_bytes(original.read_bytes() + b"changed")
     with pytest.raises(ValueError, match="identity mismatch"):

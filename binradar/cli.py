@@ -1147,6 +1147,12 @@ class BinRadarExecutor:
             f"[prefix {self.run_prefix}] [id {self.run_id}]")
 
     def run_probe(self):
+        def require_replay_bias(probe):
+            if getattr(self, "_replay_pie", False) and (
+                    probe.load_bias is None or probe.patch_loc != int(self.patch_loc, 16)
+                    or not probe.patch_hit() or not probe.patch_func_entry):
+                raise ValueError("PIE replay requires a load-bias-aware QASAN probe at PATCH_LOC")
+
         self._check_replay_shutdown()
         if not os.path.exists(self.artifacts.original):
             sys.exit("ERROR: binary does not exist.")
@@ -1165,6 +1171,7 @@ class BinRadarExecutor:
                 self.probe_result.require_current_memcheck_policy()
             except ValueError as exc:
                 sys.exit(f"ERROR: {exc}")
+            require_replay_bias(self.probe_result)
             self.set_config("BINRADAR_ENTRYPOINT",
                             hex(self.probe_result.patch_func_entry))
             logger.info(
@@ -1192,6 +1199,7 @@ class BinRadarExecutor:
         if probe_result.multi_patch_func():
             logger.info("[PROBE] Multiple patch function hits found. Current implementation does not support this case.")
             sys.exit(1)
+        require_replay_bias(probe_result)
         self.probe_result = probe_result
         # Preserve the original tracer reference for artifact preflight
         # diagnostics. BINRADAR uses its own committed unmutated baseline;
@@ -1208,6 +1216,7 @@ class BinRadarExecutor:
         tracer_env.pop("BINRADAR_REPLAY_CANCEL_FD", None)
         tracer_env.pop("BINRADAR_REPLAY_DIR", None)
         tracer_env.pop("BINRADAR_REPLAY_NO_OBSERVATION_LIMIT", None)
+        tracer_env.pop("BINRADAR_REPLAY_STRICT_AUDIT", None)
         tracer_env["BINRADAR_OSPREY_ENABLE"] = "0"
         # The probe runs the unpatched original binary; a mutated scalar would
         # corrupt the fault-address observation this path exists to produce.
@@ -1334,6 +1343,8 @@ class BinRadarExecutor:
         with open(os.path.join(self.run_dir, "probe-results.sbsv"), "w", encoding="utf-8") as f:
             f.write(f"[probe-info] {probe_result.serialize()}\n")
             f.write(f"[file-trace] {file_trace_result.serialize_file_trace_result()}\n")
+            if getattr(probe_result, "load_bias", None) is not None:
+                f.write(f"[main-image] [load-bias {probe_result.load_bias:x}]\n")
 
     def check_requirements(self, *, binary: str) -> None:
         """Require the selected executable, not unrelated patch artifacts."""
@@ -1589,8 +1600,9 @@ class BinRadarExecutor:
         if len(header) != 20 or header[:6] != b"\x7fELF\x02\x01":
             raise ValueError(
                 "Replay requires an ELF64 little-endian cached artifact")
-        if int.from_bytes(header[16:18], "little") == 3:
-            raise ValueError("Nonneutral PIE cached replay is not supported")
+        # The resident tracer applies its own main-image bias. QASAN's
+        # independent probe must supply an ELF-relative entrypoint at run_probe.
+        self._replay_pie = int.from_bytes(header[16:18], "little") == 3
         family = self.config["BINRADAR_PATCH_KIND"]
         if family not in ("generic-erm", "CWE805-erm"):
             raise ValueError(

@@ -7,6 +7,8 @@ outcome and available branch capture, not target output or external effects.
 """
 from __future__ import annotations
 
+from functools import lru_cache
+from threading import Lock
 import json
 import math
 import os
@@ -30,23 +32,22 @@ from .native_exec import (
 )
 
 
-_DIAGNOSTIC_LIMIT = 1024 * 1024
+@lru_cache(maxsize=4096)
+def _digest_at_stat(path: Path, signature: tuple) -> str:
+    return sha256(path)
+
+
+def _file_digest(path: Path) -> str:
+    state = path.stat()
+    return _digest_at_stat(path.resolve(), (state.st_dev, state.st_ino, state.st_size,
+                                          state.st_mtime_ns, state.st_ctime_ns))
 
 
 def _copy(source: Path, destination: Path) -> str:
-    """Bind a regular source and private copy, rejecting concurrent writes."""
-    if source.is_symlink() or not source.is_file():
-        raise ExecutionUnavailable(f'required-regular-file-unavailable: {source.name}')
-    before = source.stat()
-    identity = sha256(source)
+    """Keep target-writable files private; reuse the owned source's digest."""
+    identity = _file_digest(source)
     shutil.copyfile(source, destination)
     shutil.copymode(source, destination)
-    after = source.stat()
-    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns,
-            before.st_ctime_ns) != (after.st_dev, after.st_ino, after.st_size,
-                                   after.st_mtime_ns, after.st_ctime_ns) or (
-            sha256(source) != identity or sha256(destination) != identity):
-        raise ExecutionUnavailable(f'copied-file-identity-mismatch: {source.name}')
     return identity
 
 
@@ -98,6 +99,29 @@ class _FixedRunner(PrivateQemuRunner):
         return fault_addr, 'unavailable'
 
 
+_METADATA_LOCK = Lock()
+
+
+@lru_cache(maxsize=64)
+def _prepared_metadata(workdir: Path, artifact: str, original: str, settings: tuple,
+                       identities: tuple):
+    # One extraction/normalization per artifact, shared by all trial workers.
+    with tempfile.TemporaryDirectory(prefix='observation-metadata-') as temporary:
+        work = Path(temporary)
+        for name in (original, artifact, artifact + '.json'):
+            _copy(workdir / name, work / name)
+        options = dict(settings)
+        runner = _FixedRunner.from_env(str(work), options)
+        runner.observed_artifact = artifact
+        runner.observed_metadata = _metadata(work, artifact, original,
+            int(options['PATCH_LOC'], 16), runner.exec_timeout)
+        key = str(work / artifact)
+        mapping = runner.load_instruction_map(key)
+        return (runner.observed_metadata, mapping,
+                runner._instruction_native_ranges.get(key, []),
+                runner._instruction_entrypoints.get(key, 0))
+
+
 def _capture(runner, artifact: str, patch_id: int, environment: dict,
              work: Path) -> tuple[object, bytes]:
     """Own the process session and diagnostics; require a guest acknowledgment."""
@@ -124,15 +148,21 @@ def _capture(runner, artifact: str, patch_id: int, environment: dict,
                 process.wait()
                 PROCESS_REGISTRY.unregister(process)
         errors.seek(0)
-        stderr = errors.read(_DIAGNOSTIC_LIMIT + 1)
+        controls = {}
+        prefixes = (b'[patch-info]', b'[main-image]', b'[exit]', b'[qemu-exit]',
+                    b'[patch-cov]', b'[patch-func]', b'[fault-addr]')
+        for line in iter(lambda: errors.readline(65536), b''):
+            if b'libqasan.so' in line and b'cannot be preloaded' in line:
+                raise ExecutionUnavailable('qasan-preload-unavailable')
+            if line.startswith(prefixes):
+                key = line.split(b' ', 1)[0]
+                if key == b'[main-image]' and key in controls:
+                    controls[key] = controls[key][:65536] + line
+                else:
+                    controls[key] = line
         patch.seek(0)
-        text = patch.read(_DIAGNOSTIC_LIMIT + 1)
-        if len(stderr) > _DIAGNOSTIC_LIMIT or len(text) > _DIAGNOSTIC_LIMIT:
-            raise ExecutionUnavailable('observation-diagnostic-limit')
-        diagnostics = stderr.decode('utf-8', errors='replace')
-        if any('libqasan.so' in line and 'cannot be preloaded' in line
-               for line in diagnostics.splitlines()):
-            raise ExecutionUnavailable('qasan-preload-unavailable')
+        text = patch.read()
+        diagnostics = b''.join(controls.values()).decode('utf-8', errors='replace')
         # A host signal is not an acknowledged guest outcome. QEMU emits
         # guest crashes as control rows then exits normally; every guest exit
         # status, including 125, requires an authenticated end acknowledgment.
@@ -175,12 +205,13 @@ def observe(workdir: Path, environment: dict, input_path: Path, *, artifact: str
     BINRADAR_QEMU_EXEC_TIMEOUT (default 60s). No environment entry is inherited
     by the native guest except these parsed settings. Only basename arguments
     are accepted for artifacts; .brcached is intentionally unsupported. Fixed
-    artifacts require their own e9tool .json; extraction produces a fresh bound
-    .e9map.json privately, never borrowing persisted execution environments.
+    artifacts require their own e9tool .json; extraction validates a bound
+    instruction map once per trial artifact and shares it across workers.
 
     ``branches=None`` means the artifact has no complete branch channel; it is
     not fabricated branch preservation. Infrastructure, missing acknowledgment,
-    timeout and changing source bytes fail closed.
+    and timeout remain unavailable. Local source digests are reused by file
+    identity; private target-written copies are not rehashed after execution.
     """
     try:
         settings = {name: environment[name] for name in (
@@ -218,16 +249,22 @@ def observe(workdir: Path, environment: dict, input_path: Path, *, artifact: str
             originals = {original: _copy(workdir / original, work / original)}
             if artifact != original:
                 originals[artifact] = _copy(workdir / artifact, work / artifact)
-                originals[artifact + '.json'] = _copy(
-                    workdir / (artifact + '.json'), work / (artifact + '.json'))
+
             input_hash = _copy(input_path, work / '.observation-input')
             runner = _FixedRunner.from_env(str(work), settings)
             runner.observed_artifact = artifact if artifact != original else None
             runner.observed_metadata = ('', [])
             if artifact != original:
-                runner.observed_metadata = _metadata(
-                    work, artifact, original, int(location, 16), runner.exec_timeout)
-                runner.load_instruction_map(str(work / artifact))
+                identities = tuple(_file_digest(workdir / name)
+                                   for name in (original, artifact, artifact + '.json'))
+                with _METADATA_LOCK:
+                    metadata, mapping, ranges, entry = _prepared_metadata(
+                        workdir, artifact, original, tuple(sorted(settings.items())), identities)
+                runner.observed_metadata = metadata
+                key = str(work / artifact)
+                runner._instruction_maps[key] = mapping
+                runner._instruction_native_ranges[key] = ranges
+                runner._instruction_entrypoints[key] = entry
             # CWE-823 initializes its output before the patch selector and
             # proc maps. Supply an owned capability even when no snapshots are
             # requested; never inherit TAOSC_OUTPUT or write into the source.
@@ -246,13 +283,6 @@ def observe(workdir: Path, environment: dict, input_path: Path, *, artifact: str
             if probe.patch_loc != int(location, 16) or type(probe.patch_hit_cnt) is not int or probe.patch_hit_cnt < 0:
                 raise ExecutionUnavailable('probe-site-or-hit-mismatch')
             branches = _branches(text, patch_id, probe.patch_hit_cnt) if artifact != original else None
-            # Target execution may write its scratch files. Such modification
-            # cannot change which immutable bytes this observation authenticates.
-            for name, digest in originals.items():
-                if sha256(workdir / name) != digest or sha256(work / name) != digest:
-                    raise ExecutionUnavailable(f'executed-artifact-changed: {name}')
-            if sha256(input_path) != input_hash or sha256(work / '.observation-input') != input_hash:
-                raise ExecutionUnavailable('executed-input-changed')
             return {'artifact_sha256': originals[artifact], 'input_sha256': input_hash,
                     'outcome': concrete_result(probe), 'patch_hits': probe.patch_hit_cnt,
                     'probe': probe.serialize(), 'branches': branches}

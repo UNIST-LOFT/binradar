@@ -123,7 +123,7 @@ def run_capture(tmp_path, fixture, args=(), *, enabled=True, input_bytes=b"", ca
     if fault_symbol is not None:
         env["BINRADAR_OBS_FAULT_PC"] = hex(symbols[fault_symbol])
     if stop_at_finding is not None:
-        env["BINRADAR_OBS_STOP_AT_FINDING"] = "1" if stop_at_finding else "0"
+        env["BINRADAR_OBS_STOP_AT_FINDING"] = str(int(stop_at_finding))
     if required_hit is not None:
         env["BINRADAR_OBS_REQUIRED_HIT"] = f"{required_hit:020d}"
     result = subprocess.run([paths.TRACER_BIN, "-d", "page", str(guest), *args],
@@ -194,6 +194,22 @@ def test_real_deferred_finding_freezes_before_continuation(tmp_path, observation
     assert fault["object_id"] > 0
     assert fault["requested_size"] == 32
     assert not any(row.get("pc") == observation_guest[2]["after_deferred_site"] for row in records)
+
+
+@pytest.mark.parametrize('mode', ['full', 'oracle'])
+def test_exact_finding_stop_publishes_trace_without_guest_completion(tmp_path, observation_guest, mode):
+    result, records, _ = run_capture(tmp_path, observation_guest,
+        ('normal', 'deferred', 'continue', 'exit'), mode=mode,
+        fault_symbol='deferred_site', stop_at_finding=2)
+    assert result.returncode == 0 and result.stdout == b''
+    assert records[-1] == {'kind': 'end', 'status': 'ok', 'stopped_at_finding': True}
+    assert records[-2]['kind'] == 'fault'
+    assert records[-2]['pc'] == observation_guest[2]['deferred_site']
+    assert not any(row['kind'] == 'terminal_signal' for row in records)
+    from binradar.plan_observations import _replay_fault
+    finding = _replay_fault(records, None, observation_guest[2]['patch_site'],
+                            observation_guest[2]['deferred_site'])
+    assert finding['hit_id'] == 0
 
 
 def test_real_disabled_mode_has_no_analysis_file(tmp_path, observation_guest):

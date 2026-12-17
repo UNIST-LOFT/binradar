@@ -23,6 +23,58 @@ def _refused(text, nr, reason):
     assert [(int(row["nr"]), row["reason"]) for row in rows] == [(nr, reason)], text
 
 
+@pytest.mark.parametrize('operation', ['readlink', 'output', 'errno', 'metadata', 'entropy', 'instructions', 'inherited'])
+def test_default_replay_allows_ordinary_external_operations(tmp_path, monkeypatch, resident_audit_guest, operation):
+    testcase = tmp_path / 'input'
+    testcase.write_bytes(b'immutable input')
+    prefix = ''
+    if operation == 'readlink':
+        body = (call(89, '$dotted_path', '$buffer', '$8', result=-22)
+                + call(89, '$output_path', '$buffer', '$8', result=-2))
+    elif operation == 'output':
+        body = opened('output_path', os.O_RDWR | os.O_CREAT | os.O_TRUNC, dirfd=-100) + call(3, '%r12', result=0)
+    elif operation == 'errno':
+        body = (opened('named_path', os.O_RDWR) + call(8, '%r12', '$-1', '$0', result=-22)
+                + call(0, '%r12', '$0', '$1', result=-14)
+                + call(1, '%r12', '$0', '$1', result=-14)
+                + call(257, '$-100', '$output_path', '$0', result=-2))
+    elif operation == 'metadata':
+        body = (call(262, '$-100', '$named_path', '$before_stat', '$0', result=0)
+                + call(21, '$named_path', '$0', result=0)
+                + call(79, '$buffer', '$256') + 'test %rax,%rax\njs audit_fail\n'
+                + call(228, '$1', '$buffer', result=0))
+    elif operation == 'entropy':
+        body = call(318, '$buffer', '$32', '$0', result=32)
+    elif operation == 'instructions':
+        _audit_launcher(tmp_path, monkeypatch, '-cpu', 'max')
+        body = 'rdtsc\nrdtscp\n'
+    else:
+        prefix = opened('named_path', os.O_RDWR)
+        body = call(0, '%r12', '$buffer', '$1', result=1)
+    text = resident_audit_guest(prefix, body, testcase=str(testcase), strict_audit=False)
+    _assert_resident_audit_supported(text)
+    assert events(text, 'replay', 'audit')[0]['strict'] == 'false'
+    if operation == 'output':
+        assert (tmp_path / 'output').is_file()
+
+
+def test_default_replay_allows_random_instructions(tmp_path, monkeypatch, resident_audit_guest):
+    _audit_launcher(tmp_path, monkeypatch, '-cpu', 'max')
+    text = resident_audit_guest('', 'rdrand %rax\nrdseed %rbx\n', strict_audit=False)
+    _assert_resident_audit_supported(text)
+
+
+@pytest.mark.parametrize('nr', [56, 57, 58])
+def test_default_replay_keeps_process_creation_blocked(resident_audit_guest, nr):
+    text = resident_audit_guest('', call(nr, '$0', '$0', '$0', '$0', '$0', result=-1), strict_audit=False)
+    assert events(text, 'replay', 'unsupported-syscall')
+
+
+def test_default_replay_keeps_external_signals_blocked(resident_audit_guest):
+    text = resident_audit_guest('', call(62, '$-1', '$0', result=-1), strict_audit=False)
+    _refused(text, 62, 'thread-directed-signal')
+
+
 def _map(size=15, *, prot=1, flags=1, offset=0, fd="%r12"):
     return call(9, "$0", f"${size}", f"${prot}", f"${flags}", fd, f"${offset}")
 
@@ -188,6 +240,38 @@ def test_regular_readonly_open_modifiers(tmp_path, resident_audit_guest, flags):
 def test_resident_statat_rejects_nonempty_path_even_on_audited_fd(resident_audit_guest):
     body = call(262, "$2", "$null_path", "$after_stat", "$0x1000", result=0)
     _refused(resident_audit_guest("", body), 262, "post-snapshot-path-lookup")
+
+
+def test_resident_default_local_paths_outputs_and_errno(tmp_path, resident_audit_guest):
+    # realpath probes each component, including non-links and missing files.
+    body = (call(89, "$dir_path", "$buffer", "$64", result=-22) +
+            call(89, "$output_path", "$buffer", "$64", result=-2) +
+            call(257, "$-100", "$output_path", "$0", result=-2) +
+            opened("output_path", os.O_RDWR | os.O_CREAT | os.O_TRUNC, dirfd=-100) +
+            call(8, "%r12", "$-1", "$0", result=-22) +
+            call(0, "%r12", "$0", "$1", result=-14) +
+            call(1, "%r12", "$0", "$1", result=-14) +
+            call(1, "%r12", "$input_path", "$5", result=5) +
+            call(262, "$-100", "$output_path", "$after_stat", "$0", result=0) +
+            call(21, "$output_path", "$1", result=-13) +  # X_OK on non-executable output
+            call(3, "%r12", result=0))
+    text = resident_audit_guest("", body, strict_audit=False)
+    _assert_resident_audit_supported(text)
+    assert (tmp_path / "output").read_bytes() == b"input"
+
+
+def test_resident_default_inherited_descriptors_and_entropy(tmp_path, resident_audit_guest):
+    (tmp_path / "input").write_bytes(b"initial")
+    prefix = (opened("input_path", os.O_RDWR) + call(22, "$pipe_fds", result=0) +
+              "mov pipe_fds(%rip),%r13d\n")
+    body = (call(0, "%r12", "$buffer", "$1", result=1) +
+            "cmpb $105,buffer(%rip)\njne audit_fail\n" +
+            call(5, "%r13", "$before_stat", result=0) +
+            call(8, "%r13", "$0", "$1", result=-29) +
+            call(228, "$1", "$buffer", result=0) +
+            call(318, "$buffer", "$32", "$0", result=32) +
+            call(318, "$buffer", "$8", "$0x80000000", result=-22))
+    _assert_resident_audit_supported(resident_audit_guest(prefix, body, strict_audit=False))
 
 
 def test_resident_readlink_bound_nonlinks_preserve_output(tmp_path, resident_audit_guest):
@@ -441,10 +525,45 @@ def test_resident_self_kill_is_not_engine_failure(resident_audit_guest):
 
 @pytest.mark.parametrize("nr,args", [(62, ("$-1",)), (200, ("$-1",)),
                                      (234, ("%r12", "$-1")), (234, ("$-1", "%r13"))])
-def test_resident_refuses_nonself_before_dispatch(resident_audit_guest, nr, args):
+@pytest.mark.parametrize("strict", [False, True])
+def test_resident_refuses_nonself_before_dispatch(resident_audit_guest, nr, args, strict):
     # Signal 0 makes these probes harmless even against a broken implementation.
-    text = resident_audit_guest(_identities(), call(nr, *args, "$0", result=-1))
+    text = resident_audit_guest(_identities(), call(nr, *args, "$0", result=-1), strict_audit=strict)
     _refused(text, nr, "thread-directed-signal")
+
+
+@pytest.mark.parametrize("nr", [56, 57, 58], ids=["clone", "fork", "vfork"])
+@pytest.mark.parametrize("strict", [False, True])
+def test_resident_refuses_process_creation(resident_audit_guest, nr, strict):
+    body = call(nr, "$0", "$0", "$0", "$0", "$0", result=-1)
+    _refused(resident_audit_guest("", body, strict_audit=strict), nr, "process-creation")
+
+
+def test_resident_default_keeps_host_fds_private(tmp_path, monkeypatch, resident_audit_guest):
+    # Pass the actual transport descriptors as decimal guest arguments. Check
+    # the control pipes before fork and live patch channels on both sides.
+    launch = tmp_path / "channel-qemu"
+    names = ("PATCH_FD", "PATCH_CACHED_FD", "BINRADAR_PATCH_FD_R",
+             "BINRADAR_PATCH_CACHED_FD_R", "BINRADAR_FORKSERVER_CTRL_R",
+             "BINRADAR_FORKSERVER_STAT_W", "BINRADAR_REPLAY_CANCEL_FD")
+    args = " ".join(f'"${name}"' for name in names)
+    launch.write_text(f'#!/bin/sh\nexec {shlex.quote(str(paths.TRACER_BIN))} "$@" {args}\n')
+    launch.chmod(0o700)
+    monkeypatch.setattr(paths, "TRACER_BIN", str(launch))
+
+    def check(count):
+        return (f"lea 16(%rsp),%r14\nmov ${count},%r15d\n"
+                "1: mov (%r14),%r13\nxor %r12d,%r12d\n"
+                "2: movzbl (%r13),%eax\ninc %r13\ntest %eax,%eax\njz 3f\n"
+                "imul $10,%r12d,%r12d\nlea -48(%r12,%rax),%r12d\njmp 2b\n"
+                "3: cmp $3,%r12d\njl audit_fail\n" +
+                call(72, "%r12", "$1", result=-9) +  # F_GETFD
+                call(32, "%r12", result=-9) +
+                call(33, "$2", "%r12", result=-9) +
+                "add $8,%r14\ndec %r15d\njnz 1b\n")
+
+    text = resident_audit_guest(check(len(names)), check(4), strict_audit=False)
+    _refused(text, 72, "host-private-fd")
 
 
 @pytest.mark.parametrize("nr", [62, 200, 234])

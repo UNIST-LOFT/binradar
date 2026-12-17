@@ -1037,7 +1037,11 @@ class TracerExecutor:
         if stop in (StopReason.MISSING_ARTIFACT_ORACLE, StopReason.UNSUPPORTED_BOUNDARY):
             valid = attempt == 1 and result == AttemptResult.COMPLETED
         elif stop == StopReason.NO_OBSERVATION_LIMIT:
-            valid = attempt > 1 and result == AttemptResult.NO_OBSERVATION
+            # The historical wire name covers every unretained mutation,
+            # including completed observations that were not useful.
+            valid = attempt > 1 and result in (
+                AttemptResult.COMPLETED, AttemptResult.NO_OBSERVATION,
+                AttemptResult.TIMEOUT, AttemptResult.UNUSABLE_EXIT)
         else:
             return
         if (not self.replay_mode or not valid or runs != 1 or remaining == 0

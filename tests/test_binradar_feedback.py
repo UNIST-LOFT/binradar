@@ -246,6 +246,21 @@ def test_mutation_export_excludes_staging_splits_uncommitted_and_inferred_member
     assert (exported / good[1].name).read_bytes() == good[1].read_bytes()
 
 
+@pytest.mark.parametrize("strict", [False, True])
+def test_external_state_flag_only_excludes_pairs_under_strict_audit(tmp_path, monkeypatch, strict):
+    monkeypatch.setenv("BINRADAR_REPLAY_STRICT_AUDIT", str(int(strict)))
+    executor, run_dir, _ = _feedback_executor(tmp_path)
+    (run_dir / "minimizer.sbsv").write_text("")
+    pair = _pair(run_dir, patch=0, branches=(0,))
+    _commits(run_dir, [])
+    payload = struct.pack("<II", 2, 1) + _group(0, 1, 0, [0], [0])
+    with (run_dir / "binradar.br").open("ab") as stream:
+        stream.write(_frame(4, payload, flags=evidence.BINRADAR_ITERATION_TIMEOUT_EXCLUDED
+                            | evidence.BINRADAR_ITERATION_EXTERNAL_UNSUPPORTED))
+    executor.run_feedback()
+    assert (run_dir / "feedback/binradar" / pair[0].name).exists() is not strict
+
+
 def test_committed_empty_capture_is_a_complete_pair(tmp_path):
     executor, run_dir, _ = _feedback_executor(tmp_path)
     (run_dir / "minimizer.sbsv").write_text("")

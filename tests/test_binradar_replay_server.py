@@ -134,11 +134,12 @@ def test_ready_status_reports_generation_stop_and_retention(tmp_path):
     server.start()
     try:
         with server._lock:
+            server._mutation_ids = list(range(2, 9))
             server.update_generation(state="ready", generation_stop="exhausted",
                                      remaining_plans=0, retained_mutations=7)
             assert server._status() == {
                 "state": "ready", "generation_stop": "exhausted",
-                "remaining_plans": 0, "retained_mutations": 7}
+                "remaining_plans": 0, "retained_mutations": 7, "mutation_ids": list(range(2, 9))}
     finally:
         server.close()
 
@@ -597,6 +598,24 @@ def _ready_server(tmp_path, tracer, mutations=(2,)):
 def _normal_cases(count):
     return [(binradar_runtime.ReplayOutcome.NORMAL,
              binradar_runtime.ReplayReason.NONE, "executed")] * count
+
+
+def test_mutation_filter_requests_only_retained_intersection(tmp_path):
+    tracer = FakeTracer(_normal_cases(1))
+    server = _ready_server(tmp_path, tracer, (2, 4))
+    try:
+        path = Path(server.path)
+        assert send(path, {"op": "status"})[0]["mutation_ids"] == [2, 4]
+        request = {"op": "evaluate", "patches": [{"id": 1, "predicate": "rax"}]}
+        for invalid in ([True], [4, 4], [0], [], None):
+            assert "mutation_ids" in send(path, {**request, "mutation_ids": invalid})[0]["error"]
+        rows = send(path, {**request, "mutation_ids": [3, 4]})
+        assert rows[0]["mutation"] == 4
+        assert rows[-1]["mutations"] == rows[-1]["cases"] == 1
+        assert "zero coverage" in send(path, {**request, "mutation_ids": [3]})[0]["error"]
+        assert [item[0] for item in tracer.requests] == [4]
+    finally:
+        server.close()
 
 
 def test_concurrent_admission_is_busy_while_first_batch_is_lowering(tmp_path, monkeypatch):
