@@ -92,6 +92,10 @@ print('stderr', file=sys.stderr, flush=True)
 sys.exit(7)
 """), stdout=log, stderr=log, name="short command")
         assert supervisor.wait(job) == 7
+        # No poll or close should be needed to collect a completed stage.
+        assert job.process.returncode == 0
+        assert not Path(f"/proc/{job.process.pid}").exists()
+        assert job._channel.connection.fileno() == -1
         assert job.returncode == 7
         assert job.pid != job.process.pid
         assert job.stdout_path == log and job.stderr_path == log
@@ -102,6 +106,55 @@ sys.exit(7)
     # No parent-owned log descriptor is retained through or after cleanup.
     assert all(not fd.is_symlink() or os.readlink(fd) != str(log)
                for fd in Path("/proc/self/fd").iterdir() if fd.exists())
+
+
+def test_idle_guardian_sleeps_until_signal_and_poll_reaps_it(processes, tmp_path):
+    factory, pin = processes
+    marker = tmp_path / "pid"
+    with factory() as supervisor:
+        job = supervisor.start(command(STUBBORN, marker), name="idle")
+        pid, descriptor = pin(marker)
+        io = Path(f"/proc/{job.process.pid}/io")
+
+        def reads():
+            return int(next(line for line in io.read_text().splitlines()
+                            if line.startswith("syscr:")).split()[1])
+
+        # Count actual guardian read syscalls, not noisy host CPU percentages.
+        before = reads()
+        with pytest.raises(RunnerTimeout):
+            supervisor.wait(job, timeout=0.15)
+        assert reads() == before
+        job.process.send_signal(signal.SIGTERM)
+        eventually(lambda: job.poll() is not None)
+        assert job.process.returncode == 0
+        assert job._channel.connection.fileno() == -1
+        assert job.returncode == -signal.SIGKILL
+        assert_reaped(pid, descriptor)
+
+
+def test_later_checks_reap_launcher_after_detached_child_exits(processes, tmp_path):
+    factory, pin = processes
+    marker = tmp_path / "orphan"
+    with factory() as supervisor:
+        job = supervisor.start(command("""
+import subprocess, sys
+subprocess.Popen([sys.executable, '-c', *sys.argv[1:]], start_new_session=True)
+sys.exit(17)
+""", STUBBORN, marker), name="launcher")
+        pid, descriptor = pin(marker)
+        assert supervisor.wait(job, timeout=2) == 17
+        assert job.process.returncode is None
+        signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+
+        def collected():
+            supervisor.check()
+            return job.process.returncode is not None
+
+        eventually(collected)
+        assert job._channel.connection.fileno() == -1
+        assert job.poll() == 17
+        assert_reaped(pid, descriptor)
 
 
 def test_lexical_log_paths_environment_and_cwd(processes, tmp_path, monkeypatch):
@@ -185,12 +238,15 @@ time.sleep(60)
     try:
         eventually(lambda: marker.exists() and marker.read_text())
         tid = int(marker.read_text())
-        original_iterdir = Path.iterdir
+        original_read = Path.read_bytes
+        children = Path(f'/proc/{os.getpid()}/task/{threading.get_native_id()}/children')
+
         def snapshot(path):
-            if path == Path('/proc'):
-                return iter((Path(f'/proc/{tid}'), Path(f'/proc/{child.pid}')))
-            return original_iterdir(path)
-        monkeypatch.setattr(Path, 'iterdir', snapshot)
+            if path == children:
+                return f'{tid} {child.pid} '.encode()
+            return original_read(path)
+
+        monkeypatch.setattr(Path, 'read_bytes', snapshot)
         _discover(owned, os.getpid())
         assert child.pid in owned
         assert tid not in owned
@@ -314,6 +370,34 @@ subprocess.Popen([sys.executable, '-c', sys.argv[1], *sys.argv[2:]], start_new_s
     finally:
         external.kill()
         external.wait(timeout=3)
+
+
+def test_shutdown_reaches_detached_child_of_nonleader_thread(processes, tmp_path):
+    factory, pin = processes
+    marker, interrupted = tmp_path / "pid", tmp_path / "interrupted"
+    child = """
+import os, signal, sys
+from pathlib import Path
+def stop(*args):
+    Path(sys.argv[2]).touch()
+    sys.exit(0)
+signal.signal(signal.SIGINT, stop)
+Path(sys.argv[1]).write_text(str(os.getpid()))
+signal.pause()
+"""
+    with factory(grace=0.25) as supervisor:
+        supervisor.start(command("""
+import signal, subprocess, sys, threading
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+def worker():
+    subprocess.run([sys.executable, '-c', *sys.argv[1:]], start_new_session=True)
+threading.Thread(target=worker).start()
+""", child, marker, interrupted), name="threaded launcher")
+        pid, descriptor = pin(marker)
+    # Discover the child's session during grace, not just as an adopted orphan
+    # after escalating against the multi-threaded launcher.
+    assert interrupted.exists()
+    assert_reaped(pid, descriptor)
 
 
 def test_guardian_retains_directory_lock_until_owned_children_are_reaped(tmp_path):

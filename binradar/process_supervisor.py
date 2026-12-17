@@ -84,25 +84,34 @@ class Job:
     pid: int = 0
     _returncode: int | None = field(default=None, repr=False)
     _done: bool = field(default=False, repr=False)
+    _final_code: int | None = field(default=None, repr=False)
     _survivors: list[int] = field(default_factory=list, repr=False)
     _error: str | None = field(default=None, repr=False)
 
     def _drain(self) -> None:
-        if self._channel.connection.fileno() < 0:
+        connection = self._channel.connection
+        if connection.fileno() < 0:
             return
-        while select.select([self._channel.connection], [], [], 0)[0]:
+        while not self._done and not self._channel.eof and select.select([connection], [], [], 0)[0]:
             for event in self._channel.receive():
                 if "pid" in event:
                     self.pid = event["pid"]
-                if "returncode" in event:
-                    self._returncode = event["returncode"]
                 if "error" in event:
                     self._error = event["error"]
                 if "survivors" in event:
                     self._survivors = event["survivors"]
+                    self._final_code = event.get("returncode")
                     self._done = True
-            if self._channel.eof:
-                break
+                elif "returncode" in event:
+                    # The leader exited but the guardian still owns children.
+                    self._returncode = event["returncode"]
+        # Sending the terminal record and exiting are not atomic. Don't let a
+        # caller stop polling a finished stage before we have reaped it. Never
+        # block here, or retract an already reported leader exit.
+        if (self._done or self._channel.eof) and self.process.poll() is not None:
+            if self._final_code is not None:
+                self._returncode = self._final_code
+            connection.close()
 
     def poll(self) -> int | None:
         self._drain()
@@ -126,6 +135,7 @@ class Supervisor:
         # Only guardians inherit them; their actual commands close all extra fds.
         self.held_fds = held_fds
         self.jobs: list[Job] = []
+        self._active: list[Job] = []
         self._signal: int | None = None
         self._force = False
         self._handlers: dict[int, Callable | int | None] = {}
@@ -162,6 +172,14 @@ class Supervisor:
     def check(self, guards: tuple[Job, ...] = ()) -> None:
         if self._signal is not None:
             raise RunnerInterrupted(self._signal)
+        # A concurrent stage or the last orphan of an earlier launcher can
+        # finish while we wait for a different command. Never waitpid(-1) in
+        # the caller: it may also own processes outside this supervisor.
+        for index in range(len(self._active) - 1, -1, -1):
+            job = self._active[index]
+            if job.process.poll() is not None:
+                job._drain()
+                self._active.pop(index)
         for guard in guards:
             status = guard.poll()
             if status is not None:
@@ -194,18 +212,20 @@ class Supervisor:
             job = Job(process, name, Path(stdout) if stdout is not None else None,
                       Path(stderr) if stderr is not None else None, channel)
             self.jobs.append(job)
+            self._active.append(job)
             parent.settimeout(10)
             channel.send({"argv": argv, "cwd": str(cwd) if cwd is not None else None,
                           "env": env, "grace": self.graceful_timeout})
             parent.setblocking(False)
             startup_deadline = time.monotonic() + 10
-            while not job.pid:
+            while True:
                 self.check()
                 job.poll()
+                if job.pid:
+                    return job
                 if time.monotonic() >= startup_deadline:
                     raise RuntimeError(f"{name}: process startup handshake exceeded 10s")
                 time.sleep(_POLL)
-            return job
         except BaseException:
             child.close()
             if not any(job._channel.connection is parent for job in self.jobs):
@@ -247,6 +267,8 @@ class Supervisor:
 
         try:
             for job in self.jobs:
+                if job._done:
+                    continue
                 try:
                     job._channel.send({"stop": True, "force": self._force})
                 except OSError:
@@ -279,6 +301,7 @@ class Supervisor:
             if self.survivors:
                 failures.append(f"owned processes survived SIGKILL: {self.survivors}")
         finally:
+            self._active.clear()
             for signum, handler in self._handlers.items():
                 signal.signal(signum, handler)
             self._handlers.clear()
@@ -316,15 +339,49 @@ def _stat(pid: int) -> tuple[int, int] | None:
         return None
 
 
+def _descendants(owner: int) -> dict[int, tuple[int, int]]:
+    """Follow each thread's children, including forks outside the main thread."""
+    candidates = {}
+    pending = [owner]
+    while pending:
+        parent = pending.pop()
+        tasks = Path(f"/proc/{parent}/task")
+        try:
+            tids = os.listdir(tasks)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        for tid in tids:
+            try:
+                children = (tasks / tid / "children").read_bytes().split()
+            except (FileNotFoundError, ProcessLookupError):
+                if parent == owner:
+                    raise  # The guardian itself cannot have exited.
+                continue
+            for child in children:
+                pid = int(child)
+                if pid in candidates:
+                    continue
+                identity = _stat(pid)
+                if identity is not None and identity[0] == parent:
+                    candidates[pid] = identity
+                    pending.append(pid)
+    return candidates
+
+
 def _discover(owned: dict[int, tuple[int, int]], owner: int) -> None:
     """Pin verified descendants before using their PID as a signal target."""
-    candidates = {}
-    for entry in Path("/proc").iterdir():
-        if entry.name.isdecimal():
-            pid = int(entry.name)
-            identity = _stat(pid)
-            if identity is not None:
-                candidates[pid] = identity
+    try:
+        candidates = _descendants(owner)
+    except OSError:
+        # Kernels without CONFIG_PROC_CHILDREN or restricted task directories
+        # still support the PPID walk. This is a shutdown-only compatibility path.
+        candidates = {}
+        for entry in Path("/proc").iterdir():
+            if entry.name.isdecimal():
+                pid = int(entry.name)
+                identity = _stat(pid)
+                if identity is not None:
+                    candidates[pid] = identity
     changed = True
     while changed:
         changed = False
@@ -377,19 +434,36 @@ def _guardian() -> None:
 
     signal.signal(signal.SIGINT, interrupted)
     signal.signal(signal.SIGTERM, interrupted)
-    try:
-        command = subprocess.Popen(configuration["argv"], cwd=configuration["cwd"],
-                                   env=configuration["env"], start_new_session=True)
-    except (OSError, ValueError) as error:
-        channel.send({"error": str(error), "survivors": []})
-        return
+    # A wakeup FD closes the signal-before-poll race, including for adopted
+    # children. Only this dedicated subprocess changes signal dispositions.
+    signal.signal(signal.SIGCHLD, lambda number, frame: None)
+    with connection, ExitStack() as resources:
+        reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        resources.callback(os.close, reader)
+        resources.callback(os.close, writer)
+        signal.set_wakeup_fd(writer, warn_on_full_buffer=False)
+        resources.callback(signal.set_wakeup_fd, -1)
+        try:
+            command = subprocess.Popen(configuration["argv"], cwd=configuration["cwd"],
+                                       env=configuration["env"], start_new_session=True)
+        except (OSError, ValueError) as error:
+            channel.send({"error": str(error), "survivors": []})
+            return
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGCHLD, signal.SIGINT, signal.SIGTERM})
+        # A cancellation can share the first recv with the configuration.
+        _watch(command, channel, reader, stop_signal, configuration["grace"], initial[1:])
+
+
+def _watch(command: subprocess.Popen, channel: _Channel, reader: int,
+           stop_signal: list[bool], grace: float, requests: list[dict]) -> None:
+    connection = channel.connection
     connection.setblocking(False)
+    events = select.poll()
+    events.register(connection, select.POLLIN)
+    events.register(reader, select.POLLIN)
     owned: dict[int, tuple[int, int]] = {}
-    grace = configuration["grace"]
-    stopping = None
-    kill_started = None
     sent: dict[int, int] = {}
-    leader_done = False
+    stopping = kill_started = None
     disconnected = False
 
     def notify(event):
@@ -403,41 +477,38 @@ def _guardian() -> None:
     notify({"pid": command.pid})
     try:
         while True:
-            _discover(owned, os.getpid())
+            leader_exited = False
             while True:
                 try:
                     pid, status = os.waitpid(-1, os.WNOHANG)
                 except ChildProcessError:
-                    pid = 0
+                    # ECHILD, unlike a /proc snapshot, establishes that the
+                    # subreaper has no live or newly adopted children left.
+                    notify({"returncode": command.returncode, "survivors": []})
+                    return
                 if not pid:
                     break
                 if pid == command.pid:
                     command.returncode = os.waitstatus_to_exitcode(status)
-                    leader_done = True
-                    notify({"returncode": command.returncode})
-            for pid, (_, descriptor) in tuple(owned.items()):
-                if select.select([descriptor], [], [], 0)[0]:
-                    os.close(descriptor)
-                    owned.pop(pid)
-                    sent.pop(pid, None)
-            # An orphan may be adopted after the snapshot, even if every
-            # previously observed process has exited. waitid's non-reaping
-            # probe distinguishes an empty tree from a just-adopted child.
-            if leader_done and not owned:
-                try:
-                    os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-                except ChildProcessError:
-                    notify({"survivors": []})
-                    return
-            if not channel.eof and select.select([connection], [], [], 0)[0]:
-                try:
-                    for event in channel.receive():
-                        stop_signal[0] |= bool(event.get("stop"))
-                        stop_signal[1] |= bool(event.get("force"))
-                except OSError:
-                    channel.eof = True
-            now = time.monotonic()
+                    leader_exited = True
+            if leader_exited:
+                notify({"returncode": command.returncode})
+            for request in requests:
+                if request.get("stop"):
+                    stop_signal[0] = True
+                if request.get("force"):
+                    stop_signal[1] = True
+            requests.clear()
             if stop_signal[0] or channel.eof or disconnected:
+                # Only shutdown needs signal targets. Rescan through escalation
+                # for late forks and orphans, never during normal execution.
+                for pid, (_, descriptor) in tuple(owned.items()):
+                    if select.select([descriptor], [], [], 0)[0]:
+                        os.close(descriptor)
+                        owned.pop(pid)
+                        sent.pop(pid, None)
+                _discover(owned, os.getpid())
+                now = time.monotonic()
                 if stopping is None:
                     stopping = now
                 elapsed = now - stopping
@@ -458,8 +529,16 @@ def _guardian() -> None:
                 if kill_started is not None and now - kill_started >= _KILL_WAIT:
                     notify({"survivors": sorted(owned)})
                     return
-            time.sleep(_POLL)
+            for fd, _ in events.poll(None if stopping is None else int(_POLL * 1000)):
+                if fd == reader:
+                    os.read(reader, 65536)
+                else:
+                    try:
+                        requests = channel.receive()
+                    except OSError:
+                        channel.eof = True
+                    if channel.eof:
+                        events.unregister(connection)
     finally:
         for _, descriptor in owned.values():
             os.close(descriptor)
-        connection.close()
