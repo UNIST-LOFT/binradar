@@ -399,7 +399,10 @@ def test_fifo_feedback_publishes_durable_states_before_baseline_row(
     assert observation["members"] == []
     if supported:
         assert len(observation["snapshots"]) == 3
-        assert any(path.read_bytes() == _record() * 3
+        from binradar.binradar_taosc_predicates import parse_cached_snapshots
+        expected = parse_cached_snapshots(_record() * 3)
+        assert expected[1] is None
+        assert any(parse_cached_snapshots(path.read_bytes()) == expected
                    for path in (run_dir / "feedback-capture").rglob("*.brch"))
     else:
         assert observation["snapshots"] is None

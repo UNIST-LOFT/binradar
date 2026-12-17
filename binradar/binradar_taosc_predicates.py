@@ -1083,9 +1083,10 @@ def CWE805_branch_taken(predicate: CWE805Predicate,
 # Binary records emitted by brpatch-cached.c.  Each record contains the
 # selected predicate's branch plus enough pre-branch state to evaluate every
 # other predicate offline.  Both families record the measured stack prefix;
-# CWE-805 records additionally contain all clamps.
+# CWE-805 v3 carries dense clamps; v4 carries indexed nonzero clamps. Decoded
+# snapshots always retain all 256 slots in their original order.
 CACHED_SNAPSHOT_MAGIC = 0x48435242  # little-endian bytes "BRCH"
-CACHED_SNAPSHOT_VERSION = 3
+CACHED_SNAPSHOT_VERSION = 4
 CACHED_SNAPSHOT_MAX_STACK_SIZE = 0x100000
 CACHED_SNAPSHOT_FLAG_TRUNCATED = 1
 CACHED_SNAPSHOT_FLAG_CWE805 = 2
@@ -1146,7 +1147,7 @@ def parse_cached_snapshots(
         offset += CACHED_SNAPSHOT_HEADER.size
         if magic != CACHED_SNAPSHOT_MAGIC:
             return [], f"bad cached snapshot magic 0x{magic:x}"
-        if version != CACHED_SNAPSHOT_VERSION:
+        if version not in (3, CACHED_SNAPSHOT_VERSION):
             return [], f"unsupported cached snapshot version {version}"
         if obs_count > 64 or bool(flags & CACHED_SNAPSHOT_FLAG_HAS_OBS) != bool(obs_count):
             return [], "invalid cached observation count/flags"
@@ -1180,14 +1181,33 @@ def parse_cached_snapshots(
 
         clamps: Tuple[Tuple[int, int], ...] = ()
         if flags & CACHED_SNAPSHOT_FLAG_CWE805:
-            if offset + CACHED_SNAPSHOT_CLAMPS.size > len(data):
-                return [], "partial cached clamp payload"
-            raw = CACHED_SNAPSHOT_CLAMPS.unpack_from(data, offset)
-            offset += CACHED_SNAPSHOT_CLAMPS.size
-            # Preserve every raw index for evidence and display, without
-            # allocating hundreds of identical empty pairs per captured hit.
-            clamps = tuple((raw[i], raw[i + 1]) if raw[i] or raw[i + 1] else (0, 0)
-                           for i in range(0, len(raw), 2))
+            if version == 3:
+                if offset + CACHED_SNAPSHOT_CLAMPS.size > len(data):
+                    return [], "partial cached clamp payload"
+                raw = CACHED_SNAPSHOT_CLAMPS.unpack_from(data, offset)
+                offset += CACHED_SNAPSHOT_CLAMPS.size
+                clamps = tuple((raw[i], raw[i + 1]) if raw[i] or raw[i + 1] else (0, 0)
+                               for i in range(0, len(raw), 2))
+            else:
+                if offset + 4 > len(data):
+                    return [], "partial cached clamp count"
+                count, = struct.unpack_from("<I", data, offset)
+                offset += 4
+                if count > 256:
+                    return [], "invalid cached clamp count"
+                if offset + count * 20 > len(data):
+                    return [], "partial cached clamp payload"
+                slots = [(0, 0)] * 256
+                previous = -1
+                for _ in range(count):
+                    index, begin, end = struct.unpack_from("<IQQ", data, offset)
+                    offset += 20
+                    if index >= 256 or index <= previous or (begin == 0 and end == 0):
+                        return [], "invalid cached sparse clamp"
+                    slots[index] = (begin, end)
+                    previous = index
+                # Restore zero slots and ordering: empty clamps can affect traps.
+                clamps = tuple(slots)
 
         if offset + CACHED_SNAPSHOT_REGS.size + stack_size > len(data):
             return [], "partial cached state payload"

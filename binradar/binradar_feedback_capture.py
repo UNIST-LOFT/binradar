@@ -23,7 +23,7 @@ from .binradar_taosc_predicates import (
     CachedSnapshot, CACHED_SNAPSHOT_HEADER, CACHED_SNAPSHOT_MAGIC,
     CACHED_SNAPSHOT_VERSION, CACHED_SNAPSHOT_FLAG_CWE805, CACHED_SNAPSHOT_FLAG_HAS_OBS,
     RUNTIME_MANIFEST_NAME, load_runtime_observation,
-    CACHED_SNAPSHOT_CLAMPS, CACHED_SNAPSHOT_MAX_STACK_SIZE, CACHED_SNAPSHOT_REGS,
+    CACHED_SNAPSHOT_MAX_STACK_SIZE, CACHED_SNAPSHOT_REGS,
 )
 
 VERSION = 1
@@ -336,8 +336,12 @@ class CaptureJournal:
                         | (CACHED_SNAPSHOT_FLAG_HAS_OBS if count else 0),
                         count, state.observation_plan_crc32))
                     if state.is_CWE805:
-                        emit(CACHED_SNAPSHOT_CLAMPS.pack(
-                            *(value for clamp in state.clamps for value in clamp)))
+                        nonzero = [(index, begin, end)
+                                   for index, (begin, end) in enumerate(state.clamps)
+                                   if begin or end]
+                        emit(struct.pack("<I", len(nonzero)))
+                        for entry in nonzero:
+                            emit(struct.pack("<IQQ", *entry))
                     emit(CACHED_SNAPSHOT_REGS.pack(*state.registers))
                     emit(state.stack)
                     emit(bytes(state.observation_status) + bytes((-count) % 8))

@@ -13,6 +13,7 @@ from test_binradar_forkserver_protocol import (
     _audit_guest_syscall,
     _audit_log_events,
     _empty_manifest,
+    _resident_capture_guest,
     resident_audit_guest,
     zero_plan_guest,
 )
@@ -30,9 +31,13 @@ def host_fault_preload(tmp_path_factory):
 #include <signal.h>
 pid_t fork(void) {
     pid_t (*real_fork)(void) = dlsym(RTLD_NEXT, "fork");
+    static unsigned attempt;
+    ++attempt;
     pid_t pid = real_fork();
     if (pid == 0) {
         const char *kind = getenv("BINRADAR_TEST_HOST_FAULT");
+        if (kind && kind[0] == 'm' && attempt >= 3 &&
+            attempt < 3 + atoi(kind + 1)) abort();
         if (kind && kind[0] == 'p') {
             sigset_t set, current;
             sigemptyset(&set);
@@ -100,6 +105,55 @@ def test_host_fork_helper_fault_is_resource_failure(
     assert not _audit_log_events(text, "analyze", "crash"), text
     assert not _audit_log_events(text, "snapshot", "crash"), text
     assert "[tracer] [host-fault]" in text
+
+
+@pytest.mark.parametrize("aborts", [1, 2])
+def test_mutation_abort_preserves_resident_evidence(tmp_path, host_fault_preload, aborts):
+    from binradar import binradar_evidence
+
+    guest, testcase, env = _resident_capture_guest(tmp_path, "mutation-abort")
+    env.update(LD_PRELOAD=str(host_fault_preload), BINRADAR_TEST_HOST_FAULT=f"m{aborts}",
+               BINRADAR_FORKSERVER_TIMEOUT_ABORT_COUNT="2")
+    log = Path(env["BINRADAR_TRACER_LOG_FILE"])
+    with binradar_runtime.PhaseSession("binradar", 15) as session:
+        session.shared_memory(env, include_patch_key=True)
+        executor = session.start_tracer(
+            mode="binradar", env=env, workdir=str(tmp_path), rundir=str(tmp_path),
+            binary=str(guest), test_cmd="", testcase=str(testcase), replay_mode=True)
+        baseline = executor.run()
+        assert baseline.remaining_plans >= 4 and not baseline.terminal, log.read_text()
+        first = executor.run()
+        assert first.retained_mutations == 1 and not first.terminal, log.read_text()
+        failed = executor.run()
+        assert failed.attempt_result == binradar_runtime.AttemptResult.UNUSABLE_EXIT
+        assert failed.stop_reason == binradar_runtime.StopReason.CONTINUE
+        assert failed.remaining_plans == first.remaining_plans - 1
+        assert failed.retained_mutations == 1
+        last = executor.run()
+        assert last.remaining_plans == failed.remaining_plans - 1
+        if aborts == 1:
+            assert last.attempt_result == binradar_runtime.AttemptResult.COMPLETED
+            assert last.stop_reason == binradar_runtime.StopReason.CONTINUE
+            retained = [2, 4]
+        else:
+            assert last.attempt_result == binradar_runtime.AttemptResult.UNUSABLE_EXIT
+            assert last.stop_reason == binradar_runtime.StopReason.FAILURE_LIMIT
+            retained = [2]
+        assert executor.finish_generation()["mutation_ids"] == retained
+        for mutation in retained:
+            outcome = executor.request_replay_case(mutation, "p0", 5)
+            assert outcome.source == "cache" and outcome.capture is not None
+            assert outcome.outcome == binradar_runtime.ReplayOutcome.TARGET_CRASH
+        executor.shutdown_replay()
+        assert executor.process.wait(timeout=3) == 0
+    frames = list(binradar_evidence.read_binradar(tmp_path / "binradar.br"))
+    assert [frame.iteration for frame in frames] == [1, *retained]
+    assert all(frame.timeout_excluded and frame.groups[0].branches == [0] for frame in frames)
+    assert sorted(p.name for p in (tmp_path / "feedback").glob("*.brch*")) == [
+        f"iteration-{mutation:08d}-patch-00000000.brch" for mutation in retained]
+    discarded = _audit_log_events(log.read_text(), "binradar", "attempt-discarded")
+    assert [(int(row["iter"]), row["reason"], int(row["signal"])) for row in discarded] == [
+        (i, "unusable-exit", signal.SIGABRT) for i in range(3, 3 + aborts)]
 
 
 @pytest.mark.parametrize("access", ["mov (%rax), %rax", "fldt (%rax)",
@@ -200,6 +254,51 @@ def test_symbolic_dead_load_preserves_next_live_load(tmp_path, load):
         "BINRADAR_TRACER_LOG_FILE": str(tmp_path / "tracer.log"),
     }, capture_output=True, timeout=10)
     assert result.returncode == 37, result.stderr
+
+
+def test_symbolic_memory_operand_lifetimes(tmp_path):
+    # Exercise indexed addressing with an in-place arithmetic result and
+    # distinct dead/live loads. Inspect the emitted IR, not the emitter source.
+    guest = _assemble(tmp_path, "mov (%rsp),%r8\nand $1,%r8\nsub $32,%rsp\n"
+                      "movq $37,8(%rsp,%r8,8)\nmov 8(%rsp,%r8,8),%rax\n"
+                      "mov $60,%eax\nmov 8(%rsp,%r8,8),%rdi\nsyscall\n")
+    log = tmp_path / "tcg.log"
+    result = subprocess.run([
+        paths.TRACER_BIN, "-symbolic", "-d", "op_opt", "-D", str(log), str(guest)], env={
+            "PATH": os.environ["PATH"], "NO_EXTERNAL_SOLVER": "1",
+            "SYMBOLIC_INJECT_INPUT_MODE": "FROM_FILE", "SYMBOLIC_TESTCASE_NAME": "/dev/null",
+            "BINRADAR_FORKSERVER_ENABLE": "0", "BINRADAR_OSPREY_ENABLE": "0",
+            "BINRADAR_MEMCHECK_ENABLE": "0", "BINRADAR_TRACE_FILE": "none",
+            "BINRADAR_TRACER_LOG_FILE": str(tmp_path / "tracer.log"),
+        }, capture_output=True, timeout=10)
+    assert result.returncode == 37, result.stderr
+    dumps = log.read_text().split("OP after optimization and liveness analysis:")[1:]
+    assert dumps
+
+    def deaths(row):
+        match = re.search(r"dead:((?: \d+)+)", row)
+        return set(map(int, match[1].split())) if match else set()
+
+    # The same TB can be translated/dumped more than once. Check every dump,
+    # not an incidental global count of translations.
+    for dump in dumps:
+        lines = [row.strip() for row in dump.splitlines() if row.strip()]
+        copied = []
+        stores = []
+        for i, row in enumerate(lines):
+            if row.startswith("qemu_ld_"):
+                copy = lines[i + 1]
+                assert 0 not in deaths(row), row
+                assert copy.startswith(("mov_i64 ", "extu_i32_i64 ")), copy
+                assert copy.split()[1].split(",")[1] == row.split()[1].split(",")[0]
+                copied.append(deaths(copy))
+                call = next(op for op in lines[i + 2:] if op.startswith("call "))
+                assert deaths(call) == set(range(7)), call
+            elif row.startswith("qemu_st_"):
+                stores.append(deaths(lines[i - 1]))
+        assert copied == [set(), {1}, set()], lines
+        # Neither the address nor the data can die at the pre-store helper.
+        assert stores == [{0, 2, 3, 4, 6}], lines
 
 
 def test_instrumented_simd_block_splits_without_offset_assertion(tmp_path):

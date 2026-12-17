@@ -276,7 +276,7 @@ def test_cached_runner_rejects_incomplete_or_wrong_identity_capture(tmp_path, mo
         predicates.CACHED_SNAPSHOT_MAGIC, predicates.CACHED_SNAPSHOT_VERSION,
         9 if defect == "raw-id" else 0, 0, 0, flags, 0, 0)
     if flags:
-        raw += predicates.CACHED_SNAPSHOT_CLAMPS.pack(*([0] * 512))
+        raw += bytes(4)
     raw += predicates.CACHED_SNAPSHOT_REGS.pack(*([0] * 16))
     if defect == "partial":
         raw = raw[:-1]

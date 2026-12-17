@@ -5,6 +5,7 @@ streaming; ``load_bundle`` builds a convenient index without loading raw states.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from array import array
@@ -14,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import sbsv
+from .binradar_capture import read_capture_bytes
 from .binradar_feedback_capture import (
     BINS, decode_ids, file_sha256, parse_id_ranges, unpack_branches,
 )
@@ -268,7 +270,8 @@ class FeedbackBundle:
         if trace["state-reason"] != "none" or trace["state"] == "none":
             raise ValueError("feedback trace has no complete state capture")
         path = _bundle_path(self.root, trace["state"])
-        if file_sha256(path) != trace["state-sha256"]:
+        raw = read_capture_bytes(path)
+        if hashlib.sha256(raw).hexdigest() != trace["state-sha256"]:
             raise ValueError("feedback state checksum mismatch")
         from .binradar_taosc_predicates import load_runtime_observation
         from .observation_plan import load_observation_binding
@@ -277,7 +280,7 @@ class FeedbackBundle:
                 or binding != load_observation_binding(self.root)):
             raise ValueError("feedback observation plan binding mismatch")
         snapshots, error = parse_cached_snapshots(
-            path.read_bytes(), expected_observation_count=binding["count"],
+            raw, expected_observation_count=binding["count"],
             expected_observation_plan_crc32=binding["plan_crc32"])
         branches = unpack_branches(trace["hits"], trace["branches"])
         if (error is not None or branches is None

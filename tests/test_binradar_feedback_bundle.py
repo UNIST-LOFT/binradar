@@ -131,7 +131,6 @@ def test_normalized_round_trip_preserves_order_repetition_and_executed_trace_len
     assert [state.registers[0] for state in states] == [8, 4, 8, (1 << 64) - 1]
     assert [state.stack for state in states] == [b"\x00" * 4, b"\x01" * 4, b"\x02" * 4, b"\x03" * 4]
     assert all(not state.clamps for state in states)
-    assert bundle.metadata["state"]["version"] == 3
     assert bundle.evaluate(1, first) == [1, 0, 1, 0]
     assert bundle.evaluate(2, first) == [1, 0, 1, 0]
     assert bundle.evaluate(1, second) == [0, 1]

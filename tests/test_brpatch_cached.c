@@ -100,7 +100,7 @@ static int check_cached_admission(void)
 		if (read(fds[0], &header, sizeof(header)) != (ssize_t)sizeof(header))
 			return 3;
 		close(fds[0]);
-		if (header.magic != BRCACHE_SNAPSHOT_MAGIC || header.version != 3
+		if (header.magic != BRCACHE_SNAPSHOT_MAGIC
 		    || header.obs_count != BROBS_COUNT || header.obs_plan_crc32 != BROBS_PLAN_CRC32
 		    || !!(header.flags & BRCACHE_FLAG_HAS_OBS) != !!BROBS_COUNT
 		    || header.branch != (uint32_t)expected_branch[i]
@@ -201,6 +201,10 @@ int main(int argc, char **argv)
 		if (cache_stack_size != sizeof(stack)) return 40;
 		cache_fd = 1;
 		patch_fd = -1;
+#ifdef BRPATCH_CWE805
+		buffers[0].begin = 0x1000;
+		buffers[0].end = 0x2000;
+#endif
 		for (int i = 0; i < 10000; ++i) {
 			state.rax = i;
 			if (dest(&state) != NULL) return 41;

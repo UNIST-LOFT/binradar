@@ -246,6 +246,33 @@ def test_mutation_export_excludes_staging_splits_uncommitted_and_inferred_member
     assert (exported / good[1].name).read_bytes() == good[1].read_bytes()
 
 
+def test_compressed_committed_pair_exports_with_logical_hash(tmp_path):
+    import hashlib
+    import zlib
+    from binradar.binradar_feedback_bundle import load_bundle
+
+    executor, run_dir, _ = _feedback_executor(tmp_path)
+    (run_dir / "minimizer.sbsv").write_text("")
+    capture, sidecar = _pair(run_dir)
+    raw = capture.read_bytes()
+    compressed = capture.with_name(capture.name + ".zlib")
+    compressed.write_bytes(zlib.compress(raw, 1))
+    sidecar.write_text(sidecar.read_text().replace(capture.name, compressed.name))
+    capture.unlink()
+    _commits(run_dir, [(2, [_group(1, 1, 0, [1], [1, 2])])])
+    executor.run_feedback()
+    bundle = load_bundle(run_dir / "feedback")
+    trace = bundle.traces["m2-r1"]
+    assert trace["state"].endswith(".brch.zlib")
+    assert trace["state-sha256"] == hashlib.sha256(raw).hexdigest()
+    assert bundle.states("m2-r1") == predicates.parse_cached_snapshots(raw)[0]
+    assert (bundle.root / trace["state"]).read_bytes() == compressed.read_bytes()
+    # Two encodings for one sidecar are ambiguous, not an arbitrary choice.
+    capture.write_bytes(raw)
+    with pytest.raises(ValueError, match="Ambiguous"):
+        executor.run_feedback()
+
+
 @pytest.mark.parametrize("strict", [False, True])
 def test_external_state_flag_only_excludes_pairs_under_strict_audit(tmp_path, monkeypatch, strict):
     monkeypatch.setenv("BINRADAR_REPLAY_STRICT_AUDIT", str(int(strict)))

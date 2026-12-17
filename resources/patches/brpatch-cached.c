@@ -39,7 +39,7 @@ _Static_assert(sizeof(struct shmid_ds) == 112,
 #endif
 
 #define BRCACHE_SNAPSHOT_MAGIC 0x48435242u /* little-endian bytes "BRCH" */
-#define BRCACHE_SNAPSHOT_VERSION 3u
+#define BRCACHE_SNAPSHOT_VERSION 4u
 #define BRCACHE_FLAG_TRUNCATED 1u
 #define BRCACHE_FLAG_CWE805 2u
 #define BRCACHE_FLAG_INVALID 4u
@@ -194,7 +194,21 @@ static void capture_snapshot(const struct STATE *state, uint32_t patch_id,
 		+ 16 * sizeof(uint64_t) + cache_stack_size
 		+ BROBS_STATUS_BYTES + BROBS_COUNT * sizeof(uint64_t);
 #ifdef BRPATCH_CWE805
-	record_size += sizeof(buffers);
+	/* Packed little-endian count + (index, begin, end), with no ABI padding. */
+	uint8_t sparse[sizeof(uint32_t) + 256 * 20];
+	uint32_t count = 0;
+	for (uint32_t i = 0; i < 256; i++) {
+		if (buffers[i].begin == 0 && buffers[i].end == 0)
+			continue;
+		uint8_t *entry = sparse + sizeof(uint32_t) + count * 20;
+		memcpy(entry, &i, sizeof(i));
+		memcpy(entry + 4, &buffers[i].begin, sizeof(uint64_t));
+		memcpy(entry + 12, &buffers[i].end, sizeof(uint64_t));
+		count++;
+	}
+	memcpy(sparse, &count, sizeof(count));
+	const size_t sparse_size = sizeof(count) + count * 20;
+	record_size += sparse_size;
 #endif
 	if (cache_hit_count >= cache_max_hits
 			|| record_size > cache_max_bytes -
@@ -224,7 +238,7 @@ static void capture_snapshot(const struct STATE *state, uint32_t patch_id,
 	int failed = write_all(cache_fd, &header, sizeof(header));
 #ifdef BRPATCH_CWE805
 	if (!failed)
-		failed = write_all(cache_fd, buffers, sizeof(buffers));
+		failed = write_all(cache_fd, sparse, sparse_size);
 #endif
 	if (!failed)
 		failed = write_all(cache_fd, regs, sizeof(regs));

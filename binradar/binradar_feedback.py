@@ -8,6 +8,7 @@ from pathlib import Path
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from .binradar_capture import read_capture_bytes
 from . import binradar_baseline
 from . import binradar_evidence
 from . import binradar_verifier
@@ -68,7 +69,7 @@ def _validate_feedback_identity(line: str) -> None:
         raise ValueError("missing feedback fault identity fields") from exc
 
 
-_PAIR_NAME = re.compile(r"iteration-([0-9]{8,10})-patch-([0-9]{8,10})\.(brch|sbsv)\Z")
+_PAIR_NAME = re.compile(r"iteration-([0-9]{8,10})-patch-([0-9]{8,10})\.(brch(?:\.zlib)?|sbsv)\Z")
 _FEEDBACK_SCHEMA = (
     "[binradar-feedback] [version: int] [iteration: int] [patch: int] "
     "[snapshot-file: str] [snapshot-count: int] [branches: str] "
@@ -129,7 +130,7 @@ def _validate_mutation_pair(reference, pair, iteration, group, parser, binding):
             writes += 1
         if writes != header["mutation-writes"]:
             raise ValueError(f"Incomplete mutation writes: {sidecar_path}")
-    capture = Path(snapshot_path).read_bytes()
+    capture = read_capture_bytes(Path(snapshot_path))
     snapshots, error = parse_cached_snapshots(
         capture, expected_observation_count=binding["count"],
         expected_observation_plan_crc32=binding["plan_crc32"])
@@ -185,14 +186,19 @@ def _validated_mutations(request: FeedbackExportRequest, reference, *, evidence_
             names.add(entry.name)
     candidates = {}
     for name in sorted(names):
+        stem = name.split(".", 1)[0]
         if not name.endswith(".sbsv"):
-            if name[:-5] + ".sbsv" not in names:
+            if stem + ".sbsv" not in names:
                 logger.warning(f"[FEEDBACK] Skipping interrupted split pair: {directory}/{name}")
             continue
-        peer = name[:-5] + ".brch"
-        if peer not in names:
+        peers = [stem + suffix for suffix in (".brch", ".brch.zlib")
+                 if stem + suffix in names]
+        if not peers:
             logger.warning(f"[FEEDBACK] Skipping interrupted split pair: {directory}/{name}")
             continue
+        if len(peers) != 1:
+            raise ValueError(f"Ambiguous mutation feedback pair: {directory}/{name}")
+        peer = peers[0]
         match = _PAIR_NAME.fullmatch(name)
         assert match is not None
         candidates[int(match[1]), int(match[2])] = (

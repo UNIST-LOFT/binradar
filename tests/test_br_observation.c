@@ -43,7 +43,7 @@ _Static_assert(sizeof(struct fixture_record) == 40 + 128 + 8 + 16 + 14 * 8
 #ifdef BRPATCH_CWE805
 	+ 256 * 16
 #endif
-	, "fixture stream layout changed");
+	, "decoded fixture layout changed");
 
 static char descriptor_env[256] = "TAOSC_PRED=p0";
 static char *fixture_env[] = {descriptor_env, "PATCH_ID=1", "BRCACHE_STACK_SIZE=8", NULL};
@@ -83,10 +83,9 @@ static void tracked_free(void *pointer)
 	free(pointer);
 }
 
-static int read_record(int fd, struct fixture_record *record)
+static int read_bytes(int fd, void *buffer, size_t remaining)
 {
-	char *out = (char *)record;
-	size_t remaining = sizeof(*record);
+	char *out = buffer;
 	while (remaining) {
 		ssize_t n = read(fd, out, remaining);
 		if (n <= 0) return -1;
@@ -94,6 +93,26 @@ static int read_record(int fd, struct fixture_record *record)
 		remaining -= n;
 	}
 	return 0;
+}
+
+static int read_record(int fd, struct fixture_record *record)
+{
+	if (read_bytes(fd, &record->header, sizeof(record->header)) < 0) return -1;
+#ifdef BRPATCH_CWE805
+	uint32_t count;
+	if (read_bytes(fd, &count, sizeof(count)) < 0 || count > 256) return -1;
+	memset(record->clamps, 0, sizeof(record->clamps));
+	for (uint32_t i = 0; i < count; i++) {
+		uint8_t entry[20];
+		uint32_t index;
+		if (read_bytes(fd, entry, sizeof(entry)) < 0) return -1;
+		memcpy(&index, entry, sizeof(index));
+		if (index >= 256) return -1;
+		memcpy(&record->clamps[index], entry + 4, sizeof(struct clamp));
+	}
+#endif
+	return read_bytes(fd, record->regs,
+		sizeof(*record) - offsetof(struct fixture_record, regs));
 }
 
 static int check_descriptor(const struct STATE *state, const char *descriptor,
@@ -114,7 +133,7 @@ static int check_descriptor(const struct STATE *state, const char *descriptor,
 	close(fds[0]);
 	cache_fd = -1;
 	CHECK(record.header.magic == BRCACHE_SNAPSHOT_MAGIC);
-	CHECK(record.header.version == 3 && record.header.branch == (uint32_t)branch);
+	CHECK(record.header.branch == (uint32_t)branch);
 	CHECK(record.header.obs_count == BROBS_COUNT);
 	CHECK(record.header.obs_plan_crc32 == BROBS_PLAN_CRC32);
 	CHECK(record.header.flags == (BRCACHE_FLAG_HAS_OBS

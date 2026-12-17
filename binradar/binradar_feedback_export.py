@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 
+from .binradar_capture import read_capture_bytes
 from . import binradar_evidence as evidence
 from . import binradar_verifier as verifier
 from .binradar_feedback_capture import (
@@ -126,10 +127,11 @@ class _Writer:
             return "none"
         if not re.fullmatch(r"[0-9a-f]{64}", digest) or trace["state_reason"] != "none":
             raise ValueError("invalid feedback state digest/availability")
-        if file_sha256(source) != digest:
+        raw = read_capture_bytes(Path(source))
+        if hashlib.sha256(raw).hexdigest() != digest:
             raise ValueError("feedback state checksum mismatch")
         snapshots, error = parse_cached_snapshots(
-            Path(source).read_bytes(), expected_observation_count=self.observation["count"],
+            raw, expected_observation_count=self.observation["count"],
             expected_observation_plan_crc32=self.observation["plan_crc32"])
         branches = unpack_branches(trace["hits"], trace["branches"])
         if (error is not None or branches is None
@@ -272,7 +274,7 @@ class _Writer:
             return  # Historical evidence is not upgraded into typed observations.
         pair_index = {}
         for pair in pairs:
-            match = re.fullmatch(r"iteration-([0-9]+)-patch-([0-9]+)\.brch", Path(pair[0]).name)
+            match = re.fullmatch(r"iteration-([0-9]+)-patch-([0-9]+)\.brch(?:\.zlib)?", Path(pair[0]).name)
             if match is None:
                 raise ValueError("invalid committed mutation pair filename")
             pair_index[int(match[1]), int(match[2])] = pair
@@ -311,7 +313,7 @@ class _Writer:
                         raise ValueError("mutation representatives disagree on write set")
                     write_digest = current
                 if pair is not None and group.branches is not None:
-                    trace.update(state_sha256=file_sha256(pair[0]), state_reason="none",
+                    trace.update(state_sha256=hashlib.sha256(read_capture_bytes(Path(pair[0]))).hexdigest(), state_reason="none",
                                  capture_id=group.representative if group.branches else -1)
                 if 0 in members:
                     if group.representative != 0:

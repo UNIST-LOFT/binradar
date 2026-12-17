@@ -1666,27 +1666,14 @@ def test_real_resident_protocol_reports_ready_after_finish(
 
 
 
-@pytest.mark.parametrize("failure", [
-    "missing-oracle", "unsupported-boundary", "unsupported-external-state", "timeout", "predicate-trap",
-    "predicate-trap-timeout", "predicate-trap-unsupported", "corrupt-predicate-trap",
-    "corrupt-text-predicate-trap", "many-hits-normal", "many-hits-timeout",
-    "many-hits-predicate-trap", "site-miss-limit", "site-miss-disabled",
-    "reopen-replaced", "reopen-content", "reopen-symlink",
-])
-def test_real_resident_ignored_observations_never_admit_capture_or_cache(tmp_path, failure):
-    """A harmless instrumented guest retains a real global mutation.
+def _resident_capture_guest(tmp_path, failure, many_hits=False):
+    """A harmless instrumented guest with real global mutations.
 
-    Normal baseline explicitly tests missing-oracle no-fork; other cases use
-    an intentional benign UD2 as the independent artifact-baseline oracle.
-    The trap variants emit the actual constant-division descriptor's br=2 in
-    both channels, optionally followed by a deadline, unsupported operation or
-    corrupt trailing capture. Many-hit variants exercise real pipe drains and
-    full-vector admission without generation or replay diagnostic amplification.
-    No provider, solver or vulnerability is involved.
+    Normal baseline tests missing-oracle no-fork; other cases use intentional
+    benign UD2 as the independent artifact-baseline oracle. Trap variants emit
+    the constant-division descriptor's br=2 in both channels before any late
+    failure. No provider, solver or vulnerability is involved.
     """
-    many_hits = failure.startswith("many-hits-")
-    if many_hits:
-        failure = failure.removeprefix("many-hits-")
     if not Path(paths.TRACER_BIN).is_file():
         pytest.skip("built tracer required for resident ignored integration")
     source = tmp_path / "ignored-replay.c"
@@ -1698,8 +1685,8 @@ volatile word observed_value = 0;
 #ifdef REPLAY_TESTCASE
 const char testcase_path[] = REPLAY_TESTCASE;
 #endif
-#ifdef REPLAY_SITE_MISS
-volatile word extra_sources[3];
+#if defined(REPLAY_SITE_MISS) || defined(REPLAY_ABORT)
+volatile word extra_sources[4];
 #endif
 static long host_call(long number, long a, long b, long c) {
     long result;
@@ -1746,10 +1733,12 @@ __asm__(
     "mov (%rsp),%rdi\nlea 16(%rsp,%rdi,8),%rdi\ncall prepare\nud2\n"
     "replay_entry:\nmov %rdi,%r12\nmov %rsi,%r13\nmov %rdx,%r14\n"
     "mov observed_value(%rip),%r15\n"
-#ifdef REPLAY_SITE_MISS
-    /* Observe several independent globals, but never visit the patch. */
+#if defined(REPLAY_SITE_MISS) || defined(REPLAY_ABORT)
     "mov extra_sources(%rip),%rax\nmov extra_sources+8(%rip),%rax\n"
-    "mov extra_sources+16(%rip),%rax\nud2\n"
+    "mov extra_sources+16(%rip),%rax\nmov extra_sources+24(%rip),%rax\n"
+#endif
+#ifdef REPLAY_SITE_MISS
+    "ud2\n"
 #endif
     "mov %rax,branch_record+40(%rip)\nmov %rbx,branch_record+48(%rip)\n"
     "mov %rcx,branch_record+56(%rip)\nmov %rdx,branch_record+64(%rip)\n"
@@ -1780,7 +1769,7 @@ __asm__(
     "replay_emit:\n"
 #elif defined(REPLAY_TIMEOUT)
     "cmpl $0,(%r14)\njne replay_spin\n"
-#elif !defined(REPLAY_NO_ORACLE) && !defined(REPLAY_SHARED_BOUNDARY)
+#elif !defined(REPLAY_NO_ORACLE) && !defined(REPLAY_SHARED_BOUNDARY) && !defined(REPLAY_ABORT)
     "mov $110,%eax\nsyscall\n" /* real unsupported external-state observation */
 #endif
     "mov 4(%r14),%eax\nadd $48,%al\nmov %al,patch_row+25(%rip)\n"
@@ -1837,6 +1826,8 @@ __asm__(
     site_miss = failure.startswith("site-miss-")
     if site_miss:
         command.insert(1, "-DREPLAY_SITE_MISS")
+    if failure == "mutation-abort":
+        command.insert(1, "-DREPLAY_ABORT")
     if failure == "missing-oracle":
         command.insert(1, "-DREPLAY_NO_ORACLE")
     if failure == "unsupported-boundary":
@@ -1889,12 +1880,31 @@ __asm__(
     elif failure == "timeout":
         env["BINRADAR_FORKSERVER_BASELINE_TIMEOUT"] = "8"
     (tmp_path / "feedback").mkdir()
+    return guest, testcase, env
+
+
+@pytest.mark.parametrize("failure", [
+    "missing-oracle", "unsupported-boundary", "unsupported-external-state", "timeout", "predicate-trap",
+    "predicate-trap-timeout", "predicate-trap-unsupported", "corrupt-predicate-trap",
+    "corrupt-text-predicate-trap", "many-hits-normal", "many-hits-timeout",
+    "many-hits-predicate-trap", "site-miss-limit", "site-miss-disabled",
+    "reopen-replaced", "reopen-content", "reopen-symlink",
+])
+def test_real_resident_ignored_observations_never_admit_capture_or_cache(tmp_path, failure):
+    from binradar.binradar_capture import read_capture_bytes
+
+    many_hits = failure.startswith("many-hits-")
+    failure = failure.removeprefix("many-hits-")
+    guest, testcase, env = _resident_capture_guest(tmp_path, failure, many_hits)
+    log = Path(env["BINRADAR_TRACER_LOG_FILE"])
+    replay_dir = Path(env["BINRADAR_REPLAY_DIR"])
+    reopen = failure.startswith("reopen-")
     with binradar_runtime.PhaseSession("binradar", 30) as session:
         session.shared_memory(env, include_patch_key=True)
         executor = session.start_tracer(
             mode="binradar", env=env, workdir=str(tmp_path), rundir=str(tmp_path),
             binary=str(guest), test_cmd="", testcase=str(testcase), replay_mode=True)
-        if site_miss:
+        if failure.startswith("site-miss-"):
             baseline = executor.run()
             assert not baseline.terminal and baseline.remaining_plans > 1, log.read_text()
             miss = executor.run()
@@ -1907,7 +1917,7 @@ __asm__(
                 "mutation_ids": [], "retained_mutations": 0, "remaining_plans": miss.remaining_plans}
             executor.shutdown_replay()
             assert executor.process.wait(timeout=10) == 0
-            assert not list((tmp_path / "feedback").glob("*.brch"))
+            assert not list((tmp_path / "feedback").glob("*.brch*"))
             waits = _audit_log_events(log.read_text(), "forkserver", "wait-child")
             expected = [900000, 60000] if failure == "site-miss-limit" else [3000, 3000]
             assert [int(row["timeout-ms"]) for row in waits] == expected
@@ -1936,7 +1946,7 @@ __asm__(
                 assert len(frames) == 1 and frames[0].timeout_excluded
                 reference = binradar_baseline.reference_from_baseline(frames[0])
                 assert (reference is None) == (failure == "missing-oracle")
-                assert not list((tmp_path / "feedback").glob("*.brch"))
+                assert not list((tmp_path / "feedback").glob("*.brch*"))
                 return
             if failure == "unsupported-external-state" and summary.attempt > 1:
                 from binradar import binradar_evidence
@@ -1948,7 +1958,7 @@ __asm__(
                 frames = list(binradar_evidence.read_binradar(tmp_path / "binradar.br"))
                 assert [frame.external_unsupported for frame in frames] == [False, True]
                 assert frames[1].timeout_excluded and frames[1].groups[0].branches == [0]
-                assert len(list((tmp_path / "feedback").glob("*.brch"))) == 1
+                assert len(list((tmp_path / "feedback").glob("*.brch*"))) == 1
                 assert not replay_dir.exists() or not list(replay_dir.iterdir())
                 text = log.read_text()
                 assert _audit_log_events(text, "replay", "unsupported-syscall")
@@ -1961,8 +1971,9 @@ __asm__(
         assert info["mutation_ids"], log.read_text()
         assert info["retained_mutations"] == len(info["mutation_ids"]) == summary.retained_mutations
         before = set(replay_dir.iterdir()) if replay_dir.exists() else set()
-        neutral = tmp_path / "feedback" / f"iteration-{info['mutation_ids'][0]:08d}-patch-00000000.brch"
-        assert any(path.samefile(neutral) for path in before)
+        suffix = ".brch.zlib" if many_hits else ".brch"
+        neutral = tmp_path / "feedback" / f"iteration-{info['mutation_ids'][0]:08d}-patch-00000000{suffix}"
+        assert neutral.is_file() and any(path.samefile(neutral) for path in before)
         if reopen:
             mutation = info["mutation_ids"][0]
             for candidate, source, outcome in (
@@ -2017,7 +2028,9 @@ __asm__(
                 assert result.reason == binradar_runtime.ReplayReason.NONE
                 assert result.source == ("executed" if index == 0 else "cache")
                 assert result.capture is not None
-                snapshots, error = parse_cached_snapshots(Path(result.capture["path"]).read_bytes())
+                capture = Path(result.capture["path"])
+                assert capture.name.endswith(".brch.zlib")
+                snapshots, error = parse_cached_snapshots(read_capture_bytes(capture))
                 assert error is None
                 assert [snapshot.branch for snapshot in snapshots] == [1] * 1024
                 assert {snapshot.patch_id for snapshot in snapshots} == {1}
@@ -2051,10 +2064,11 @@ __asm__(
         # Successful admission requires complete binary/text vector equality,
         # not sampled generation hits, including on timeout/final drains.
         assert "[binradar] [patch-res]" not in text
-        captures = list((tmp_path / "feedback").glob("*.brch"))
+        captures = list((tmp_path / "feedback").glob("*.brch*"))
         assert captures
         for capture in captures:
-            snapshots, error = parse_cached_snapshots(capture.read_bytes())
+            assert capture.name.endswith(".brch.zlib")
+            snapshots, error = parse_cached_snapshots(read_capture_bytes(capture))
             assert error is None
             assert [snapshot.branch for snapshot in snapshots] == [0] * 1024
         replay_text = "[forkserver] [wait-child]".join(

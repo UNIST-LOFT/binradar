@@ -1748,6 +1748,50 @@ def test_single_preparation_failure_keeps_erm_fallback(tmp_path, monkeypatch, si
     assert all(row['status'] == 'unavailable' for row in saved['trials'])
 
 
+@pytest.mark.parametrize("erm_timeout", [False, True])
+def test_single805_zero_destination_guard_timeout_falls_back_to_erm(
+        tmp_path, monkeypatch, single_subject, erm_timeout):
+    from binradar import taosc_adapter
+
+    subject_dir, source, run = single_subject
+    _write(source / "weakness", "CWE-805\n")
+    _write(source / "patch-format", "Single CWE-805\n")
+    _write(source / "destinations", "0\n")
+    backend = FakeBackend(tmp_path)
+
+    def stage(workdir, format_text, *args):
+        # Even complete-looking files left by the timed-out guard are not evidence.
+        marker = backend.stage(workdir, format_text, *args)
+        if format_text == "Single CWE-805" or erm_timeout:
+            raise taosc_adapter.TaoscError("upstream Taosc stage exceeded its timeout")
+        return marker
+
+    monkeypatch.setattr(taosc_adapter, "stage", stage)
+    monkeypatch.setattr(selector, "_setup", backend.setup)
+    monkeypatch.setattr(selector, "observe", backend.observe)
+    output = tmp_path / "patch"
+    args = _select_args(subject_dir, source, run, output)
+    if erm_timeout:
+        with pytest.raises(SelectionError, match="exceeded its timeout"):
+            selector.select(args)
+        assert not output.exists()
+    else:
+        assert selector.select(args) == 0
+        saved = selector.load_patch_selection(output, strict_verify=True)
+        assert saved["selection"] == "erm" and saved["patch_format"] == "ERM CWE-805"
+        assert saved["patch_destination"] == "0x0"
+        assert saved["verified"] is False and saved["binradar_verification"] == "not_run"
+        assert "publication" not in saved and not (output / "fixture.brpatched").exists()
+        trial, = saved["trials"]
+        assert (trial["status"], trial["reason"]) == ("unavailable", "trial-preparation-unavailable")
+        proof = json.loads((output / trial["evaluation"]["path"]).read_text())
+        assert "timeout" in proof["detail"]
+    assert [stage[1:] for stage in backend.stages] == [
+        ("Single CWE-805", "0x401c30", "0x0"), ("ERM CWE-805", "0x401c30", "0x0")]
+    assert not backend.setups
+    assert all(artifact == "fixture.orig" for artifact, _, _ in backend.observations)
+
+
 def test_selector_overwrite_replaces_only_completed_output(tmp_path, monkeypatch, single_subject):
     subject_dir, source, run = single_subject
     _install(monkeypatch, FakeBackend(tmp_path))

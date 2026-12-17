@@ -817,10 +817,11 @@ def test_cwe805_capture_budget_preserves_long_complete_vectors(tmp_path):
     from binradar import binradar_config as config
 
     executable = _build_cached_runtime_test(tmp_path, True)
-    record_size = 40 + 256 * 16 + 16 * 8 + 1184
+    record_size = 40 + 4 + 20 + 16 * 8 + 1184
     header = binradar_taosc_predicates.CACHED_SNAPSHOT_HEADER
     phase = config.PhaseEnvironmentConfig(60, 60, False, 0, cache_enabled=True)
-    for limit, hits in ((None, 1539), (str(record_size), 1), ("67108864", 10000)):
+    for limit, hits in ((None, (8 * 1024 * 1024) // record_size),
+                        (str(record_size), 1), ("67108864", 10000)):
         settings = {"BRCACHE_STACK_SIZE": "1184"}
         if limit is not None:
             settings["BRCACHE_MAX_CAPTURE_BYTES"] = limit
@@ -869,7 +870,7 @@ def test_cached_runtime_captures_generic_and_CWE805_states(tmp_path):
         "=p1p0", [snapshots[0]]) == [0]
 
     cwe805_run = _run_cached_runtime_test(tmp_path, True)
-    cwe805_record_size = generic_record_size + 256 * 16
+    cwe805_record_size = generic_record_size + 4 + 20
     assert len(cwe805_run.stdout) == 3 * cwe805_record_size
     snapshots, error = predicates.parse_cached_snapshots(
         cwe805_run.stdout[:2 * cwe805_record_size])
