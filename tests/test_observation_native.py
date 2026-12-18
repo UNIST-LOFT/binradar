@@ -102,7 +102,8 @@ __asm__(
 
 def run_capture(tmp_path, fixture, args=(), *, enabled=True, input_bytes=b"", cap=None,
                 patch_symbol="patch_site", mode=None, fault_symbol=None, byte_cap=None,
-                perturb=85, stop_at_finding=None, required_hit=None):
+                perturb=85, stop_at_finding=None, required_hit=None,
+                object_cap=None, shadow_cap=None):
     guest, table, symbols = fixture
     target = tmp_path / "observation.jsonl"
     env = {"PATH": os.environ["PATH"], "BINRADAR_FORKSERVER_ENABLE": "0",
@@ -116,6 +117,10 @@ def run_capture(tmp_path, fixture, args=(), *, enabled=True, input_bytes=b"", ca
         env["BINRADAR_OBS_ANALYSIS"] = "1"
     if cap is not None:
         env["BINRADAR_OBS_MAX_EVENTS"] = str(cap)
+    if object_cap is not None:
+        env["BINRADAR_OBS_MAX_OBJECTS"] = str(object_cap)
+    if shadow_cap is not None:
+        env["BINRADAR_OBS_MAX_SHADOW_BYTES"] = str(shadow_cap)
     if byte_cap is not None:
         env["BINRADAR_OBS_MAX_TRACE_BYTES"] = str(byte_cap)
     if mode is not None:
@@ -1427,6 +1432,38 @@ int main(int argc, char **argv) {
     if (mode == 'c') { resource_constants(); return 2; }
     void *crossing = 0;
     if (mode == 'H') crossing = resource_malloc(453ul << 20);
+    if (mode == 'O' || mode == 'o') {
+        unsigned count = mode == 'O' ? 65537 : 3;
+        for (unsigned i = 0; i < count; ++i) {
+            crossing = malloc(1);
+            if (!crossing) return 2;
+        }
+    }
+    if (mode == 's') {
+        unsigned char *p = malloc(262144);
+        if (!p) return 2;
+        for (unsigned i = 0; i < 262144; i += 64) p[i] = 7;
+        crossing = p;
+    }
+    if (mode == 'R') {
+        unsigned char *p = malloc(2048);
+        if (!p) return 2;
+        for (unsigned i = 0; i < 2048; i += 64) p[i] = 7;
+        p = realloc(p, 1024);
+        if (!p) return 2;
+        p = realloc(p, 3072);
+        if (!p) return 2;
+        for (unsigned i = 0; i < 128; ++i) {
+            unsigned char *q = malloc(4096);
+            if (!q) return 2;
+            for (unsigned j = 0; j < 4096; j += 64) q[j] = 7;
+            if (i & 1) memset(q, 0, 4096);
+            free(q);
+        }
+        resource_objects[1] = malloc(4096);
+        if (!resource_objects[1]) return 2;
+        crossing = p;
+    }
     if (mode == 'j') {
         unsigned char *src = malloc(8192), *dst = calloc(1, 8192);
         if (!src || !dst) return 2;
@@ -1749,6 +1786,156 @@ def test_native_many_small_fragmented_objects_fit_shadow_budget(tmp_path, observ
     assert all(int.from_bytes(bytes.fromhex(r["init"]), "little") == expected for r in objects)
     assert _native_diagnostics(tmp_path)["finish"]["shadow_bytes"] < 1024 * 1024
     assert records[-1] == {"kind": "end", "status": "ok"}
+
+
+@pytest.mark.parametrize("event_cap", [2000001, 2147483647])
+def test_native_configured_large_limits_keep_full_capture(
+        tmp_path, observation_resource_guests, event_cap):
+    fixture = observation_resource_guests["small"]
+    result, records, _ = run_capture(
+        tmp_path, fixture, ("c",), patch_symbol="patch_constants", cap=event_cap,
+        object_cap=2147483647, shadow_cap=2147483647)
+    assert result.returncode == 0 and result.stdout == b"x", result.stderr
+    assert records[0]["capture_mode"] == "full"
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    assert any(row["kind"] == "load" for row in records)
+    assert any(row["kind"] == "store" and
+               row["pc"] == fixture[2]["constant_dependency_store"] for row in records)
+    assert len([row for row in records if row["kind"] == "branch"]) == 128
+    phases = _native_diagnostics(tmp_path)
+    assert phases["start"]["event_limit"] == event_cap
+    assert phases["start"]["object_limit"] == 2147483647
+    assert phases["start"]["shadow_limit_bytes"] == 2147483647
+    assert phases["start"]["snapshot_limit_bytes"] == 8 * 1024 * 1024
+    assert phases["start"]["trace_limit_bytes"] == 256 * 1024 * 1024
+    assert "refusal" not in phases
+
+
+@pytest.mark.parametrize("byte_cap", [512 * 1024 * 1024, 2_147_483_647])
+def test_native_configured_trace_byte_cap_above_default_is_accepted(
+        tmp_path, observation_resource_guests, byte_cap):
+    fixture = observation_resource_guests["small"]
+    result, records, _ = run_capture(
+        tmp_path, fixture, ("c",), patch_symbol="patch_constants", byte_cap=byte_cap)
+    assert result.returncode == 0 and result.stdout == b"x", result.stderr
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    phases = _native_diagnostics(tmp_path)
+    assert phases["start"]["trace_limit_bytes"] == byte_cap
+    assert "refusal" not in phases
+
+
+@pytest.mark.parametrize("setting", ["cap", "object_cap", "shadow_cap"])
+@pytest.mark.parametrize("value", ["", "1.5", "0", "-1", "2147483648",
+                                   "18446744073709551616", "nan", "inf",
+                                   "+1", " 1", "1 ", "0x10"])
+def test_native_configured_limits_reject_before_guest_or_output(
+        tmp_path, observation_resource_guests, setting, value):
+    result, records, target = run_capture(
+        tmp_path, observation_resource_guests["small"], ("o",), **{setting: value})
+    assert result.returncode == 1 and result.stdout == b"", result.stderr
+    assert b"observation-analysis: invalid " in result.stderr
+    assert not records and not target.exists()
+    assert not (tmp_path / "diagnostics.jsonl").exists()
+
+
+@pytest.mark.parametrize("object_cap", [None, 70000], ids=["default", "raised"])
+def test_native_configured_object_limit_above_old_live_boundary(
+        tmp_path, observation_resource_guests, object_cap):
+    result, records, _ = run_capture(
+        tmp_path, observation_resource_guests["small"], ("O",), object_cap=object_cap,
+        perturb=0)
+    assert result.returncode == 0 and result.stdout[8:] == b"x", result.stderr
+    phases = _native_diagnostics(tmp_path)
+    assert phases["start"]["object_limit"] == (65536 if object_cap is None else object_cap)
+    assert phases["start"]["event_limit"] == 2000000
+    assert phases["start"]["shadow_limit_bytes"] == 8 * 1024 * 1024
+    if object_cap is None:
+        assert records[-1] == {"kind": "end", "status": "object-metadata-capacity"}
+        refusal = phases["refusal"]
+        assert refusal["resource"] == "object" and refusal["detail"] == "live-object-limit"
+        assert refusal["live_objects"] == refusal["object_limit"] == 65536
+        assert phases["published"]["status"] == "object-metadata-capacity"
+    else:
+        assert records[-1] == {"kind": "end", "status": "ok"}
+        patch, = [row for row in records if row["kind"] == "patch"]
+        assert patch.get("capture_complete", True) is True
+        objects = [row for row in patch["regions"] if row.get("state") == "live"
+                   and row["kind"] == "heap" and row["size"] == 1]
+        assert len(objects) == 65537
+        assert len({row["object_id"] for row in objects}) == 65537
+        assert all(row["lifetime_known"] and row["init"] == "00" for row in objects)
+        assert "refusal" not in phases
+
+
+@pytest.mark.parametrize("object_cap", [2, 3])
+def test_native_configured_lower_object_limit_refuses_without_eviction(
+        tmp_path, observation_resource_guests, object_cap):
+    result, records, _ = run_capture(
+        tmp_path, observation_resource_guests["small"], ("o",), object_cap=object_cap)
+    assert result.returncode == 0 and result.stdout[8:] == b"x", result.stderr
+    phases = _native_diagnostics(tmp_path)
+    if object_cap == 2:
+        assert records[-1] == {"kind": "end", "status": "object-metadata-capacity"}
+        assert phases["refusal"]["live_objects"] == phases["refusal"]["object_limit"] == 2
+    else:
+        assert records[-1] == {"kind": "end", "status": "ok"}
+        patch, = [row for row in records if row["kind"] == "patch"]
+        assert len([row for row in patch["regions"] if row.get("state") == "live"
+                    and row["kind"] == "heap" and row["size"] == 1]) == 3
+        assert "refusal" not in phases
+
+
+@pytest.mark.parametrize("shadow_cap,detail", [(None, None), (1, "init-page-shadow"),
+                                               (32768, "fragmented-object-shadow")])
+def test_native_configured_lower_shadow_limit_really_refuses(
+        tmp_path, observation_resource_guests, shadow_cap, detail):
+    result, records, _ = run_capture(
+        tmp_path, observation_resource_guests["small"], ("s",), shadow_cap=shadow_cap,
+        perturb=0)
+    assert result.returncode == 0 and result.stdout[8:] == b"x", result.stderr
+    phases = _native_diagnostics(tmp_path)
+    if shadow_cap is None:
+        assert records[-1] == {"kind": "end", "status": "ok"}
+        patch, = [row for row in records if row["kind"] == "patch"]
+        obj, = [row for row in patch["regions"] if row.get("state") == "live"
+                and row["kind"] == "heap" and row["size"] == 262144]
+        assert bytes.fromhex(obj["init"]) == (b"\x01" + bytes(7)) * 4096
+        assert phases["start"]["shadow_limit_bytes"] == 8 * 1024 * 1024
+        assert "refusal" not in phases
+    else:
+        assert records[-1] == {"kind": "end", "status": "initialization-shadow-capacity"}
+        refusal = phases["refusal"]
+        assert refusal["resource"] == "shadow" and refusal["detail"] == detail
+        assert phases["start"]["shadow_limit_bytes"] == refusal["shadow_limit_bytes"] == shadow_cap
+        assert refusal["shadow_bytes"] <= shadow_cap
+        assert refusal["requested_bytes"] > shadow_cap - refusal["shadow_bytes"]
+        assert phases["published"]["status"] == "initialization-shadow-capacity"
+
+
+def test_native_configured_limits_preserve_free_and_realloc_initializedness(
+        tmp_path, observation_resource_guests):
+    result, records, _ = run_capture(
+        tmp_path, observation_resource_guests["small"], ("R",), object_cap=2,
+        shadow_cap=32768, perturb=0)
+    assert result.returncode == 0 and result.stdout[8:] == b"x", result.stderr
+    assert records[-1] == {"kind": "end", "status": "ok"}
+    patch, = [row for row in records if row["kind"] == "patch"]
+    assert patch.get("capture_complete", True) is True
+    objects = [row for row in patch["regions"] if row.get("state") == "live"
+               and row["kind"] == "heap"]
+    resized, = [row for row in objects if row["size"] == 3072]
+    fresh, = [row for row in objects if row["size"] == 4096]
+    assert len(objects) == 2
+    assert int.from_bytes(bytes.fromhex(resized["init"]), "little") == sum(
+        1 << offset for offset in range(0, 1024, 64))
+    assert not any(bytes.fromhex(fresh["init"]))
+    assert all(row["data"] == row["init"] == "" for row in patch["regions"]
+               if row.get("state") == "freed")
+    phases = _native_diagnostics(tmp_path)
+    assert phases["start"]["object_limit"] == 2
+    assert phases["start"]["shadow_limit_bytes"] == 32768
+    assert phases["finish"]["shadow_bytes"] <= 32768
+    assert "refusal" not in phases
 
 
 @pytest.fixture(scope="module")
@@ -2203,3 +2390,16 @@ def test_native_model_return_restores_scalar_fault_seed(tmp_path, observation_re
     assert not set(fault["regs"]) & set(range(records[0]["architecture"]["saved_base"],
                                             records[0]["architecture"]["saved_limit"]))
     assert records[-1] == {"kind": "end", "status": "ok"}
+
+
+@pytest.mark.parametrize("value", ["", "+32768", " 32768", "32768 ", "0x8000",
+                                   "32767", str(2_147_483_647 + 1),
+                                   "18446744073709551616", "nan"])
+def test_native_configured_trace_byte_cap_rejects_non_decimal_and_boundaries(
+        tmp_path, observation_resource_guests, value):
+    result, records, target = run_capture(
+        tmp_path, observation_resource_guests["small"], ("o",), byte_cap=value)
+    assert result.returncode == 1 and result.stdout == b"", result.stderr
+    assert b"observation-analysis: invalid trace byte cap" in result.stderr
+    assert not records and not target.exists()
+    assert not (tmp_path / "diagnostics.jsonl").exists()

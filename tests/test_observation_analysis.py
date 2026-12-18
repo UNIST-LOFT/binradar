@@ -427,6 +427,88 @@ def test_snapshot_payload_byte_caps_include_definitions_and_logical_volume(monke
     assert error.value.code == "snapshot_capacity"
 
 
+def test_snapshot_payload_event_limit_accounts_for_patches_and_definitions(monkeypatch):
+    from binradar import observation_analysis as analysis
+
+    # Fill the framing allowance so normalization itself sees the event boundary.
+    monkeypatch.setattr(analysis, "_MAX_EVENTS", 10)
+    monkeypatch.setattr(analysis, "_MAX_SNAPSHOT_PAYLOADS", 1)
+    records = _payload_records()
+    records[2:-1] = [dict(records[2], hit_id=hit) for hit in range(1024)] + [_load() for _ in range(15)]
+    for limit in (None, 5):
+        with pytest.raises(analysis._Reject, match="window_overflow"):
+            analysis.resolve_snapshot_payloads(records, max_events=limit)
+    for limit in (15, 20, 2_000_001):
+        normalized = analysis.resolve_snapshot_payloads(records, max_events=limit)
+        assert normalized[1]["regions"][0]["data"] == "00" * 8
+        assert normalized[-16:] == records[-16:]
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_event_limit_on_extended_runs(monkeypatch, lazy):
+    from binradar import observation_analysis as analysis
+
+    runs = _corpus()
+    for run in runs:
+        # Count the terminal fault as the fifteenth event on target runs.
+        events = [_load() for _ in range(13 if run["outcome"] == "target_crash" else 14)]
+        run["records"][2:2] = events
+        run["records"] = _intern_records(run["records"])
+    assert _plan(runs, max_events=5)["analysis_status"] == "window_overflow"
+    monkeypatch.setattr(analysis, "_MAX_EVENTS", 10)
+    target = runs[0]
+    for limit in (None, 5, 14):
+        with pytest.raises(analysis._Reject, match="window_overflow"):
+            analysis._parse_run(target, PATCH, FAULT, max_events=limit)
+    assert len(analysis._parse_run(target, PATCH, FAULT, max_events=15)[0].events) == 15
+    if lazy:
+        for run in runs:
+            run["records_loader"] = lambda records=run.pop("records"): records
+    for limit in (None, 5, 14):
+        plan = _plan(runs, max_events=limit)
+        assert plan["analysis_status"] == "window_overflow" and not plan["slots"]
+    for limit in (15, 20, 2_000_001):
+        plan = _plan(runs, max_events=limit)
+        assert plan["analysis_status"] == "ok" and plan["discovery_complete"]
+        scalar, = _scalars(plan)
+        assert scalar["offsets"] == [8] and scalar["width"] == 4
+
+
+@pytest.mark.parametrize("field", ["max_events", "max_objects"])
+@pytest.mark.parametrize("value", [0, -1, 2_147_483_648, True, "10"])
+def test_invalid_analysis_limits_rejected_before_admission(field, value):
+    from binradar import observation_analysis as analysis
+
+    runs = _corpus()
+    options = {field: value}
+    with pytest.raises(analysis._Reject, match="malformed_trace"):
+        analysis.resolve_snapshot_payloads(_payload_records(), **options)
+    with pytest.raises(analysis._Reject, match="malformed_trace"):
+        analysis._parse_run(runs[0], PATCH, FAULT, **options)
+    with pytest.raises(analysis._Reject, match="malformed_trace"):
+        _plan(runs, **options)
+    if field == "max_objects":
+        with pytest.raises(analysis._Reject, match="malformed_trace"):
+            analysis._parse_regions([], **options)
+
+
+def test_zero_size_alloc_event_accepted_while_other_intervals_require_positive_size():
+    from binradar import observation_analysis as analysis
+
+    runs = _corpus()
+    zero_alloc = {"kind": "alloc", "pc": PATCH + 2, "addr": BASE + 0x2000, "size": 0,
+                  "object_id": 99, "generation": 1, "src": [7], "dst": 0}
+    zero_realloc = {**zero_alloc, "object_id": 100, "old_addr": BASE + 0x2000, "preserved_size": 0}
+    runs[0]["records"][2:2] = [zero_alloc, zero_realloc]
+    plan = _plan(runs)
+    assert plan["analysis_status"] == "ok" and plan["slots"] == _plan()["slots"]
+    with pytest.raises(analysis._Reject, match="malformed_trace"):
+        analysis._event({"kind": "store", "pc": PATCH + 2, "addr": BASE, "size": 0,
+                         "src": [0], "addr_regs": []})
+    with pytest.raises(analysis._Reject, match="malformed_trace"):
+        analysis._event({**zero_realloc, "preserved_size": 1})
+
+
 def test_snapshot_payload_reference_accepts_maximum_unsigned_identifier():
     from binradar.observation_analysis import resolve_snapshot_payloads
 
@@ -843,6 +925,55 @@ def test_sparse_resource_bounds_charge_payload_and_descriptors(monkeypatch, reso
     plan = _plan(runs)
     assert plan["slots"] == []
     assert plan["analysis_status"] == "snapshot_capacity"
+
+
+def test_object_limit_expands_snapshot_payload_region_envelope(monkeypatch):
+    from binradar import observation_analysis as analysis
+
+    monkeypatch.setattr(analysis, "_MAX_REGIONS", 4)
+    regions, sparse, retained = analysis._object_region_limits(100_000)
+    assert regions >= 102_050 and sparse == 100_002 and retained == 16 * sparse
+    records = _payload_records()
+    records[2]["regions"].extend(_sparse_region(BASE + i * 64, object_id=i + 1) for i in range(1, 5))
+    with pytest.raises(analysis._Reject, match="snapshot_capacity"):
+        analysis.resolve_snapshot_payloads(records)
+    normalized = analysis.resolve_snapshot_payloads(records, max_objects=10)
+    assert normalized[1]["regions"][0]["data"] == "00" * 8
+
+
+@pytest.mark.parametrize("limit,count,accepted", [
+    (None, 4, True), (None, 5, False), (1, 4, False), (10, 12, True), (10, 13, False),
+])
+def test_sparse_object_limit_includes_two_extra_regions(monkeypatch, limit, count, accepted):
+    from binradar import observation_analysis as analysis
+
+    # Five sparse descriptors plus the dense field fit the default payload
+    # envelope; larger overrides must reach both normalization and parsing.
+    monkeypatch.setattr(analysis, "_MAX_REGIONS", 6)
+    monkeypatch.setattr(analysis, "_MAX_SPARSE_REGIONS", 4)
+    monkeypatch.setattr(analysis, "_MAX_RETAINED_SPARSE_REGIONS", 64)
+    sparse = [_sparse_region(BASE + i * 64, object_id=i + 1) for i in range(1, count + 1)]
+    runs = _corpus()
+    for run in runs:
+        patch = run["records"][1]
+        patch["regions"].extend(sparse)
+        patch["capture_complete"] = False
+        run["records"] = _intern_records(run["records"])
+    plan = _plan(runs, max_objects=limit)
+    if accepted:
+        assert len(analysis._parse_regions(sparse, max_objects=limit)) == count
+        visit, = analysis._parse_run(runs[0], PATCH, FAULT, max_objects=limit)
+        assert len(visit.regions) == count + 1  # The dense field is not a sparse descriptor.
+        assert plan["analysis_status"] == "ok" and plan["slots"] == _plan()["slots"]
+        for run in runs:
+            run["records_loader"] = lambda records=run.pop("records"): records
+        assert _plan(runs, max_objects=limit) == plan
+    else:
+        with pytest.raises(analysis._Reject, match="snapshot_capacity"):
+            analysis._parse_regions(sparse, max_objects=limit)
+        with pytest.raises(analysis._Reject, match="snapshot_capacity"):
+            analysis._parse_run(runs[0], PATCH, FAULT, max_objects=limit)
+        assert plan["analysis_status"] == "snapshot_capacity" and not plan["slots"]
 
 
 @pytest.mark.parametrize("retained_visits", [2, 3])
@@ -1463,6 +1594,92 @@ def _unknown(*, regs=(), mem=(), all_regs=False, all_mem=False, lifetime=False):
     return {"kind": "unknown", "pc": PATCH + 4, "reason": "unsupported-helper",
             "regs": list(regs), "mem": list(mem), "all_regs": all_regs,
             "all_mem": all_mem, "lifetime": lifetime}
+
+
+def _slice_events(*events, regions=()):
+    from binradar.observation_analysis import _parse_run, _slice
+
+    run = _run("crash", "target_crash", 85, _patch(list(regions)), events)
+    visit, = _parse_run(run, PATCH, FAULT)
+    return _slice(visit, [])
+
+
+def test_cross_page_slice_splits_store_and_moves_only_realloc_prefix():
+    old, moved, dst = BASE, BASE + 4096, BASE + 8192
+    alloc = {"kind": "alloc", "pc": PATCH, "addr": moved - 4, "size": 8,
+             "old_addr": old - 4, "preserved_size": 7, "object_id": 2, "generation": 1, "src": [1]}
+    copy = {"kind": "copy", "pc": PATCH, "src_addr": moved - 4, "dst_addr": dst - 4,
+            "size": 8, "addr_regs": [2]}
+    store = {"kind": "store", "pc": PATCH, "addr": dst - 1, "size": 2, "src": [3], "addr_regs": []}
+    fault = _fault(regs=(), mem=[{"addr": dst - 6, "size": 12}])
+    registers, memory, _, _, unresolved, _ = _slice_events(alloc, copy, store, fault)
+    assert sorted((lo, hi) for lo, hi, _ in memory) == [
+        (old - 4, old - 1), (old + 1, old + 3), (dst - 6, dst - 4), (dst + 4, dst + 6)]
+    assert {reg: {dep[0] for dep in deps} for reg, deps in registers.items()} == {
+        1: {"direct_fault"}, 2: {"addr_dep"}, 3: {"direct_fault"}}
+    assert not unresolved
+
+
+def test_cross_page_memmove_does_not_consume_its_own_source():
+    copy = {"kind": "copy", "pc": PATCH, "src_addr": BASE - 2, "dst_addr": BASE - 4, "size": 8}
+    fault = _fault(regs=(), mem=[{"addr": BASE - 3, "size": 2}, {"addr": BASE, "size": 2},
+                                 {"addr": BASE - 2, "size": 4}])
+    _, memory, *_ = _slice_events(copy, fault)
+    assert sorted((dep[4], lo, hi) for lo, hi, dep in memory) == [
+        ("fault:mem:0", BASE - 1, BASE + 1), ("fault:mem:1", BASE + 2, BASE + 4),
+        ("fault:mem:2", BASE, BASE + 4)]
+
+
+@pytest.mark.parametrize("all_mem", [False, True])
+def test_unknown_invalidates_whole_intersecting_spans_across_pages(all_mem):
+    spans = [{"addr": BASE - 1, "size": 1}, {"addr": BASE + 4096, "size": 1 << 48}]
+    fault = _fault(regs=(), mem=[{"addr": BASE - 2, "size": 4}, {"addr": BASE + 4095, "size": 2},
+                                 {"addr": BASE + 8192, "size": 4}, {"addr": BASE, "size": 4}])
+    _, memory, _, _, unresolved, _ = _slice_events(_unknown(mem=spans, all_mem=all_mem), fault)
+    assert [(lo, hi) for lo, hi, _ in memory] == ([] if all_mem else [(BASE, BASE + 4)])
+    assert unresolved == {(f"fault:mem:{i}", "unsupported-helper", PATCH + 4)
+                          for i in range(4 if all_mem else 3)}
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_unrecovered_pointer_target_only_matches_unbounded_lifetime(bounded):
+    region = _region(kind="global", pointer_offsets=[8])
+    hazard = _unknown(mem=[{"addr": 0, "size": 1}] if bounded else [], lifetime=True)
+    fault = _fault(regs=(), mem=[{"addr": BASE + 8, "size": 8}])
+    _, _, _, _, unresolved, barrier = _slice_events(hazard, fault, regions=[region])
+    assert barrier == (not bounded)
+    assert unresolved == (set() if bounded else {("fault:mem:0", "unsupported-helper", PATCH + 4)})
+
+
+@pytest.mark.parametrize("offset,tainted", [(0, True), (3, True), (4, False)])
+def test_zero_size_alloc_lifetime_uses_real_address_without_live_memory(offset, tainted):
+    alloc = {"kind": "alloc", "pc": PATCH, "addr": BASE + offset, "size": 0, "dst": 16,
+             "object_id": 2, "generation": 1, "src": [1]}
+    hazard = _unknown(mem=[{"addr": BASE, "size": 4}], lifetime=True)
+    registers, _, _, _, unresolved, _ = _slice_events(alloc, hazard, _fault(object_id=2, generation=1))
+    origins = {"fault:object", "fault:reg:16"}
+    assert {dep[4] for dep in registers[1]} == origins
+    assert unresolved == ({(origin, "unsupported-helper", PATCH + 4) for origin in origins} if tainted else set())
+
+
+def test_slice_capacity_counts_split_spans_and_distinct_register_labels(monkeypatch):
+    from binradar import observation_analysis as analysis
+
+    summary = {"kind": "summary", "pc": PATCH, "dst": 16, "src": [1, 2],
+               "mem": [{"addr": BASE - 4, "size": 8}]}
+    store = {"kind": "store", "pc": PATCH, "addr": BASE - 1, "size": 2, "src": [1, 1], "addr_regs": [2]}
+    parallel = {"kind": "parallel_def", "pc": PATCH, "dst": [1, 2], "src": [2, 3]}
+    # The split leaves two spans. Each parallel input carries both roles,
+    # even though the original direct dependency reached both outputs.
+    events = (parallel, store, summary, _fault())
+    monkeypatch.setattr(analysis, "_MAX_WORK", 6)
+    registers, memory, *_ = _slice_events(*events)
+    assert {reg: {dep[0] for dep in deps} for reg, deps in registers.items()} == {
+        2: {"direct_fault", "addr_dep"}, 3: {"direct_fault", "addr_dep"}}
+    assert sorted((lo, hi) for lo, hi, _ in memory) == [(BASE - 4, BASE - 1), (BASE + 1, BASE + 4)]
+    monkeypatch.setattr(analysis, "_MAX_WORK", 5)
+    with pytest.raises(analysis._Reject, match="slice_capacity"):
+        _slice_events(*events)
 
 
 def _fault_inputs(runs, **inputs):

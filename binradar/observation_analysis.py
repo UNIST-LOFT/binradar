@@ -18,13 +18,15 @@ _REGS = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
          "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15")
 _WIDTHS = (8, 4, 2, 1)
 _MAX_EVENTS = 2_000_000
+_MAX_OBJECTS = 65536
+_MAX_CONFIGURED_LIMIT = 2_147_483_647
 _MAX_BYTES = 16 * 1024 * 1024
 _MAX_SNAPSHOT_PAYLOADS = 4096
 _TRACE_HEADER_FIELDS = {"kind", "schema_version", "architecture", "excluded_global_ranges",
                         "capture_mode"}
 _MAX_SEGMENTS = 65536
 _MAX_SNAPSHOT_SEGMENTS = 4096
-_MAX_SPARSE_REGIONS = 65536 + 2
+_MAX_SPARSE_REGIONS = _MAX_OBJECTS + 2
 _MAX_RETAINED_SPARSE_REGIONS = _MAX_SPARSE_REGIONS * 16
 # One-byte live allocations fit the byte budget; retired metadata is bounded
 # by the native quarantine, not the historical 2048-allocation high-water mark.
@@ -64,11 +66,11 @@ def _ids(value):
     return value
 
 
-def _interval(record, key="addr"):
+def _interval(record, key="addr", minimum=1):
     addr = _integer(record[key])
     # Effect intervals carry no payload. A large mapping change is not a
     # large snapshot; only _parse_regions bounds retained guest bytes.
-    size = _integer(record["size"], 1, _U64)
+    size = _integer(record["size"], minimum, _U64)
     if addr + size > _U64 + 1:
         raise _Reject("malformed_trace")
     return addr, addr + size
@@ -78,7 +80,20 @@ def _canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
-def resolve_snapshot_payloads(records, check=lambda: None) -> list[dict]:
+def _object_region_limits(max_objects: int | None) -> tuple[int, int, int]:
+    # The unconfigured path honors the module constants (including tests that
+    # tighten them), which already encode the default object ceiling.
+    if max_objects is None:
+        return _MAX_REGIONS, _MAX_SPARSE_REGIONS, _MAX_RETAINED_SPARSE_REGIONS
+    objects = _integer(max_objects, 1, _MAX_CONFIGURED_LIMIT)
+    max_sparse_regions = objects + 2
+    max_retained_sparse_regions = max_sparse_regions * 16
+    max_regions = max(_MAX_REGIONS, objects + 2048 + 2)
+    return max_regions, max_sparse_regions, max_retained_sparse_regions
+
+
+def resolve_snapshot_payloads(records, check=lambda: None, *, max_events: int | None = None,
+                              max_objects: int | None = None) -> list[dict]:
     """Normalize schema-2 dense payload references without copying event bodies.
 
     Legacy/normalized lists are returned unchanged. Extended lists retain their
@@ -88,6 +103,9 @@ def resolve_snapshot_payloads(records, check=lambda: None) -> list[dict]:
     Definition storage and logical snapshot bytes have independent existing
     byte limits, so sharing cannot bypass the decoded snapshot budget.
     """
+    max_events = _MAX_EVENTS if max_events is None else _integer(
+        max_events, 1, _MAX_CONFIGURED_LIMIT)
+    max_regions, _, _ = _object_region_limits(max_objects)
     if not isinstance(records, list):
         raise _Reject("malformed_trace")
     header = records[0] if records else None
@@ -100,7 +118,7 @@ def resolve_snapshot_payloads(records, check=lambda: None) -> list[dict]:
                      header["schema_version"] != 2 or
                      set(header) - _TRACE_HEADER_FIELDS - {"snapshot_payloads"}):
         raise _Reject("unsupported_trace_schema")
-    if extended and len(records) > _MAX_EVENTS + 1026 + _MAX_SNAPSHOT_PAYLOADS:
+    if extended and len(records) > max_events + 1026 + _MAX_SNAPSHOT_PAYLOADS:
         raise _Reject("window_overflow")
     payloads = {}
     definition_bytes = logical_bytes = 0
@@ -145,7 +163,7 @@ def resolve_snapshot_payloads(records, check=lambda: None) -> list[dict]:
         if record.get("kind") == "patch":
             seen_patch = True
             regions = record.get("regions")
-            if extended and (not isinstance(regions, list) or len(regions) > _MAX_REGIONS):
+            if extended and (not isinstance(regions, list) or len(regions) > max_regions):
                 raise _Reject("snapshot_capacity" if isinstance(regions, list) else "malformed_trace")
             copied_regions = None
             for region_index, region in enumerate(regions if isinstance(regions, list) else ()):
@@ -402,8 +420,9 @@ class _Visit:
 
 
 def _parse_regions(records, check=lambda: None, *, captured_bytes=0,
-                   segment_count=0, sparse_count=0):
-    if not isinstance(records, list) or len(records) > _MAX_REGIONS:
+                   segment_count=0, sparse_count=0, max_objects: int | None = None):
+    max_regions, max_sparse_regions, max_retained_sparse_regions = _object_region_limits(max_objects)
+    if not isinstance(records, list) or len(records) > max_regions:
         raise _Reject("snapshot_capacity")
     regions = []
     total = captured_bytes
@@ -438,8 +457,8 @@ def _parse_regions(records, check=lambda: None, *, captured_bytes=0,
             visit_segments += len(encoded)
             visit_sparse_regions += 1
             if (segment_count > _MAX_SEGMENTS or visit_segments > _MAX_SNAPSHOT_SEGMENTS or
-                    visit_sparse_regions > _MAX_SPARSE_REGIONS or
-                    sparse_count > _MAX_RETAINED_SPARSE_REGIONS):
+                    visit_sparse_regions > max_sparse_regions or
+                    sparse_count > max_retained_sparse_regions):
                 raise _Reject("snapshot_capacity")
         else:
             encoded = [{"offset": 0, "data": record["data"], "init": record["init"]}]
@@ -582,7 +601,7 @@ def _event(record):
         _integer(record["generation"])
         _ids(record["src"])
         if kind == "alloc":
-            _interval(record)
+            _interval(record, minimum=0)
             if "dst" in record:
                 _integer(record["dst"], maximum=65535)
             if ("old_addr" in record) != ("preserved_size" in record):
@@ -611,7 +630,12 @@ def _event(record):
         raise _Reject("malformed_trace")
 
 
-def _parse_run(run, patch_location, fault_reference, check=lambda: None, *, records=None):
+def _parse_run(run, patch_location, fault_reference, check=lambda: None, *, records=None,
+               max_events=None, max_objects=None):
+    max_events = _MAX_EVENTS if max_events is None else _integer(
+        max_events, 1, _MAX_CONFIGURED_LIMIT)
+    if max_objects is not None:
+        _integer(max_objects, 1, _MAX_CONFIGURED_LIMIT)
     stability_only = run.get("stability_only", False)
     if (type(stability_only) is not bool or (stability_only and run.get("perturb") not in (51, 170))
             or (run.get("perturb") == 51 and not stability_only)):
@@ -627,8 +651,9 @@ def _parse_run(run, patch_location, fault_reference, check=lambda: None, *, reco
     # Reader-normalized and legacy records need no second payload scan. The
     # ordinary event/region validators reject unmarked definitions/references.
     if records and isinstance(records[0], dict) and "snapshot_payloads" in records[0]:
-        records = resolve_snapshot_payloads(records, check)
-    if len(records) > _MAX_EVENTS + 1026:
+        records = resolve_snapshot_payloads(records, check, max_events=max_events,
+                                            max_objects=max_objects)
+    if len(records) > max_events + 1026:
         raise _Reject("window_overflow")
     if (not records or not isinstance(records[0], dict) or
             records[0].get("kind") != "header" or
@@ -713,7 +738,8 @@ def _parse_run(run, patch_location, fault_reference, check=lambda: None, *, reco
             if type(capture_complete) is not bool:
                 raise _Reject("malformed_trace")
             regions = _parse_regions(record["regions"], check, captured_bytes=snapshot_bytes,
-                                     segment_count=snapshot_segments, sparse_count=sparse_regions)
+                                     segment_count=snapshot_segments, sparse_count=sparse_regions,
+                                     max_objects=max_objects)
             if capture_complete and any(region.state == "live" and
                                         region.captured_size != region.size for region in regions):
                 raise _Reject("incomplete_snapshot")
@@ -746,7 +772,7 @@ def _parse_run(run, patch_location, fault_reference, check=lambda: None, *, reco
                 raise _Reject("malformed_event_order")
             _event(record)
             events += 1
-            if events > _MAX_EVENTS:
+            if events > max_events:
                 raise _Reject("window_overflow")
             visits[-1].events.append(record)
             if record["kind"] == "fault":
@@ -774,7 +800,10 @@ def _slice(visit, normals, check=lambda: None):
     events = visit.events
     fault = events[-1]
     registers = defaultdict(set)
-    memory = []
+    # Each live interval has exactly one owner, even across many pages.
+    mem_small = defaultdict(list)
+    mem_multi = []
+    mem_count = 0
     postread = set()
     unresolved = set()
     metadata = []
@@ -785,24 +814,70 @@ def _slice(visit, normals, check=lambda: None):
     def label(role, group, origin, width=8, signed=False):
         return role, group, width, signed, origin
 
+    def add_mem(lo, hi, dep):
+        nonlocal mem_count
+        page = lo >> 12
+        bucket = mem_small[page] if page == (hi - 1) >> 12 else mem_multi
+        bucket.append((lo, hi, dep))
+        mem_count += 1
+
+    def iter_mem():
+        for bucket in mem_small.values():
+            yield from bucket
+        yield from mem_multi
+
+    def take_bucket(bucket, start, end, hits):
+        # Order is immaterial. Swap out hits without copying unaffected spans.
+        i = 0
+        while i < len(bucket):
+            span = bucket[i]
+            if span[0] < end and start < span[1]:
+                if hits is None:
+                    hits = []
+                hits.append(span)
+                bucket[i] = bucket[-1]
+                bucket.pop()
+            else:
+                i += 1
+        return hits
+
+    def take_mem(start, end):
+        # Detach all hits before adding any pre-event bytes (e.g. memmove).
+        nonlocal mem_count
+        hits = None
+        first, last = start >> 12, (end - 1) >> 12
+        if first == last:
+            bucket = mem_small.get(first)
+            if bucket:
+                hits = take_bucket(bucket, start, end, hits)
+                if not bucket:
+                    del mem_small[first]
+        else:
+            pages = range(first, last + 1) if last - first < len(mem_small) else list(mem_small)
+            for page in pages:
+                if first <= page <= last and (bucket := mem_small.get(page)):
+                    hits = take_bucket(bucket, start, end, hits)
+                    if not bucket:
+                        del mem_small[page]
+        if mem_multi:
+            hits = take_bucket(mem_multi, start, end, hits)
+        if hits:
+            mem_count -= len(hits)
+        return hits
+
     for reg in fault["regs"]:
         registers[reg].add(label("direct_fault", "fault", "fault:reg:%d" % reg))
     for field, role in (("addr_regs", "addr_dep"), ("size_regs", "direct_fault")):
         for reg in fault.get(field, ()):
             registers[reg].add(label(role, "fault", "fault:%s:%d" % (field, reg)))
+    reg_work = sum(map(len, registers.values()))
     for index, span in enumerate(fault["mem"]):
         start, end = _interval(span)
-        memory.append((start, end, label("direct_fault", "fault", "fault:mem:%d" % index)))
+        add_mem(start, end, label("direct_fault", "fault", "fault:mem:%d" % index))
     object_label = label("direct_fault", "fault", "fault:object")
     object_pending = "object_id" in fault
     branches = [(i, event) for i, event in enumerate(events) if event["kind"] == "branch"]
     selected = {i for i, _ in branches[-16:]}
-    branch_counts = defaultdict(int)
-    branch_origins = {}
-    for index, event in branches:
-        occurrence = branch_counts[event["pc"]]
-        branch_counts[event["pc"]] += 1
-        branch_origins[index] = "%x:%d" % (event["pc"], occurrence)
     divergences = set()
     for normal in normals:
         other = [event for event in normal.events if event["kind"] == "branch"]
@@ -813,19 +888,55 @@ def _slice(visit, normals, check=lambda: None):
                 divergences.add(i)
                 break
 
-    def add_regs(ids, deps, role=None):
+    branch_counts = defaultdict(int)
+    branch_origins = {}
+    for index, event in branches:
+        pc = event["pc"]
+        if index in selected:
+            branch_origins[index] = "%x:%d" % (pc, branch_counts[pc])
+        branch_counts[pc] += 1
+
+    def pop_reg(reg):
+        nonlocal reg_work
+        deps = registers.pop(reg, None)
+        if deps:
+            reg_work -= len(deps)
+        return deps
+
+    def pop_regs(ids):
+        deps = None
         for reg in ids:
-            for dep in deps:
-                registers[reg].add((role or dep[0], *dep[1:]))
+            prev = pop_reg(reg)
+            if prev:
+                if deps is None:
+                    deps = prev
+                else:
+                    deps.update(prev)
+        return deps
+
+    def add_regs(ids, deps, role=None):
+        nonlocal reg_work
+        if not deps or not ids:
+            return
+        if role:
+            deps = {(role, *dep[1:]) for dep in deps}
+        for reg in ids:
+            current = registers[reg]
+            before = len(current)
+            current.update(deps)
+            reg_work += len(current) - before
 
     def unknown(deps, reason, pc):
         for dep in deps:
             unresolved.add((dep[4], reason, pc))
 
     def lifetime_unknown(deps, addr, size):
+        # (0, 0) means no recovered target, not a one-byte object at zero.
         for dep in deps:
             for reason, pc, spans in lifetime_hazards.get(dep[4], ()):
-                if not spans or any(addr < end and start < addr + size for start, end in spans):
+                if (not spans or
+                        (size and any(addr < end and start < addr + size for start, end in spans)) or
+                        (not size and addr and any(start <= addr < end for start, end in spans))):
                     unknown((dep,), reason, pc)
 
     for index in range(len(events) - 2, -1, -1):
@@ -833,30 +944,69 @@ def _slice(visit, normals, check=lambda: None):
             check()
         event = events[index]
         kind = event["kind"]
-        if kind == "branch" and index in selected:
+        if kind in ("def", "load", "summary", "external_input"):
+            deps = pop_reg(event["dst"])
+            if not deps:
+                continue
+            if kind == "def":
+                if "width" in event or "signed" in event:
+                    deps = {(role, group, event.get("width", width), event.get("signed", signed), origin)
+                            for role, group, width, signed, origin in deps}
+                add_regs(event["src"], deps)
+            elif kind == "load":
+                start, size = event["addr"], event["size"]
+                for role, group, _, _, origin in deps:
+                    add_mem(start, start + size, label(role, group, origin, size, event.get("signed", False)))
+                add_regs(event["addr_regs"], deps, "addr_dep")
+            elif kind == "summary":
+                add_regs(event["src"], deps)
+                for span in event["mem"]:
+                    lo, hi = _interval(span)
+                    for dep in deps:
+                        add_mem(lo, hi, dep)
+            else:
+                postread.update((*dep[:2], "io_state") for dep in deps)
+        elif kind == "parallel_def":
+            # All outputs must be removed before reading aliased inputs.
+            deps = pop_regs(event["dst"])
+            if not deps:
+                continue
+            add_regs(event["src"], deps)
+        elif kind == "branch":
+            if index not in selected:
+                continue
             origin = "branch:" + branch_origins[index]
             group = ("divergence:" if index in divergences else "branch:") + branch_origins[index]
             add_regs(event["src"], {label("control_dep", group, origin)})
         elif kind == "unknown":
-            affected = set()
-            ids = list(registers) if event["all_regs"] else event["regs"]
-            for reg in ids:
-                affected.update(registers.pop(reg, ()))
-            remaining = []
-            spans = [_interval(span) for span in event["mem"]]
-            for lo, hi, dep in memory:
-                if event["all_mem"] or any(lo < end and start < hi for start, end in spans):
-                    affected.add(dep)
-                else:
-                    remaining.append((lo, hi, dep))
-            memory = remaining
+            affected = pop_regs(list(registers) if event["all_regs"] else event["regs"])
+            if mem_count and event["all_mem"]:
+                if affected is None:
+                    affected = set()
+                affected.update(dep for _, _, dep in iter_mem())
+                mem_small.clear()
+                mem_multi.clear()
+                mem_count = 0
+            elif mem_count:
+                for span in event["mem"]:
+                    start = span["addr"]
+                    hits = take_mem(start, start + span["size"])
+                    if hits:
+                        if affected is None:
+                            affected = set()
+                        affected.update(dep for _, _, dep in hits)
+                    if not mem_count:
+                        break
+            if not affected and not event["lifetime"]:
+                continue
             if event["lifetime"]:
-                if event["all_mem"]:
-                    spans = []
+                if affected is None:
+                    affected = set()
+                spans = () if event["all_mem"] else tuple(_interval(span) for span in event["mem"])
                 lifetime_barrier |= not spans
-                hazard = event["reason"], event["pc"], tuple(spans)
+                hazard = event["reason"], event["pc"], spans
                 pending = {dep for deps in registers.values() for dep in deps}
-                pending.update(dep for _, _, dep in memory)
+                pending.update(dep for _, _, dep in iter_mem())
                 if object_pending:
                     pending.add(object_label)
                     if not spans:
@@ -868,86 +1018,72 @@ def _slice(visit, normals, check=lambda: None):
                         lifetime_work += 1
                 # A bounded mapping transition invalidates only intersecting
                 # objects, not every heap lifetime in the visit.
-                for lo, hi, dep in memory:
+                for lo, hi, dep in iter_mem():
                     if any(r.kind == "heap" and lo < r.base + r.size and r.base < hi
                            and (not spans or any(r.base < end and start < r.base + r.size
                                                 for start, end in spans))
                            for r in visit.regions):
                         affected.add(dep)
             unknown(affected, event["reason"], event["pc"])
-        elif kind in ("def", "summary", "parallel_def"):
-            destinations = event["dst"] if kind == "parallel_def" else [event["dst"]]
-            # Remove every output before introducing inputs: aliases refer to
-            # the pre-operation value, never another output's new definition.
-            deps = set()
-            for destination in destinations:
-                deps.update(registers.pop(destination, ()))
-            if kind == "def":
-                deps = {(role, group, event.get("width", width), event.get("signed", signed), origin)
-                        for role, group, width, signed, origin in deps}
-            add_regs(event["src"], deps)
-            if kind == "summary":
-                for span in event["mem"]:
-                    lo, hi = _interval(span)
-                    memory.extend((lo, hi, dep) for dep in deps)
-        elif kind == "external_input":
-            postread.update((*dep[:2], "io_state") for dep in registers.pop(event["dst"], ()))
-        elif kind == "load":
-            deps = registers.pop(event["dst"], set())
-            for role, group, _, _, origin in deps:
-                memory.append((event["addr"], event["addr"] + event["size"],
-                               label(role, group, origin, event["size"], event.get("signed", False))))
-            add_regs(event["addr_regs"], deps, "addr_dep")
         elif kind in ("store", "overwrite", "copy", "sys_read", "alloc"):
+            if not mem_count and kind != "alloc":
+                continue
             start = event["dst_addr"] if kind == "copy" else event["addr"]
             end = start + event["size"]
-            remaining, transferred, preserved = [], set(), []
-            for lo, hi, dep in memory:
+            hits = take_mem(start, end) if mem_count and start < end else None
+            if not hits and kind != "alloc":
+                continue
+            transferred = set() if hits else ()
+            for lo, hi, dep in hits or ():
                 a, b = max(lo, start), min(hi, end)
-                if a >= b:
-                    remaining.append((lo, hi, dep))
-                    continue
                 if lo < a:
-                    remaining.append((lo, a, dep))
+                    add_mem(lo, a, dep)
                 if b < hi:
-                    remaining.append((b, hi, dep))
+                    add_mem(b, hi, dep)
                 if kind == "copy":
                     offset = event["src_addr"] - start
-                    preserved.append((a + offset, b + offset, dep))
+                    add_mem(a + offset, b + offset, dep)
                     transferred.add(dep)
                 elif kind == "alloc" and "old_addr" in event:
                     prefix_end = min(b, start + event["preserved_size"])
                     if a < prefix_end:
                         offset = event["old_addr"] - start
-                        preserved.append((a + offset, prefix_end + offset, dep))
+                        add_mem(a + offset, prefix_end + offset, dep)
                     if prefix_end < b:
                         transferred.add(dep)
                 elif kind == "sys_read":
                     postread.add((*dep[:2], "syscall"))
                 else:
                     transferred.add(dep)
-            memory = remaining + preserved
-            if kind in ("store", "overwrite"):
-                add_regs(event["src"], transferred)
-            add_regs(event.get("addr_regs", []), transferred, "addr_dep")
-            add_regs(event.get("size_regs", []), transferred)
+            if transferred:
+                if kind in ("store", "overwrite"):
+                    add_regs(event["src"], transferred)
+                add_regs(event.get("addr_regs"), transferred, "addr_dep")
+                add_regs(event.get("size_regs"), transferred)
             if kind == "alloc":
-                deps = registers.pop(event.get("dst", -1), set())
+                deps = pop_reg(event.get("dst"))
                 if object_pending and (event["object_id"], event["generation"]) == (
                         fault["object_id"], fault["generation"]):
+                    if deps is None:
+                        deps = set()
                     deps.add(object_label)
                     object_pending = False
-                deps.update(transferred)
-                lifetime_unknown(deps, event["addr"], event["size"])
+                if deps:
+                    deps.update(transferred)
+                else:
+                    deps = transferred
+                lifetime_unknown(deps, start, event["size"])
                 add_regs(event["src"], deps)
-        elif kind == "free" and object_pending and (event["object_id"], event["generation"]) == (
-                fault["object_id"], fault["generation"]):
+        elif kind == "free":
+            if not object_pending or (event["object_id"], event["generation"]) != (
+                    fault["object_id"], fault["generation"]):
+                continue
             add_regs(event["src"], {object_label}, "addr_dep")
-        if len(memory) + sum(map(len, registers.values())) + len(unresolved) + lifetime_work > _MAX_WORK:
+        if mem_count + reg_work + len(unresolved) + lifetime_work > _MAX_WORK:
             raise _Reject("slice_capacity")
     for reg in list(registers):
         if reg >= 16:
-            deps = registers.pop(reg)
+            deps = pop_reg(reg)
             if reg in visit.harmless_live_ins:
                 continue
             reason = ("undefined_scratch_dependency" if reg < visit.hidden_base else
@@ -957,6 +1093,7 @@ def _slice(visit, normals, check=lambda: None):
             unknown(deps, reason, fault["pc"])
         elif (region := visit.region(visit.regs[reg])) is not None:
             lifetime_unknown(registers[reg], region.base, region.size)
+    memory = list(iter_mem())
     for lo, hi, dep in memory:
         if dep[4] not in lifetime_hazards or not visit.pointer_leaf(lo, hi - lo):
             continue
@@ -1312,6 +1449,7 @@ def _separation(visits, values, indexes):
 def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                       patch_location: int, fault_reference: int,
                       max_slots: int = 64, require_stability: bool = False,
+                      max_events: int | None = None, max_objects: int | None = None,
                       allocator_returns: set[int] | None = None,
                       deadline: float | None = None,
                       checkpoint: Callable[[dict], None] | None = None) -> dict:
@@ -1352,6 +1490,10 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
     _integer(patch_location)
     _integer(fault_reference)
     _integer(max_slots, maximum=64)
+    if max_events is not None:
+        _integer(max_events, 1, _MAX_CONFIGURED_LIMIT)
+    if max_objects is not None:
+        _integer(max_objects, 1, _MAX_CONFIGURED_LIMIT)
     if (not isinstance(artifact_orig_sha256, str) or len(artifact_orig_sha256) != 64 or
             any(c not in "0123456789abcdefABCDEF" for c in artifact_orig_sha256)):
         raise ValueError("artifact_orig_sha256 must be a SHA-256 hex digest")
@@ -1450,7 +1592,8 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
             else:
                 records = run.get("records")
             try:
-                parsed = _parse_run(run, patch_location, fault_reference, check, records=records)
+                parsed = _parse_run(run, patch_location, fault_reference, check, records=records,
+                                    max_events=max_events, max_objects=max_objects)
                 if records[-1].get("stopped_at_finding"):
                     limited("stopped_at_finding", case_id=case, perturb=perturb)
                 if perturb == 51:
@@ -1826,7 +1969,8 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
         if not isinstance(records, list):
             raise _Reject("malformed_trace")
         if records and isinstance(records[0], dict) and "snapshot_payloads" in records[0]:
-            records = resolve_snapshot_payloads(records, check)
+            records = resolve_snapshot_payloads(records, check, max_events=max_events,
+                                                max_objects=max_objects)
         window = []
         collecting = False
         for index in range(1, len(records) - 1):

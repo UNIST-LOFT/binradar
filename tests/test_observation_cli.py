@@ -1289,6 +1289,31 @@ def test_trace_reader_bounds_decompressed_bytes_across_members(tmp_path, monkeyp
         _read_trace(trace, trace.stat().st_size)
 
 
+@pytest.mark.parametrize("reload", [False, True])
+def test_configured_decompressed_limit_bounds_read_and_reload(tmp_path, monkeypatch, reload):
+    import gzip
+    from binradar import plan_observations as planner
+
+    payload = (b'{"kind":"header","schema_version":2}\n'
+               b'{"kind":"patch","pc":4096,"padding":"' + b'x' * 1024 + b'"}\n'
+               b'{"kind":"end","status":"ok"}\n')
+    path = tmp_path / "trace.jsonl"
+    size = path.write_bytes(gzip.compress(payload))
+
+    def read(limit):
+        if reload:
+            return planner._records_loader(
+                path, size, result=0, patch_location=4096, target_pc=4097, outcome="normal",
+                stability_only=False, excluded_global_ranges=[], max_decompressed_bytes=limit)()
+        return _read_trace(path, size, max_decompressed_bytes=limit)[0]
+
+    monkeypatch.setattr(planner, "_MAX_DECOMPRESSED_TRACE_BYTES", 64)
+    assert read(len(payload))[1]["pc"] == 4096
+    monkeypatch.setattr(planner, "_MAX_DECOMPRESSED_TRACE_BYTES", len(payload) * 2)
+    with pytest.raises(AnalysisError, match="decompressed byte budget"):
+        read(len(payload) - 1)
+
+
 def test_pair_leases_account_private_buffers_and_preserve_admitted_partner(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     import threading
@@ -1500,16 +1525,57 @@ def test_representative_supplied_target_survives_later_unrelated_signal(
     assert not any(row["code"] == "native_fault_reference_mismatch" for row in plan["diagnostics"])
 
 
-@pytest.mark.parametrize("seconds", ["0", "-1", "nan", "inf", "3601"])
-def test_cli_rejects_invalid_total_budget(tmp_path, seconds):
+def _assert_invalid_observation_options(tmp_path, *options):
     from binradar.plan_observations import main
 
+    output = tmp_path / "plan"
     with pytest.raises(SystemExit) as error:
         main(["--binary", "unused", "--patch-location", "0x401000", "--fault-reference", "0x401010",
-              "--crash-input", "unused", "--normal-input", "unused", "--timeout", seconds,
-              "--output-dir", str(tmp_path / "plan")])
+              "--crash-input", "unused", "--normal-input", "unused", "--output-dir", str(output), *options])
     assert error.value.code == 2
-    assert not (tmp_path / "plan").exists()
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("seconds", ["0", "-1", "nan", "inf", "3601"])
+def test_cli_rejects_invalid_total_budget(tmp_path, seconds):
+    _assert_invalid_observation_options(tmp_path, "--timeout", seconds)
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_cli_requires_existing_config_file(tmp_path, directory):
+    path = tmp_path / "config.env"
+    if directory:
+        path.mkdir()
+    _assert_invalid_observation_options(tmp_path, "--config", str(path))
+
+
+_NATIVE_LIMITS = ("max_events", "max_objects", "max_shadow_bytes")
+_TRACE_LIMITS = ("total_trace_bytes", "max_decompressed_trace_bytes")
+
+
+@pytest.mark.parametrize("source", ["config", "cli"])
+@pytest.mark.parametrize("field,value", [
+    *(("case_timeout", value) for value in ("", "nan", "inf", "0", "-1")),
+    *((field, value) for field in _NATIVE_LIMITS + _TRACE_LIMITS
+      for value in ("", "0", "-1", "1.5", "0x10")),
+    *((field, "2147483648") for field in _NATIVE_LIMITS),
+    *((field, str(64 * 1024**3 + 1)) for field in _TRACE_LIMITS),
+    ("total_trace_bytes", "32767"),
+])
+def test_invalid_observation_limits_fail_before_output(tmp_path, source, field, value):
+    if source == "config":
+        config = tmp_path / "config.env"
+        config.write_text(f'BINRADAR_OBS_{field.upper()}="{value}"\n')
+        _assert_invalid_observation_options(tmp_path, "--config", str(config))
+    else:
+        _assert_invalid_observation_options(tmp_path, "--" + field.replace("_", "-"), value)
+
+
+@pytest.mark.parametrize("field", _NATIVE_LIMITS + _TRACE_LIMITS)
+def test_config_integer_limits_require_unsigned_decimal(tmp_path, field):
+    config = tmp_path / "config.env"
+    config.write_text(f"BINRADAR_OBS_{field.upper()}=+10\n")
+    _assert_invalid_observation_options(tmp_path, "--config", str(config))
 
 
 @pytest.fixture
@@ -1523,15 +1589,16 @@ def synthetic_collection(tmp_path, monkeypatch):
         entry = ELFFile(stream).header["e_entry"]
     symbols = {"patch_site": entry, "fault_site": entry + 1}
     execute = planner._run_worker
-    budgets, admitted = [], []
+    budgets, admitted, analyzed = [], [], []
     trace_budget = planner._TraceBudget
 
     class TrackedBudget(trace_budget):
-        def __init__(self, scratches):
-            super().__init__(scratches)
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
             budgets.append(self)
 
     def analyze(runs, **kwargs):
+        analyzed.append(kwargs)
         for run in runs:
             assert run["records_loader"]()[-1]["status"] == "ok"
             admitted.append((run["case_id"], run["perturb"]))
@@ -1548,12 +1615,13 @@ def synthetic_collection(tmp_path, monkeypatch):
     monkeypatch.setattr(planner, "_MAX_TRACE_BYTES", 1024 * 1024)
 
     def run(hook, *, workers=2, case_timeout=None, timeout=3, extra=0, probe=None, concrete=False,
-            require_stability=True):
+            require_stability=True, extra_args=()):
         command = _command(tmp_path, binary, symbols, require_stability=require_stability)[3:]
         command[-1] = str(timeout)
         command += ["--workers", str(workers)]
         if case_timeout is not None:
             command += ["--case-timeout", str(case_timeout)]
+        command += list(extra_args)
         if concrete:
             from binradar import binradar_verifier as verifier
 
@@ -1612,7 +1680,145 @@ def synthetic_collection(tmp_path, monkeypatch):
         assert budget.retained == sum(path.stat().st_size for path in (tmp_path / "plan/traces").glob("*.jsonl"))
         return status, plan, admitted
 
+    run.budgets, run.analyzed = budgets, analyzed
     return run, execute
+
+
+@pytest.mark.parametrize("workers,overrides", [
+    (1, {}), (4, {}), (2, {"max_events": 23, "case_timeout": 0.75}),
+    (2, {"case_timeout": 1.25, "max_events": 42, "max_objects": 17, "max_shadow_bytes": 8192,
+         "total_trace_bytes": 4_000_000, "max_decompressed_trace_bytes": 2048}),
+])
+def test_collection_uses_config_and_explicit_overrides(
+        tmp_path, synthetic_collection, monkeypatch, workers, overrides):
+    from binradar import plan_observations as planner
+
+    run, _ = synthetic_collection
+    config = tmp_path / "config.env"
+    config.write_text('''# Subject settings are not planner defaults.
+POC_INPUT="other input"
+BINARY=elsewhere
+GUIX_SPEC='other package'
+BINRADAR_QEMU_EXEC_TIMEOUT=99
+BINRADAR_AFL_EXEC_TIMEOUT=77
+
+BINRADAR_OBS_CASE_TIMEOUT="1.5"
+BINRADAR_OBS_MAX_EVENTS='2000001'
+BINRADAR_OBS_MAX_OBJECTS=100000
+BINRADAR_OBS_MAX_SHADOW_BYTES=16777216
+BINRADAR_OBS_TOTAL_TRACE_BYTES="2147483648"
+BINRADAR_OBS_MAX_DECOMPRESSED_TRACE_BYTES=4096
+''')
+    limits = {"max_events": 2_000_001, "max_objects": 100_000, "max_shadow_bytes": 16_777_216,
+              "total_trace_bytes": 1 << 31, "max_decompressed_trace_bytes": 4096, **overrides}
+    timeout = limits.pop("case_timeout", 1.5)
+    args = ["--config", str(config)]
+    for field, value in overrides.items():
+        args.extend(["--" + field.replace("_", "-"), str(value)])
+    # Every trace exceeds this default, including those reloaded by the analyzer.
+    monkeypatch.setattr(planner, "_MAX_DECOMPRESSED_TRACE_BYTES", 64)
+    ceiling = min(2_147_483_647, limits["total_trace_bytes"] // workers)
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        assert 0 < allowance <= timeout
+        for field in _NATIVE_LIMITS:
+            assert environment["BINRADAR_OBS_" + field.upper()] == str(limits[field])
+        trace_limit = environment["BINRADAR_OBS_MAX_TRACE_BYTES"]
+        assert len(trace_limit) == 10 and trace_limit.isdecimal() and 0 < int(trace_limit) <= ceiling
+        if environment["BINRADAR_OBS_MODE"] == "oracle":
+            assert trace_limit == f"{ceiling:010d}"
+        return publish()
+
+    status, plan, admitted = run(worker, probe=worker, workers=workers, extra=1,
+                                 require_stability=False, extra_args=args)
+    assert status == 0 and len(admitted) == 4, plan
+    collection = plan["collection"]
+    assert collection["config"] == str(config)
+    assert collection["case_timeout_seconds"] == collection["first_pass_seconds"] == timeout
+    assert {key: collection[key] for key in limits} == limits
+    assert run.budgets[0].limit == limits["total_trace_bytes"]
+    analysis, = run.analyzed
+    assert analysis["max_events"] == limits["max_events"]
+    assert analysis["max_objects"] == limits["max_objects"]
+
+
+def test_config_case_timeout_disables_paired_retry(tmp_path, synthetic_collection):
+    run, _ = synthetic_collection
+    config = tmp_path / "config.env"
+    config.write_text("BINRADAR_OBS_CASE_TIMEOUT=1.5\n")
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        assert 0 < allowance <= 1.5
+        if environment["BINRADAR_OBS_MODE"] == "full":
+            raise subprocess.TimeoutExpired("target", allowance)
+        return publish()
+
+    status, plan, _ = run(worker, probe=worker, extra_args=["--config", str(config)])
+    collection = plan["collection"]
+    assert status == 0 and collection["retry_pass_seconds"] is None
+    target, normal = collection["cases"]
+    assert target["reason"] == "timeout" and normal["status"] == "complete"
+    assert [attempt["pass"] for attempt in target["attempts"]] == [1, 1]
+
+
+def test_config_decompressed_limit_excludes_oversized_case(tmp_path, synthetic_collection):
+    import gzip
+
+    run, _ = synthetic_collection
+    config = tmp_path / "config.env"
+    config.write_text("BINRADAR_OBS_MAX_DECOMPRESSED_TRACE_BYTES=1024\n")
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        result = publish()
+        if environment["BINRADAR_OBS_MODE"] == "snapshot":
+            path = scratch / "trace.jsonl"
+            path.write_bytes(gzip.compress(b" " * 1024 + path.read_bytes()))
+        return result
+
+    status, plan, admitted = run(worker, require_stability=False, extra_args=["--config", str(config)])
+    assert status == 0 and admitted == [("target_crash:0", 85)]
+    normal = plan["collection"]["cases"][1]
+    assert normal["status"] == "excluded" and "decompressed byte budget" in normal["attempts"][0]["detail"]
+
+
+def test_config_trace_exhaustion_reports_collection_limit(tmp_path, synthetic_collection):
+    run, _ = synthetic_collection
+    config = tmp_path / "config.env"
+    config.write_text("BINRADAR_OBS_TOTAL_TRACE_BYTES=32768\n")
+
+    def probe(scratch, environment, allowance, prefix, publish):
+        assert environment["BINRADAR_OBS_MAX_TRACE_BYTES"] == "0000032768"
+        return publish()  # Retaining the probe leaves less than one minimum lease.
+
+    status, plan, admitted = run(probe, probe=probe, workers=1, require_stability=False,
+                                 extra_args=["--config", str(config)])
+    assert status == 0 and not admitted
+    diagnostic, = [row for row in plan["diagnostics"] if row["code"] == "collection_trace_capacity_exhausted"]
+    assert diagnostic["limit_bytes"] == run.budgets[0].limit == 32768
+    assert diagnostic["retained_bytes"] > 0
+
+
+@pytest.mark.parametrize("later_target", [False, True])
+def test_no_complete_target_ignores_normal_capture_failure(synthetic_collection, later_target):
+    run, _ = synthetic_collection
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        if prefix.name == "0000-085":
+            raise subprocess.TimeoutExpired("first target", allowance)
+        failure = ("window_overflow" if environment["BINRADAR_OBS_MODE"] == "full"
+                   else "object-metadata-capacity")
+        (scratch / "trace.jsonl").write_text(
+            '{"kind":"header","schema_version":2}\n' + json.dumps({"kind": "end", "status": failure}) + "\n")
+        return 0
+
+    status, plan, admitted = run(worker, workers=1, require_stability=False, extra=int(later_target))
+    assert status == 0 and not admitted
+    cases = plan["collection"]["cases"]
+    assert cases[0]["reason"] == "timeout" and "capture_status" not in cases[0]["attempts"][0]
+    assert cases[1]["attempts"][0]["capture_status"] == "object-metadata-capacity"
+    if later_target:
+        assert cases[2]["attempts"][0]["capture_status"] == "window_overflow"
+    assert plan["analysis_status"] == ("window_overflow" if later_target else "missing_target_crash")
 
 
 @pytest.mark.parametrize('defect', ['none', 'missing', 'different', 'signal', 'incomplete'])

@@ -28,11 +28,17 @@ import sbsv
 from elftools.common.exceptions import ELFError
 from elftools.elf.elffile import ELFFile
 
-from . import binradar_verifier as verifier, paths
+from . import binradar_config, binradar_utils, binradar_verifier as verifier, paths
 from .observation_analysis import _Reject, plan_observations, resolve_snapshot_payloads
 
+_MAX_NATIVE_TRACE_BYTES = 2_147_483_647
 _MAX_TRACE_BYTES = 256 * 1024 * 1024
 _MAX_DECOMPRESSED_TRACE_BYTES = 256 * 1024 * 1024
+_MAX_CONFIGURED_TRACE_BYTES = 64 * 1024 * 1024 * 1024
+_MAX_CONFIGURED_LIMIT = 2_147_483_647
+_DEFAULT_MAX_EVENTS = 2_000_000
+_DEFAULT_MAX_OBJECTS = 65_536
+_DEFAULT_MAX_SHADOW_BYTES = 8 * 1024 * 1024
 _MAX_PARTNER_TRACE_BYTES = 16 * 1024 * 1024
 _MIN_NATIVE_TRACE_BYTES = 32 * 1024
 _MIN_TRACE_LEASE_BYTES = 4 * _MIN_NATIVE_TRACE_BYTES
@@ -45,6 +51,14 @@ _FIRST_PASS_SECONDS = 60.0
 _RETRY_PASS_SECONDS = 300.0
 _TELEMETRY_KINDS = frozenset({"start", "patch", "finding_candidate", "finding_admitted",
                               "refusal", "finish", "published"})
+_OBS_CONFIG_FIELDS = {
+    "BINRADAR_OBS_CASE_TIMEOUT": ("case_timeout", "timeout"),
+    "BINRADAR_OBS_MAX_EVENTS": ("max_events", "bounded"),
+    "BINRADAR_OBS_MAX_OBJECTS": ("max_objects", "bounded"),
+    "BINRADAR_OBS_MAX_SHADOW_BYTES": ("max_shadow_bytes", "bounded"),
+    "BINRADAR_OBS_TOTAL_TRACE_BYTES": ("total_trace_bytes", "trace"),
+    "BINRADAR_OBS_MAX_DECOMPRESSED_TRACE_BYTES": ("max_decompressed_trace_bytes", "trace"),
+}
 
 
 class AnalysisError(ValueError):
@@ -287,9 +301,9 @@ class _TraceBudget:
     Refusing a new pair never revokes another pair's allowance or kills its worker.
     """
 
-    def __init__(self, scratches: list[Path]):
-        self.limit = _MAX_TRACE_BYTES
-        self.worker_limit = self.limit // len(scratches)
+    def __init__(self, scratches: list[Path], limit: int | None = None):
+        self.limit = _MAX_TRACE_BYTES if limit is None else limit
+        self.worker_limit = min(self.limit // len(scratches), _MAX_NATIVE_TRACE_BYTES)
         self.retained = 0
         self.reserved = 0
         self.exhausted = False
@@ -534,11 +548,14 @@ def _run_worker(command: list[str], scratch: Path, environment: dict[str, str],
     return result
 
 
-def _read_trace(path: Path, remaining: int) -> tuple[list[dict], int]:
+def _read_trace(path: Path, remaining: int, *, max_decompressed_bytes: int | None = None,
+                max_events: int | None = None,
+                max_objects: int | None = None) -> tuple[list[dict], int]:
+    decoded_limit = _MAX_DECOMPRESSED_TRACE_BYTES if max_decompressed_bytes is None else max_decompressed_bytes
     if not path.is_file() or path.is_symlink():
         raise AnalysisError("tracer did not publish analysis trace")
     size = path.stat().st_size
-    if size > min(remaining, _MAX_TRACE_BYTES):
+    if size > min(remaining, _MAX_NATIVE_TRACE_BYTES):
         raise AnalysisError("analysis trace compressed byte budget exceeded")
     records = []
     decoded = 0
@@ -548,19 +565,26 @@ def _read_trace(path: Path, remaining: int) -> tuple[list[dict], int]:
             raw.seek(0)
             stream = gzip.GzipFile(fileobj=raw) if compressed else raw
             try:
+                carry = b""
+                loads = orjson.loads
+                append = records.append
                 while True:
-                    line = stream.readline(_MAX_DECOMPRESSED_TRACE_BYTES - decoded + 1)
-                    if not line:
+                    chunk = stream.read(min(1024 * 1024, decoded_limit - decoded + 1))
+                    if not chunk:
                         break
-                    decoded += len(line)
-                    if decoded > _MAX_DECOMPRESSED_TRACE_BYTES:
+                    decoded += len(chunk)
+                    if decoded > decoded_limit:
                         raise AnalysisError("analysis trace decompressed byte budget exceeded")
-                    if not line.endswith(b"\n"):
-                        raise AnalysisError("truncated trace record")
-                    record = orjson.loads(line)
-                    if not isinstance(record, dict):
-                        raise AnalysisError("invalid trace record")
-                    records.append(record)
+                    data = carry + chunk if carry else chunk
+                    lines = data.split(b"\n")
+                    carry = lines.pop()
+                    for line in lines:
+                        record = loads(line)
+                        if not isinstance(record, dict):
+                            raise AnalysisError("invalid trace record")
+                        append(record)
+                if carry:
+                    raise AnalysisError("truncated trace record")
             finally:
                 if compressed:
                     stream.close()
@@ -571,10 +595,53 @@ def _read_trace(path: Path, remaining: int) -> tuple[list[dict], int]:
             or records[-1].get("kind") != "end"):
         raise AnalysisError("incomplete/unsupported native analysis trace")
     try:
-        records = resolve_snapshot_payloads(records)
+        records = resolve_snapshot_payloads(records, max_events=max_events,
+                                            max_objects=max_objects)
     except _Reject as error:
         raise AnalysisError(f"invalid snapshot payloads: {error.code}") from error
     return records, remaining - size
+
+
+def _read_trace_configured(path: Path, remaining: int, *, max_decompressed_bytes: int | None,
+                           max_events: int | None,
+                           max_objects: int | None) -> tuple[list[dict], int]:
+    # Omit values identical to the reader defaults so two-argument test
+    # monkeypatches remain effective for ordinary default-limit collection.
+    options = {}
+    if max_decompressed_bytes is not None:
+        options["max_decompressed_bytes"] = max_decompressed_bytes
+    if max_events is not None and max_events != _DEFAULT_MAX_EVENTS:
+        options["max_events"] = max_events
+    if max_objects is not None and max_objects != _DEFAULT_MAX_OBJECTS:
+        options["max_objects"] = max_objects
+    if not options:
+        return _read_trace(path, remaining)
+    return _read_trace(path, remaining, **options)
+
+
+def _load_observation_config(path: Path) -> dict[str, object]:
+    """Resolve only the supported BINRADAR_OBS_* subject limits."""
+    if not path.is_file():
+        raise ValueError(f"observation config is not a file: {path}")
+    try:
+        environment = binradar_utils.load_env(str(path))
+    except (OSError, UnicodeError) as error:
+        raise ValueError(f"cannot read observation config {path}: {error}") from error
+    resolved: dict[str, object] = {}
+    for key, (field, kind) in _OBS_CONFIG_FIELDS.items():
+        if key not in environment:
+            continue
+        value = environment[key]
+        if kind == "timeout":
+            resolved[field] = binradar_utils.parse_positive_timeout(key, value)
+            continue
+        maximum = _MAX_CONFIGURED_LIMIT if kind == "bounded" else _MAX_CONFIGURED_TRACE_BYTES
+        parsed = binradar_config.parse_bounded_unsigned_decimal(key, value, maximum)
+        minimum = _MIN_NATIVE_TRACE_BYTES if field == "total_trace_bytes" else 1
+        if parsed < minimum:
+            raise ValueError(f"{key} must be at least {minimum}")
+        resolved[field] = parsed
+    return resolved
 
 
 def _replay_fault(records: list[dict], result: int | None, patch_location: int,
@@ -660,7 +727,10 @@ def _completed_snapshot_miss(records: list[dict], result: int) -> bool:
 
 
 def _records_loader(path: Path, allowance: int, *, result: int | None, patch_location: int,
-                    target_pc: int, outcome: str, stability_only: bool, excluded_global_ranges):
+                    target_pc: int, outcome: str, stability_only: bool, excluded_global_ranges,
+                    max_decompressed_bytes: int | None = None,
+                    max_events: int | None = None,
+                    max_objects: int | None = None):
     """Keep compressed evidence, never a closure over decoded event lists."""
     def identity():
         if path.is_symlink() or not path.is_file():
@@ -676,7 +746,9 @@ def _records_loader(path: Path, allowance: int, *, result: int | None, patch_loc
 
     def load():
         verify()
-        records, _ = _read_trace(path, allowance)
+        records, _ = _read_trace_configured(
+            path, allowance, max_decompressed_bytes=max_decompressed_bytes,
+            max_events=max_events, max_objects=max_objects)
         if identity() != admitted:
             records.clear()
             raise _SharedFailure("retained analysis trace changed during loading")
@@ -761,7 +833,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
         plan["inputs"].append({"case_id": case["case_id"], "outcome": case["outcome"],
                                "sha256": copied, "path": str(destination.relative_to(output))})
     tracer = str(Path(paths.TRACER_BIN).resolve(strict=True))
-    runs, capture_failures = [], []
+    runs, target_capture_failures = [], []
     collection = plan["collection"]
     collection["status"] = "collecting"
     with tempfile.TemporaryDirectory(prefix="binradar-observations-") as temporary:
@@ -790,7 +862,8 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
             plt.write_text("")
         plt_bytes = plt.read_bytes()
         (output / "plt_info.txt").write_bytes(plt_bytes)
-        trace_budget = _TraceBudget(scratches)
+        trace_budget = (_TraceBudget(scratches) if args.total_trace_bytes is None
+                        else _TraceBudget(scratches, limit=args.total_trace_bytes))
         arguments = [arg.replace("@@", "input") for arg in invocation]
 
         def replay(scratch, case, perturb, prefix, attempt, allowance, reference, lease, oracle=False,
@@ -816,7 +889,9 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                                BINRADAR_OBS_TRACE_FILE=str(scratch / "trace.jsonl"),
                                BINRADAR_OBS_DIAGNOSTICS_FILE=str(scratch / "diagnostics.jsonl"),
                                BINRADAR_OBS_MAX_EVENTS=str(args.max_events),
-                               BINRADAR_OBS_MAX_TRACE_BYTES=f"{trace_allowance:09d}",
+                               BINRADAR_OBS_MAX_OBJECTS=str(args.max_objects),
+                               BINRADAR_OBS_MAX_SHADOW_BYTES=str(args.max_shadow_bytes),
+                               BINRADAR_OBS_MAX_TRACE_BYTES=f"{trace_allowance:010d}",
                                BINRADAR_OBS_FAULT_PC=hex(reference),
                                BINRADAR_OBS_MODE=mode,
                                BINRADAR_OBS_STOP_AT_FINDING=stop_mode,
@@ -851,7 +926,10 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                             or _sha256(scratch / "input") != case["sha256"]):
                         raise _SharedFailure("guest modified original/input during analysis")
                 try:
-                    records, _ = _read_trace(source, trace_allowance)
+                    records, _ = _read_trace_configured(
+                        source, trace_allowance,
+                        max_decompressed_bytes=args.max_decompressed_trace_bytes,
+                        max_events=args.max_events, max_objects=args.max_objects)
                 except AnalysisError as error:
                     if timeout_error is not None:
                         raise timeout_error from error
@@ -944,10 +1022,13 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                     attempt["status"] = "complete"
                 if oracle:
                     return None, fault
-                loader = _records_loader(destination, trace_allowance, result=result,
-                                         patch_location=args.patch_location, target_pc=reference,
-                                         outcome=case["outcome"], stability_only=stability_only,
-                                         excluded_global_ranges=excluded_global_ranges)
+                loader = _records_loader(
+                    destination, trace_allowance, result=result,
+                    patch_location=args.patch_location, target_pc=reference,
+                    outcome=case["outcome"], stability_only=stability_only,
+                    excluded_global_ranges=excluded_global_ranges,
+                    max_decompressed_bytes=args.max_decompressed_trace_bytes,
+                    max_events=args.max_events, max_objects=args.max_objects)
                 records.clear()
                 return loader, fault
             except BaseException as error:
@@ -1394,8 +1475,10 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                 plan["diagnostics"].extend(sorted(case_diagnostics.get(index, ()),
                                                    key=lambda diagnostic: (diagnostic.get("pass", 1),
                                                                            diagnostic.get("perturb", 0))))
-                capture_failures.extend(attempt["capture_status"] for attempt in states[index]["attempts"]
-                                        if "capture_status" in attempt)
+                if states[index]["outcome"] == "target_crash":
+                    target_capture_failures.extend(
+                        attempt["capture_status"] for attempt in states[index]["attempts"]
+                        if "capture_status" in attempt)
             completed.clear()
             if trace_budget.exhausted:
                 collection["status"] = "trace_capacity_exhausted"
@@ -1405,7 +1488,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                 plan["diagnostics"].append({"code": "collection_trace_capacity_exhausted",
                                             "completed_cases": counts["completed"],
                                             "retained_bytes": trace_budget.retained,
-                                            "limit_bytes": _MAX_TRACE_BYTES})
+                                            "limit_bytes": trace_budget.limit})
             else:
                 collection["status"] = "budget_exhausted" if budget.collection_remaining() <= 0 else "complete"
     if collection["status"] == "budget_exhausted":
@@ -1418,7 +1501,8 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
         raise AnalysisError("concrete producer changed during observation planning")
     budget.phase = "analysis"
     if not any(run["outcome"] == "target_crash" for run in runs):
-        plan["analysis_status"] = capture_failures[0] if capture_failures else "missing_target_crash"
+        plan["analysis_status"] = (target_capture_failures[0] if target_capture_failures
+                                   else "missing_target_crash")
         plan["diagnostics"].append({"code": "insufficient_complete_cases"})
     else:
         from .observation_plan import _allocator_routes
@@ -1444,6 +1528,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                                      patch_location=args.patch_location, fault_reference=reference,
                                      max_slots=args.max_slots, allocator_returns=allocator_returns,
                                      require_stability=args.require_stability,
+                                     max_events=args.max_events, max_objects=args.max_objects,
                                      deadline=budget.expires - min(.1, budget.seconds / 100),
                                      checkpoint=checkpoint)
         checkpoint(analysis)
@@ -1482,23 +1567,57 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--require-stability", action="store_true",
                         help="require paired seed 85 and 170 (51 after a site miss), with timeout retries; "
                              "default: one seed-85 pass per case")
+    parser.add_argument("--config", type=Path,
+                        help="subject config.env providing BINRADAR_OBS_* limits")
     parser.add_argument("--case-timeout", type=float,
                         help="hard seconds per input within the total budget (default: 60 per seed); "
                              "explicit values also cap the probe, cover both seeds in paired mode "
                              "and disable the paired 300-second per-seed retry")
-    parser.add_argument("--max-events", type=int, default=2000000)
+    parser.add_argument("--max-events", type=int)
+    parser.add_argument("--max-objects", type=int)
+    parser.add_argument("--max-shadow-bytes", type=int)
+    parser.add_argument("--total-trace-bytes", type=int)
+    parser.add_argument("--max-decompressed-trace-bytes", type=int)
     parser.add_argument("--max-slots", type=int, default=64)
     args = parser.parse_args(argv)
     if args.concrete_run and (args.crash_input or args.normal_input):
         parser.error("use a concrete run or explicit inputs, not both")
     if not args.concrete_run and not args.crash_input:
         parser.error("at least one crash input is required")
+    try:
+        configured = (_load_observation_config(args.config)
+                      if args.config is not None else {})
+    except ValueError as error:
+        parser.error(str(error))
+    if args.case_timeout is None:
+        args.case_timeout = configured.get("case_timeout")
+    if args.max_events is None:
+        args.max_events = configured.get("max_events", _DEFAULT_MAX_EVENTS)
+    if args.max_objects is None:
+        args.max_objects = configured.get("max_objects", _DEFAULT_MAX_OBJECTS)
+    if args.max_shadow_bytes is None:
+        args.max_shadow_bytes = configured.get("max_shadow_bytes", _DEFAULT_MAX_SHADOW_BYTES)
+    if args.total_trace_bytes is None:
+        args.total_trace_bytes = configured.get("total_trace_bytes")
+    if args.max_decompressed_trace_bytes is None:
+        args.max_decompressed_trace_bytes = configured.get("max_decompressed_trace_bytes")
     if (not math.isfinite(args.timeout) or args.timeout <= 0 or args.timeout > 3600
             or (args.case_timeout is not None and
-                (not math.isfinite(args.case_timeout) or args.case_timeout <= 0))
+                (not isinstance(args.case_timeout, (int, float))
+                 or not math.isfinite(args.case_timeout) or args.case_timeout <= 0))
             or args.workers < 1
-            or not 1 <= args.max_events <= 2000000 or not 1 <= args.max_slots <= 64):
-        parser.error("invalid timeout/worker/event/slot budget")
+            or type(args.max_events) is not int or not 1 <= args.max_events <= _MAX_CONFIGURED_LIMIT
+            or type(args.max_objects) is not int or not 1 <= args.max_objects <= _MAX_CONFIGURED_LIMIT
+            or type(args.max_shadow_bytes) is not int
+            or not 1 <= args.max_shadow_bytes <= _MAX_CONFIGURED_LIMIT
+            or (args.total_trace_bytes is not None and
+                (type(args.total_trace_bytes) is not int
+                 or not _MIN_NATIVE_TRACE_BYTES <= args.total_trace_bytes <= _MAX_CONFIGURED_TRACE_BYTES))
+            or (args.max_decompressed_trace_bytes is not None and
+                (type(args.max_decompressed_trace_bytes) is not int
+                 or not 1 <= args.max_decompressed_trace_bytes <= _MAX_CONFIGURED_TRACE_BYTES))
+            or not 1 <= args.max_slots <= 64):
+        parser.error("invalid timeout/worker/event/object/shadow/trace/slot budget")
     output = args.output_dir.absolute()
     try:
         output.mkdir(parents=True, mode=0o700, exist_ok=False)
@@ -1512,7 +1631,17 @@ def main(argv: list[str] | None = None) -> int:
             "diagnostics": [], "rejected_candidates": [],
             "alloc_hooks": [], "slots": [], "cooccurrence_groups": [],
             "collection": {"timeout_seconds": args.timeout, "workers": args.workers,
-                           "case_timeout_seconds": args.case_timeout, "cases": []}}
+                           "case_timeout_seconds": args.case_timeout,
+                           "config": str(args.config.absolute()) if args.config is not None else None,
+                           "max_events": args.max_events,
+                           "max_objects": args.max_objects,
+                           "max_shadow_bytes": args.max_shadow_bytes,
+                           "total_trace_bytes": (args.total_trace_bytes if args.total_trace_bytes is not None
+                                                 else _MAX_TRACE_BYTES),
+                           "max_decompressed_trace_bytes": (
+                               args.max_decompressed_trace_bytes if args.max_decompressed_trace_bytes is not None
+                               else _MAX_DECOMPRESSED_TRACE_BYTES),
+                           "cases": []}}
     budget = _Budget(args.timeout)
     plan["collection"].update(status="not_started", analysis_reserve_seconds=budget.analysis_reserve,
                               budget_seconds=args.timeout - budget.analysis_reserve,
