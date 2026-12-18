@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import signal
 import subprocess
 from pathlib import Path
 
@@ -56,3 +57,26 @@ def test_range_checks_still_reject_invalid_memory(qasan_guest, operation):
     assert result.returncode == 1, result.stderr
     assert "[qemu-exit] [kind crash]" in result.stderr
     assert "[fault-addr]" in result.stderr
+
+
+@pytest.mark.parametrize("operation,expected_error,expected_trace", [
+    ("oob-load", "heap-buffer-overflow", "allocated by"),
+    ("oob-store", "heap-buffer-overflow", "allocated by"),
+    ("uaf", "heap-use-after-free", "freed by"),
+])
+def test_standalone_qasan_delivers_guest_sigsegv_with_deadlysignal(
+        qasan_guest, operation, expected_error, expected_trace):
+    qemu, guest = qasan_guest
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("AFL_", "__AFL_", "QASAN_", "BINRADAR_"))
+           and key not in ("LD_PRELOAD", "QEMU_SET_ENV", "QEMU_UNSET_ENV")}
+    env["AFL_PATH"] = str(paths.qasan_library_dir(qemu))
+    env["AFL_USE_QASAN"] = "1"
+    result = subprocess.run(
+        [str(qemu), "-singlestep", str(guest), operation],
+        env=env, text=True, capture_output=True, timeout=20, check=False,
+    )
+    assert result.returncode == -signal.SIGSEGV, result.stderr
+    assert f"ERROR: QEMU-AddressSanitizer: {expected_error}" in result.stderr
+    assert expected_trace in result.stderr
+    assert "QEMU-AddressSanitizer:DEADLYSIGNAL" in result.stderr
