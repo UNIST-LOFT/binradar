@@ -249,6 +249,42 @@ post-patch stage workdir=selected_patch_workdir argfile="exp.list" jobs="1" plan
         run "post-patch-$stage" "" "$jobs" - \
         just --justfile '{}/Justfile' post-patch "$stage" "$work" "$plan_run"
 
+# Fresh campaign with all temporary QASAN patches (includes provider requests).
+[positional-arguments]
+experiment-taosc-llm-tmp workdir="workdir" patchdir=(workdir + "-patch") plan=(patchdir / "out/observations"):
+    #!/usr/bin/env bash
+    set -euo pipefail
+    overlay=$(mktemp -d)
+    trap 'rm -rf -- "$overlay"' EXIT
+    patches=../../agent-docs/resources
+    mkdir "$overlay/loftix" "$overlay/patches"
+    cp ../../utils/loftix/loftix/{emulation,fuzzing,synthesis}.scm "$overlay/loftix/"
+    patch --batch --forward -F0 -d "$overlay" -p1 < "$patches/taosc-qasan-minimal.patch"
+    cp "$patches/taosc-qasan-parser-minimal.patch" "$overlay/patches/"
+    cp "$patches/libqasan-allocator-frame-minimal.patch" "$overlay/patches/"
+    cat >> "$overlay/loftix/fuzzing.scm" <<'SCM'
+    (set! aflplusplus-for-binradar
+      (package
+        (inherit aflplusplus-for-binradar)
+        (source
+          (origin
+            (inherit (package-source aflplusplus-for-binradar))
+            (patches (search-patches "patches/libqasan-allocator-frame-minimal.patch"))))))
+    SCM
+    cat >> "$overlay/loftix/synthesis.scm" <<'SCM'
+    (set! taosc
+      (package
+        (inherit taosc)
+        (source
+          (origin
+            (inherit (package-source taosc))
+            (patches (search-patches "patches/taosc-qasan-parser-minimal.patch"))))))
+    SCM
+    # Both subject recipes start their own `guix shell taosc`.
+    export GUIX_PACKAGE_PATH="$overlay${GUIX_PACKAGE_PATH:+:$GUIX_PACKAGE_PATH}"
+    guix shell taosc -- sh -c 'readlink -f "$(command -v taosc-init)"'
+    just --justfile {{quote(justfile())}} experiment-taosc-llm "$@"
+
 # Fresh exp.list campaign; runs independent no-LLM and LLM jobs (provider requests).
 [positional-arguments]
 experiment-taosc-llm workdir="workdir" patchdir=(workdir + "-patch") plan=(patchdir / "out/observations"):
