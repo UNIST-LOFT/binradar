@@ -36,6 +36,11 @@ def read_capture_bytes(path: Path) -> bytes:
     """Read raw or explicitly suffixed zlib BRCH, without guessing a codec."""
     if not path.name.endswith(".brch.zlib"):
         return path.read_bytes()
+    return decompress_capture_bytes(read_compressed_capture(path))
+
+
+def read_compressed_capture(path: Path) -> bytes:
+    """Read one encoded file with the same size bound as the decoder."""
     with path.open("rb") as stream:
         size = os.fstat(stream.fileno()).st_size
         if size > MAX_COMPRESSED_CAPTURE_BYTES:
@@ -43,4 +48,4 @@ def read_capture_bytes(path: Path) -> bytes:
         data = stream.read(size + 1)
         if len(data) != size:
             raise ValueError("invalid-compressed-capture")
-    return decompress_capture_bytes(data)
+    return data

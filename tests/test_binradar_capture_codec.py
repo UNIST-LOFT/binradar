@@ -125,6 +125,40 @@ def test_incomplete_compression_is_rejected_by_both_readers(native, tmp_path, da
     assert result.returncode == 1
 
 
+@pytest.mark.parametrize('version', [3, 4])
+def test_repeated_wire_prefix_preserves_values_and_rejects_partial_tail(version):
+    first = record(version, ((0, 1, 4),), obs=False, stack=b'abc')
+    other = record(version, ((0, 3, 5),), obs=False, branch=1, stack=b'ghi')
+    raw = first + first[:-3] + b'def' + other + first
+    states, error = predicates.parse_cached_snapshots(raw)
+    assert error is None
+    assert [(s.stack, s.branch, s.clamps[0]) for s in states] == [
+        (b'abc', 0, (1, 4)), (b'def', 0, (1, 4)),
+        (b'ghi', 1, (3, 5)), (b'abc', 0, (1, 4))]
+    for tail in (first[:-1], first[:37], record(version, obs=False, stack=b'longer')):
+        invalid, error = predicates.parse_cached_snapshots(raw + tail)
+        assert error and not invalid
+
+
+def test_batch_numeric_leaves_and_ordered_guards_match_scalar_at_boundaries():
+    parse = predicates.parse_CWE805_predicate
+    pointer = 's->rax >= i->begin && s->rax < i->end'
+    overflow = '8 * s->rbx <= i->end - i->begin'
+    expressions = [pointer, overflow, '1 * s->rbx < i->end - i->begin',
+                   '2 * ((uint16_t *)s->rsp)[1] <= i->end - i->begin',
+                   '((uint64_t *)s->rsp)[0] >= i->begin && ((uint64_t *)s->rsp)[0] < i->end',
+                   f'({pointer}) || ({overflow})', f'({pointer}) && ({overflow})']
+    empty, live = (0, 0), (100, 108)
+    states = [predicates.CachedSnapshot(0, 0, (value, size) + (0,) * 14, clamps,
+                                        value.to_bytes(8, 'little') + bytes(8))
+              for clamps in ((empty,), (empty, live, live), (live, empty), ((200, 100),), ((21, 21),))
+              for value in (99, 100, 107, 108, 1 << 18) for size in (0, 1, 8, 1 << 63)]
+    for text in expressions:
+        tree = parse(text)
+        expected = [predicates.evaluate_cached_branch(tree, state) for state in states]
+        assert predicates.evaluate_cached_predicate(tree, states) == expected
+
+
 def test_compression_threshold_and_incompressible_fallback(tmp_path):
     for raw, expected in ((bytes(4095), ".brch"), (bytes(4096), ".brch.zlib"),
                           (hashlib.shake_256(b"fixture").digest(8192), ".brch")):

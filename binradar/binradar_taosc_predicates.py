@@ -1063,6 +1063,15 @@ def CWE805_branch_taken(predicate: CWE805Predicate,
     if len(stack) < required:
         raise ValueError(f"insufficient captured stack: need {required} bytes")
 
+    return _CWE805_branch(predicate, registers, stack, clamps, observation_values, observation_status)
+
+
+def compact_CWE805_clamps(clamps: Tuple[Tuple[int, int], ...]) -> Tuple[Tuple[int, int], ...]:
+    """Keep the first reverse visit, including empty slots, for pure evaluation only."""
+    return tuple(reversed(dict.fromkeys(reversed(clamps))))
+
+
+def _CWE805_branch(predicate, registers, stack, clamps, observation_values, observation_status):
     try:
         previous = None
         for clamp in reversed(clamps):
@@ -1137,9 +1146,12 @@ def parse_cached_snapshots(
     expected_stack_size = 0
     stream_observation = None
     stream_family = None
+    sparse_layout = None
+    sparse_clamps = ()
     known_flags = CACHED_SNAPSHOT_FLAG_TRUNCATED \
         | CACHED_SNAPSHOT_FLAG_CWE805 | CACHED_SNAPSHOT_FLAG_INVALID | CACHED_SNAPSHOT_FLAG_HAS_OBS
     while offset < len(data):
+        record_start = offset
         if offset + CACHED_SNAPSHOT_HEADER.size > len(data):
             return [], "partial cached snapshot header"
         magic, version, patch_id, branch, stack_size, flags, obs_count, obs_crc = \
@@ -1195,22 +1207,43 @@ def parse_cached_snapshots(
                 offset += 4
                 if count > 256:
                     return [], "invalid cached clamp count"
-                if offset + count * 20 > len(data):
+                size = count * 20
+                if offset + size > len(data):
                     return [], "partial cached clamp payload"
-                slots = [(0, 0)] * 256
-                previous = -1
-                for _ in range(count):
-                    index, begin, end = struct.unpack_from("<IQQ", data, offset)
-                    offset += 20
-                    if index >= 256 or index <= previous or (begin == 0 and end == 0):
-                        return [], "invalid cached sparse clamp"
-                    slots[index] = (begin, end)
-                    previous = index
-                # Restore zero slots and ordering: empty clamps can affect traps.
-                clamps = tuple(slots)
+                # A run of hits often sees the very same allocator table. Share
+                # its immutable dense view only after exact wire equality.
+                layout = data[offset:offset + size]
+                if layout != sparse_layout:
+                    sparse_layout = layout
+                    slots = [(0, 0)] * 256
+                    previous = -1
+                    for index, begin, end in struct.iter_unpack("<IQQ", sparse_layout):
+                        if index >= 256 or index <= previous or (begin == 0 and end == 0):
+                            return [], "invalid cached sparse clamp"
+                        slots[index] = (begin, end)
+                        previous = index
+                    sparse_clamps = tuple(slots)
+                offset += size
+                clamps = sparse_clamps
 
         if offset + CACHED_SNAPSHOT_REGS.size + stack_size > len(data):
             return [], "partial cached state payload"
+        if not obs_count:
+            # Repeated headers and allocator tables are common on hot sites.
+            # Match the entire validated prefix, not a presumed fixed stride.
+            # Any change (including a truncation marker) takes the full parser.
+            prefix = data[record_start:offset]
+            width = CACHED_SNAPSHOT_REGS.size + stack_size
+            while True:
+                registers = CACHED_SNAPSHOT_REGS.unpack_from(data, offset)
+                stack = data[offset + CACHED_SNAPSHOT_REGS.size:offset + width]
+                snapshots.append(CachedSnapshot(patch_id, branch, registers, clamps, stack))
+                offset += width
+                payload = offset + len(prefix)
+                if payload + width > len(data) or data[offset:payload] != prefix:
+                    break
+                offset = payload
+            continue
         registers = CACHED_SNAPSHOT_REGS.unpack_from(data, offset)
         offset += CACHED_SNAPSHOT_REGS.size
         stack = data[offset:offset + stack_size]
@@ -1357,8 +1390,63 @@ def evaluate_cached_predicate(
             except PredicateTrap:
                 branches.append(2)
         return branches
-    return [_evaluate_CWE805_snapshot(predicate, snapshot)
-            for snapshot in snapshots]
+    if not snapshots:
+        return []
+    required = predicate_stack_bytes(predicate)
+    previous_clamps = validated_count = None
+    # A standalone register/stack leaf reads one value, independent of the
+    # visited clamp. Logical trees must still short-circuit on the SAME clamp.
+    pointer = isinstance(predicate, CWE805PointerPredicate)
+    numeric = (pointer or isinstance(predicate, CWE805SizePredicate)) and not isinstance(predicate.cell, ObservationCell)
+    if numeric:
+        cell = predicate.cell
+        register = cell.register_index if isinstance(cell, RegisterCell) else None
+        if register is None:
+            width = cell.width_bits // 8
+            offset = cell.index * width
+        if not pointer:
+            scale = predicate.scale
+            inclusive = predicate.inclusive
+    branches = []
+    for snapshot in snapshots:
+        if not snapshot.is_CWE805:
+            raise ValueError("CWE-805 predicate with a generic snapshot")
+        count = len(snapshot.observation_values)
+        if count != validated_count:
+            validate_predicate_observations(predicate, count)
+            validated_count = count
+        if count != len(snapshot.observation_status):
+            raise ValueError("observation value/status counts differ")
+        if len(snapshot.stack) < required:
+            raise ValueError(f"insufficient captured stack: need {required} bytes")
+        if snapshot.clamps is not previous_clamps:
+            previous_clamps = snapshot.clamps
+            if numeric and pointer:
+                ranges = tuple((a, b) for a, b in previous_clamps if a < b)
+            elif numeric:
+                # Overflow traps even on an empty clamp. Inclusive fits require
+                # a live span; strict fits use wrapping unsigned subtraction.
+                limit = (max((b - a for a, b in previous_clamps if a < b), default=-1)
+                         if inclusive else max((b - a) & _MASK64 for a, b in previous_clamps) - 1)
+            else:
+                visits = compact_CWE805_clamps(previous_clamps)
+        if not numeric:
+            branches.append(_CWE805_branch(predicate, snapshot.registers, snapshot.stack, visits,
+                                           snapshot.observation_values, snapshot.observation_status))
+            continue
+        value = (snapshot.registers[register] & _MASK64 if register is not None else
+                 int.from_bytes(snapshot.stack[offset:offset + width], 'little'))
+        if pointer:
+            for begin, end in ranges:
+                if begin <= value < end:
+                    branches.append(0)
+                    break
+            else:
+                branches.append(1)
+        else:
+            size = scale * value
+            branches.append(2 if size > _MASK64 else int(size > limit))
+    return branches
 
 
 def cached_predicate_matches(
