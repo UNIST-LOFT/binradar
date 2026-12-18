@@ -121,6 +121,12 @@ _run-synthesis mode workdir observation_plan prepared_run="":
         *) echo 'TAOSC_LLM_MOUNT_NAMESPACE must be 0 or 1' >&2; exit 2 ;;
     esac
     unset TAOSC_LLM_MOUNT_NAMESPACE
+    if [[ -n "${BINRADAR_EXPERIMENT_PROGRESS:-}" ]]; then args+=(--progress-file "$BINRADAR_EXPERIMENT_PROGRESS"); fi
+    if [[ {{mode}} == llm || {{mode}} == paired ]]; then
+        if [[ -n "${BINRADAR_EXPERIMENT_LLM_SLOTS:-}" ]]; then args+=(--llm-slots "$BINRADAR_EXPERIMENT_LLM_SLOTS"); fi
+        if [[ -n "${BINRADAR_EXPERIMENT_LLM_SLOT_DIR:-}" ]]; then args+=(--llm-slot-dir "$BINRADAR_EXPERIMENT_LLM_SLOT_DIR"); fi
+    fi
+    unset BINRADAR_EXPERIMENT_PROGRESS BINRADAR_EXPERIMENT_LLM_SLOTS BINRADAR_EXPERIMENT_LLM_SLOT_DIR
     if [[ -n "$prepared" ]]; then args+=(--prepared-run "$prepared" --run-prefix "post-patch-{{mode}}");
     elif [[ -n "$plan" ]]; then args+=(--observation-plan "$plan");
     elif [[ ! -e "$work/patch-selection.json" ]]; then args+=(--concrete-run "$work/out/br-gen-con"); fi

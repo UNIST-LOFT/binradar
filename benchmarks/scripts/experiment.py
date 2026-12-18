@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+"""Subject-local Loftix pipeline scheduler."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+from collections import deque
+from datetime import datetime
+import json
+import math
+import os
+from pathlib import Path
+import shlex
+import signal
+import sys
+import time
+from zoneinfo import ZoneInfo
+
+from experiment_monitor import display, log
+
+
+STAGES = (
+    "taosc-init", "br-gen-con", "binradar-select-patch",
+    "post-patch-plan", "post-patch-no-llm", "post-patch-llm",
+)
+HEADER = "Seq\tHost\tStarttime\tJobRuntime\tSend\tReceive\tExitval\tSignal\tCommand\n"
+
+
+def positive(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("jobs must be a positive integer") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError("jobs must be a positive integer")
+    return number
+
+
+def positive_seconds(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("timeout must be a positive number") from None
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError("timeout must be a positive number")
+    return number
+
+
+def relative(value: str) -> str:
+    path = Path(value)
+    if not value.strip() or path.is_absolute() or ".." in path.parts or path == Path("."):
+        raise ValueError(f"Expected a nonempty subject-relative path: {value!r}")
+    return str(path)
+
+
+def link(path: Path, target: Path) -> None:
+    temporary = path.with_name(f".{path.name}.{os.getpid()}")
+    temporary.unlink(missing_ok=True)
+    temporary.symlink_to(os.path.relpath(target, path.parent))
+    temporary.replace(path)
+
+
+class Campaign:
+    def __init__(self, args: argparse.Namespace):
+        self.work = relative(args.workdir)
+        self.patch = relative(args.patchdir)
+        self.plan = relative(args.plan)
+        if Path(self.patch) == Path(self.work) or Path(self.work) in Path(self.patch).parents:
+            raise ValueError("patchdir must be outside workdir")
+        self.subjects = list(dict.fromkeys(
+            relative(line.strip()) for line in Path("exp.list").read_text().splitlines() if line.strip()
+        ))
+        if not self.subjects:
+            raise ValueError("exp.list contains no subjects")
+        names = [subject.replace("/", "_") for subject in self.subjects]
+        if len(set(names)) != len(names):
+            raise ValueError("Subject names collide in log filenames")
+        self.jobs, self.llm_jobs = args.jobs, args.llm_jobs
+        self.grace_seconds = args.graceful_timeout
+        self.paired = args.paired
+        self.stages = STAGES[:4] + ("post-patch-paired",) if self.paired else STAGES
+        self.llm_slot_dir = (args.llm_slot_dir or Path(f"/tmp/binradar-llm-slots-{os.getuid()}")).resolve()
+        base = Path("logs/experiment-taosc-llm")
+        base.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d_%H-%M-%S")
+        suffix = 0
+        while True:
+            self.run_id = stamp + (f"_{suffix:02d}" if suffix else "")
+            self.root = base / self.run_id
+            occupied = any((Path("logs") / stage / self.run_id).exists() or
+                           (Path("logs") / stage / f"{self.run_id}.tsv").exists() for stage in self.stages)
+            try:
+                if occupied:
+                    raise FileExistsError
+                self.root.mkdir()
+                break
+            except FileExistsError:
+                suffix += 1
+        created = time.time()
+        manifest = dict(schema_version=1, created=created, subjects=self.subjects,
+                        workdir=self.work, patchdir=self.patch, plan=self.plan,
+                        jobs=self.jobs, llm_jobs=self.llm_jobs,
+                        mode="paired" if self.paired else "independent", stages=self.stages,
+                        llm_slot_dir=str(self.llm_slot_dir))
+        (self.root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        (self.root / "subjects.list").write_text("\n".join(self.subjects) + "\n")
+        self.state = dict(pid=os.getpid(), created=created, updated=created,
+                          workdir=self.work, status="running", subjects={
+            subject: {stage: {"status": "blocked"} for stage in self.stages} for subject in self.subjects
+        })
+        self.events = (self.root / "events.jsonl").open("a", buffering=1)
+        self.counts = {stage: 0 for stage in self.stages}
+        self.ready: deque[tuple[str, str]] = deque()
+        self.active: dict[asyncio.Task, tuple[str, str]] = {}
+        self.processes: set[asyncio.subprocess.Process] = set()
+        self.stop_signal: int | None = None
+        self.force_kill = False
+        self._escalate_task: asyncio.Task | None = None
+        self.failed = False
+        self.save()
+        link(base / "latest", self.root)
+
+    def save(self) -> None:
+        self.state["updated"] = time.time()
+        temporary = self.root / "state.json.tmp"
+        temporary.write_text(json.dumps(self.state) + "\n")
+        temporary.replace(self.root / "state.json")
+
+    def transition(self, subject: str, stage: str, status: str, **details) -> None:
+        entry = self.state["subjects"][subject][stage]
+        entry.update(status=status, **details)
+        self.events.write(json.dumps(dict(time=time.time(), subject=subject, stage=stage,
+                                          **entry)) + "\n")
+        self.save()
+
+    def enqueue(self, subject: str, stage: str) -> None:
+        self.transition(subject, stage, "queued")
+        self.ready.append((subject, stage))
+
+    def _signal_process(self, process: asyncio.subprocess.Process, signum: int) -> None:
+        if process.returncode is not None:
+            return
+        try:
+            os.killpg(process.pid, signum)
+        except ProcessLookupError:
+            pass
+
+    def _signal_all(self, signum: int) -> None:
+        for process in tuple(self.processes):
+            self._signal_process(process, signum)
+
+    async def _escalate(self) -> None:
+        await asyncio.sleep(self.grace_seconds)
+        if self.processes and not self.force_kill:
+            print(f"Escalating SIGTERM to {len(self.processes)} active job(s)...", flush=True)
+            self._signal_all(signal.SIGTERM)
+            await asyncio.sleep(min(self.grace_seconds, 5.0))
+        if self.processes:
+            print(f"Force-killing {len(self.processes)} remaining job(s)...", flush=True)
+            self.force_kill = True
+            self._signal_all(signal.SIGKILL)
+
+    def stop(self, signum: int) -> None:
+        if self.stop_signal is None:
+            self.stop_signal = signum
+            self.ready.clear()
+            self.state["status"] = "interrupting"
+            self.save()
+            count = len(self.processes)
+            if count:
+                print(f"Interrupted; sending {signal.Signals(signum).name} to {count} active job(s) "
+                      f"(press Ctrl-C again to force kill)...", flush=True)
+                self._signal_all(signum)
+            else:
+                print("Interrupted; stopping campaign.", flush=True)
+            self._escalate_task = asyncio.create_task(self._escalate())
+        else:
+            self.force_kill = True
+            count = len(self.processes)
+            if count:
+                print(f"Force-killing {count} remaining job(s)...", flush=True)
+                self._signal_all(signal.SIGKILL)
+
+    def command(self, subject: str, stage: str) -> list[str]:
+        command = ["just", "--justfile", f"{subject}/Justfile"]
+        if stage in STAGES[:2]:
+            return command + [stage, self.work]
+        if stage == STAGES[2]:
+            return command + [stage, self.work, f"{self.work}/out/br-gen-con", "--output", self.patch]
+        return command + ["post-patch", stage.removeprefix("post-patch-"), self.patch, self.plan]
+
+    def logs(self, stage: str) -> tuple[int, Path, Path]:
+        directory = Path("logs") / stage
+        results = directory / self.run_id
+        joblog = directory / f"{self.run_id}.tsv"
+        if not self.counts[stage]:
+            directory.mkdir(parents=True, exist_ok=True)
+            results.mkdir()
+            joblog.write_text(HEADER)
+            link(directory / "latest", results)
+            link(directory / "latest.tsv", joblog)
+            link(self.root / stage, results)
+            link(self.root / f"{stage}.tsv", joblog)
+        self.counts[stage] += 1
+        return self.counts[stage], results, joblog
+
+    async def execute(self, subject: str, stage: str) -> None:
+        if self.stop_signal is not None:
+            return
+        seq, results, joblog = self.logs(stage)
+        flat = subject.replace("/", "_")
+        stdout_path = results / flat
+        stderr_path = results / f"{flat}.err"
+        environment = os.environ.copy()
+        for key in ("BINRADAR_EXPERIMENT_PROGRESS", "BINRADAR_EXPERIMENT_LLM_SLOTS",
+                    "BINRADAR_EXPERIMENT_LLM_SLOT_DIR"):
+            environment.pop(key, None)
+        details: dict[str, object] = {}
+        if stage in ("post-patch-paired", "post-patch-llm", "post-patch-no-llm"):
+            progress = (self.root / "progress" / stage / f"{flat}.json").resolve()
+            progress.parent.mkdir(parents=True, exist_ok=True)
+            environment["BINRADAR_EXPERIMENT_PROGRESS"] = str(progress)
+            details["progress_file"] = str(progress)
+            if stage != "post-patch-no-llm":
+                environment["BINRADAR_EXPERIMENT_LLM_SLOTS"] = str(self.llm_jobs)
+                environment["BINRADAR_EXPERIMENT_LLM_SLOT_DIR"] = str(self.llm_slot_dir)
+        cmd = self.command(subject, stage)
+        started = time.time()
+        started_mono = time.monotonic()
+        self.transition(subject, stage, "running", started=started, **details)
+        with stdout_path.open("wb") as out_stream, stderr_path.open("wb") as err_stream:
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.DEVNULL, stdout=out_stream, stderr=err_stream,
+                start_new_session=True, env=environment,
+            )
+        self.processes.add(process)
+        if self.stop_signal is not None:
+            self._signal_process(process, signal.SIGKILL if self.force_kill else self.stop_signal)
+        try:
+            code = await process.wait()
+        finally:
+            self.processes.discard(process)
+        finished = time.time()
+        runtime = max(0.0, time.monotonic() - started_mono)
+        exitval = code if code >= 0 else 0
+        sig = -code if code < 0 else 0
+        receive = stdout_path.stat().st_size if stdout_path.exists() else 0
+        with joblog.open("a", encoding="utf-8") as stream:
+            stream.write(f"{seq}\t:\t{started:.3f}\t{runtime:10.3f}\t0\t{receive}\t{exitval}\t{sig}\t{shlex.join(cmd)}\n")
+        details = dict(finished=finished, exit=exitval, signal=sig)
+        if code:
+            if self.stop_signal is not None:
+                self.transition(subject, stage, "cancelled", **details, reason="campaign interrupted")
+            else:
+                self.failed = True
+                self.transition(subject, stage, "failed", **details,
+                                error=f"exit {exitval}, signal {sig}; stderr: {stderr_path}")
+            return
+        try:
+            if stage == STAGES[2]:
+                marker = Path(subject) / self.patch / "patch-selection.json"
+                selection = json.loads(marker.read_text())
+                if not isinstance(selection, dict) or selection.get("status") != "selected" or selection.get("selection") not in ("erm", "single"):
+                    raise ValueError(f"{marker}: not a published ERM or Single selection")
+                details["selection"] = selection["selection"]
+            self.transition(subject, stage, "ok", **details)
+            if self.stop_signal is not None:
+                return
+            if stage == STAGES[2] and details["selection"] == "single":
+                for following in self.stages[3:]:
+                    self.transition(subject, following, "skipped", reason="selected Single; no synthesis or FINAL")
+            elif stage == STAGES[3]:
+                for following in self.stages[4:]:
+                    self.enqueue(subject, following)
+            elif stage in STAGES[:3]:
+                self.enqueue(subject, STAGES[STAGES.index(stage) + 1])
+        except (OSError, ValueError) as exc:
+            self.failed = True
+            self.transition(subject, stage, "failed", **details, error=str(exc))
+
+    async def run(self) -> int:
+        loop = asyncio.get_running_loop()
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(signum, self.stop, signum)
+        print(f"Campaign: {self.root}\nMonitor: just experiment-watch {self.run_id}", flush=True)
+        try:
+            for subject in self.subjects:
+                self.enqueue(subject, STAGES[0])
+            while self.ready or self.active:
+                if self.stop_signal is not None:
+                    self.ready.clear()
+                slots = {False: self.jobs, True: self.llm_jobs}
+                for _, stage in self.active.values():
+                    slots[stage == STAGES[5]] -= 1
+                for _ in range(len(self.ready)):
+                    subject, stage = self.ready.popleft()
+                    llm = stage == STAGES[5]
+                    if slots[llm]:
+                        task = asyncio.create_task(self.execute(subject, stage))
+                        self.active[task] = (subject, stage)
+                        slots[llm] -= 1
+                    else:
+                        self.ready.append((subject, stage))
+                if not self.active:
+                    break
+                done, _ = await asyncio.wait(self.active, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    subject, stage = self.active.pop(task)
+                    try:
+                        task.result()
+                    except (OSError, ValueError) as exc:
+                        self.failed = True
+                        self.transition(subject, stage, "failed", finished=time.time(), error=str(exc))
+            if self.stop_signal is not None:
+                for subject in self.subjects:
+                    for stage in self.stages:
+                        if self.state["subjects"][subject][stage]["status"] in ("blocked", "queued"):
+                            self.transition(subject, stage, "cancelled", reason="campaign interrupted")
+            self.state["status"] = "interrupted" if self.stop_signal is not None else "failed" if self.failed else "completed"
+            self.state["finished"] = time.time()
+            self.save()
+            display(str(self.root), self.stages)
+            return 128 + self.stop_signal if self.stop_signal is not None else int(self.failed)
+        finally:
+            if self._escalate_task is not None and not self._escalate_task.done():
+                self._escalate_task.cancel()
+                await asyncio.gather(self._escalate_task, return_exceptions=True)
+            self.events.close()
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                loop.remove_signal_handler(signum)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run", help="fresh campaign; authorizes provider calls")
+    run.add_argument("workdir")
+    run.add_argument("patchdir")
+    run.add_argument("plan")
+    run.add_argument("--paired", action="store_true", help="share one resident across no-LLM then gated LLM synthesis")
+    run.add_argument("--llm-slot-dir", type=Path, default=os.environ.get("BINRADAR_EXPERIMENT_LLM_SLOT_DIR") or None,
+                     help="shared local LLM slot pool; default /tmp/binradar-llm-slots-UID")
+    run.add_argument("--jobs", type=positive, default=os.environ.get("BINRADAR_EXPERIMENT_JOBS") or "50")
+    run.add_argument("--llm-jobs", type=positive, default=os.environ.get("BINRADAR_EXPERIMENT_LLM_JOBS") or "3")
+    run.add_argument("--graceful-timeout", type=positive_seconds,
+                     default=os.environ.get("BINRADAR_EXPERIMENT_GRACE_SECONDS") or "15",
+                     help="seconds after SIGINT/SIGTERM before escalating to SIGTERM/SIGKILL")
+    for name in ("status", "watch"):
+        command = commands.add_parser(name, help="read existing campaign state")
+        command.add_argument("run", nargs="?", default="latest")
+    command = commands.add_parser("log", help="follow retained stdout and stderr")
+    command.add_argument("subject")
+    command.add_argument("stage", nargs="?", default="")
+    command.add_argument("run", nargs="?", default="latest")
+    args = parser.parse_args()
+    try:
+        if args.command == "run":
+            return asyncio.run(Campaign(args).run())
+        if args.command in ("status", "watch"):
+            return display(args.run, STAGES, watch=args.command == "watch")
+        return log(args.subject, args.stage, args.run, STAGES)
+    except (OSError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
