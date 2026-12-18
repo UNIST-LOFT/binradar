@@ -13,7 +13,7 @@ from binradar import paths
 @pytest.fixture(scope="module")
 def qasan_guest(tmp_path_factory):
     qemu = Path(paths.QASAN_QEMU_BIN)
-    if not qemu.is_file() or not (qemu.parent / "libqasan.so").is_file():
+    if not qemu.is_file() or not paths.qasan_library(qemu).is_file():
         pytest.skip("built BinRadar QEMU and libqasan required")
     compiler = shutil.which("cc")
     if compiler is None:
@@ -35,6 +35,7 @@ def run_guest(qasan_guest, *arguments):
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("AFL_", "__AFL_", "QASAN_", "BINRADAR_"))
            and key not in ("LD_PRELOAD", "QEMU_SET_ENV", "QEMU_UNSET_ENV")}
+    env["AFL_PATH"] = str(paths.qasan_library_dir(qemu))
     return subprocess.run(
         [str(qemu), "--asan", "host", str(guest), *arguments],
         env=env, text=True, capture_output=True, timeout=20, check=False,

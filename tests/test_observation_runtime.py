@@ -301,8 +301,9 @@ def _capture(tmp_path, runtime_artifact, engine, mode="l", descriptor="p0",
         command = [paths.TRACER_BIN, "-d", "page", str(artifact), mode]
     else:
         qemu = Path(paths.QASAN_QEMU_BIN).resolve(strict=True)
-        library = qemu.with_name("libqasan.so")
+        library = paths.qasan_library(qemu)
         assert library.is_file(), "QASAN library is required; no unsanitized fallback"
+        environment["AFL_PATH"] = str(library.parent)
         command = [str(qemu), "--asan", "host", str(artifact), "--", mode]
     with (tmp_path / "capture.brch").open("wb") as capture:
         environment["PATCH_CACHED_FD"] = str(capture.fileno())

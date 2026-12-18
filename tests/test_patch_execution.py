@@ -42,11 +42,17 @@ def test_original_never_requires_cached_dataset_or_fixed_metadata(subject, monke
     settings.update(BRPATCHED_E9_RELOCATED_CALL_JUMPS='not-addresses',
                     BRCACHED_E9_EXCLUDE_RANGES='stale', OPENAI_API_KEY='not-forwarded')
     monkeypatch.setenv('OPENAI_API_KEY', 'not-forwarded')
+    prefix = source.parent / 'guix'
+    library_dir = prefix / 'lib/afl'
+    library_dir.mkdir(parents=True)
+    (library_dir / 'libqasan.so').touch()
+    monkeypatch.setattr(observation.paths, 'QASAN_QEMU_BIN', str(prefix / 'bin/afl-qemu-trace'))
     seen = []
     def capture(runner, artifact, patch_id, environment, work):
         assert artifact == 'fixture.orig' and patch_id == 0
         assert runner.e9_metadata_for_binary(str(work / artifact)) == ('', [])
         assert 'OPENAI_API_KEY' not in environment
+        assert environment['AFL_PATH'] == str(library_dir)
         assert 'AFL_QEMU_INST_RANGES' not in environment
         assert sorted(path.name for path in work.iterdir()) == [
             '.observation-input', '.observation-output', 'fixture.orig']
@@ -370,8 +376,8 @@ def test_real_qasan_sparse_file_write_reaches_site(tmp_path):
 
     gcc = shutil.which('gcc')
     qemu = Path(paths.QASAN_QEMU_BIN)
-    if gcc is None or not qemu.is_file() or not qemu.with_name('libqasan.so').is_file():
-        pytest.skip('sparse-file observation requires gcc and QASAN with its sibling library')
+    if gcc is None or not qemu.is_file() or not paths.qasan_library(qemu).is_file():
+        pytest.skip('sparse-file observation requires gcc, QASAN and libqasan')
     limit = resource.getrlimit(resource.RLIMIT_FSIZE)[0]
     if limit != resource.RLIM_INFINITY and limit < (2 << 30) + 1:
         pytest.skip('outer runtime already restricts sparse file size')
@@ -459,8 +465,8 @@ def test_real_qasan_original_selectable_and_fixed_outcomes(tmp_path, fixture, fa
         if not os.environ.get(name) or shutil.which(os.environ[name]) is None:
             pytest.skip(f'real Single observation requires explicit {name}')
     qemu = Path(paths.QASAN_QEMU_BIN)
-    if not qemu.is_file() or not qemu.with_name('libqasan.so').is_file():
-        pytest.skip('real Single observation requires QASAN and its sibling library')
+    if not qemu.is_file() or not paths.qasan_library(qemu).is_file():
+        pytest.skip('real Single observation requires QASAN and libqasan')
     source = tmp_path / 'fixture.c'
     source.write_text(fixture)
     program = tmp_path / 'fixture'

@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 
-from . import binradar_verifier as verifier
+from . import binradar_verifier as verifier, paths
 
 
 def native_environment() -> dict[str, str]:
@@ -90,9 +90,8 @@ class PrivateQemuRunner(verifier.BinRadarQemuRunner):
     def get_qemu_stacktrace_command_for_binary(self, binary, input_file, patch_func_entry=0):
         command = super().get_qemu_stacktrace_command_for_binary(binary, input_file, patch_func_entry)
         command[0] = str(Path(command[0]).resolve())
-        # QEMU selects this sibling before its compiled fallback. Require the
-        # same preload whose bytes participate in concrete cache identity.
-        library = Path(command[0]).with_name('libqasan.so')
+        # Require the same preload whose bytes participate in concrete cache identity.
+        library = paths.qasan_library(command[0])
         if not library.is_file() or not os.access(library, os.R_OK | os.X_OK):
             raise ExecutionUnavailable('qasan-library-unavailable')
         return command

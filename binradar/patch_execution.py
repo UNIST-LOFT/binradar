@@ -273,7 +273,7 @@ def observe(workdir: Path, environment: dict, input_path: Path, *, artifact: str
             os.close(descriptor)
             native = native_environment()
             native.update(HOME=str(work), TMPDIR=str(work), LC_ALL='C',
-                          AFL_PATH=str(Path(paths.QASAN_QEMU_BIN).resolve().parent),
+                          AFL_PATH=str(paths.qasan_library_dir()),
                           AFL_USE_QASAN='1', PATCH_ID=str(patch_id),
                           TAOSC_OUTPUT=str(output_path))
             ranges, _ = runner.e9_metadata_for_binary(str(work / artifact))

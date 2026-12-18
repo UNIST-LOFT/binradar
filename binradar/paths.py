@@ -1,7 +1,7 @@
 """Deployment paths: checkout defaults, patchable in one place by packagers.
 
-E9 lookup is lazy so importing the library does not require native tools or
-Guix. E9TOOL/E9COMPILE select individual executables, never shell commands.
+Set BINRADAR_QASAN_QEMU before import to use the same QEMU as taosc-init.
+E9 lookup is lazy; E9TOOL/E9COMPILE select executables, never shell commands.
 """
 
 import os
@@ -19,7 +19,7 @@ SOLVER_SMT_BIN = str(_CHECKOUT / "solver/build/solver-smt")
 SOLVER_FUZZY_BIN = str(_CHECKOUT / "solver/build/solver-fuzzy")
 AFL_FUZZ_BIN = str(_CHECKOUT / "utils/AFLplusplus/afl-fuzz")
 AFL_SUPPORT_DIR = str(_CHECKOUT / "utils/AFLplusplus")
-QASAN_QEMU_BIN = str(_CHECKOUT / "utils/binradar-aflplusplus/afl-qemu-trace")
+QASAN_QEMU_BIN = os.environ.get("BINRADAR_QASAN_QEMU") or str(_CHECKOUT / "utils/binradar-aflplusplus/afl-qemu-trace")
 TARGETED_FUZZER_BIN = str(_CHECKOUT / "LibAFL/fuzzers/binary_only/qemu_targeted_simple/target/release/qemu_targeted_simple")
 LEGACY_AFL_SUPPORT_DIR = str(_CHECKOUT.parent / "AFLplusplus")
 
@@ -34,6 +34,23 @@ BRPATCH_CACHED_SOURCE = _CHECKOUT / "resources/patches/brpatch-cached.c"
 BR_OBSERVATION_SOURCE = _CHECKOUT / "resources/patches/br-observation.h"
 
 E9_GUIX_SPEC = "e9patch@1.0.1"
+
+
+def qasan_library(qemu_bin: str | os.PathLike[str] | None = None) -> Path:
+    """Prefer the resolved QEMU's sibling, then Guix's <prefix>/lib/afl preload."""
+    qemu = Path(QASAN_QEMU_BIN if qemu_bin is None else qemu_bin).resolve()
+    sibling = qemu.with_name("libqasan.so")
+    if sibling.is_file():
+        return sibling
+    guix_lib = qemu.parent.parent / "lib" / "afl" / "libqasan.so"
+    if guix_lib.is_file():
+        return guix_lib
+    return sibling
+
+
+def qasan_library_dir(qemu_bin: str | os.PathLike[str] | None = None) -> Path:
+    """Return the AFL_PATH for the selected preload, defaulting to QEMU's directory."""
+    return qasan_library(qemu_bin).parent
 
 
 def find_models_command(binary: str, output: str, *, isolated: bool = False) -> list[str]:

@@ -262,6 +262,21 @@ experiment-taosc-llm-tmp workdir="workdir" patchdir=(workdir + "-patch") plan=(p
     patch --batch --forward -F0 -d "$overlay" -p1 < "$patches/taosc-qasan-minimal.patch"
     cp "$patches/taosc-qasan-parser-minimal.patch" "$overlay/patches/"
     cp "$patches/libqasan-allocator-frame-minimal.patch" "$overlay/patches/"
+    cp "$patches/taosc-cwe823-maps-minimal.patch" "$overlay/patches/"
+    cp "$patches/taosc-init-dest-timeout-minimal.patch" "$overlay/patches/"
+    cp "$patches/qemuafl-shadow-stack-pop-minimal.patch" "$overlay/patches/"
+    cat >> "$overlay/loftix/emulation.scm" <<'SCM'
+    (let ((qemu qemu-for-aflplusplus-for-binradar))
+      (set! qemu-for-aflplusplus-for-binradar
+        (package
+          (inherit qemu)
+          (source
+            (origin
+              (inherit (package-source qemu))
+              (patches
+                (append (origin-patches (package-source qemu))
+                        (search-patches "patches/qemuafl-shadow-stack-pop-minimal.patch"))))))))
+    SCM
     cat >> "$overlay/loftix/fuzzing.scm" <<'SCM'
     (set! aflplusplus-for-binradar
       (package
@@ -278,11 +293,18 @@ experiment-taosc-llm-tmp workdir="workdir" patchdir=(workdir + "-patch") plan=(p
         (source
           (origin
             (inherit (package-source taosc))
-            (patches (search-patches "patches/taosc-qasan-parser-minimal.patch"))))))
+            (patches (search-patches "patches/taosc-qasan-parser-minimal.patch"
+                                     "patches/taosc-cwe823-maps-minimal.patch"
+                                     "patches/taosc-init-dest-timeout-minimal.patch"))))))
     SCM
     # Both subject recipes start their own `guix shell taosc`.
     export GUIX_PACKAGE_PATH="$overlay${GUIX_PACKAGE_PATH:+:$GUIX_PACKAGE_PATH}"
-    guix shell taosc -- sh -c 'readlink -f "$(command -v taosc-init)"'
+    taosc_init=$(guix shell taosc -- sh -c 'readlink -f "$(command -v taosc-init)"')
+    echo "$taosc_init"
+    taosc_prefix=$(dirname "$(dirname "$taosc_init")")
+    afl_qemu=$(sed -n 's/.* \([^ ]*afl-qemu-trace\) -singlestep.*/\1/p' "$taosc_prefix/libexec/taosc/helpers" | head -n 1)
+    test -x "$afl_qemu"
+    export BINRADAR_QASAN_QEMU="$afl_qemu"
     just --justfile {{quote(justfile())}} experiment-taosc-llm "$@"
 
 # Fresh exp.list campaign; runs independent no-LLM and LLM jobs (provider requests).

@@ -1072,6 +1072,9 @@ class BinRadarQemuRunner:
         env.pop("BRCACHE_MAX_BYTES", None)
         # env["LC_ALL"] = "C"
         env["AFL_USE_QASAN"] = "1"
+        library = paths.qasan_library()
+        if library.is_file():
+            env["AFL_PATH"] = str(library.parent)
         selected_binary = binary if binary is not None else self.patched_binary()
         from .observation_plan import artifact_observation_environment
         env.update(artifact_observation_environment(
