@@ -48,7 +48,7 @@ def test_original_never_requires_cached_dataset_or_fixed_metadata(subject, monke
     (library_dir / 'libqasan.so').touch()
     monkeypatch.setattr(observation.paths, 'QASAN_QEMU_BIN', str(prefix / 'bin/afl-qemu-trace'))
     seen = []
-    def capture(runner, artifact, patch_id, environment, work):
+    def capture(runner, artifact, patch_id, environment, work, deadline=None):
         assert artifact == 'fixture.orig' and patch_id == 0
         assert runner.e9_metadata_for_binary(str(work / artifact)) == ('', [])
         assert 'OPENAI_API_KEY' not in environment
@@ -82,7 +82,7 @@ def test_cwe823_output_is_private_host_owned_and_removed(subject, monkeypatch, a
     settings['TAOSC_OUTPUT'] = str(ambient)
     monkeypatch.setenv('TAOSC_OUTPUT', str(ambient))
     outputs = []
-    def capture(runner, selected, patch_id, environment, work):
+    def capture(runner, selected, patch_id, environment, work, deadline=None):
         output = Path(environment['TAOSC_OUTPUT'])
         assert output.parent == work and output.is_file() and not output.is_symlink()
         assert output.stat().st_mode & 0o777 == 0o600
@@ -112,7 +112,7 @@ def test_fixed_artifact_uses_own_metadata_and_active_patch_id(subject, monkeypat
     def load(runner, binary):
         assert Path(binary).name == artifact
         return {}
-    def capture(runner, selected, patch_id, environment, work):
+    def capture(runner, selected, patch_id, environment, work, deadline=None):
         assert selected == artifact and patch_id == 1
         assert environment['PATCH_ID'] == '1'
         assert environment['AFL_QEMU_INST_RANGES'] == '0x1000-0x2000'
@@ -131,15 +131,164 @@ def test_fixed_artifact_uses_own_metadata_and_active_patch_id(subject, monkeypat
 
 def test_fixed_metadata_is_extracted_once_for_repeated_cases(subject, monkeypatch):
     source, input_file, settings, scratch = subject
-    calls = []
+    calls, timeouts = [], []
+    monkeypatch.setattr(observation, 'monotonic', lambda: 10.0)
     monkeypatch.setattr(observation, '_metadata', lambda *args: (calls.append(args[1]) or ('', [])))
     monkeypatch.setattr(observation._FixedRunner, 'load_instruction_map', lambda *args: {})
-    monkeypatch.setattr(observation, '_capture', lambda *args: (_probe(), b'[patch] [id 1] [br 1]\n'))
-    for _ in range(2):
+
+    def capture(runner, *args):
+        timeouts.append(runner.exec_timeout)
+        return _probe(), b'[patch] [id 1] [br 1]\n'
+
+    monkeypatch.setattr(observation, '_capture', capture)
+    for deadline in (10.125, 10.2, None):
         result = observation.observe(source, settings, input_file, artifact='fixture.brpatched',
-                                     directory=scratch, patch_id=1)
+                                     directory=scratch, patch_id=1, deadline=deadline)
         assert result['branches'] == [1]
     assert calls == ['fixture.brpatched']
+    assert timeouts == pytest.approx([0.125, 0.2, 0.25])
+
+
+@pytest.mark.parametrize('exhausted', [False, True])
+def test_metadata_time_reduces_remaining_guest_budget(subject, monkeypatch, exhausted):
+    source, input_file, settings, scratch = subject
+    clock, captures = [10.0], []
+    monkeypatch.setattr(observation, 'monotonic', lambda: clock[0])
+
+    def metadata(work, artifact, original, location, timeout):
+        assert timeout == pytest.approx(0.125)
+        clock[0] += 0.125 if exhausted else 0.05
+        return '', []
+
+    def capture(runner, *args):
+        captures.append(runner.exec_timeout)
+        return _probe(), b'[patch] [id 1] [br 1]\n'
+
+    monkeypatch.setattr(observation, '_metadata', metadata)
+    monkeypatch.setattr(observation._FixedRunner, 'load_instruction_map', lambda *args: {})
+    monkeypatch.setattr(observation, '_capture', capture)
+    if exhausted:
+        with pytest.raises(ExecutionUnavailable, match='observation-deadline-exceeded'):
+            observation.observe(source, settings, input_file, artifact='fixture.brpatched',
+                                directory=scratch, patch_id=1, deadline=10.125)
+        assert not captures
+    else:
+        result = observation.observe(source, settings, input_file, artifact='fixture.brpatched',
+                                     directory=scratch, patch_id=1, deadline=10.125)
+        assert result['branches'] == [1] and captures == pytest.approx([0.075])
+    assert list(scratch.iterdir()) == []
+
+
+def test_expired_observation_budget_never_starts_work(subject, monkeypatch):
+    source, input_file, settings, scratch = subject
+    monkeypatch.setattr(observation, 'monotonic', lambda: 10.0)
+    monkeypatch.setattr(observation, '_metadata', lambda *args: pytest.fail('expired metadata launch'))
+    monkeypatch.setattr(observation, '_capture', lambda *args: pytest.fail('expired guest launch'))
+    with pytest.raises(ExecutionUnavailable, match='observation-deadline-exceeded'):
+        observation.observe(source, settings, input_file, artifact='fixture.brpatched',
+                            directory=scratch, patch_id=1, deadline=10.0)
+    assert not scratch.exists()
+
+
+def test_metadata_lock_wait_respects_observation_deadline(subject, monkeypatch):
+    from threading import Lock, Timer
+    from time import monotonic
+
+    source, input_file, settings, scratch = subject
+    lock = Lock()
+    lock.acquire()
+    monkeypatch.setattr(observation, '_METADATA_LOCK', lock)
+    monkeypatch.setattr(observation, '_metadata', lambda *args: pytest.fail('expired metadata launch'))
+    monkeypatch.setattr(observation, '_capture', lambda *args: pytest.fail('expired guest launch'))
+    # A regression must fail rather than deadlocking the test process.
+    release = Timer(1, lock.release)
+    release.start()
+    try:
+        with pytest.raises(ExecutionUnavailable, match='observation-deadline-exceeded'):
+            observation.observe(source, settings, input_file, artifact='fixture.brpatched',
+                                directory=scratch, patch_id=1, deadline=monotonic() + 0.05)
+    finally:
+        release.cancel()
+        release.join()
+        if lock.locked():
+            lock.release()
+    assert list(scratch.iterdir()) == []
+
+
+def test_metadata_subprocess_uses_fractional_remaining_budget(subject, monkeypatch):
+    import sys
+    from time import monotonic
+
+    source, input_file, settings, scratch = subject
+    native = observation.run_native
+
+    def slow_metadata(command, work, *, timeout):
+        return native([sys.executable, '-c', 'import time; time.sleep(2)'], work, timeout=timeout)
+
+    monkeypatch.setattr(observation, 'run_native', slow_metadata)
+    monkeypatch.setattr(observation, '_capture', lambda *args: pytest.fail('expired guest launch'))
+    started = monotonic()
+    with pytest.raises(ExecutionUnavailable, match='observation-deadline-exceeded'):
+        observation.observe(source, settings, input_file, artifact='fixture.brpatched',
+                            directory=scratch, patch_id=1, deadline=started + 0.05)
+    assert monotonic() - started < 0.8
+    assert list(scratch.iterdir()) == []
+
+
+@pytest.mark.parametrize('workers', [1, 4])
+def test_shared_deadline_reaps_sleeping_observation_processes(subject, monkeypatch, workers):
+    from concurrent.futures import ThreadPoolExecutor
+    import sys
+    from time import monotonic
+
+    source, input_file, settings, scratch = subject
+    settings['BINRADAR_QEMU_EXEC_TIMEOUT'] = '2'
+    pids = source.parent / 'pids'
+    code = ('import os, sys, time; '
+            'open(sys.argv[1], "a").write(str(os.getpid()) + "\\n"); '
+            f'sys.stderr.write({_control().decode()!r}); sys.stderr.flush(); time.sleep(60)')
+    monkeypatch.setattr(observation._FixedRunner, 'get_qemu_stacktrace_command_for_binary',
+                        lambda *args: [sys.executable, '-c', code, str(pids)])
+    started = monotonic()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(observation.observe, source, settings, input_file,
+                               artifact='fixture.orig', directory=scratch,
+                               deadline=started + 0.3) for _ in range(workers)]
+        for future in futures:
+            with pytest.raises(ExecutionUnavailable, match='observation-deadline-exceeded'):
+                future.result(timeout=3)
+    assert monotonic() - started < 1.5
+    started_pids = [int(pid) for pid in pids.read_text().splitlines()]
+    assert 1 <= len(started_pids) <= workers
+    for pid in started_pids:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+    assert list(scratch.iterdir()) == []
+
+
+def test_per_case_timeout_not_reclassified_if_cleanup_crosses_deadline(subject, monkeypatch):
+    source, input_file, settings, scratch = subject
+    settings['BINRADAR_QEMU_EXEC_TIMEOUT'] = '0.25'
+    clock = [10.0]
+    monkeypatch.setattr(observation, 'monotonic', lambda: clock[0])
+
+    class SlowCleanupProcess:
+        pid = 999999
+
+        def wait(self, timeout=None):
+            if timeout is not None:
+                assert timeout == pytest.approx(0.25)
+                raise subprocess.TimeoutExpired(['fake'], timeout)
+            # Reaping/cleanup crosses the shared deadline after a per-case timeout.
+            clock[0] = 12.0
+            return -9
+
+    monkeypatch.setattr(observation.subprocess, 'Popen', lambda *args, **kwargs: SlowCleanupProcess())
+    monkeypatch.setattr(observation.os, 'killpg', lambda *args: None)
+    with pytest.raises(ExecutionUnavailable, match=r'^timeout$'):
+        observation.observe(source, settings, input_file, artifact='fixture.orig',
+                            directory=scratch, deadline=11.0)
+    assert list(scratch.iterdir()) == []
 
 
 @pytest.mark.parametrize('artifact', ['../fixture.orig', '/fixture.orig', 'fixture.brcached', 'other.orig'])
@@ -194,7 +343,7 @@ def test_local_symlink_sources_supply_private_copies(subject, monkeypatch, name)
 @pytest.mark.parametrize('changed', ['fixture.orig', '.observation-input'])
 def test_private_target_writes_cannot_authenticate_initial_bytes(subject, monkeypatch, changed):
     source, input_file, settings, scratch = subject
-    def capture(runner, artifact, patch_id, environment, work):
+    def capture(runner, artifact, patch_id, environment, work, deadline=None):
         (work / changed).write_bytes(b'changed')
         return _probe(), b''
     monkeypatch.setattr(observation, '_capture', capture)

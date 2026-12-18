@@ -7,10 +7,11 @@ outcome and available branch capture, not target output or external effects.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from functools import lru_cache
 from threading import Lock
+from time import monotonic
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -71,8 +72,7 @@ def _metadata(work: Path, artifact: str, original: str, location: int,
         'import json; Path(".observation-e9.json").write_text(json.dumps('
         '[m.exclude_ranges_str(), m.relocated_calls_str()]))'
     )
-    run_native([sys.executable, '-I', '-c', code], work,
-               timeout=max(1, math.ceil(timeout)))
+    run_native([sys.executable, '-I', '-c', code], work, timeout=timeout)
     ranges, calls = json.loads((work / '.observation-e9.json').read_text())
     return ranges, calls.split(',') if calls else []
 
@@ -100,45 +100,90 @@ class _FixedRunner(PrivateQemuRunner):
 
 
 _METADATA_LOCK = Lock()
+_METADATA_CACHE = OrderedDict()
 
 
-@lru_cache(maxsize=64)
+def _remaining(deadline: float) -> float:
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise ExecutionUnavailable('observation-deadline-exceeded')
+    return remaining
+
+
 def _prepared_metadata(workdir: Path, artifact: str, original: str, settings: tuple,
-                       identities: tuple):
-    # One extraction/normalization per artifact, shared by all trial workers.
-    with tempfile.TemporaryDirectory(prefix='observation-metadata-') as temporary:
-        work = Path(temporary)
-        for name in (original, artifact, artifact + '.json'):
-            _copy(workdir / name, work / name)
-        options = dict(settings)
-        runner = _FixedRunner.from_env(str(work), options)
-        runner.observed_artifact = artifact
-        runner.observed_metadata = _metadata(work, artifact, original,
-            int(options['PATCH_LOC'], 16), runner.exec_timeout)
-        key = str(work / artifact)
-        mapping = runner.load_instruction_map(key)
-        return (runner.observed_metadata, mapping,
-                runner._instruction_native_ranges.get(key, []),
-                runner._instruction_entrypoints.get(key, 0))
+                       identities: tuple, deadline: float | None):
+    # Deadlines bound waiting/building, never the reusable artifact identity.
+    acquired = (_METADATA_LOCK.acquire() if deadline is None
+                else _METADATA_LOCK.acquire(timeout=_remaining(deadline)))
+    if not acquired:
+        raise ExecutionUnavailable('observation-deadline-exceeded')
+    try:
+        cache_key = (workdir, artifact, original, settings, identities)
+        if cache_key in _METADATA_CACHE:
+            _METADATA_CACHE.move_to_end(cache_key)
+            return _METADATA_CACHE[cache_key]
+        with tempfile.TemporaryDirectory(prefix='observation-metadata-') as temporary:
+            work = Path(temporary)
+            for name in (original, artifact, artifact + '.json'):
+                _copy(workdir / name, work / name)
+            options = dict(settings)
+            runner = _FixedRunner.from_env(str(work), options)
+            runner.observed_artifact = artifact
+            timeout = runner.exec_timeout
+            budget_limited = False
+            if deadline is not None:
+                remaining = _remaining(deadline)
+                if remaining <= timeout:
+                    timeout = remaining
+                    budget_limited = True
+            try:
+                runner.observed_metadata = _metadata(work, artifact, original,
+                    int(options['PATCH_LOC'], 16), timeout)
+            except subprocess.TimeoutExpired as exc:
+                if budget_limited:
+                    raise ExecutionUnavailable('observation-deadline-exceeded') from exc
+                raise
+            key = str(work / artifact)
+            mapping = runner.load_instruction_map(key)
+            result = (runner.observed_metadata, mapping,
+                      runner._instruction_native_ranges.get(key, []),
+                      runner._instruction_entrypoints.get(key, 0))
+        _METADATA_CACHE[cache_key] = result
+        if len(_METADATA_CACHE) > 64:
+            _METADATA_CACHE.popitem(last=False)
+        return result
+    finally:
+        _METADATA_LOCK.release()
 
 
 def _capture(runner, artifact: str, patch_id: int, environment: dict,
-             work: Path) -> tuple[object, bytes]:
+             work: Path, deadline: float | None = None) -> tuple[object, bytes]:
     """Own the process session and diagnostics; require a guest acknowledgment."""
     command = runner.get_qemu_stacktrace_command_for_binary(artifact, '.observation-input')
     process = None
     with tempfile.TemporaryFile(dir=work) as errors, tempfile.TemporaryFile(dir=work) as patch:
         settings = dict(environment, PATCH_FD=str(patch.fileno()))
         try:
+            if deadline is not None:
+                _remaining(deadline)
             process = subprocess.Popen(command, cwd=work, env=settings,
                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                        stderr=errors, pass_fds=(patch.fileno(),),
                                        start_new_session=True)
             PROCESS_REGISTRY.register(process)
             try:
-                status = process.wait(timeout=runner.exec_timeout)
+                timeout = runner.exec_timeout
+                budget_limited = False
+                if deadline is not None:
+                    remaining = _remaining(deadline)
+                    if remaining <= timeout:
+                        timeout = remaining
+                        budget_limited = True
+                status = process.wait(timeout=timeout)
             except subprocess.TimeoutExpired as exc:
-                raise ExecutionUnavailable('timeout') from exc
+                raise ExecutionUnavailable(
+                    'observation-deadline-exceeded' if budget_limited else 'timeout'
+                ) from exc
         finally:
             if process is not None:
                 try:
@@ -198,7 +243,7 @@ def _branches(text: bytes, patch_id: int, hits: int) -> list[int] | None:
 
 
 def observe(workdir: Path, environment: dict, input_path: Path, *, artifact: str,
-            directory: Path, patch_id: int = 0) -> dict:
+            directory: Path, patch_id: int = 0, deadline: float | None = None) -> dict:
     """Observe an immutable original or fixed artifact in a private working copy.
 
     ``environment`` supplies BINARY, TEST_CMD, PATCH_LOC and an optional finite
@@ -210,10 +255,14 @@ def observe(workdir: Path, environment: dict, input_path: Path, *, artifact: str
 
     ``branches=None`` means the artifact has no complete branch channel; it is
     not fabricated branch preservation. Infrastructure, missing acknowledgment,
-    and timeout remain unavailable. Local source digests are reused by file
-    identity; private target-written copies are not rehashed after execution.
+    and timeout remain unavailable. An optional absolute monotonic ``deadline``
+    bounds metadata lock/build waits and guest execution across workers; cleanup
+    may outlast it. It never changes the metadata cache identity. Local source
+    digests are reused; private copies are not rehashed after execution.
     """
     try:
+        if deadline is not None:
+            _remaining(deadline)
         settings = {name: environment[name] for name in (
             'BINARY', 'TEST_CMD', 'PATCH_LOC', 'BINRADAR_QEMU_EXEC_TIMEOUT')
             if name in environment}
@@ -257,9 +306,8 @@ def observe(workdir: Path, environment: dict, input_path: Path, *, artifact: str
             if artifact != original:
                 identities = tuple(_file_digest(workdir / name)
                                    for name in (original, artifact, artifact + '.json'))
-                with _METADATA_LOCK:
-                    metadata, mapping, ranges, entry = _prepared_metadata(
-                        workdir, artifact, original, tuple(sorted(settings.items())), identities)
+                metadata, mapping, ranges, entry = _prepared_metadata(
+                    workdir, artifact, original, tuple(sorted(settings.items())), identities, deadline)
                 runner.observed_metadata = metadata
                 key = str(work / artifact)
                 runner._instruction_maps[key] = mapping
@@ -279,7 +327,9 @@ def observe(workdir: Path, environment: dict, input_path: Path, *, artifact: str
             ranges, _ = runner.e9_metadata_for_binary(str(work / artifact))
             if ranges:
                 native['AFL_QEMU_INST_RANGES'] = ranges
-            probe, text = _capture(runner, artifact, patch_id, native, work)
+            if deadline is not None:
+                runner.exec_timeout = min(runner.exec_timeout, _remaining(deadline))
+            probe, text = _capture(runner, artifact, patch_id, native, work, deadline)
             if probe.patch_loc != int(location, 16) or type(probe.patch_hit_cnt) is not int or probe.patch_hit_cnt < 0:
                 raise ExecutionUnavailable('probe-site-or-hit-mismatch')
             branches = _branches(text, patch_id, probe.patch_hit_cnt) if artifact != original else None

@@ -34,6 +34,7 @@ import shlex
 import shutil
 import sys
 import tempfile
+from time import monotonic
 
 from .binradar_taosc_predicates import RUNTIME_MANIFEST_NAME
 from .native_exec import ExecutionUnavailable
@@ -371,6 +372,19 @@ def _observation_budget(run: Path) -> float:
     return min(3600.0, max(180.0, math.ceil(6 * maximum / 60) * 60))
 
 
+def _evaluation_budget(original_elapsed: float, observation_timeout: float) -> float:
+    """Default per-candidate wall budget scaled to original re-observation cost.
+
+    Keeps a 900-second floor for fast/small corpora (bounding hung candidates),
+    never defaults below one per-case observation timeout, and scales to 3x the
+    measured original re-observation wall time (rounded up to a minute, capped
+    at 7200 s) so genuinely passing large/slow corpora are not dropped by a
+    flat cutoff. Explicit ``--evaluation-timeout`` always overrides.
+    """
+    scaled = min(7200.0, math.ceil(3.0 * max(0.0, original_elapsed) / 60.0) * 60.0)
+    return max(900.0, observation_timeout, scaled)
+
+
 def _case_digest(rows: list[dict], terminal: str) -> str:
     return hashlib.sha256(_canonical([
         terminal,
@@ -647,7 +661,7 @@ def _candidate_verdict(scope: str, original_available: bool, candidate: dict | N
 
 
 def _observe_candidate(workdir: Path, metadata: dict, row: dict, original: dict,
-                       directory: Path) -> dict:
+                       directory: Path, deadline: float) -> dict:
     scope = _case_scope(row, metadata["target_fault"])
     available = original["status"] == "observed"
     candidate = None
@@ -655,12 +669,16 @@ def _observe_candidate(workdir: Path, metadata: dict, row: dict, original: dict,
     if available:
         artifact = f"{metadata['binary']}.brpatched"
         try:
+            if monotonic() >= deadline:
+                raise ExecutionUnavailable("evaluation-timeout")
             observation = observe(workdir, _settings(metadata), row["path"],
-                                  artifact=artifact, directory=directory, patch_id=1)
+                                  artifact=artifact, directory=directory, patch_id=1,
+                                  deadline=deadline)
         except RunnerInterrupted:
             raise
         except (RuntimeError, OSError, ValueError) as error:
-            gap_reason = str(error)
+            gap_reason = ("evaluation-timeout" if str(error) == "observation-deadline-exceeded"
+                          else str(error))
         else:
             try:
                 _checked_observation(observation, workdir, artifact, row)
@@ -697,19 +715,51 @@ def _evaluation_result(observations: list[dict]) -> dict:
 
 
 def _evaluate(workdir: Path, metadata: dict, rows: list[dict], originals: list[dict],
-              workers: int, directory: Path) -> dict:
-    observations = []
+              workers: int, directory: Path, timeout: float) -> dict:
+    deadline = monotonic() + timeout
+    target_fault = metadata["target_fault"]
+    # Evaluate required target/normal obligations before diagnostic other-crash
+    # cases so diagnostics cannot consume shared budget or delay rejection.
+    groups = (
+        [index for index, row in enumerate(rows)
+         if _case_scope(row, target_fault) != "other-crash"],
+        [index for index, row in enumerate(rows)
+         if _case_scope(row, target_fault) == "other-crash"],
+    )
+    by_index: dict[int, dict] = {}
+    rejected = False
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for start in range(0, len(rows), _CHUNK):
-            batch = list(zip(rows[start:start + _CHUNK], originals[start:start + _CHUNK]))
-            results = list(pool.map(
-                lambda item: _observe_candidate(workdir, metadata, item[0], item[1], directory),
-                batch))
-            observations.extend(results)
-            # A proved rejection may stop a trial; an evidence gap alone never does.
-            if any(result["status"] == "rejected" for result in results):
-                return _evaluation_result(observations)
-    return _evaluation_result(observations)
+        for group in groups:
+            for start in range(0, len(group), _CHUNK):
+                if monotonic() >= deadline:
+                    # Preserve unstarted obligations without enqueueing more workers.
+                    for index in group[start:]:
+                        by_index[index] = _observe_candidate(
+                            workdir, metadata, rows[index], originals[index], directory, deadline)
+                    break
+                chunk_indices = group[start:start + _CHUNK]
+                results = list(pool.map(
+                    lambda index: _observe_candidate(
+                        workdir, metadata, rows[index], originals[index], directory, deadline),
+                    chunk_indices))
+                for index, result in zip(chunk_indices, results):
+                    by_index[index] = result
+                # A case-local gap does not stop a trial before its shared deadline.
+                if any(result["status"] == "rejected" for result in results):
+                    rejected = True
+                    break
+            if rejected:
+                break
+    observations = [by_index[index] for index in range(len(rows)) if index in by_index]
+    result = _evaluation_result(observations)
+    exhausted = any(case.get("reason") == "evaluation-timeout" for case in observations)
+    required_exhausted = any(
+        case.get("reason") == "evaluation-timeout" and case["scope"] != "other-crash"
+        for case in observations)
+    result.update(evaluation_timeout=timeout, evaluation_timed_out=exhausted)
+    if required_exhausted and result["status"] != "rejected":
+        result.update(status="unavailable", reason="evaluation-timeout")
+    return result
 
 
 def _trial_artifacts(trial: Path, binary: str) -> dict:
@@ -804,9 +854,13 @@ def select(args) -> int:
         trials_dir.mkdir(mode=0o700)
         trial_records = []
         rows = concrete["rows"]
+        original_started = monotonic()
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             originals = list(pool.map(
                 lambda row: _observe_original(staging, execution_metadata, row, scratch / "original"), rows))
+        original_elapsed = max(0.0, monotonic() - original_started)
+        evaluation_timeout = (args.evaluation_timeout if args.evaluation_timeout is not None
+                              else _evaluation_budget(original_elapsed, observation_timeout))
         if not any(original["target_crash"] for original in originals):
             raise SelectionError("concrete run has no reproduced target crash; "
                                  "selection requires target evidence")
@@ -857,7 +911,7 @@ def select(args) -> int:
             else:
                 try:
                     result = _evaluate(trial, execution_metadata, rows, originals,
-                                       args.workers, scratch / name)
+                                       args.workers, scratch / name, evaluation_timeout)
                 except RunnerInterrupted:
                     raise
                 except (RuntimeError, OSError, ValueError) as error:
@@ -867,8 +921,6 @@ def select(args) -> int:
                 site_rejected = True
                 record["setup"].update(rejection_scope="site",
                                        skipped_destinations=len(metadata["destinations"]) - index - 1)
-            if result["status"] != "rejected" and marker.get("guard_status") != 0:
-                result = {**result, "status": "rejected", "reason": "upstream-guard-failed"}
             record.update(result)
             _atomic_json(trial / "evaluation.json", record)
             record["evaluation"] = _reference(staging, trial / "evaluation.json")
@@ -961,6 +1013,7 @@ def select(args) -> int:
         print(json.dumps({"selection": selection["selection"], "output": str(output),
                           "patch_format": format_text, "patch_destination": f"0x{destination:x}",
                           "observation_timeout": f"{observation_timeout:g}",
+                          "evaluation_timeout": f"{evaluation_timeout:g}",
                           "normal_controls": selection["normal_controls"],
                           "warnings": ([] if selection["normal_controls"] else ["no-normal-controls"]),
                           "trials": selection["trials"]}, sort_keys=True))
@@ -1138,6 +1191,13 @@ def _authenticate_reobservation(value: dict, evaluation: dict, rows: list[dict],
             scope, available, patched, value["target"]["fault_addr"], case.get("reason"))
         if case.get("status") != status or case.get("reason") != reason:
             raise SelectionError("selected-site candidate proof verdict disagrees with its observations")
+    if any(case.get("reason") == "evaluation-timeout" and case["scope"] != "other-crash"
+           for case in observations):
+        raise SelectionError("selected-site proof exhausted its evaluation budget on required cases")
+    expected_timed_out = any(case.get("reason") == "evaluation-timeout" for case in observations)
+    if ("evaluation_timed_out" in evaluation
+            and evaluation["evaluation_timed_out"] is not expected_timed_out):
+        raise SelectionError("selected-site proof timeout flag disagrees with its observations")
     result = _evaluation_result(observations)
     summary = evaluation.get("summary")
     if (result["status"] != "accepted" or not isinstance(summary, dict)
@@ -1251,7 +1311,9 @@ def load_patch_selection(workdir: Path, *, strict_verify: bool = False) -> dict:
             or stage.get("original_sha256") != source_metadata["original_sha256"]
             or any(stage.get(key) != value[key] for key in
                    ("binary", "patch_format", "patch_location", "patch_destination"))
-            or (value["selection"] == "single" and stage.get("guard_status") != 0)):
+            or (value["selection"] == "single"
+                and (type(stage.get("guard_status")) is not int
+                     or stage["guard_status"] not in (0, 1)))):
         raise SelectionError("selection lacks matching upstream stage evidence")
     configuration = source.get("configuration")
     if not isinstance(configuration, dict) or not isinstance(configuration.get("subject"), str):
@@ -1351,6 +1413,11 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--observation-timeout", type=float,
                         help="per-input QASAN observation seconds; default derives six times the "
                              "producer's slowest recorded case (floor 180, cap 3600)")
+    parser.add_argument("--evaluation-timeout", type=float,
+                        help="total concrete evaluation seconds per Single candidate, shared by "
+                             "all inputs/workers; excludes preparation/setup (default scales to "
+                             "3x original re-observation time rounded up to a minute, floor 900 "
+                             "and at least observation timeout, cap 7200)")
     parser.add_argument("--workers", type=int, default=4,
                         help="parallel concrete observations, 1..32 (default 4)")
     args = parser.parse_args(argv)
@@ -1374,6 +1441,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     if args.observation_timeout is not None and not (
             0 < args.observation_timeout < float("inf")):
         parser.error("--observation-timeout must be positive finite seconds")
+    if args.evaluation_timeout is not None and not (
+            0 < args.evaluation_timeout < float("inf")):
+        parser.error("--evaluation-timeout must be positive finite seconds")
     return args
 
 

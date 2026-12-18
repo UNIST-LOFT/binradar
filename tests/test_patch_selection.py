@@ -216,12 +216,12 @@ def test_explicit_observation_timeout_reaches_every_observation(
     assert seen and set(seen) == {"321"}
 
 
-@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])
-def test_cli_rejects_invalid_observation_timeout(tmp_path, value):
+@pytest.mark.parametrize("option", ["--observation-timeout", "--evaluation-timeout"])
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "-inf"])
+def test_cli_rejects_invalid_observation_timeout(tmp_path, option, value):
     with pytest.raises(SystemExit):
         selector.parse_args(["--subject", str(tmp_path), "--workdir", str(tmp_path / "w"),
-                             "--concrete-run", str(tmp_path / "c"),
-                             "--observation-timeout", value])
+                             "--concrete-run", str(tmp_path / "c"), option, value])
 
 
 def test_families_use_upstream_classification_not_reconstructed_signals():
@@ -528,7 +528,8 @@ class FakeBackend:
                f"[new-id {1 if total else -1}] (fixture)\n")
         return {"TOTAL_PATCHES": str(total), "FILTER_TOTAL_PATCHES": str(total)}
 
-    def observe(self, workdir, settings, input_path, *, artifact, directory, patch_id=0):
+    def observe(self, workdir, settings, input_path, *, artifact, directory, patch_id=0,
+                deadline=None):
         assert Path(workdir).is_dir() and self.tmp_path in Path(directory).parents
         original = artifact.endswith(".orig")
         if self.mode == "timeout":
@@ -1707,9 +1708,198 @@ def test_guard_nonzero_requires_independent_rejection(tmp_path, monkeypatch, sin
     args = _select_args(subject_dir, source, run, output)
     selector.select(args)
     saved = selector.load_patch_selection(output, strict_verify=True)
+    if mode == "accept":
+        assert saved["selection"] == "single"
+        assert len(saved["trials"]) == 1 and saved["trials"][0]["status"] == "accepted"
+        assert saved["stage"]["guard_status"] == 1
+    else:
+        assert saved["selection"] == "erm"
+        assert {trial["reason"] for trial in saved["trials"]} == {
+            "target_crash" if mode == "reject" else "no-target-repair"}
+        assert {trial["status"] for trial in saved["trials"]} == {
+            "rejected" if mode == "reject" else "unavailable"}
+
+
+@pytest.mark.parametrize("chunk", [1, 64])
+@pytest.mark.parametrize("partial_repair", [False, True])
+@pytest.mark.parametrize("recover", [False, True])
+def test_evaluation_budget_preserves_gaps_and_allows_later_trials(
+        tmp_path, monkeypatch, single_subject, chunk, partial_repair, recover):
+    subject_dir, source, run = single_subject
+    _append_case(run, 2, "2_normal", b"another-normal", exit_info="ok")
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    clock = [100.0]
+    monkeypatch.setattr(selector, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(selector, "_CHUNK", chunk)
+    attempts = []
+
+    def observe(workdir, settings, input_path, **kwargs):
+        if kwargs["artifact"].endswith(".brpatched"):
+            destination = (workdir / "patch-destination").read_text().strip()
+            attempts.append((destination, input_path.name, kwargs["deadline"]))
+            if not (recover and destination == "401b59"):
+                if not (partial_repair and input_path.name == "0_first"):
+                    clock[0] = kwargs["deadline"]
+                    raise selector.ExecutionUnavailable("observation-deadline-exceeded")
+        return backend.observe(workdir, settings, input_path, **kwargs)
+
+    monkeypatch.setattr(selector, "observe", observe)
+    output = tmp_path / "patch"
+    args = _select_args(subject_dir, source, run, output)
+    args.workers, args.evaluation_timeout = 1, 0.25
+    selector.select(args)
+    saved = selector.load_patch_selection(output, strict_verify=True)
+    assert saved["selection"] == ("single" if recover else "erm")
+    assert [trial["status"] for trial in saved["trials"]] == [
+        "unavailable", "accepted" if recover else "unavailable"]
+    proof = json.loads((output / saved["trials"][0]["evaluation"]["path"]).read_text())
+    assert proof["reason"] == "evaluation-timeout"
+    assert proof["evaluation_timeout"] == 0.25 and proof["evaluation_timed_out"] is True
+    assert proof["summary"]["repaired"] == int(partial_repair)
+    assert proof["summary"]["required_unavailable"] == 3 - int(partial_repair)
+    assert [case["id"] for case in proof["observations"]] == [0, 1, 2]
+    for case in proof["observations"][int(partial_repair):]:
+        assert case["status"] == "unavailable" and case["candidate"] is None
+        assert case["reason"] == "evaluation-timeout" and case["original"] is not None
+    first = [(name, deadline) for destination, name, deadline in attempts if destination == "401a1f"]
+    assert first == ([("0_first", 100.25), ("1_second", 100.25)] if partial_repair
+                     else [("0_first", 100.25)])
+    assert {deadline for destination, _, deadline in attempts if destination == "401b59"} == {100.5}
+    if recover:
+        assert saved["patch_destination"] == "0x401b59"
+    else:
+        assert backend.stages[-1][1] == "ERM generic"
+        assert not (output / "fixture.brpatched").exists()
+
+
+def test_known_rejection_wins_over_evaluation_budget_expiry(tmp_path, monkeypatch, single_subject):
+    subject_dir, source, run = single_subject
+    backend = FakeBackend(tmp_path, mode="reject")
+    _install(monkeypatch, backend)
+    clock = [100.0]
+    monkeypatch.setattr(selector, "monotonic", lambda: clock[0])
+
+    def observe(*args, **kwargs):
+        result = backend.observe(*args, **kwargs)
+        if kwargs["artifact"].endswith(".brpatched"):
+            clock[0] = kwargs["deadline"]
+        return result
+
+    monkeypatch.setattr(selector, "observe", observe)
+    output = tmp_path / "patch"
+    args = _select_args(subject_dir, source, run, output)
+    args.workers, args.evaluation_timeout = 1, 0.25
+    selector.select(args)
+    saved = selector.load_patch_selection(output, strict_verify=True)
     assert saved["selection"] == "erm"
-    assert {trial["reason"] for trial in saved["trials"]} == {
-        "target_crash" if mode == "reject" else "upstream-guard-failed"}
+    for trial in saved["trials"]:
+        proof = json.loads((output / trial["evaluation"]["path"]).read_text())
+        assert trial["status"] == "rejected" and trial["reason"] == "target_crash"
+        assert proof["evaluation_timed_out"] is True
+        assert [case["status"] for case in proof["observations"]] == ["rejected", "unavailable"]
+
+
+def test_default_evaluation_budget_scales_with_original_reobservation(
+        tmp_path, monkeypatch, single_subject, capsys):
+    assert selector._evaluation_budget(0.0, 180.0) == 900.0
+    assert selector._evaluation_budget(40.0, 180.0) == 900.0
+    assert selector._evaluation_budget(40.0, 1800.0) == 1800.0
+    assert selector._evaluation_budget(707.9, 180.0) == 2160.0
+    assert selector._evaluation_budget(3000.0, 180.0) == 7200.0
+
+    subject_dir, source, run = single_subject
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    clock = [100.0]
+    monkeypatch.setattr(selector, "monotonic", lambda: clock[0])
+    seen_deadlines = []
+
+    def observe(*args, **kwargs):
+        if kwargs["artifact"].endswith(".orig"):
+            clock[0] += 350.0  # 2 original cases => 700 s total => 3x = 2100 s
+        else:
+            seen_deadlines.append(kwargs["deadline"])
+        return backend.observe(*args, **kwargs)
+
+    monkeypatch.setattr(selector, "observe", observe)
+    output = tmp_path / "patch"
+    args = _select_args(subject_dir, source, run, output)
+    args.workers = 1
+    assert args.evaluation_timeout is None
+    selector.select(args)
+    report = json.loads(capsys.readouterr().out)
+    assert report["evaluation_timeout"] == "2100"
+    assert set(seen_deadlines) == {800.0 + 2100.0}
+    proof = json.loads((output / "evaluation.json").read_text())
+    assert proof["evaluation_timeout"] == 2100.0 and proof["evaluation_timed_out"] is False
+
+
+def test_other_crash_runs_after_required_cases_and_never_vetoes_on_evaluation_timeout(
+        tmp_path, monkeypatch, single_subject):
+    subject_dir, source, run = single_subject
+    # Put an other-crash diagnostic case at index 0, ahead of target (1) and normal (2).
+    _write(run / "minimizer.sbsv", "\n".join([
+        "[minimizer] [baseline] [version 1] [baseline original]",
+        _case(0, "0_other", b"unrelated", location="401c30", fault="402222"),
+        _case(1, "1_target", b"malicious", location="401c30"),
+        _case(2, "2_normal", b"normal", exit_info="ok", location="401c30", fault="0"),
+        "[minimizer] [done]",
+        "",
+    ]))
+    _write(run / "minimized/0_other", b"unrelated")
+    _write(run / "minimized/1_target", b"malicious")
+    _write(run / "minimized/2_normal", b"normal")
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    clock = [100.0]
+    monkeypatch.setattr(selector, "monotonic", lambda: clock[0])
+    candidate_order = []
+
+    def observe(workdir, settings, input_path, **kwargs):
+        if kwargs["artifact"].endswith(".brpatched"):
+            candidate_order.append(input_path.name)
+            if input_path.name == "0_other":
+                clock[0] = kwargs["deadline"]
+                raise selector.ExecutionUnavailable("observation-deadline-exceeded")
+        return backend.observe(workdir, settings, input_path, **kwargs)
+
+    monkeypatch.setattr(selector, "observe", observe)
+    output = tmp_path / "patch"
+    args = _select_args(subject_dir, source, run, output)
+    args.workers, args.evaluation_timeout = 1, 0.25
+    selector.select(args)
+    assert candidate_order == ["1_target", "2_normal", "0_other"]
+    saved = selector.load_patch_selection(output, strict_verify=True)
+    assert saved["selection"] == "single"
+    proof = json.loads((output / "evaluation.json").read_text())
+    assert proof["status"] == "accepted" and proof["evaluation_timed_out"] is True
+    assert proof["summary"]["repaired"] == 1 and proof["summary"]["preserved"] == 1
+    assert proof["summary"]["unavailable"] == 1 and proof["summary"]["required_unavailable"] == 0
+    assert [case["id"] for case in proof["observations"]] == [0, 1, 2]
+    assert proof["observations"][0]["scope"] == "other-crash"
+    assert proof["observations"][0]["status"] == "unavailable"
+    assert proof["observations"][0]["reason"] == "evaluation-timeout"
+
+    # Strict verification still rejects an evaluation-timeout on a required case or a forged flag.
+    forged = json.loads((output / "evaluation.json").read_text())
+    forged["evaluation_timed_out"] = False
+    _write(output / "evaluation.json", json.dumps(forged))
+    saved["artifacts"]["evaluation.json"] = saved["evaluation"] = selector._reference(output, output / "evaluation.json")
+    _write(output / "patch-selection.json", json.dumps(saved))
+    with pytest.raises(SelectionError, match="timeout flag disagrees"):
+        selector.load_patch_selection(output, strict_verify=True)
+
+    forged["evaluation_timed_out"] = True
+    forged["observations"][2].update(candidate=None, status="unavailable", reason="evaluation-timeout")
+    forged["summary"]["preserved"] = 0
+    forged["summary"]["unavailable"] = 2
+    forged["summary"]["required_unavailable"] = 1
+    _write(output / "evaluation.json", json.dumps(forged))
+    saved["artifacts"]["evaluation.json"] = saved["evaluation"] = selector._reference(output, output / "evaluation.json")
+    _write(output / "patch-selection.json", json.dumps(saved))
+    with pytest.raises(SelectionError, match="exhausted its evaluation budget on required cases"):
+        selector.load_patch_selection(output, strict_verify=True)
 
 
 def test_default_selection_reuse_ignores_unrelated_source_configuration_edits(tmp_path, monkeypatch, single_subject):
