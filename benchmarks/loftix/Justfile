@@ -244,14 +244,15 @@ post-patch stage workdir=selected_patch_workdir argfile="exp.list" jobs="1" plan
         run "post-patch-$stage" "" "$jobs" - \
         just --justfile '{}/Justfile' post-patch "$stage" "$work" "$plan_run"
 
-# Fresh campaign with all temporary QASAN patches (includes provider requests).
+# New campaign with temporary QASAN patches; accepts [WORKDIR [PATCHDIR [PLAN]]] and scheduler options.
 [positional-arguments]
-experiment-taosc-llm-tmp workdir="workdir" patchdir=(workdir + "-patch") plan=(patchdir / "out/observations"):
+experiment-taosc-llm-tmp *args:
     #!/usr/bin/env bash
     exec just --justfile {{quote(justfile())}} _experiment-taosc-llm-tmp experiment-taosc-llm "$@"
 
+# New paired campaign with temporary QASAN patches; accepts [WORKDIR [PATCHDIR [PLAN]]] and scheduler options.
 [positional-arguments]
-experiment-taosc-llm-paired-tmp workdir="workdir" patchdir=(workdir + "-patch") plan=(patchdir / "out/observations"):
+experiment-taosc-llm-paired-tmp *args:
     #!/usr/bin/env bash
     exec just --justfile {{quote(justfile())}} _experiment-taosc-llm-tmp experiment-taosc-llm-paired "$@"
 
@@ -314,15 +315,15 @@ _experiment-taosc-llm-tmp recipe *args:
     export BINRADAR_QASAN_QEMU="$afl_qemu"
     just --justfile {{quote(justfile())}} "$recipe" "$@"
 
-# Fresh streaming campaign; independent no-LLM and LLM jobs authorize provider requests.
+# New streaming campaign: [WORKDIR [PATCHDIR [PLAN]]] [--from-stage STAGE] [--exp-list PATH] ...
 [positional-arguments]
-experiment-taosc-llm workdir="workdir" patchdir=(workdir + "-patch") plan=(patchdir / "out/observations"):
+experiment-taosc-llm *args:
     #!/usr/bin/env bash
     exec uv run --no-project python {{quote(justfile_directory() / "../scripts/experiment.py")}} run "$@"
 
-# Fresh matched campaign; only LLM synthesis holds the shared provider slots.
+# New paired campaign: [WORKDIR [PATCHDIR [PLAN]]] [--from-stage STAGE] [--exp-list PATH] ...
 [positional-arguments]
-experiment-taosc-llm-paired workdir="workdir" patchdir=(workdir + "-patch") plan=(patchdir / "out/observations"):
+experiment-taosc-llm-paired *args:
     #!/usr/bin/env bash
     exec uv run --no-project python {{quote(justfile_directory() / "../scripts/experiment.py")}} run --paired "$@"
 

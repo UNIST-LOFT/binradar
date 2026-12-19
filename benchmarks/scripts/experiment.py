@@ -63,15 +63,16 @@ def link(path: Path, target: Path) -> None:
 class Campaign:
     def __init__(self, args: argparse.Namespace):
         self.work = relative(args.workdir)
-        self.patch = relative(args.patchdir)
-        self.plan = relative(args.plan)
+        self.patch = relative(args.patchdir if args.patchdir is not None else f"{self.work}-patch")
+        self.plan = relative(args.plan if args.plan is not None else f"{self.patch}/out/observations")
         if Path(self.patch) == Path(self.work) or Path(self.work) in Path(self.patch).parents:
             raise ValueError("patchdir must be outside workdir")
+        self.exp_list = os.path.abspath(args.exp_list)
         self.subjects = list(dict.fromkeys(
-            relative(line.strip()) for line in Path("exp.list").read_text().splitlines() if line.strip()
+            relative(line.strip()) for line in args.exp_list.read_text().splitlines() if line.strip()
         ))
         if not self.subjects:
-            raise ValueError("exp.list contains no subjects")
+            raise ValueError(f"{args.exp_list}: contains no subjects")
         names = [subject.replace("/", "_") for subject in self.subjects]
         if len(set(names)) != len(names):
             raise ValueError("Subject names collide in log filenames")
@@ -79,6 +80,13 @@ class Campaign:
         self.grace_seconds = args.graceful_timeout
         self.paired = args.paired
         self.stages = STAGES[:4] + ("post-patch-paired",) if self.paired else STAGES
+        self.from_stage = args.from_stage
+        if self.from_stage == "post-patch-synthesis":
+            self.start_index = 4
+        elif self.from_stage not in self.stages:
+            raise ValueError(f"{self.from_stage} is incompatible with {'paired' if self.paired else 'independent'} mode")
+        else:
+            self.start_index = self.stages.index(self.from_stage)
         self.llm_slot_dir = (args.llm_slot_dir or Path(f"/tmp/binradar-llm-slots-{os.getuid()}")).resolve()
         base = Path("logs/experiment-taosc-llm")
         base.mkdir(parents=True, exist_ok=True)
@@ -98,6 +106,7 @@ class Campaign:
                 suffix += 1
         created = time.time()
         manifest = dict(schema_version=1, created=created, subjects=self.subjects,
+                        exp_list=str(self.exp_list), from_stage=self.from_stage,
                         workdir=self.work, patchdir=self.patch, plan=self.plan,
                         jobs=self.jobs, llm_jobs=self.llm_jobs,
                         mode="paired" if self.paired else "independent", stages=self.stages,
@@ -136,6 +145,34 @@ class Campaign:
     def enqueue(self, subject: str, stage: str) -> None:
         self.transition(subject, stage, "queued")
         self.ready.append((subject, stage))
+
+    def selection_kind(self, subject: str) -> str:
+        marker = Path(subject) / self.patch / "patch-selection.json"
+        selection = json.loads(marker.read_text())
+        if not isinstance(selection, dict) or selection.get("status") != "selected" or selection.get("selection") not in ("erm", "single"):
+            raise ValueError(f"{marker}: not a published ERM or Single selection")
+        return selection["selection"]
+
+    def start_subject(self, subject: str) -> None:
+        prefix_end = min(self.start_index, 4)
+        initial = self.stages[4:] if self.from_stage == "post-patch-synthesis" else (self.from_stage,)
+        skip_stages = list(self.stages[:prefix_end])
+        if prefix_end == 4:
+            skip_stages.extend(stage for stage in self.stages[4:] if stage not in initial)
+        for stage in skip_stages:
+            self.transition(subject, stage, "skipped", reason=f"not rerun (--from-stage {self.from_stage})")
+        try:
+            if prefix_end >= 3 and self.selection_kind(subject) == "single":
+                for stage in (self.stages[3:] if prefix_end == 3 else initial):
+                    self.transition(subject, stage, "skipped", reason="selected Single; no synthesis or FINAL")
+                return
+        except (OSError, ValueError) as exc:
+            self.failed = True
+            for stage in initial:
+                self.transition(subject, stage, "failed", finished=time.time(), error=str(exc))
+            return
+        for stage in initial:
+            self.enqueue(subject, stage)
 
     def _signal_process(self, process: asyncio.subprocess.Process, signum: int) -> None:
         if process.returncode is not None:
@@ -259,11 +296,7 @@ class Campaign:
             return
         try:
             if stage == STAGES[2]:
-                marker = Path(subject) / self.patch / "patch-selection.json"
-                selection = json.loads(marker.read_text())
-                if not isinstance(selection, dict) or selection.get("status") != "selected" or selection.get("selection") not in ("erm", "single"):
-                    raise ValueError(f"{marker}: not a published ERM or Single selection")
-                details["selection"] = selection["selection"]
+                details["selection"] = self.selection_kind(subject)
             self.transition(subject, stage, "ok", **details)
             if self.stop_signal is not None:
                 return
@@ -286,7 +319,7 @@ class Campaign:
         print(f"Campaign: {self.root}\nMonitor: just experiment-watch {self.run_id}", flush=True)
         try:
             for subject in self.subjects:
-                self.enqueue(subject, STAGES[0])
+                self.start_subject(subject)
             while self.ready or self.active:
                 if self.stop_signal is not None:
                     self.ready.clear()
@@ -334,10 +367,20 @@ class Campaign:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    run = commands.add_parser("run", help="fresh campaign; authorizes provider calls")
-    run.add_argument("workdir")
-    run.add_argument("patchdir")
-    run.add_argument("plan")
+    run = commands.add_parser("run", help="new campaign, optionally starting from existing upstream artifacts; authorizes provider calls")
+    run.add_argument("workdir", nargs="?", default="workdir",
+                     help="init workdir relative to each subject (default workdir)")
+    run.add_argument("patchdir", nargs="?", default=None,
+                     help="selection output directory (default WORKDIR-patch)")
+    run.add_argument("plan", nargs="?", default=None,
+                     help="fresh preparation output, or existing prepared run for synthesis (default PATCHDIR/out/observations)")
+    run.add_argument("--exp-list", type=Path, default=Path("exp.list"),
+                     help="subject list (default exp.list); subject paths remain relative to the working directory")
+    run.add_argument("--from-stage",
+                     choices=(*STAGES[:4], "post-patch-synthesis", *STAGES[4:], "post-patch-paired"),
+                     default=STAGES[0],
+                     help="start from this stage; post-patch-no-llm/llm/paired run only that arm, "
+                          "post-patch-synthesis runs all synthesis arms for the mode (default taosc-init)")
     run.add_argument("--paired", action="store_true", help="share one resident across no-LLM then gated LLM synthesis")
     run.add_argument("--llm-slot-dir", type=Path, default=os.environ.get("BINRADAR_EXPERIMENT_LLM_SLOT_DIR") or None,
                      help="shared local LLM slot pool; default /tmp/binradar-llm-slots-UID")
