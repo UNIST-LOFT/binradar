@@ -97,10 +97,21 @@ def _validate_plan(plan: dict) -> list[dict]:
     slots = plan.get("slots")
     if not isinstance(slots, list) or len(slots) > _MAX_SLOTS:
         raise ValueError("invalid observation slot count")
-    if plan.get("analysis_status") not in ("ok", "no_additional_separating_slot"):
-        raise ValueError(f"observation plan is incomplete or diagnostic-only: {plan.get('analysis_status')!r}")
-    if slots and plan.get("analysis_status") != "ok":
-        raise ValueError("non-successful observation plan contains slots")
+    fallback = plan.get("k0_fallback")
+    if "k0_fallback" in plan and type(fallback) is not bool:
+        raise ValueError("invalid observation k0_fallback flag")
+    is_fallback = fallback is True
+    status = plan.get("analysis_status")
+    if is_fallback:
+        if not isinstance(status, str) or not status or status == "execution_error":
+            raise ValueError(f"observation plan cannot fall back to K=0: {status!r}")
+        if slots:
+            raise ValueError("k0 fallback observation plan cannot contain slots")
+    else:
+        if status not in ("ok", "no_additional_separating_slot"):
+            raise ValueError(f"observation plan is incomplete or diagnostic-only: {status!r}")
+        if slots and status != "ok":
+            raise ValueError("non-successful observation plan contains slots")
     _hash(plan.get("artifact_orig_sha256"))
     _address(plan.get("patch_location"))
     # Completeness describes discovery coverage, not runtime read authority.
@@ -110,7 +121,7 @@ def _validate_plan(plan: dict) -> list[dict]:
                  or any(isinstance(slot, dict) and "evidence_complete" in slot for slot in slots))
     if annotated:
         completeness = plan.get("analysis_completeness")
-        unresolved = plan.get("unresolved_origins")
+        unresolved = plan.get("unresolved_origins", [] if is_fallback else None)
         discovery_complete = plan.get("discovery_complete", True)
         if (completeness not in ("complete", "partial") or not isinstance(unresolved, list)
                 or type(discovery_complete) is not bool or len(unresolved) > 1024

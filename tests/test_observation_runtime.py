@@ -607,3 +607,48 @@ def test_plan_codegen_rejects_foreign_original_and_out_of_bounds_root(tmp_path, 
     plan_path.write_text(json.dumps(plan))
     with pytest.raises(ValueError, match="observation stack extent"):
         prepare_observation_plan(work, work / "fixture.orig", int(settings["PATCH_LOC"], 0))
+
+
+@pytest.mark.parametrize("status,extra,expected_ok", [
+    ("initialization-shadow-capacity", {"analysis_completeness": "partial", "discovery_complete": False}, True),
+    ("window_overflow", {}, True),
+    ("patch-not-reached", {}, True),
+    ("execution_error", {}, False),
+    ("", {}, False),
+])
+def test_k0_fallback_plan_validation_preserves_status_and_rejects_malformed(tmp_path, status, extra, expected_ok):
+    from binradar.observation_plan import load_observation_plan
+
+    base = {
+        "schema_version": 1, "analysis_status": status,
+        "artifact_orig_sha256": "a" * 64, "patch_location": "0x401000",
+        "slots": [], **extra,
+    }
+    path = tmp_path / "observation-plan.json"
+    # Without k0_fallback=True, diagnostic-only plans are always rejected.
+    path.write_text(json.dumps(base))
+    with pytest.raises(ValueError, match="incomplete or diagnostic-only"):
+        load_observation_plan(path, original_sha256="a" * 64, patch_location=0x401000)
+
+    # Non-boolean k0_fallback is rejected.
+    path.write_text(json.dumps({**base, "k0_fallback": 1}))
+    with pytest.raises(ValueError, match="k0_fallback"):
+        load_observation_plan(path, original_sha256="a" * 64, patch_location=0x401000)
+
+    # With k0_fallback=True, non-fatal statuses admit canonical K=0 binding while keeping analysis_status intact.
+    path.write_text(json.dumps({**base, "k0_fallback": True}))
+    if expected_ok:
+        admitted, binding = load_observation_plan(path, original_sha256="a" * 64, patch_location=0x401000)
+        assert admitted["analysis_status"] == status
+        assert admitted["k0_fallback"] is True
+        assert binding == {"schema_version": 1, "count": 0, "plan_crc32": 0, "plan_sha256": "0" * 64}
+    else:
+        with pytest.raises(ValueError, match="cannot fall back to K=0"):
+            load_observation_plan(path, original_sha256="a" * 64, patch_location=0x401000)
+
+    # Non-empty slots with k0_fallback=True are rejected even for admissible statuses.
+    if expected_ok:
+        slot = {"id": 0, "kind": "reg", "root": {"kind": "reg", "reg": "rax"}, "width": 4, "signed": False}
+        path.write_text(json.dumps({**base, "k0_fallback": True, "slots": [slot]}))
+        with pytest.raises(ValueError, match="cannot contain slots"):
+            load_observation_plan(path, original_sha256="a" * 64, patch_location=0x401000)

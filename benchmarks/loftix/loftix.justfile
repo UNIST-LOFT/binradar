@@ -86,9 +86,15 @@ default_observation_timeout := env("TAOSC_LLM_OBSERVATION_TIMEOUT", "1800")
 binradar-plan-observations workdir=selected_patch_workdir output=(workdir + "/out/observations") observation_timeout=default_observation_timeout: (_plan-observations "observations" workdir output observation_timeout)
 
 _plan-observations stop_after workdir output observation_timeout=default_observation_timeout:
-    uv run --project {{quote(FUZZOLIC_ROOT + "/utils/taosc-llm")}} taosc-llm-run \
+    #!/usr/bin/env bash
+    set -euo pipefail
+    extra=()
+    if [[ {{quote(stop_after)}} == preparation ]]; then
+        extra+=(--allow-k0-fallback)
+    fi
+    exec uv run --project {{quote(FUZZOLIC_ROOT + "/utils/taosc-llm")}} taosc-llm-run \
         --workdir {{quote(workdir)}} --stop-after {{quote(stop_after)}} --output {{quote(output)}} \
-        --observation-timeout {{quote(observation_timeout)}}
+        --observation-timeout {{quote(observation_timeout)}} "${extra[@]}"
 
 taosc-llm workdir="workdir" observation_plan="": (_run-synthesis "llm" workdir observation_plan)
 
