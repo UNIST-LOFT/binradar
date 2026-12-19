@@ -397,6 +397,66 @@ def test_perturb_seed_is_valid_glibc_decimal():
     assert _environment(Path('/tmp'), 170)['MALLOC_PERTURB_'] == '170'
 
 
+def test_environment_inherits_ordinary_host_variables_and_strips_controls(tmp_path):
+    from binradar.binradar_verifier import MEMCHECK_POLICY
+    from binradar.plan_observations import _environment
+
+    base = {
+        "PATH": "/usr/bin", "GUIX_PROFILE": "/gnu", "XDG_CACHE_HOME": "/cache",
+        "LANG": "C.UTF-8", "VIRTUAL_ENV": "/venv", "CUSTOM_ORDINARY": "kept",
+        "LD_PRELOAD": "hook.so", "LD_LIBRARY_PATH": "/bad", "ASAN_OPTIONS": "1",
+        "QASAN_OPTIONS": "1", "QEMU_EXECVE": "1", "BINRADAR_FORKSERVER_ENABLE": "1",
+        "TAOSC_PRED": "x", "BRCACHE_KEY": "x", "BROBS_ALLOC": "1", "E9_PATCH": "x",
+        "SYMBOLIC_MODE": "1", "FUZZOLIC_SOLVER": "1", "OSPREY_ENABLE": "1",
+        "VALGRIND_OPTS": "-v", "AFL_DEBUG": "1",
+        "PLT_INFO_FILE": "/plt", "PATCH_ID": "7", "GLIBC_TUNABLES": "x",
+        "GCONV_PATH": "/gconv", "MALLOC_CHECK_": "3", "DEBUG_RUN": "1",
+        "OPENAI_API_KEY": "sk", "ANTHROPIC_BASE_URL": "https://x",
+        "HF_TOKEN": "hf", "MY_AUTH_COOKIE": "cookie", "DB_PASSWORD": "pw",
+        "SOME_SECRET": "secret", "API_KEY": "key", "PI_PROVIDER": "pi",
+        "github_pat_token": "lowercase-token",
+    }
+    environment = _environment(tmp_path, 85, base_env=base)
+    assert environment["CUSTOM_ORDINARY"] == "kept"
+    assert environment["GUIX_PROFILE"] == "/gnu"
+    assert environment["XDG_CACHE_HOME"] == "/cache"
+    assert environment["LANG"] == "C.UTF-8"
+    assert environment["VIRTUAL_ENV"] == "/venv"
+    for key in ("LD_PRELOAD", "LD_LIBRARY_PATH", "ASAN_OPTIONS", "QASAN_OPTIONS",
+                "QEMU_EXECVE", "TAOSC_PRED", "BRCACHE_KEY", "BROBS_ALLOC", "E9_PATCH",
+                "SYMBOLIC_MODE", "FUZZOLIC_SOLVER", "OSPREY_ENABLE", "VALGRIND_OPTS",
+                "AFL_DEBUG", "PLT_INFO_FILE", "PATCH_ID", "GLIBC_TUNABLES",
+                "GCONV_PATH", "MALLOC_CHECK_", "DEBUG_RUN", "OPENAI_API_KEY",
+                "ANTHROPIC_BASE_URL", "HF_TOKEN", "MY_AUTH_COOKIE", "DB_PASSWORD",
+                "SOME_SECRET", "API_KEY", "PI_PROVIDER", "github_pat_token"):
+        assert key not in environment
+    assert environment["PATH"] == "/usr/bin"
+    assert environment["LC_ALL"] == "C"
+    assert environment["HOME"] == str(tmp_path)
+    assert environment["TMPDIR"] == str(tmp_path)
+    assert environment["MALLOC_PERTURB_"] == "85"
+    assert environment["BINRADAR_OBS_ANALYSIS"] == "1"
+    assert environment["BINRADAR_OBS_STOP_AT_FINDING"] == "0"
+    assert environment["BINRADAR_OBS_REQUIRED_HIT"] == f"{2**64 - 1:020d}"
+    assert environment["BINRADAR_FORKSERVER_ENABLE"] == "0"
+    assert environment["BINRADAR_REPLAY_SERVER"] == "0"
+    assert environment["BINRADAR_MEMCHECK_ENABLE"] == "1"
+    assert environment["BINRADAR_MEMCHECK_POLICY"] == MEMCHECK_POLICY
+    assert environment["BINRADAR_TRACE_FILE"] == "none"
+    assert environment["BINRADAR_OSPREY_ENABLE"] == "0"
+
+
+def test_environment_defaults_path_and_does_not_mutate_source(tmp_path):
+    from binradar.plan_observations import _environment
+
+    base = {"LD_PRELOAD": "hook.so", "BINRADAR_MEMCHECK_ENABLE": "0"}
+    environment = _environment(tmp_path, 170, base_env=base)
+    assert environment["PATH"] == os.defpath
+    assert environment["MALLOC_PERTURB_"] == "170"
+    assert environment["BINRADAR_MEMCHECK_ENABLE"] == "1"
+    assert base == {"LD_PRELOAD": "hook.so", "BINRADAR_MEMCHECK_ENABLE": "0"}
+
+
 @pytest.fixture
 def cross_device_summaries(monkeypatch):
     import errno

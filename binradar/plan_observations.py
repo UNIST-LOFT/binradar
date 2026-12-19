@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import zlib
+from collections.abc import Mapping
 
 import orjson
 import sbsv
@@ -229,10 +230,46 @@ def _corpus(run: Path, digest: str, location: int) -> tuple[list[dict], list[str
     return cases, invocation
 
 
-def _environment(scratch: Path, perturb: int) -> dict[str, str]:
-    # Do not inherit preload hooks, credentials, symbolic/replay modes or E9 state.
-    return {
-        "PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C",
+_ENV_BLOCKED_PREFIXES = (
+    "LD_", "ASAN_", "UBSAN_", "TSAN_", "MSAN_", "LSAN_", "AFL_", "QASAN_",
+    "QEMU_", "BINRADAR_", "TAOSC_", "BRCACHE_", "BROBS_", "E9_", "SYMBOLIC_",
+    "FUZZOLIC_", "OSPREY_", "VALGRIND_",
+)
+_ENV_BLOCKED_NAMES = frozenset({
+    "PLT_INFO_FILE", "PATCH_FD", "PATCH_ID", "PATCH_CACHED_FD",
+    "NO_EXTERNAL_SOLVER", "EXPR_POOL_SHM_KEY", "QUERY_SHM_KEY", "BITMAP_SHM_KEY",
+    "DEBUG_RUN", "MALLOC_PERTURB_", "MALLOC_CHECK_", "GLIBC_TUNABLES",
+    "GCONV_PATH", "HOSTALIASES", "LOCALDOMAIN", "RES_OPTIONS",
+})
+_ENV_SECRET_PREFIXES = (
+    "OPENAI_", "ANTHROPIC_", "OPENROUTER_", "GEMINI_", "GOOGLE_API", "OLLAMA_",
+    "AWS_", "GITHUB_", "HF_", "HUGGING_FACE_", "PI_",
+)
+_ENV_SECRET_SUBSTRINGS = (
+    "API_KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL",
+    "PRIVATE_KEY", "AUTH",
+)
+
+
+def _environment_key_allowed(key: str) -> bool:
+    if key in _ENV_BLOCKED_NAMES or key.startswith(_ENV_BLOCKED_PREFIXES):
+        return False
+    if key.startswith(_ENV_SECRET_PREFIXES):
+        return False
+    upper = key.upper()
+    return not any(fragment in upper for fragment in _ENV_SECRET_SUBSTRINGS)
+
+
+def _environment(scratch: Path, perturb: int,
+                 base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    # Inherit ordinary host environment variables so guest argv/envp/auxv stack
+    # headroom matches the other BinRadar tracer phases, but strip preload hooks,
+    # sanitizer/debugger/QEMU/symbolic/replay controls, credentials and E9 state.
+    source = os.environ if base_env is None else base_env
+    environment = {key: value for key, value in source.items()
+                   if _environment_key_allowed(key)}
+    environment.update({
+        "PATH": source.get("PATH", os.defpath), "LC_ALL": "C",
         "HOME": str(scratch), "TMPDIR": str(scratch),
         # Decimal, never zero-padded: glibc parses MALLOC_PERTURB_ with
         # strtol(..., 0), so "085" is invalid octal and silently disables
@@ -244,7 +281,8 @@ def _environment(scratch: Path, perturb: int) -> dict[str, str]:
         "BINRADAR_FORKSERVER_ENABLE": "0", "BINRADAR_REPLAY_SERVER": "0",
         "BINRADAR_MEMCHECK_ENABLE": "1", "BINRADAR_MEMCHECK_POLICY": verifier.MEMCHECK_POLICY,
         "BINRADAR_TRACE_FILE": "none", "BINRADAR_OSPREY_ENABLE": "0",
-    }
+    })
+    return environment
 
 
 _worker_context = threading.local()
