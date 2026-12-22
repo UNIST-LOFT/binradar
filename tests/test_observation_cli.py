@@ -367,7 +367,8 @@ def test_current_concrete_corpus_preserves_outcomes_and_input_identity(tmp_path)
                     f"{observation.serialize()} [time 0]\n")
     rows.append("[minimizer] [done]\n")
     (tmp_path / "minimizer.sbsv").write_text("".join(rows))
-    cases, invocation = _corpus(tmp_path, "a" * 64, 0x401000)
+    cases, invocation, suffix = _corpus(tmp_path, "a" * 64, 0x401000)
+    assert suffix == ""
     assert invocation == ["-x", "@@"]
     assert [case["outcome"] for case in cases] == ["target_crash", "normal", "other_crash"]
     identity["poc"]["sha256"] = hashlib.sha256(b"\1").hexdigest()
@@ -895,7 +896,7 @@ def test_hard_analysis_deadline_preserves_certified_slots(tmp_path, observation_
     assert any(s["kind"] == "global" and int(s["rva"], 16) == symbols["value"] for s in plan["slots"])
 
 
-def test_target_only_corpus_still_discovers_fault_values(tmp_path, observation_guests):
+def test_target_only_corpus_still_discovers_fault_values(tmp_path, observation_guests, monkeypatch):
     import hashlib
     from binradar import binradar_verifier as verifier, plan_observations as planner
 
@@ -907,7 +908,8 @@ def test_target_only_corpus_still_discovers_fault_values(tmp_path, observation_g
     (corpus / "original-identity.json").write_text(json.dumps({
         "schema_version": 1, "kind": "original-only-minimizer",
         "original_sha256": hashlib.sha256(guest.read_bytes()).hexdigest(),
-        "patch_location": hex(symbols["patch_site"]), "invocation": ["@@"], "poc": {"sha256": digest}}))
+        "patch_location": hex(symbols["patch_site"]), "invocation": ["@@"],
+        "poc": {"sha256": digest, "path": "input/poc/1.pdf"}}))
     observation = verifier.BinRadarProbeResult(
         symbols["patch_site"], symbols["patch_site"], [], "crash", 1, 1, symbols["fault_site"], [],
         concrete_oracle=verifier.CONCRETE_ORACLE, concrete_fault_valid=True, concrete_fault_source="native")
@@ -915,6 +917,15 @@ def test_target_only_corpus_still_discovers_fault_values(tmp_path, observation_g
         "[minimizer] [baseline] [version 1] [baseline original]\n"
         f"[testcase] [original-result] [id 0] [file 0] [input-sha256 {digest}] {observation.serialize()} [time 0]\n"
         "[minimizer] [done]\n")
+    execute = planner._run_worker
+    names = []
+
+    def worker(command, scratch, environment, timeout, prefix):
+        names.append(command[-1])
+        assert (scratch / command[-1]).read_bytes() == b"\0"
+        return execute(command, scratch, environment, timeout, prefix)
+
+    monkeypatch.setattr(planner, "_run_worker", worker)
     assert planner.main(["--binary", str(guest), "--patch-location", hex(symbols["patch_site"]),
                          "--fault-reference", hex(symbols["fault_site"]), "--concrete-run", str(corpus),
                          "--output-dir", str(tmp_path / "plan")]) == 0
@@ -922,6 +933,7 @@ def test_target_only_corpus_still_discovers_fault_values(tmp_path, observation_g
     assert plan["analysis_status"] == "ok", plan
     assert any(slot["kind"] == "global" and int(slot["rva"], 16) == symbols["value"]
                for slot in plan["slots"]), plan
+    assert len(names) >= 2 and set(names) == {"input.pdf"}  # Oracle and case replays.
     assert {"code": "missing_outcome", "outcomes": ["normal"]} in plan["diagnostics"]
     assert plan["corpus_counts"]["completed"] == 1
     assert plan["collection"]["timeout_seconds"] == 1800

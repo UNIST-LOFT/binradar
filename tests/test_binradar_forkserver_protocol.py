@@ -1666,7 +1666,7 @@ def test_real_resident_protocol_reports_ready_after_finish(
 
 
 
-def _resident_capture_guest(tmp_path, failure, many_hits=False):
+def _resident_capture_guest(tmp_path, failure, many_hits=False, slow_baseline=False):
     """A harmless instrumented guest with real global mutations.
 
     Normal baseline tests missing-oracle no-fork; other cases use intentional
@@ -1732,6 +1732,10 @@ __asm__(
 #endif
     "mov (%rsp),%rdi\nlea 16(%rsp,%rdi,8),%rdi\ncall prepare\nud2\n"
     "replay_entry:\nmov %rdi,%r12\nmov %rsi,%r13\nmov %rdx,%r14\n"
+#ifdef REPLAY_SLOW_BASELINE
+    "sub $16,%rsp\nmovq $1,(%rsp)\nmovq $200000000,8(%rsp)\n"
+    "mov %rsp,%rdi\nxor %esi,%esi\nmov $35,%eax\nsyscall\nadd $16,%rsp\n"
+#endif
     "mov observed_value(%rip),%r15\n"
 #if defined(REPLAY_SITE_MISS) || defined(REPLAY_ABORT)
     "mov extra_sources(%rip),%rax\nmov extra_sources+8(%rip),%rax\n"
@@ -1848,6 +1852,8 @@ __asm__(
             command.insert(1, "-DREPLAY_MANY_NORMAL")
         elif failure == "timeout":
             command.insert(1, "-DREPLAY_LATE_TIMEOUT")
+    if slow_baseline:
+        command.insert(1, "-DREPLAY_SLOW_BASELINE")
     subprocess.run(command, check=True, capture_output=True, timeout=20)
     symbols = subprocess.run(["nm", str(guest)], check=True,
                              capture_output=True, text=True, timeout=10)
@@ -2108,6 +2114,36 @@ def test_real_resident_ignored_observations_never_admit_capture_or_cache(tmp_pat
         assert "[binradar] [patch-res]" not in ordinary_log.read_text()
         frames = list(binradar_evidence.read_binradar(tmp_path / "ordinary.br"))
         assert frames[0].groups[0].branches == [0] * 1024
+
+
+def test_real_generation_mutation_timeout_scales_with_baseline(tmp_path):
+    """Slow patch-zero baselines scale mutation child timeouts up to the baseline cap."""
+    guest, _, env = _resident_capture_guest(tmp_path, "normal", slow_baseline=True)
+    log = tmp_path / "scaled.log"
+    scaled_env = dict(
+        env,
+        BINRADAR_REPLAY_SERVER="0",
+        BINRADAR_TRACER_LOG_FILE=str(log),
+        BINRADAR_EVIDENCE_FILE=str(tmp_path / "scaled.br"),
+        BINRADAR_FEEDBACK_DIR=str(tmp_path / "scaled-feedback"),
+        BINRADAR_FORKSERVER_BASELINE_TIMEOUT="10",
+        BINRADAR_FORKSERVER_CHILD_TIMEOUT="1",
+    )
+    (tmp_path / "scaled-feedback").mkdir()
+    with binradar_runtime.PhaseSession("binradar", 30) as session:
+        session.shared_memory(scaled_env, include_patch_key=True)
+        executor = session.start_tracer(
+            mode="binradar", env=scaled_env, workdir=str(tmp_path), rundir=str(tmp_path),
+            binary=str(guest), test_cmd="", testcase="/dev/null")
+        first = executor.run()
+        assert first.success and first.attempt == 1 and not first.terminal
+        second = executor.run()
+        assert second.attempt == 2
+        assert second.attempt_result != binradar_runtime.AttemptResult.TIMEOUT
+    waits = _audit_log_events(log.read_text(), "forkserver", "wait-child")
+    timeouts = [int(row["timeout-ms"]) for row in waits]
+    assert timeouts[0] == 10000
+    assert 3000 <= timeouts[1] <= 10000
 
 
 def make_resident_executor(tmp_path, monkeypatch, fake_script, mode="resident"):

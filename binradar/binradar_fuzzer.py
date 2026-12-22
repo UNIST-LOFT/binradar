@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Set, TextIO, Tuple
 from . import binradar_utils
 from . import logger
 from . import paths
+from .native_exec import safe_input_suffix
 import sbsv
 
 class BinRadarFuzzer:
@@ -105,7 +106,11 @@ class AFLppFuzzer(BinRadarFuzzer):
             "-i", input_path,
             "-o", self.outdir,
         ]
-        cmd = cmd + ["--", binary] + shlex.split(self.test_cmd)
+        suffix = safe_input_suffix(self.poc_input)
+        if suffix:
+            cmd.extend(["-e", suffix[1:]])
+        cmd.extend(["--", binary])
+        cmd.extend(shlex.split(self.test_cmd))
         return cmd
 
     def start(self) -> subprocess.Popen:

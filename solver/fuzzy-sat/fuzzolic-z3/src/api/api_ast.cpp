@@ -884,21 +884,31 @@ static cache_t cache;
                             res = (f.m_res ^ res) & MASK(SIZE(APP(f.m_curr)));
                             break;
                         }
-#if 0
-                        case OP_BNAND:    return Z3_OP_BNAND;
-                        case OP_BNOR:     return Z3_OP_BNOR;
-                        case OP_BXNOR:    return Z3_OP_BXNOR;
-#endif
+                        case OP_BNAND: {
+                            res = (~(f.m_res & res)) & MASK(SIZE(APP(f.m_curr)));
+                            break;
+                        }
+                        case OP_BNOR: {
+                            res = (~(f.m_res | res)) & MASK(SIZE(APP(f.m_curr)));
+                            break;
+                        }
+                        case OP_BXNOR: {
+                            res = (~(f.m_res ^ res)) & MASK(SIZE(APP(f.m_curr)));
+                            break;
+                        }
                         case OP_CONCAT: {
                             expr * arg = ARGS(f.m_curr)[f.m_curr_arg - 1];
                             res = (f.m_res << SIZE(arg)) | res;
+                            break;
+                        }
+                        case OP_BCOMP: {
+                            res = (f.m_res == res) ? 1 : 0;
                             break;
                         }
 #if 0
                         case OP_REPEAT:       return Z3_OP_REPEAT;
                         case OP_BREDOR:       return Z3_OP_BREDOR;
                         case OP_BREDAND:      return Z3_OP_BREDAND;
-                        case OP_BCOMP:        return Z3_OP_BCOMP;
 #endif
                         case OP_BSHL: {
                             res = (f.m_res << res) & MASK(SIZE(APP(f.m_curr)));

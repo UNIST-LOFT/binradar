@@ -30,6 +30,7 @@ from elftools.common.exceptions import ELFError
 from elftools.elf.elffile import ELFFile
 
 from . import binradar_config, binradar_utils, binradar_verifier as verifier, paths
+from .native_exec import safe_input_suffix
 from .observation_analysis import _Reject, plan_observations, resolve_snapshot_payloads
 
 _MAX_NATIVE_TRACE_BYTES = 2_147_483_647
@@ -151,7 +152,7 @@ def _concrete_source(run: Path) -> dict[str, str]:
     return result
 
 
-def _corpus(run: Path, digest: str, location: int) -> tuple[list[dict], list[str]]:
+def _corpus(run: Path, digest: str, location: int) -> tuple[list[dict], list[str], str]:
     """Read the existing original-only producer contract, not a new corpus ABI."""
     identity_path = run / "original-identity.json"
     if identity_path.is_symlink():
@@ -227,7 +228,7 @@ def _corpus(run: Path, digest: str, location: int) -> tuple[list[dict], list[str
     for case in cases:
         if case["outcome"] == "crash":
             case["outcome"] = "target_crash" if case["fault"] == target else "other_crash"
-    return cases, invocation
+    return cases, invocation, safe_input_suffix(poc.get("path"))
 
 
 _ENV_BLOCKED_PREFIXES = (
@@ -828,10 +829,11 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
         concrete_run = args.concrete_run.absolute()
         source_identity = _concrete_source(concrete_run)
         plan["concrete_source"] = source_identity
-        cases, invocation = _corpus(concrete_run, digest, args.patch_location)
+        cases, invocation, input_suffix = _corpus(concrete_run, digest, args.patch_location)
         if args.test_cmd is not None and shlex.split(args.test_cmd) != invocation:
             raise AnalysisError("command disagrees with concrete producer invocation")
     else:
+        input_suffix = safe_input_suffix(args.crash_input[0])
         invocation = shlex.split(args.test_cmd if args.test_cmd is not None else "@@")
         cases: list[dict] = [{"case_id": f"{outcome}:{index}", "path": path.absolute(), "outcome": outcome}
                  for outcome, inputs in (("target_crash", args.crash_input), ("normal", args.normal_input))
@@ -902,7 +904,9 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
         (output / "plt_info.txt").write_bytes(plt_bytes)
         trace_budget = (_TraceBudget(scratches) if args.total_trace_bytes is None
                         else _TraceBudget(scratches, limit=args.total_trace_bytes))
-        arguments = [arg.replace("@@", "input") for arg in invocation]
+        # Keep argv byte lengths identical across the oracle and all replays.
+        input_name = f"input{input_suffix}"
+        arguments = [arg.replace("@@", input_name) for arg in invocation]
 
         def replay(scratch, case, perturb, prefix, attempt, allowance, reference, lease, oracle=False,
                    deadline=None, stop_at_finding=True, required_hit=_NO_REQUIRED_HIT):
@@ -910,7 +914,8 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
             scratch.mkdir(mode=0o700)
             shutil.copyfile(frozen, scratch / "subject.orig")
             os.chmod(scratch / "subject.orig", 0o500)
-            shutil.copyfile(case["path"], scratch / "input")
+            staged_input = scratch / input_name
+            shutil.copyfile(case["path"], staged_input)
             plt = scratch / "plt_info.txt"
             plt.write_bytes(plt_bytes)
             environment = _environment(scratch, perturb)
@@ -961,7 +966,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                     attempt["elapsed_seconds"] = time.monotonic() - started
                     attempt["telemetry"] = _read_telemetry(scratch / "diagnostics.jsonl")
                     if (_sha256(scratch / "subject.orig") != digest
-                            or _sha256(scratch / "input") != case["sha256"]):
+                            or _sha256(staged_input) != case["sha256"]):
                         raise _SharedFailure("guest modified original/input during analysis")
                 try:
                     records, _ = _read_trace_configured(

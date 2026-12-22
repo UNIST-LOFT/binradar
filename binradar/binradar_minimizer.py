@@ -25,6 +25,7 @@ from . import binradar_config
 from .binradar_feedback_capture import CaptureJournal
 from .binradar_input_features import BaselineFeatureCollector
 from .binradar_input_schedule import InputScore, NoveltyScorer
+from .native_exec import safe_input_suffix
 
 class TestcaseInfo:
     hash: str
@@ -294,7 +295,9 @@ class BinRadarMinimizer:
                     self._raise_if_timed_out(deadline)
                     self.log(binradar_verifier.concrete_schedule_header(self.patches, context))
                 tmpdir = resources.enter_context(tempfile.TemporaryDirectory(dir=self.run_dir))
-                current_testcase = os.path.join(tmpdir, ".cur_input")
+                # Producer names describe queue entries, not the subject's file format.
+                suffix = safe_input_suffix(self.config.get("POC_INPUT"))
+                current_testcase = os.path.join(tmpdir, f".cur_input{suffix}")
                 while True:
                     self._raise_if_cancelled(cancel_event)
                     self._raise_if_timed_out(deadline)

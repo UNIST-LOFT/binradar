@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -10,6 +11,17 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 
 from . import binradar_verifier as verifier, paths
+
+
+_SAFE_INPUT_SUFFIX_RE = re.compile(r'\.[A-Za-z0-9]{1,16}')
+
+
+def safe_input_suffix(path: str | Path | None) -> str:
+    """Keep only a final ASCII alphanumeric extension for a private input name."""
+    if not path:
+        return ''
+    suffix = Path(path).suffix
+    return suffix if _SAFE_INPUT_SUFFIX_RE.fullmatch(suffix) else ''
 
 
 def native_environment() -> dict[str, str]:

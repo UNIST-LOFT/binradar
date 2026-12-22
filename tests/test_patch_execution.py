@@ -48,8 +48,8 @@ def test_original_never_requires_cached_dataset_or_fixed_metadata(subject, monke
     (library_dir / 'libqasan.so').touch()
     monkeypatch.setattr(observation.paths, 'QASAN_QEMU_BIN', str(prefix / 'bin/afl-qemu-trace'))
     seen = []
-    def capture(runner, artifact, patch_id, environment, work, deadline=None):
-        assert artifact == 'fixture.orig' and patch_id == 0
+    def capture(runner, artifact, input_name, environment, work, deadline=None):
+        assert artifact == 'fixture.orig' and environment['PATCH_ID'] == '0'
         assert runner.e9_metadata_for_binary(str(work / artifact)) == ('', [])
         assert 'OPENAI_API_KEY' not in environment
         assert environment['AFL_PATH'] == str(library_dir)
@@ -82,7 +82,7 @@ def test_cwe823_output_is_private_host_owned_and_removed(subject, monkeypatch, a
     settings['TAOSC_OUTPUT'] = str(ambient)
     monkeypatch.setenv('TAOSC_OUTPUT', str(ambient))
     outputs = []
-    def capture(runner, selected, patch_id, environment, work, deadline=None):
+    def capture(runner, selected, input_name, environment, work, deadline=None):
         output = Path(environment['TAOSC_OUTPUT'])
         assert output.parent == work and output.is_file() and not output.is_symlink()
         assert output.stat().st_mode & 0o777 == 0o600
@@ -112,8 +112,8 @@ def test_fixed_artifact_uses_own_metadata_and_active_patch_id(subject, monkeypat
     def load(runner, binary):
         assert Path(binary).name == artifact
         return {}
-    def capture(runner, selected, patch_id, environment, work, deadline=None):
-        assert selected == artifact and patch_id == 1
+    def capture(runner, selected, input_name, environment, work, deadline=None):
+        assert selected == artifact
         assert environment['PATCH_ID'] == '1'
         assert environment['AFL_QEMU_INST_RANGES'] == '0x1000-0x2000'
         assert runner.e9_metadata_for_binary(str(work / selected))[1] == ['0x1100:0x10:0x15']
@@ -343,7 +343,7 @@ def test_local_symlink_sources_supply_private_copies(subject, monkeypatch, name)
 @pytest.mark.parametrize('changed', ['fixture.orig', '.observation-input'])
 def test_private_target_writes_cannot_authenticate_initial_bytes(subject, monkeypatch, changed):
     source, input_file, settings, scratch = subject
-    def capture(runner, artifact, patch_id, environment, work, deadline=None):
+    def capture(runner, artifact, input_name, environment, work, deadline=None):
         (work / changed).write_bytes(b'changed')
         return _probe(), b''
     monkeypatch.setattr(observation, '_capture', capture)
@@ -411,10 +411,32 @@ def _runner():
         _normalize_probe=lambda probe, binary: None)
 
 
+@pytest.mark.parametrize('origin', ['settings', 'selection', 'filename'])
+def test_observe_preserves_input_extension(subject, monkeypatch, origin):
+    source, input_file, settings, scratch = subject
+    if origin == 'settings':
+        settings['POC_INPUT'] = 'input/poc/1.pdf'
+    elif origin == 'selection':
+        (source / 'input/poc').mkdir(parents=True)
+        (source / 'poc').write_text('1.pdf\n')
+    input_file = input_file.rename(input_file.with_suffix('.pdf' if origin == 'filename' else '.dat'))
+    seen = _process(monkeypatch, stderr=_control())
+
+    def command(runner, binary, name):
+        assert (Path(runner.dir) / name).read_bytes() == b'input'
+        return ['qemu', binary, name]
+
+    monkeypatch.setattr(observation._FixedRunner, 'get_qemu_stacktrace_command_for_binary', command)
+    result = observation.observe(source, settings, input_file, artifact='fixture.orig', directory=scratch)
+    assert seen['command'] == ['qemu', 'fixture.orig', '.observation-input.pdf']
+    assert result['input_sha256'] == sha256(input_file)
+    assert not seen['cwd'].exists()
+
+
 @pytest.mark.parametrize('status', [0, 7, 125, 255])
 def test_acknowledged_normal_exit_is_usable_regardless_of_status(tmp_path, monkeypatch, status):
     seen = _process(monkeypatch, stderr=_control(), status=status)
-    probe, text = observation._capture(_runner(), 'fixture.orig', 0, {}, tmp_path)
+    probe, text = observation._capture(_runner(), 'fixture.orig', '.observation-input', {}, tmp_path)
     assert probe.exit_info == 'ok'
     assert seen['command'] == ['qemu', 'fixture.orig', '.observation-input']
     assert seen['stdout'] == observation.subprocess.DEVNULL
@@ -425,14 +447,14 @@ def test_acknowledged_normal_exit_is_usable_regardless_of_status(tmp_path, monke
 
 def test_guest_crash_is_outcome_not_infrastructure(tmp_path, monkeypatch):
     _process(monkeypatch, stderr=_control('crash'), status=0)
-    probe, _ = observation._capture(_runner(), 'fixture.orig', 0, {}, tmp_path)
+    probe, _ = observation._capture(_runner(), 'fixture.orig', '.observation-input', {}, tmp_path)
     assert concrete_outcome(probe) == 'crash'
 
 
 def test_crash_without_main_image_provenance_is_unavailable(tmp_path, monkeypatch):
     _process(monkeypatch, stderr=_control('crash', fault_addr=None), status=0)
     with pytest.raises(ExecutionUnavailable, match='qasan-crash-identity-unavailable'):
-        observation._capture(_runner(), 'fixture.orig', 0, {}, tmp_path)
+        observation._capture(_runner(), 'fixture.orig', '.observation-input', {}, tmp_path)
 
 
 @pytest.mark.parametrize('artifact', ['fixture.patched', 'fixture.brpatched'])
@@ -455,9 +477,9 @@ def test_capture_requires_exact_normalized_fault_identity(
                         lambda binary, input_file: ['qemu', binary, input_file])
     if expected is None:
         with pytest.raises(ExecutionUnavailable, match='qasan-crash-identity-unavailable'):
-            observation._capture(runner, artifact, 1, {}, tmp_path)
+            observation._capture(runner, artifact, '.observation-input', {}, tmp_path)
     else:
-        probe, _ = observation._capture(runner, artifact, 1, {}, tmp_path)
+        probe, _ = observation._capture(runner, artifact, '.observation-input', {}, tmp_path)
         outcome = observation.concrete_result(probe)
         assert outcome['outcome'] == 'crash' and outcome['fault_valid'] is True
         assert outcome['fault_addr'] == expected
@@ -476,7 +498,7 @@ def concrete_outcome(probe):
 def test_wrapper_failure_never_becomes_guest_normal(tmp_path, monkeypatch, stderr, status, reason):
     _process(monkeypatch, stderr=stderr, status=status)
     with pytest.raises(ExecutionUnavailable, match=reason):
-        observation._capture(_runner(), 'fixture.orig', 0, {}, tmp_path)
+        observation._capture(_runner(), 'fixture.orig', '.observation-input', {}, tmp_path)
 
 
 @pytest.mark.parametrize('channel', ['stderr', 'PATCH_FD'])
@@ -490,19 +512,19 @@ def test_oversized_candidate_diagnostics_never_supply_partial_evidence(tmp_path,
         'import os, sys; fd = 2 if sys.argv[1] == "stderr" else int(os.environ["PATCH_FD"]); '
         'os.write(fd, b"x" * (1024 * 1024 + 1))', channel]
     with pytest.raises(ExecutionUnavailable, match='^qasan-outcome-unavailable$'):
-        observation._capture(runner, 'fixture.brpatched', 1, {}, tmp_path)
+        observation._capture(runner, 'fixture.brpatched', '.observation-input', {}, tmp_path)
 
 
 def test_verbose_diagnostics_do_not_discard_control_rows(tmp_path, monkeypatch):
     _process(monkeypatch, stderr=_control() + b'ordinary diagnostic\n' * 100000, status=0)
-    probe, _ = observation._capture(_runner(), 'fixture.orig', 0, {}, tmp_path)
+    probe, _ = observation._capture(_runner(), 'fixture.orig', '.observation-input', {}, tmp_path)
     assert probe.exit_info == 'ok' and probe.patch_hit_cnt == 1
 
 
 def test_partial_normal_control_rows_do_not_override_timeout(tmp_path, monkeypatch):
     _process(monkeypatch, stderr=_control(), timeout=True)
     with pytest.raises(ExecutionUnavailable, match='timeout'):
-        observation._capture(_runner(), 'fixture.orig', 0, {}, tmp_path)
+        observation._capture(_runner(), 'fixture.orig', '.observation-input', {}, tmp_path)
 
 
 def test_standalone_faults_use_their_exact_instruction_map(monkeypatch):

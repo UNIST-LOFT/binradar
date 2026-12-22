@@ -22,6 +22,7 @@ import pytest
 
 from binradar import binradar_config, observation_plan
 from binradar import paths
+from binradar.native_exec import safe_input_suffix
 
 
 
@@ -128,6 +129,63 @@ def _verifier_result(run_dir: Path):
 
 
 
+
+
+@pytest.mark.parametrize("path,expected", [
+    ("input/poc/1.pdf", ".pdf"), (Path("folder/a.zip"), ".zip"), ("a.tar", ".tar"),
+    ("drawing.dwg", ".dwg"), ("module.wasm", ".wasm"), ("input/poc/foo.tar.gz", ".gz"),
+    (".hidden.PDF", ".PDF"), ("a.0123456789ABCdef", ".0123456789ABCdef"),
+    ("input/poc/5085640728510464", ""), ("input/poc/.hidden", ""), ("input/poc/a.b/c", ""),
+    ("input/poc/weird.p df", ""), ("a.x-y", ""), ("a.é", ""), ("a.pdf\n", ""),
+    ("a.0123456789abcdefg", ""), ("a.", ""), (None, ""), ("", ""),
+])
+def test_safe_input_suffix(path, expected):
+    assert safe_input_suffix(path) == expected
+
+
+@pytest.mark.parametrize("name,staged", [("1.pdf", ".cur_input.pdf"), ("crash", ".cur_input")])
+def test_original_stages_poc_and_producer_with_subject_suffix(tmp_path, monkeypatch, name, staged):
+    settings = _original_settings(tmp_path)
+    settings["POC_INPUT"] = f"input/poc/{name}"
+    (tmp_path / "input/poc").mkdir(parents=True)
+    (tmp_path / "poc").rename(tmp_path / settings["POC_INPUT"])
+    queue_dir = tmp_path / "queue"
+    queue_dir.mkdir()
+    producer = "test_case_original_0_0.dat"
+    _publish(queue_dir / producer, b"producer")
+    calls = []
+
+    def original(testcase, verbose=False):
+        path = Path(testcase)
+        calls.append((path.name, path.read_bytes()))
+        return _probe("crash")
+
+    monkeypatch.setattr(binradar_verifier.BinRadarQemuRunner, "from_env",
+                        staticmethod(lambda workdir, env: _original_runner(workdir, original)))
+    run = tmp_path / "run"
+    minimizer = binradar_minimizer.BinRadarMinimizer(
+        str(tmp_path), str(run), _probe("crash"), [str(queue_dir)], settings,
+        baseline=binradar_config.ConcreteBaseline.ORIGINAL)
+    assert not minimizer.run_testcases()
+    assert calls == [(staged, b"authenticated poc"), (staged, b"producer")]
+    identity = json.loads((run / "original-identity.json").read_text())
+    assert identity["poc"]["path"] == settings["POC_INPUT"]
+    log = (run / "minimizer.sbsv").read_text()
+    for filename in (f"0_{name}", f"1_{producer}"):
+        assert (run / "minimized" / filename).is_file()
+        assert f"[file {filename}]" in log
+
+
+@pytest.mark.parametrize("name,extension", [("1.pdf", "pdf"), ("crash", None), ("unsafe.p df", None)])
+def test_aflpp_subject_extension(tmp_path, name, extension):
+    settings = {**_original_settings(tmp_path), "POC_INPUT": f"input/poc/{name}"}
+    fuzzer = binradar_fuzzer.AFLppFuzzer.from_env(str(tmp_path), str(tmp_path / "out"), settings)
+    command = fuzzer.get_aflpp_command("nm.orig", "input/poc")
+    options = command[:command.index("--")]
+    if extension is None:
+        assert "-e" not in options
+    else:
+        assert options[options.index("-e") + 1] == extension
 
 
 @pytest.mark.parametrize("preload", [False, True], ids=["scan-in-run", "scan-before-run"])

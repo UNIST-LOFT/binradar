@@ -29,7 +29,7 @@ from binradar.binradar_feedback_capture import concrete_result
 from binradar.binradar_runtime import PROCESS_REGISTRY
 
 from .native_exec import (
-    ExecutionUnavailable, PrivateQemuRunner, native_environment, run_native, sha256,
+    ExecutionUnavailable, PrivateQemuRunner, native_environment, run_native, safe_input_suffix, sha256,
 )
 
 
@@ -156,10 +156,10 @@ def _prepared_metadata(workdir: Path, artifact: str, original: str, settings: tu
         _METADATA_LOCK.release()
 
 
-def _capture(runner, artifact: str, patch_id: int, environment: dict,
+def _capture(runner, artifact: str, input_name: str, environment: dict,
              work: Path, deadline: float | None = None) -> tuple[object, bytes]:
     """Own the process session and diagnostics; require a guest acknowledgment."""
-    command = runner.get_qemu_stacktrace_command_for_binary(artifact, '.observation-input')
+    command = runner.get_qemu_stacktrace_command_for_binary(artifact, input_name)
     process = None
     with tempfile.TemporaryFile(dir=work) as errors, tempfile.TemporaryFile(dir=work) as patch:
         settings = dict(environment, PATCH_FD=str(patch.fileno()))
@@ -299,7 +299,14 @@ def observe(workdir: Path, environment: dict, input_path: Path, *, artifact: str
             if artifact != original:
                 originals[artifact] = _copy(workdir / artifact, work / artifact)
 
-            input_hash = _copy(input_path, work / '.observation-input')
+            poc = environment.get('POC_INPUT')
+            # Selection passes only runner settings, but stages the authenticated
+            # representative basename in the preparation's `poc` file.
+            if poc is None and (workdir / 'input/poc').is_dir() and (workdir / 'poc').is_file():
+                poc = (workdir / 'poc').read_text().strip()
+            suffix = safe_input_suffix(poc) or safe_input_suffix(input_path.name)
+            input_name = f'.observation-input{suffix}'
+            input_hash = _copy(input_path, work / input_name)
             runner = _FixedRunner.from_env(str(work), settings)
             runner.observed_artifact = artifact if artifact != original else None
             runner.observed_metadata = ('', [])
@@ -329,7 +336,7 @@ def observe(workdir: Path, environment: dict, input_path: Path, *, artifact: str
                 native['AFL_QEMU_INST_RANGES'] = ranges
             if deadline is not None:
                 runner.exec_timeout = min(runner.exec_timeout, _remaining(deadline))
-            probe, text = _capture(runner, artifact, patch_id, native, work, deadline)
+            probe, text = _capture(runner, artifact, input_name, native, work, deadline)
             if probe.patch_loc != int(location, 16) or type(probe.patch_hit_cnt) is not int or probe.patch_hit_cnt < 0:
                 raise ExecutionUnavailable('probe-site-or-hit-mismatch')
             branches = _branches(text, patch_id, probe.patch_hit_cnt) if artifact != original else None
