@@ -1,7 +1,8 @@
 import "../../Justfile"
 import? 'dev.justfile'
 
-export GUIX_PACKAGE_PATH := env("LOFTIX_ARVO_PATH", "/home/shhan/code/loftix")
+# Preserve an inherited temporary overlay ahead of the ARVO package checkout.
+export GUIX_PACKAGE_PATH := if env("GUIX_PACKAGE_PATH", "") == "" { env("LOFTIX_ARVO_PATH", "/home/shhan/code/loftix") } else { env("GUIX_PACKAGE_PATH") + ":" + env("LOFTIX_ARVO_PATH", "/home/shhan/code/loftix") }
 
 poc_input := env("POC_INPUT")
 poc_dir := env("POC_DIR", "input/poc")
@@ -54,7 +55,7 @@ taosc-init workdir="workdir" timeout=env("TAOSC_INIT_TIMEOUT", ""):
         echo "Archived partial taosc-init: $archive" >&2
     fi
     BINARY_PATH=$(uv run {{quote(BENCHMARK_PATH + "/scripts/binradar_get_binary.py")}})
-    exec env OMP_NUM_THREADS=8 guix shell taosc -- taosc-init "$timeout" "$work" {{quote(poc_dir)}} "$BINARY_PATH" {{test_cmd}}
+    exec env OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}" guix shell taosc -- taosc-init "$timeout" "$work" {{quote(poc_dir)}} "$BINARY_PATH" {{test_cmd}}
 
 br-gen-con workdir="workdir":
     #!/usr/bin/env bash
@@ -73,18 +74,27 @@ binradar-select-patch workdir="workdir" concrete_run=(workdir + "/out/br-gen-con
     #!/usr/bin/env bash
     set -eu
     work=$1; concrete=$2; shift 2
-    exec guix shell taosc -- \
+    exec env OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}" guix shell taosc -- \
         uv run --project {{quote(FUZZOLIC_ROOT)}} binradar-select-patch \
         --subject "$PWD" --workdir "$work" --concrete-run "$concrete" "$@"
 
 selected_patch_workdir := "workdir-patch"
 
-# This recipe still routes through taosc-llm-run; direct planner selection input is not implemented.
-# Plan once after Single-first selection; never alter the selected artifacts.
-binradar-plan-observations workdir=selected_patch_workdir output=(workdir + "/out/observations") observation_timeout=env("TAOSC_LLM_OBSERVATION_TIMEOUT", "1800"):
-    uv run --project {{quote(FUZZOLIC_ROOT + "/utils/taosc-llm")}} taosc-llm-run \
-        --workdir {{quote(workdir)}} --stop-after observations --output {{quote(output)}} \
-        --observation-timeout {{quote(observation_timeout)}}
+default_observation_timeout := env("TAOSC_LLM_OBSERVATION_TIMEOUT", "1800")
+
+# Analysis only. Use post-patch plan to prepare a reusable runtime as well.
+binradar-plan-observations workdir=selected_patch_workdir output=(workdir + "/out/observations") observation_timeout=default_observation_timeout: (_plan-observations "observations" workdir output observation_timeout)
+
+_plan-observations stop_after workdir output observation_timeout=default_observation_timeout:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    extra=()
+    if [[ {{quote(stop_after)}} == preparation ]]; then
+        extra+=(--allow-k0-fallback)
+    fi
+    exec uv run --project {{quote(FUZZOLIC_ROOT + "/utils/taosc-llm")}} taosc-llm-run \
+        --workdir {{quote(workdir)}} --stop-after {{quote(stop_after)}} --output {{quote(output)}} \
+        --observation-timeout {{quote(observation_timeout)}} "${extra[@]}"
 
 taosc-llm workdir="workdir" observation_plan="": (_run-synthesis "llm" workdir observation_plan)
 
@@ -96,24 +106,37 @@ post-patch stage workdir=selected_patch_workdir plan_run=(workdir + "/out/observ
     set -eu
     stage={{quote(stage)}}; work={{quote(workdir)}}; plan_run={{quote(plan_run)}}
     [[ -f "$work/patch-selection.json" ]] || { echo "Missing selection: $work/patch-selection.json" >&2; exit 1; }
+    [[ -n "$plan_run" ]] || { echo 'Expected a plan-run directory' >&2; exit 2; }
     case "$stage" in
-        plan) exec just binradar-plan-observations "$work" "$plan_run" ;;
-        no-llm|llm) exec just _run-synthesis "$stage" "$work" "$plan_run/observation-analysis/observation-plan.json" "post-patch-$stage" ;;
-        *) echo 'Expected stage: plan, no-llm or llm' >&2; exit 2 ;;
+        plan) exec just _plan-observations preparation "$work" "$plan_run" ;;
+        no-llm|llm|paired) exec just _run-synthesis "$stage" "$work" "" "$plan_run" ;;
+        *) echo 'Expected stage: plan, no-llm, llm or paired' >&2; exit 2 ;;
     esac
 
-_run-synthesis mode workdir observation_plan run_prefix="":
+_run-synthesis mode workdir observation_plan prepared_run="":
     #!/usr/bin/env bash
     set -eu
     work={{quote(workdir)}}
     plan={{quote(observation_plan)}}
+    prepared={{quote(prepared_run)}}
     project={{quote(FUZZOLIC_ROOT + "/utils/taosc-llm")}}
     args=(--subject "$PWD" --workdir "$work" --mode {{mode}})
-    if [[ -n "$plan" ]]; then args+=(--observation-plan "$plan");
+    case "${TAOSC_LLM_MOUNT_NAMESPACE:-0}" in
+        0) ;;
+        1) args+=(--mount-namespace) ;;
+        *) echo 'TAOSC_LLM_MOUNT_NAMESPACE must be 0 or 1' >&2; exit 2 ;;
+    esac
+    unset TAOSC_LLM_MOUNT_NAMESPACE
+    if [[ -n "${BINRADAR_EXPERIMENT_PROGRESS:-}" ]]; then args+=(--progress-file "$BINRADAR_EXPERIMENT_PROGRESS"); fi
+    if [[ {{mode}} == llm || {{mode}} == paired ]]; then
+        if [[ -n "${BINRADAR_EXPERIMENT_LLM_SLOTS:-}" ]]; then args+=(--llm-slots "$BINRADAR_EXPERIMENT_LLM_SLOTS"); fi
+        if [[ -n "${BINRADAR_EXPERIMENT_LLM_SLOT_DIR:-}" ]]; then args+=(--llm-slot-dir "$BINRADAR_EXPERIMENT_LLM_SLOT_DIR"); fi
+    fi
+    unset BINRADAR_EXPERIMENT_PROGRESS BINRADAR_EXPERIMENT_LLM_SLOTS BINRADAR_EXPERIMENT_LLM_SLOT_DIR
+    if [[ -n "$prepared" ]]; then args+=(--prepared-run "$prepared" --run-prefix "post-patch-{{mode}}");
+    elif [[ -n "$plan" ]]; then args+=(--observation-plan "$plan");
     elif [[ ! -e "$work/patch-selection.json" ]]; then args+=(--concrete-run "$work/out/br-gen-con"); fi
-    prefix={{quote(run_prefix)}}
-    if [[ -n "$prefix" ]]; then args+=(--run-prefix "$prefix"); fi
-    if [[ {{mode}} == llm ]]; then args+=(--rea /gnu/store/mwqz9kghrpy1jh2ny7xj2p3yw5m4slsj-taosc-llm-rea-6.8.0/bin/rea --session-feedback --provider-env "$project/.env" --pi-sdk-root "$project/thirdparty/pi"); fi
+    if [[ {{mode}} == llm || {{mode}} == paired ]]; then args+=(--rea /gnu/store/mwqz9kghrpy1jh2ny7xj2p3yw5m4slsj-taosc-llm-rea-6.8.0/bin/rea --session-feedback --provider-env "$project/.env" --pi-sdk-root "$project/thirdparty/pi"); fi
     exec uv run --project "$project" taosc-llm-run "${args[@]}"
 
 setup workdir="workdir":

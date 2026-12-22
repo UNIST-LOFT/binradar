@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Subject-local Loftix pipeline scheduler."""
+"""Subject-local benchmark pipeline scheduler."""
 from __future__ import annotations
 
 import argparse
