@@ -4416,6 +4416,7 @@ Z3_ast smt_query_to_z3(Expr* query, uintptr_t is_const_value, size_t width,
             op1 = smt_query_to_z3(query->op1, query->op1_is_const, 0,
                                   &op1_inputs);
             assert(query->op2 == 0);
+            op1 = smt_to_bv_n(op1, 8);
 #if VERBOSE
             printf("NOT\n");
             smt_print_ast_sort(op1);
@@ -4884,7 +4885,7 @@ Z3_ast smt_query_to_z3(Expr* query, uintptr_t is_const_value, size_t width,
             break;
         //
         case ZEXT:
-            if (query->op1->opkind == ZEXT &&
+            if (!query->op1_is_const && query->op1->opkind == ZEXT &&
                 (uintptr_t)query->op2 == (uintptr_t)query->op1->op2) {
                 op1 = smt_query_to_z3(query->op1->op1, query->op1->op1_is_const,
                                       0, &op1_inputs);
@@ -4899,35 +4900,53 @@ Z3_ast smt_query_to_z3(Expr* query, uintptr_t is_const_value, size_t width,
 #endif
             size_t size;
             if (IS_BOOL(op1)) {
-                op1  = smt_to_bv(op1);
-                size = 8;
-            } else {
-                Z3_sort sort = Z3_get_sort(smt_solver.ctx, op1);
-                size         = Z3_get_bv_sort_size(smt_solver.ctx, sort);
+                /* smt_to_bv produces a 64-bit {0, 1} bitvector, which is
+                   already zero-extended for any n >= 1. */
+                r = smt_to_bv(op1);
+                break;
             }
+            Z3_sort sort = Z3_get_sort(smt_solver.ctx, op1);
+            size         = Z3_get_bv_sort_size(smt_solver.ctx, sort);
             if (size >= n) {
                 if (size > n) {
                     op1 = Z3_mk_extract(smt_solver.ctx, n - 1, 0, op1);
                     op1 = optimize_z3_query(op1);
                 }
-                op2 = smt_new_const(0, 64 - n);
-                r   = Z3_mk_concat(smt_solver.ctx, op2, op1);
-            } else if (size < n) {
-                op2 = smt_new_const(0, 64 - size);
-                r   = Z3_mk_concat(smt_solver.ctx, op2, op1);
+                if (n < 64) {
+                    op2 = smt_new_const(0, 64 - n);
+                    r   = Z3_mk_concat(smt_solver.ctx, op2, op1);
+                } else {
+                    r = op1;
+                }
+            } else {
+                if (size < 64) {
+                    op2 = smt_new_const(0, 64 - size);
+                    r   = Z3_mk_concat(smt_solver.ctx, op2, op1);
+                } else {
+                    r = op1;
+                }
             }
             break;
         case SEXT:
             op1 = smt_query_to_z3(query->op1, query->op1_is_const, 0,
                                   &op1_inputs);
             n   = (uintptr_t)query->op2;
-            op1 = Z3_mk_extract(smt_solver.ctx, n - 1, 0, op1);
-            op1 = optimize_z3_query(op1);
+            if (IS_BOOL(op1)) {
+                op1 = smt_to_bv(op1);
+            }
+            if (SIZE(op1) > n) {
+                op1 = Z3_mk_extract(smt_solver.ctx, n - 1, 0, op1);
+                op1 = optimize_z3_query(op1);
+            } else if (SIZE(op1) < n) {
+                op1 = Z3_mk_concat(smt_solver.ctx,
+                                   smt_new_const(0, n - SIZE(op1)), op1);
+                op1 = optimize_z3_query(op1);
+            }
 #if VERBOSE
             printf("EXTRACT + SEXT\n");
             smt_print_ast_sort(op1);
 #endif
-            r = Z3_mk_sign_ext(smt_solver.ctx, 64 - n, op1);
+            r = (n < 64) ? Z3_mk_sign_ext(smt_solver.ctx, 64 - n, op1) : op1;
             break;
         case CONCAT:
             op1 = smt_query_to_z3(query->op1, query->op1_is_const, 0,
@@ -4983,6 +5002,7 @@ Z3_ast smt_query_to_z3(Expr* query, uintptr_t is_const_value, size_t width,
         case EXTRACT:
             op1  = smt_query_to_z3(query->op1, query->op1_is_const, 0,
                                   &op1_inputs);
+            op1  = smt_to_bv(op1);
             high = (uintptr_t)query->op2;
             low  = (uintptr_t)query->op3;
 #if VERBOSE
@@ -5027,6 +5047,7 @@ Z3_ast smt_query_to_z3(Expr* query, uintptr_t is_const_value, size_t width,
         case QZEXTRACT: {
             op1 = smt_query_to_z3(query->op1, query->op1_is_const, 0,
                                   &op1_inputs);
+            op1 = smt_to_bv(op1);
             if (SIZE(op1) < 64) {
                 op1 = Z3_mk_concat(smt_solver.ctx,
                                    smt_new_const(0, 64 - SIZE(op1)), op1);
