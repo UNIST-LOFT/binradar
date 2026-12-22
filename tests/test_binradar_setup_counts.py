@@ -297,6 +297,7 @@ def test_setup_persists_new_env_keys(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("name", [
     "BINRADAR_QEMU_EXEC_TIMEOUT", "BINRADAR_PROBE_TRACER_TIMEOUT",
+    "BINRADAR_QEMU_MEMORY_MB",
     "BINRADAR_REPLAY_CHILD_TIMEOUT", "BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP"])
 @pytest.mark.parametrize("value", ["nan", "inf", "0", "-1", "malformed"])
 def test_setup_rejects_invalid_duration_before_artifact_work(tmp_path, name, value):
@@ -458,6 +459,7 @@ def _concrete_subject(tmp_path):
     (configdir / "config.env").write_text(
         'BINARY="benign"\nPOC_DIR="poc"\nPOC_INPUT="poc/input"\n'
         'TEST_CMD="@@"\nBINRADAR_QEMU_EXEC_TIMEOUT="2.5"\n'
+        'BINRADAR_QEMU_MEMORY_MB="768"\n'
         'BINRADAR_PROBE_TRACER_TIMEOUT="11"\n'
         'BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP="9"\n'
         'BINRADAR_REPLAY_CHILD_TIMEOUT="3"\n'
@@ -515,6 +517,7 @@ def test_generate_concrete_cli_isolated_environment(tmp_path, monkeypatch):
         "BINARY": "benign", "PATCH_LOC": "0x401000", "TOTAL_PATCHES": "0",
         "BINRADAR_GENERATE_CONCRETE": "1", "BINRADAR_CONCRETE_INPUT_SCHEDULE": "fifo",
         "BINRADAR_SYMBOLIC_SCHEDULE": "existing", "BINRADAR_QEMU_EXEC_TIMEOUT": "2.5",
+        "BINRADAR_QEMU_MEMORY_MB": "768",
         "BINRADAR_PROBE_TRACER_TIMEOUT": "11", "BINRADAR_AFL_EXEC_TIMEOUT": "1200+",
         "BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP": "9",
         "BINRADAR_REPLAY_CHILD_TIMEOUT": "3",

@@ -25,7 +25,7 @@ from . import logger
 from . import paths
 
 from . import binradar_evidence
-from . import binradar_utils
+from . import binradar_utils, qasan_execution
 from .binradar_feedback_capture import CaptureJournal
 from .binradar_input_schedule import InputScore, split_score
 from .binradar_taosc_predicates import (
@@ -1002,7 +1002,9 @@ class BinRadarQemuRunner:
     def __init__(self, dir: str, binary: str, test_cmd: str, patch_loc: str,
                  e9_metadata: Optional[Dict[str, Tuple[str, List[str]]]] = None,
                  patch_kind: str = "", brcache_stack_size: int = 0,
-                 exec_timeout: float = binradar_utils.QEMU_EXEC_TIMEOUT_DEFAULT):
+                 exec_timeout: float = binradar_utils.QEMU_EXEC_TIMEOUT_DEFAULT,
+                 limits: Optional[qasan_execution.Limits] = None):
+        self.limits = limits or qasan_execution.Limits.from_env({})
         self.exec_timeout = binradar_utils.parse_positive_timeout(
             "BINRADAR_QEMU_EXEC_TIMEOUT", exec_timeout)
         self.dir = dir
@@ -1046,6 +1048,7 @@ class BinRadarQemuRunner:
             e9_metadata=e9_metadata,
             patch_kind=env.get("BINRADAR_PATCH_KIND", ""),
             brcache_stack_size=int(env.get("BRCACHE_STACK_SIZE", "0"), 0),
+            limits=qasan_execution.Limits.from_env(env),
             exec_timeout=binradar_utils.parse_positive_timeout(
                 "BINRADAR_QEMU_EXEC_TIMEOUT",
                 env.get("BINRADAR_QEMU_EXEC_TIMEOUT",
@@ -1310,14 +1313,21 @@ class BinRadarQemuRunner:
 
 
     def test_with_original(self, testcase: str, verbose: bool = True) -> Optional[BinRadarProbeResult]:
-        command = self.get_qemu_stacktrace_command(False, testcase)
+        return self._original_probe(testcase, 0, self.exec_timeout, verbose)
+
+    def _original_probe(self, testcase: str, entry: int, timeout: float,
+                        verbose: bool) -> Optional[BinRadarProbeResult]:
+        self.run_results = None
+        command = self.get_qemu_stacktrace_command(False, testcase, patch_func_entry=entry)
         env = self.get_env_for_exec(patch_id="0", binary=self.original_binary())
-        result = binradar_utils.execute(
-            command, cwd=self.dir, verbose=verbose, env=env,
-            timeout=self.exec_timeout)
+        if verbose:
+            logger.info(f"Executing command: cd {self.dir} && {shlex.join(command)}")
+        result = qasan_execution.execute(command, cwd=self.dir, env=env,
+                                         timeout=timeout, limits=self.limits)
+        self.run_results = result
         if not result.success:
-            logger.error(f"Failed to run test_with_original on testcase {testcase}: "
-                         f"exit status {result.decode_status()}; "
+            reason = result.failure_reason or f"exit {result.exit_code}"
+            logger.error(f"Failed original QASAN probe on {testcase}: {reason}; "
                          f"command: {shlex.join(command)}")
             return None
         return BinRadarProbeResult.from_log(result.stderr)
@@ -1329,21 +1339,7 @@ class BinRadarQemuRunner:
         timeout = (self.exec_timeout if timeout is None
                    else binradar_utils.parse_positive_timeout(
                        "file-trace timeout", timeout))
-        command = self.get_qemu_stacktrace_command(
-            False, testcase, patch_func_entry=patch_func_entry)
-        env = self.get_env_for_exec(patch_id="0", binary=self.original_binary())
-        result = binradar_utils.execute(
-            command, cwd=self.dir, verbose=verbose, env=env, timeout=timeout)
-        if not result.success:
-            logger.error(f"Failed to run test_with_file_trace on testcase {testcase}: "
-                         f"exit status {result.decode_status()}; "
-                         f"command: {shlex.join(command)}")
-            return None
-        probe_result = BinRadarProbeResult.from_log(result.stderr)
-        if probe_result is None:
-            logger.error("Failed to parse probe result from the log.")
-            return None
-        return probe_result
+        return self._original_probe(testcase, patch_func_entry, timeout, verbose)
 
     def _test_with_capture(
         self, binary: str, patch_id: str, testcase: str,
@@ -1364,11 +1360,9 @@ class BinRadarQemuRunner:
         command = self.get_qemu_stacktrace_command_for_binary(binary, testcase)
         # Keep ownership explicit even when pipe creation, spawning, or a
         # host cancellation raises before execute_await can clean up.
-        from .binradar_runtime import PROCESS_REGISTRY
         self.run_results = None
         owned_fds: Set[int] = set()
         readers: List[threading.Thread] = []
-        proc = None
         cache_chunks: List[bytes] = []
         try:
             patch_rfd, patch_wfd = os.pipe()
@@ -1392,46 +1386,31 @@ class BinRadarQemuRunner:
             env.pop("BRCACHE_MAX_BYTES", None)
             if capture_cached and self.brcache_max_bytes is not None:
                 env["BRCACHE_MAX_BYTES"] = self.brcache_max_bytes
-            proc = subprocess.Popen(
-                command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                cwd=self.dir, start_new_session=True, pass_fds=tuple(pass_fds),
-                env=env)
-            PROCESS_REGISTRY.register(proc)
-            for fd in pass_fds:
-                os.close(fd)
-                owned_fds.remove(fd)
-            patch_thread, patch_chunks = binradar_utils.create_pipe_reader_thread(
-                patch_rfd, verbose=verbose)
-            readers.append(patch_thread)
-            owned_fds.remove(patch_rfd)
-            if cache_rfd is not None:
-                cache_thread, cache_chunks = \
-                    binradar_utils.create_pipe_reader_thread(cache_rfd)
-                readers.append(cache_thread)
-                owned_fds.remove(cache_rfd)
-            result = binradar_utils.execute_await(
-                proc, timeout=self.exec_timeout, verbose=verbose)
-            self.run_results = result
-        finally:
-            try:
-                if proc is not None:
-                    if proc.poll() is None:
-                        binradar_utils.kill_process_group(proc.pid, grace=0.0,
-                                                          first_signal=signal.SIGKILL)
-                        proc.communicate()
-                    # Surviving descendants must stop before pipes/map are read.
-                    binradar_utils.kill_process_group(proc.pid, grace=0.0,
-                                                      first_signal=signal.SIGKILL)
-            finally:
-                if proc is not None:
-                    PROCESS_REGISTRY.unregister(proc)
-                for fd in owned_fds:
+            with qasan_execution.spawn(
+                    command, limits=self.limits, env=env, cwd=self.dir,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    pass_fds=tuple(pass_fds)) as run:
+                for fd in pass_fds:
                     os.close(fd)
-                for reader in readers:
-                    reader.join()
+                    owned_fds.remove(fd)
+                patch_thread, patch_chunks = binradar_utils.create_pipe_reader_thread(
+                    patch_rfd, verbose=verbose)
+                readers.append(patch_thread)
+                owned_fds.remove(patch_rfd)
+                if cache_rfd is not None:
+                    cache_thread, cache_chunks = binradar_utils.create_pipe_reader_thread(cache_rfd)
+                    readers.append(cache_thread)
+                    owned_fds.remove(cache_rfd)
+                result = binradar_utils.execute_await(
+                    run.process, timeout=self.exec_timeout, verbose=verbose)
+            self.run_results = run.classify(result)
+        finally:
+            for fd in owned_fds:
+                os.close(fd)
+            for reader in readers:
+                reader.join()
         if not result.success:
-            reason = (f"timed out after {self.exec_timeout:g}s" if result.timed_out
-                      else f"exit status {result.decode_status()}")
+            reason = result.failure_reason or f"exit {result.exit_code}"
             logger.error(f"Failed to run probe on {binary} (patch_id={patch_id}, "
                          f"testcase={testcase}): {reason}; "
                          f"command: {shlex.join(command)}")

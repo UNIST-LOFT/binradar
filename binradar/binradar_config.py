@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from . import binradar_utils
-from . import binradar_verifier
+from . import binradar_verifier, qasan_execution
 
 FORKSERVER_CHILD_TIMEOUT_DEFAULT = 900
 GENERATION_CHILD_TIMEOUT_DEFAULT = 60
@@ -314,7 +314,8 @@ class RunConfig:
         # Validate the name before any executor preparation starts.
         binradar_utils.e9_metadata_keys(prefix)
 
-        retained = {}
+        limits = qasan_execution.Limits.from_env(env)
+        retained = {qasan_execution.MEMORY_KEY: str(limits.memory)}
         if env.get("BINRADAR_REPLAY_SERVER") == "1" and "BINRADAR_REPLAY_STRICT_AUDIT" in env:
             retained["BINRADAR_REPLAY_STRICT_AUDIT"] = env["BINRADAR_REPLAY_STRICT_AUDIT"]
         if "QEMU_RAND_SEED" in env:
@@ -516,6 +517,7 @@ def build_phase_environment(
     environment = dict(
         os.environ if inherited_environment is None else inherited_environment)
     environment.update(base_environment)
+    environment.pop(qasan_execution.MEMORY_KEY, None)
     # Include standalone artifact preflight in the same AT_RANDOM policy.
     environment.setdefault("QEMU_RAND_SEED", "1")
     environment.pop("BINRADAR_TRACER_STDERR_FD", None)

@@ -220,8 +220,8 @@ class BaselineFeatureCollector:
         failure = None
         if execution is None:
             failure = "missing-execution-result"
-        elif execution.timed_out:
-            failure = "timeout"
+        elif execution.failure_reason:
+            failure = execution.failure_reason
         elif verifier.tracer_execution_cancelled(execution.exit_code):
             failure = "cancelled"
         elif not execution.success:

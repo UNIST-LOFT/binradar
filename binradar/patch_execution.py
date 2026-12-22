@@ -16,7 +16,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -26,7 +25,7 @@ import sbsv
 from binradar import binradar_setup, paths
 from binradar import binradar_verifier as verifier
 from binradar.binradar_feedback_capture import concrete_result
-from binradar.binradar_runtime import PROCESS_REGISTRY
+from binradar import qasan_execution
 
 from .native_exec import (
     ExecutionUnavailable, PrivateQemuRunner, native_environment, run_native, safe_input_suffix, sha256,
@@ -160,17 +159,13 @@ def _capture(runner, artifact: str, input_name: str, environment: dict,
              work: Path, deadline: float | None = None) -> tuple[object, bytes]:
     """Own the process session and diagnostics; require a guest acknowledgment."""
     command = runner.get_qemu_stacktrace_command_for_binary(artifact, input_name)
-    process = None
     with tempfile.TemporaryFile(dir=work) as errors, tempfile.TemporaryFile(dir=work) as patch:
         settings = dict(environment, PATCH_FD=str(patch.fileno()))
-        try:
-            if deadline is not None:
-                _remaining(deadline)
-            process = subprocess.Popen(command, cwd=work, env=settings,
-                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                       stderr=errors, pass_fds=(patch.fileno(),),
-                                       start_new_session=True)
-            PROCESS_REGISTRY.register(process)
+        if deadline is not None:
+            _remaining(deadline)
+        with qasan_execution.spawn(command, limits=runner.limits, cwd=work, env=settings,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=errors, pass_fds=(patch.fileno(),)) as run:
             try:
                 timeout = runner.exec_timeout
                 budget_limited = False
@@ -179,19 +174,13 @@ def _capture(runner, artifact: str, input_name: str, environment: dict,
                     if remaining <= timeout:
                         timeout = remaining
                         budget_limited = True
-                status = process.wait(timeout=timeout)
+                status = run.process.wait(timeout=timeout)
             except subprocess.TimeoutExpired as exc:
                 raise ExecutionUnavailable(
                     'observation-deadline-exceeded' if budget_limited else 'timeout'
                 ) from exc
-        finally:
-            if process is not None:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.wait()
-                PROCESS_REGISTRY.unregister(process)
+        if run.failure:
+            raise ExecutionUnavailable(run.failure)
         errors.seek(0)
         controls = {}
         prefixes = (b'[patch-info]', b'[main-image]', b'[exit]', b'[qemu-exit]',
@@ -246,10 +235,10 @@ def observe(workdir: Path, environment: dict, input_path: Path, *, artifact: str
             directory: Path, patch_id: int = 0, deadline: float | None = None) -> dict:
     """Observe an immutable original or fixed artifact in a private working copy.
 
-    ``environment`` supplies BINARY, TEST_CMD, PATCH_LOC and an optional finite
-    BINRADAR_QEMU_EXEC_TIMEOUT (default 60s). No environment entry is inherited
-    by the native guest except these parsed settings. Only basename arguments
-    are accepted for artifacts; .brcached is intentionally unsupported. Fixed
+    ``environment`` supplies BINARY, TEST_CMD, PATCH_LOC and optional host-only
+    BINRADAR_QEMU_EXEC_TIMEOUT (default 60s) and BINRADAR_QEMU_MEMORY_MB
+    (default 6144 MiB). Only basename arguments are accepted for artifacts;
+    .brcached is intentionally unsupported. Fixed
     artifacts require their own e9tool .json; extraction validates a bound
     instruction map once per trial artifact and shares it across workers.
 
@@ -264,7 +253,8 @@ def observe(workdir: Path, environment: dict, input_path: Path, *, artifact: str
         if deadline is not None:
             _remaining(deadline)
         settings = {name: environment[name] for name in (
-            'BINARY', 'TEST_CMD', 'PATCH_LOC', 'BINRADAR_QEMU_EXEC_TIMEOUT')
+            'BINARY', 'TEST_CMD', 'PATCH_LOC', 'BINRADAR_QEMU_EXEC_TIMEOUT',
+            qasan_execution.MEMORY_KEY)
             if name in environment}
         binary = settings.get('BINARY')
         if (not isinstance(binary, str) or not re.fullmatch(r'[A-Za-z0-9_.+-]+', binary)

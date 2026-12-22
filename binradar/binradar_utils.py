@@ -100,6 +100,7 @@ class ExecutionResult:
         self.stdout = stdout
         self.stderr = stderr
         self.timed_out = timed_out
+        self.failure_reason: Optional[str] = "timeout" if timed_out else None
     
     def decode_status(self) -> int:
         if os.WIFEXITED(self.exit_code):
@@ -201,14 +202,14 @@ def execute_await(process: subprocess.Popen, timeout: Optional[float] = 60.0, ve
         if verbose:
             logger.debug(f"Process with PID {process.pid} timed out after {timeout} seconds")
         try:
-            os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+            os.killpg(process.pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
         try:
             stdout, stderr = process.communicate(timeout=3)
         except subprocess.TimeoutExpired:
             try:
-                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             stdout, stderr = process.communicate()
@@ -222,7 +223,7 @@ def execute_await(process: subprocess.Popen, timeout: Optional[float] = 60.0, ve
     
     except Exception as e:
         try:
-            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+            os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         stdout, stderr = process.communicate()

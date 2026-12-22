@@ -40,6 +40,7 @@ from .binradar_taosc_predicates import RUNTIME_MANIFEST_NAME
 from .native_exec import ExecutionUnavailable
 from .patch_execution import _file_digest, observe
 from .process_supervisor import RunnerInterrupted, RunnerTimeout, Supervisor
+from .qasan_execution import MEMORY_KEY
 
 
 SINGLE_FORMATS = ("Single CWE-617", "Single CWE-369", "Single CWE-823", "Single CWE-805")
@@ -550,6 +551,8 @@ def _settings(metadata: dict) -> dict:
                 "BINRADAR_QEMU_EXEC_TIMEOUT": (f"{timeout:g}"
                                                if isinstance(timeout, (int, float))
                                                else timeout)}
+    if MEMORY_KEY in environment:
+        settings[MEMORY_KEY] = environment[MEMORY_KEY]
     return settings
 
 

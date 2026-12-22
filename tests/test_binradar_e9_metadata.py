@@ -431,12 +431,12 @@ def test_file_trace_forwards_explicit_timeout(tmp_path, monkeypatch):
         lambda *_args, **_kwargs: ["qemu-stacktrace"])
     captured = {}
 
-    def fake_execute(command, cwd=None, env=None, timeout=60.0, verbose=True):
+    def fake_execute(command, *, timeout, **kwargs):
         captured["timeout"] = timeout
         return binradar.binradar_utils.ExecutionResult(
             success=False, exit_code=1, stdout="", stderr="")
 
-    monkeypatch.setattr(binradar.binradar_utils, "execute", fake_execute)
+    monkeypatch.setattr(binradar.binradar_verifier.qasan_execution, "execute", fake_execute)
 
     assert runner.test_with_file_trace(
         "poc", patch_func_entry=0x401000, timeout=600.0) is None

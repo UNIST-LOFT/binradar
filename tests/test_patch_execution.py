@@ -399,14 +399,12 @@ def _process(monkeypatch, *, stderr, status=7, timeout=False):
     timeout_failure = timeout
     monkeypatch.setattr(observation.subprocess, 'Popen', Process)
     monkeypatch.setattr(observation.os, 'killpg', lambda *a: None)
-    monkeypatch.setattr(observation.PROCESS_REGISTRY, 'register', lambda p: None)
-    monkeypatch.setattr(observation.PROCESS_REGISTRY, 'unregister', lambda p: None)
     return seen
 
 
 def _runner():
     return SimpleNamespace(
-        exec_timeout=0.25,
+        exec_timeout=0.25, limits=observation.qasan_execution.Limits(),
         get_qemu_stacktrace_command_for_binary=lambda binary, input_file: ['qemu', binary, input_file],
         _normalize_probe=lambda probe, binary: None)
 
@@ -428,17 +426,17 @@ def test_observe_preserves_input_extension(subject, monkeypatch, origin):
 
     monkeypatch.setattr(observation._FixedRunner, 'get_qemu_stacktrace_command_for_binary', command)
     result = observation.observe(source, settings, input_file, artifact='fixture.orig', directory=scratch)
-    assert seen['command'] == ['qemu', 'fixture.orig', '.observation-input.pdf']
+    assert seen['command'][-3:] == ['qemu', 'fixture.orig', '.observation-input.pdf']
     assert result['input_sha256'] == sha256(input_file)
     assert not seen['cwd'].exists()
 
 
-@pytest.mark.parametrize('status', [0, 7, 125, 255])
+@pytest.mark.parametrize('status', [0, 7, 86, 125, 255])
 def test_acknowledged_normal_exit_is_usable_regardless_of_status(tmp_path, monkeypatch, status):
     seen = _process(monkeypatch, stderr=_control(), status=status)
     probe, text = observation._capture(_runner(), 'fixture.orig', '.observation-input', {}, tmp_path)
     assert probe.exit_info == 'ok'
-    assert seen['command'] == ['qemu', 'fixture.orig', '.observation-input']
+    assert seen['command'][-3:] == ['qemu', 'fixture.orig', '.observation-input']
     assert seen['stdout'] == observation.subprocess.DEVNULL
     assert seen['stdin'] == observation.subprocess.DEVNULL
     assert seen['start_new_session'] is True

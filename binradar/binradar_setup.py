@@ -19,7 +19,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from . import paths
 from . import binradar_taosc_predicates
-from . import binradar_utils
+from . import binradar_utils, qasan_execution
 from .observation_plan import (
     load_observation_binding,
     observation_instrumentation,
@@ -1729,6 +1729,7 @@ def prepare_patch(
 
 
 def _validate_setup_timeouts(env: Dict[str, str]) -> None:
+    qasan_execution.Limits.from_env(env)
     # Validate seconds-based subject caps before building artifacts, without
     # changing their serialized spelling or starting unrelated tools.
     for name in ("BINRADAR_QEMU_EXEC_TIMEOUT",
@@ -1804,6 +1805,7 @@ def create_binradar_env(configdir: Path, config_path: Path, workdir: Path) -> Di
         env.pop("E9_EXCLUDE_RANGES", None)
         env.pop("E9_RELOCATED_CALL_JUMPS", None)
         env.pop("BRCACHE_MAX_CAPTURE_BYTES", None)
+        env.pop(qasan_execution.MEMORY_KEY, None)
         for key in tuple(env):
             if key.startswith("PREFILTER_"):
                 env.pop(key)

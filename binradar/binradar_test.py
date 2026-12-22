@@ -22,7 +22,7 @@ from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
 from . import paths
-from . import binradar_utils
+from . import binradar_utils, qasan_execution
 from . import binradar_verifier
 from .binradar_verifier import (
     BinRadarProbeResult,
@@ -573,22 +573,23 @@ def run_qasan_probe(workdir: str, env: Dict[str, str], use_patched: bool,
         proc_env.pop("TAOSC_PRED", None)
         if runner.brcache_stack_size:
             proc_env["BRCACHE_STACK_SIZE"] = str(runner.brcache_stack_size)
+    reader = None
     try:
-        process = subprocess.Popen(
-            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            cwd=workdir, env=proc_env, start_new_session=True,
-            pass_fds=(wfd,))
-    except Exception:
-        os.close(rfd)
-        os.close(wfd)
-        raise
-    os.close(wfd)
-    reader, patch_chunks = binradar_utils.create_pipe_reader_thread(rfd)
-    try:
-        result = binradar_utils.execute_await(process, timeout=timeout,
-                                              verbose=False)
+        with qasan_execution.spawn(
+                command, limits=runner.limits, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cwd=workdir, env=proc_env, pass_fds=(wfd,)) as run:
+            os.close(wfd)
+            wfd = None
+            reader, _ = binradar_utils.create_pipe_reader_thread(rfd)
+            result = binradar_utils.execute_await(run.process, timeout=timeout)
+        run.classify(result)
     finally:
-        reader.join(timeout=5)
+        if wfd is not None:
+            os.close(wfd)
+        if reader is None:
+            os.close(rfd)
+        else:
+            reader.join()
     probe = None
     exit_hint = ""
     if result.success:
@@ -855,7 +856,7 @@ def run_qasan_subject(exp_dir: str, workdir_name: str,
     result.patched_cmd = patched_repro
 
     if orig_probe is None:
-        reason = "timeout" if not orig_res.success else (orig_hint or "parse failure")
+        reason = orig_res.failure_reason or orig_hint or "parse failure"
         result.status = Status.BASELINE
         result.orig_exit = orig_hint
         result.detail = f"probe on .orig failed ({reason})"
@@ -870,7 +871,7 @@ def run_qasan_subject(exp_dir: str, workdir_name: str,
     result.orig_fault_addr = hex(orig_probe.fault_addr)
 
     if patched_probe is None:
-        reason = "timeout" if not patched_res.success else (patched_hint or "no crash detected")
+        reason = patched_res.failure_reason or patched_hint or "no crash detected"
         result.status = Status.FAIL
         result.detail = f"probe on .brpatched failed ({reason})"
         return result
@@ -915,8 +916,7 @@ def run_qasan_subject(exp_dir: str, workdir_name: str,
                 None, f"execution error: {e}", None, ""
         result.cached_cmd = cached_repro
         if cached_probe is None:
-            reason = "timeout" if (cached_res is not None and not cached_res.success) \
-                else (cached_hint or "no crash detected")
+            reason = (cached_res and cached_res.failure_reason) or cached_hint or "no crash detected"
             result.cached_exit = "failed"
             result.status = Status.FAIL
             reason_txt = f"probe on .brcached failed ({reason})"
@@ -1004,11 +1004,14 @@ def run_valgrind_subject(exp_dir: str, workdir_name: str,
         proc_env = dict(os.environ)
         proc_env["AFL_USE_QASAN"] = "1"
         proc_env["PATCH_ID"] = "0"
-        qasan_res = binradar_utils.execute(
+        qasan_res = qasan_execution.execute(
             qasan_cmd, cwd=workdir, env=proc_env, timeout=timeout,
-            verbose=False)
-        qasan_fault = extract_qasan_fault_addr(qasan_res.stderr) \
-            if qasan_res.success else None
+            limits=qasan_execution.Limits.from_env(env))
+        if not qasan_res.success:
+            result.status = Status.BASELINE
+            result.detail = f"QASAN probe unavailable: {qasan_res.failure_reason}"
+            return result
+        qasan_fault = extract_qasan_fault_addr(qasan_res.stderr)
     except Exception as e:
         result.detail = f"execution error: {e}"
         return result
@@ -1099,9 +1102,9 @@ def run_tracer_subject(exp_dir: str, workdir_name: str,
         qasan_proc_env = dict(os.environ)
         qasan_proc_env["AFL_USE_QASAN"] = "1"
         qasan_proc_env["PATCH_ID"] = "0"
-        afl_res = binradar_utils.execute(
+        afl_res = qasan_execution.execute(
             qasan_cmd, cwd=workdir, env=qasan_proc_env, timeout=timeout,
-            verbose=False)
+            limits=qasan_execution.Limits.from_env(env))
         afl_addr = afl_exit = None
         if afl_res.success:
             afl_fault = extract_qasan_fault_addr(afl_res.stderr)
@@ -1121,7 +1124,7 @@ def run_tracer_subject(exp_dir: str, workdir_name: str,
     result.tracer_cmd = tracer_repro
 
     if afl_addr is None:
-        reason = "timeout" if not afl_res.success else (afl_exit or "parse failure")
+        reason = afl_res.failure_reason or afl_exit or "parse failure"
         result.status = Status.BASELINE
         result.detail = f"afl-qemu-trace probe failed ({reason})"
         return result
@@ -1346,13 +1349,16 @@ def run_compare_fault_addr_subject(exp_dir: str, workdir_name: str,
         qasan_proc_env = dict(os.environ)
         qasan_proc_env["AFL_USE_QASAN"] = "1"
         qasan_proc_env["PATCH_ID"] = "0"
-        qasan_res = binradar_utils.execute(
+        qasan_res = qasan_execution.execute(
             qasan_cmd, cwd=workdir, env=qasan_proc_env, timeout=timeout,
-            verbose=False)
+            limits=qasan_execution.Limits.from_env(env))
+        if not qasan_res.success:
+            result.status = Status.BASELINE
+            result.detail = f"QASAN probe unavailable: {qasan_res.failure_reason}"
+            return result
         result.qasan_cmd = format_repro_command(workdir, qasan_cmd,
                                                 qasan_proc_env)
-        qasan_fault = extract_qasan_fault_addr(qasan_res.stderr) \
-            if qasan_res.success else None
+        qasan_fault = extract_qasan_fault_addr(qasan_res.stderr)
     except Exception as e:
         result.detail = f"execution error: {e}"
         return result
@@ -2233,8 +2239,8 @@ def _overhead_environment():
 
 def _overhead_outcome(tool, result):
     # Timeout/cancellation wins over rows salvaged during shutdown.
-    if result.timed_out:
-        return "timeout"
+    if result.failure_reason:
+        return result.failure_reason
     if not result.success:
         return "error"
     if binradar_verifier.tracer_execution_cancelled(result.exit_code):
@@ -2263,17 +2269,22 @@ def _overhead_sample(tool, command, environment, workdir, stdin_path, timeout):
     # stderr is drained by communicate(), avoiding pipe backpressure deadlock.
     with open(stdin_path or os.devnull, "rb") as input_stream:
         start = time.perf_counter_ns()
-        process = subprocess.Popen(
-            command, cwd=workdir, env=environment, stdin=input_stream,
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-            start_new_session=True)
-        try:
-            result = binradar_utils.execute_await(process, timeout=timeout)
-        finally:
-            # Also reap on Ctrl-C; never leave a benchmark child behind.
-            if process.poll() is None:
-                binradar_utils.kill_process_group(process.pid, grace=0)
-                process.wait()
+        if tool == "qasan":
+            result = qasan_execution.execute(
+                command, limits=qasan_execution.Limits.from_env(environment),
+                cwd=workdir, env=environment.copy(), stdin=input_stream,
+                stdout=subprocess.DEVNULL, timeout=timeout)
+        else:
+            process = subprocess.Popen(
+                command, cwd=workdir, env=environment, stdin=input_stream,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                start_new_session=True)
+            try:
+                result = binradar_utils.execute_await(process, timeout=timeout)
+            finally:
+                if process.poll() is None:
+                    binradar_utils.kill_process_group(process.pid, grace=0)
+                    process.wait()
         elapsed = (time.perf_counter_ns() - start) / 1_000_000_000
     status = _overhead_outcome(tool, result)
     return {"seconds": elapsed, "status": status, "exit_code": result.exit_code,
@@ -2394,6 +2405,8 @@ def _run_overhead_subject(exp_dir, display, args):
             }
             environments = {tool: dict(base_env) for tool in _OVERHEAD_TOOLS}
             environments["qasan"]["AFL_USE_QASAN"] = "1"
+            if qasan_execution.MEMORY_KEY in env:
+                environments["qasan"][qasan_execution.MEMORY_KEY] = env[qasan_execution.MEMORY_KEY]
             environments["tracer"].update({
                 "BINRADAR_MEMCHECK_ENABLE": "1",
                 "BINRADAR_MEMCHECK_POLICY": binradar_verifier.MEMCHECK_POLICY,

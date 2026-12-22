@@ -210,18 +210,22 @@ class ProcessRegistry:
     """Thread-safe owner of spawn-time process-group identities."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._processes: Dict[int, Tuple[subprocess.Popen, int]] = {}
+        self._owner_waits: set[int] = set()
 
-    def register(self, process: subprocess.Popen) -> int:
+    def register(self, process: subprocess.Popen, *, owner_waits: bool = False) -> int:
         pgid = binradar_utils.process_group_id(process)
         with self._lock:
+            if owner_waits:
+                self._owner_waits.add(process.pid)
             self._processes[process.pid] = (process, pgid)
         return pgid
 
     def unregister(self, process: subprocess.Popen) -> None:
         with self._lock:
             self._processes.pop(process.pid, None)
+            self._owner_waits.discard(process.pid)
 
     def pgid(self, process: subprocess.Popen) -> Optional[int]:
         with self._lock:
@@ -237,7 +241,13 @@ class ProcessRegistry:
             return list(self._processes.values())
 
     def stop(self, process: subprocess.Popen, grace: float = 1.0) -> None:
-        pgid = self.pgid(process)
+        with self._lock:
+            pgid = self.pgid(process)
+            if process.pid in self._owner_waits and pgid is not None:
+                # SIGINT may interrupt communicate() itself. Let the owning
+                # context drain/reap in finally, never re-enter its pipe reads.
+                binradar_utils.kill_process_group(pgid, grace=0, first_signal=signal.SIGKILL)
+                return
         try:
             binradar_utils.execute_await(process, timeout=grace)
             if pgid is not None:
