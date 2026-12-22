@@ -125,6 +125,28 @@ def test_current_probe_reuses_and_verifies(monkeypatch, tmp_path):
     assert not record.verified
 
 
+def test_evaluation_keeps_subject_suffix_when_verifying_producer_inputs(monkeypatch, tmp_path):
+    work = _workdir_with_probe(tmp_path, 4)
+    (work / 'poc/nullderef').rename(work / 'poc/1.pdf')
+    config = work / 'binradar.env'
+    config.write_text(config.read_text().replace('poc/nullderef', 'poc/1.pdf'))
+    observed = []
+
+    def execute(self, patch_id, testcase, verbose=False):
+        path = Path(testcase)
+        observed.append((int(patch_id), path.read_bytes()))
+        crashes = path.suffix == '.pdf'
+        return self._probe('crash' if crashes else 'ok', 0x4585dd if crashes else 0), \
+            binradar_verifier.BinRadarPatchResult(int(patch_id), [0])
+
+    monkeypatch.setattr(_StubRunner, 'test_with_patched', execute)
+    _run_evaluation(monkeypatch, work)
+    record = binradar_evidence.read_verifier(work / 'repro/verified.br').patches[1]
+    assert not record.verified
+    assert record.total_evidences == 1 and record.accept_evidences == 0
+    assert observed == [(0, b'crashing-input'), (1, b'crashing-input')]
+
+
 def test_evaluation_invalid_schedule_has_no_output_side_effects(monkeypatch, tmp_path):
     work = _workdir_with_probe(tmp_path, 4)
     with (work / "binradar.env").open("a") as env_file:

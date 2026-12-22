@@ -7,6 +7,9 @@ import struct
 import os
 import signal
 import shlex
+import shutil
+import tempfile
+from contextlib import contextmanager
 import logging
 import time
 import threading
@@ -1711,10 +1714,13 @@ class BinRadarConcreteVerifier:
     security_rejected: Set[int]
     feedback_hard_rejected: Set[int]
     wall_time_reached_logged: bool
-    def __init__(self, dir: str, run_dir: str, runner: BinRadarQemuRunner, probe_result: BinRadarProbeResult, patched_binary: str, patches: List[int], feedback_mode: bool = False, patched_binary_patches: Optional[List[int]] = None, input_schedule: str = "fifo"):
+    def __init__(self, dir: str, run_dir: str, runner: BinRadarQemuRunner, probe_result: BinRadarProbeResult, patched_binary: str, patches: List[int], feedback_mode: bool = False, patched_binary_patches: Optional[List[int]] = None, input_schedule: str = "fifo", *, poc_input: Optional[str] = None):
+        from .native_exec import safe_input_suffix
+
         if input_schedule not in ("fifo", "novelty"):
             raise ValueError(f"invalid concrete input schedule: {input_schedule!r}")
         self.input_schedule = input_schedule
+        self.input_suffix = safe_input_suffix(poc_input)
         self.dir = dir
         self.run_dir = run_dir
         self.minimized_dir = os.path.join(run_dir, "minimized")
@@ -2249,6 +2255,19 @@ class BinRadarConcreteVerifier:
                     f"[members {equivalent + 1}] "
                     f"[id {testcase.id}]")
 
+    @contextmanager
+    def _testcase_input(self, testcase: Testcase):
+        source = Path(self.minimized_dir) / testcase.filename
+        if source.suffix == self.input_suffix:
+            yield str(source)
+            return
+        # Queue names are evidence identifiers, not the subject's file format.
+        # A fresh copy also prevents a cached child from changing fallback bytes.
+        with tempfile.TemporaryDirectory(dir=self.run_dir) as temporary:
+            staged = Path(temporary).resolve() / f".cur_input{self.input_suffix}"
+            shutil.copyfile(source, staged)
+            yield str(staged)
+
     def run_testcase_patched(self, patch_id: int, testcase: Testcase) -> Tuple[Optional[BinRadarProbeResult], Optional[BinRadarPatchResult]]:
         if not self._patched_executable(patch_id):
             # An id past the .brpatched compile cap has no predicate table
@@ -2261,7 +2280,8 @@ class BinRadarConcreteVerifier:
                 f"[id {testcase.id}] not compiled into .brpatched and no "
                 f"usable cached capture; no evidence recorded")
             return None, None
-        result, patch_result = self.runner.test_with_patched(str(patch_id), os.path.join(self.minimized_dir, testcase.filename))
+        with self._testcase_input(testcase) as input_path:
+            result, patch_result = self.runner.test_with_patched(str(patch_id), input_path)
         if result is None:
             self.logger.error(f"Failed to run the test case {testcase.filename} with patched binary.")
             return None, None
@@ -2271,9 +2291,8 @@ class BinRadarConcreteVerifier:
         predicate = self.cached_predicates.get(patch_id)
         if predicate is None:
             return None, None
-        return self.runner.test_with_cached(
-            patch_id, predicate,
-            os.path.join(self.minimized_dir, testcase.filename))
+        with self._testcase_input(testcase) as input_path:
+            return self.runner.test_with_cached(patch_id, predicate, input_path)
 
     def _validate_schedule_header(self, line: str) -> None:
         """Authenticate the fixed candidate/artifact namespace before replay."""

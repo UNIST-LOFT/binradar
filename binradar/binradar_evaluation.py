@@ -362,7 +362,8 @@ def main():
             feedback_mode=env.get("BINRADAR_FEEDBACK_MODE", "0") == "1",
             patched_binary_patches=list(range(
                 1, int(env.get("BRPATCHED_TOTAL_PATCHES", env["TOTAL_PATCHES"])) + 1)),
-            input_schedule=env["BINRADAR_CONCRETE_INPUT_SCHEDULE"])
+            input_schedule=env["BINRADAR_CONCRETE_INPUT_SCHEDULE"],
+            poc_input=env.get("POC_INPUT"))
         minimizer_result_file = os.path.join(minimizer_dir, "minimizer.sbsv")
         binradar_minimizer.run_minimizer_and_verifier(
             minimizer, verifier, minimizer_result_file)

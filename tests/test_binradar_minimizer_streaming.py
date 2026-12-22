@@ -20,7 +20,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from binradar import binradar_config, observation_plan
+from binradar import binradar_config, binradar_pipeline, observation_plan
+from binradar.binradar_taosc_predicates import parse_predicate_descriptor
 from binradar import paths
 from binradar.native_exec import safe_input_suffix
 
@@ -113,7 +114,7 @@ def _make_minimizer(tmp_path, testcase_dirs, **kwargs):
         str(tmp_path), str(run_dir), _probe(), testcase_dirs, config, **kwargs)
 
 
-def _make_verifier(tmp_path, patches=(1,)):
+def _make_verifier(tmp_path, patches=(1,), *, poc_input=None):
     (tmp_path / "run").mkdir(exist_ok=True)
     runner = binradar_verifier.BinRadarQemuRunner(
         dir=str(tmp_path), binary="nm", test_cmd="-l @@", patch_loc="0x1000")
@@ -121,7 +122,7 @@ def _make_verifier(tmp_path, patches=(1,)):
         lambda patch_id, testcase, verbose=False: (_probe(), _patch_result())
     return binradar_verifier.BinRadarConcreteVerifier(
         str(tmp_path), str(tmp_path / "run"), runner, _probe(),
-        "nm.brpatched", list(patches))
+        "nm.brpatched", list(patches), poc_input=poc_input)
 
 
 def _verifier_result(run_dir: Path):
@@ -174,6 +175,97 @@ def test_original_stages_poc_and_producer_with_subject_suffix(tmp_path, monkeypa
     for filename in (f"0_{name}", f"1_{producer}"):
         assert (run / "minimized" / filename).is_file()
         assert f"[file {filename}]" in log
+
+
+@pytest.mark.parametrize("poc,suffix,producer", [
+    ("input/poc/1.pdf", ".pdf", "generated.dat"),
+    ("input/poc/1.PDF", ".PDF", "generated"),
+    ("input/poc/crash", "", "generated.dat"),
+    ("input/poc/unsafe.p df", "", "generated.dat"),
+    (None, "", "generated.dat"),
+    ("input/poc/1.pdf", ".pdf", "generated.pdf"),
+])
+@pytest.mark.parametrize("mode", ["patched", "cached", "fallback"])
+def test_pipeline_preserves_format_between_minimizer_and_verifier(
+        tmp_path, monkeypatch, poc, suffix, producer, mode):
+    run = tmp_path / "run"
+    queue_dir = run / "directed-tests"
+    queue_dir.mkdir(parents=True)
+    (queue_dir / producer).write_bytes(b"input bytes")
+    settings = {"BINARY": "nm", "TEST_CMD": "@@", "PATCH_LOC": "0x1000"}
+    if poc is not None:
+        settings["POC_INPUT"] = poc
+    runner = binradar_verifier.BinRadarQemuRunner(str(tmp_path), "nm", "@@", "0x1000")
+    monkeypatch.setattr(binradar_verifier.BinRadarQemuRunner, "from_env",
+                        staticmethod(lambda workdir, env: runner))
+    calls = []
+
+    def observe(kind, patch, testcase):
+        path = Path(testcase)
+        assert path.read_bytes() == b"input bytes"
+        calls.append((kind, int(patch), path))
+        return _probe("crash" if path.suffix == suffix else "ok")
+
+    def patched(patch, testcase, verbose=False):
+        return observe("patched", patch, testcase), binradar_verifier.BinRadarPatchResult(int(patch), [0])
+
+    def cached(patch, predicate, testcase):
+        result = observe("cached", patch, testcase)
+        if mode == "fallback":
+            if Path(producer).suffix != suffix:
+                Path(testcase).write_bytes(b"cached child changed its private copy")
+            return None, None
+        snapshot = binradar_verifier.CachedSnapshot(patch, 0, (0,) * 16)
+        return result, binradar_verifier.BinRadarCachedRun(patch, [snapshot])
+
+    runner.test_with_patched = patched
+    runner.test_with_cached = cached
+    factory = binradar_pipeline.ConcreteWorkerFactory.create(
+        str(tmp_path), str(run), _probe("crash"), settings,
+        str(tmp_path / "afl"), [1], "nm.brpatched", [1])
+    minimizer = factory.build_minimizer()
+    verifier = factory.build_verifier()
+    if mode != "patched":
+        verifier.cache_family = binradar_verifier.PredicateFamily.GENERIC_ERM
+        verifier.cached_predicates = {1: parse_predicate_descriptor("p0")}
+    assert not minimizer.run_testcases()
+    assert not verifier.run_verification_streaming(factory.minimizer_result_file)
+    record = _verifier_result(run).patches[1]
+    assert not record.verified
+    assert record.accept_evidences == 0 and record.total_evidences == 1
+    assert verifier.observation_counts[1] == {"crash-fail": 1}
+    assert [(kind, patch) for kind, patch, _ in calls] == (
+        [("patched", 0)] + ([("patched", 1)] if mode == "patched" else
+                           [("cached", 1)] + ([("patched", 1)] if mode == "fallback" else [])))
+    source = run / "minimized" / f"0_{producer}"
+    assert source.read_bytes() == b"input bytes"
+    if Path(producer).suffix != suffix:
+        assert all(not path.exists() for _, _, path in calls)
+
+
+@pytest.mark.parametrize("mode", ["patched", "cached"])
+def test_verifier_staged_input_is_cleaned_after_execution_error(tmp_path, mode):
+    verifier = _make_verifier(tmp_path, poc_input="input/poc/1.pdf")
+    minimized = Path(verifier.minimized_dir)
+    minimized.mkdir()
+    source = minimized / "input.dat"
+    source.write_bytes(b"original input")
+    paths_seen = []
+
+    def fail(*args):
+        staged = Path(args[-1])
+        paths_seen.append(staged)
+        assert staged.suffix == ".pdf" and staged.read_bytes() == b"original input"
+        staged.write_bytes(b"child output")
+        raise RuntimeError("execution failed")
+
+    testcase = binradar_verifier.Testcase(0, source.name, "crash", 0x1234, [0])
+    verifier.cached_predicates = {1: parse_predicate_descriptor("p0")}
+    setattr(verifier.runner, f"test_with_{mode}", fail)
+    with pytest.raises(RuntimeError, match="execution failed"):
+        getattr(verifier, f"run_testcase_{mode}")(1, testcase)
+    assert source.read_bytes() == b"original input"
+    assert len(paths_seen) == 1 and not paths_seen[0].parent.exists()
 
 
 @pytest.mark.parametrize("name,extension", [("1.pdf", "pdf"), ("crash", None), ("unsafe.p df", None)])
@@ -1723,6 +1815,14 @@ def test_run_multithreaded_starts_minimizer_while_producers_run(
     executor.run_fuzzer = lambda: None
     executor.run_final = lambda: events.append("final")
     executor.done = lambda: events.append("done")
+    calls_by_patch = {"0": [], "1": []}
+    execute = stub_runner_env.test_with_patched
+
+    def record_execution(patch_id, testcase, verbose=False):
+        calls_by_patch[patch_id].append((testcase, time.time()))
+        return execute(patch_id, testcase, verbose)
+
+    stub_runner_env.test_with_patched = record_execution
 
     def run_fuzzolic():
         fuzz_tests = Path(executor.run_dir) / "fuzzolic-tests"
@@ -1736,12 +1836,8 @@ def test_run_multithreaded_starts_minimizer_while_producers_run(
 
     binradar.BinRadarExecutor.run_multithreaded(executor)
 
-    calls = stub_runner_env.calls
-    # Both the minimizer and the verifier run on the stubbed runner: the
-    # minimizer executes the hard-linked .cur_input, the verifier the
-    # minimized copies.
-    minimizer_calls = [c for c in calls if ".cur_input" in c[0]]
-    verifier_calls = [c for c in calls if "/minimized/" in c[0]]
+    minimizer_calls = calls_by_patch["0"]
+    verifier_calls = calls_by_patch["1"]
     assert len(minimizer_calls) == 10
     assert len(verifier_calls) == 10
     fuzzolic_done_time = next(t for name, t in events if name == "fuzzolic_done")

@@ -243,4 +243,5 @@ class ConcreteWorkerFactory:
             self.verifier_binary, list(self.patches),
             patched_binary_patches=list(self.patched_binary_patches),
             feedback_mode=self.config.get("BINRADAR_FEEDBACK_MODE", "0") == "1",
-            input_schedule=self.config["BINRADAR_CONCRETE_INPUT_SCHEDULE"])
+            input_schedule=self.config["BINRADAR_CONCRETE_INPUT_SCHEDULE"],
+            poc_input=self.config.get("POC_INPUT"))
