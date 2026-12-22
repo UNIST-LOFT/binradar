@@ -2699,6 +2699,77 @@ Z3_ast optimize_z3_query_division(Z3_ast e)
 }
 #endif
 
+/* Consume a bounded bit range from least to most significant. The non-RC
+ * context retains every Z3_mk_extract result, even repeated identical ones.
+ * Keep unvisited high siblings as borrowed pointers, not intermediate ASTs. */
+typedef struct {
+    Z3_ast node;
+    unsigned low;
+    unsigned remaining;
+    GPtrArray* pending;
+} BvReader;
+
+static BvReader bv_reader(Z3_ast node, unsigned low, unsigned bits)
+{
+    unsigned width = SIZE(node);
+    if (low > width || bits > width - low) {
+        ABORT("Invalid bit range: offset %u, length %u, width %u.",
+              low, bits, width);
+    }
+    return (BvReader){.node = node, .low = low, .remaining = bits};
+}
+
+static void bv_reader_clear(BvReader* reader)
+{
+    g_clear_pointer(&reader->pending, g_ptr_array_unref);
+}
+
+static Z3_ast bv_read(BvReader* reader, unsigned bits)
+{
+    assert(bits && bits <= reader->remaining);
+    Z3_ast result = NULL;
+    while (bits) {
+        Z3_ast node = reader->node;
+        unsigned width = SIZE(node);
+        if ((reader->low || bits < width) && OP(node) == Z3_OP_CONCAT &&
+            N_ARGS(node) == 2) {
+            Z3_ast lower = ARG2(node);
+            unsigned split = SIZE(lower);
+            if (reader->low >= split) {
+                reader->low -= split;
+                reader->node = ARG1(node);
+            } else {
+                if (reader->remaining > split - reader->low) {
+                    if (!reader->pending) {
+                        reader->pending = g_ptr_array_new();
+                    }
+                    g_ptr_array_add(reader->pending, ARG1(node));
+                }
+                reader->node = lower;
+            }
+            continue;
+        }
+
+        unsigned take = MIN(bits, width - reader->low);
+        Z3_ast part = node;
+        if (take != width) {
+            part = optimize_z3_query(Z3_mk_extract(
+                smt_solver.ctx, reader->low + take - 1, reader->low, node));
+        }
+        result = result ? optimize_z3_query(Z3_mk_concat(smt_solver.ctx, part, result))
+                        : part;
+        bits -= take;
+        reader->remaining -= take;
+        reader->low += take;
+        if (reader->low == width && reader->remaining) {
+            reader->node = g_ptr_array_remove_index_fast(
+                reader->pending, reader->pending->len - 1);
+            reader->low = 0;
+        }
+    }
+    return result;
+}
+
 Z3_ast optimize_z3_query(Z3_ast e)
 {
     Z3_ast original_e = e;
@@ -3055,40 +3126,12 @@ Z3_ast optimize_z3_query(Z3_ast e)
             return e;
         }
 
-        // printf("EXTRACT OPT\n");
-
         if (OP(op1) == Z3_OP_CONCAT && N_ARGS(op1) == 2) {
-
-            // printf("EXTRACT OPT 1\n");
-
-            // keep only ARG2
-            if (high < SIZE(ARG2(op1))) {
-                // printf("EXTRACT OPT A\n");
-                e = Z3_mk_extract(ctx, high, low, ARG2(op1));
-                return optimize_z3_query(e);
-            }
-
-            // keep only ARG1
-            if (low >= SIZE(ARG2(op1))) {
-                // printf("EXTRACT OPT B\n");
-                e = Z3_mk_extract(ctx, high - SIZE(ARG2(op1)),
-                                  low - SIZE(ARG2(op1)), ARG1(op1));
-                return optimize_z3_query(e);
-            }
-
-            // keep both but propagate extract
-
-            // printf("EXTRACT OPT C\n");
-
-            Z3_ast a = Z3_mk_extract(ctx, high - SIZE(ARG2(op1)), 0, ARG1(op1));
-
-            Z3_ast b = Z3_mk_extract(ctx, SIZE(ARG2(op1)) - 1, low, ARG2(op1));
-
-            a = optimize_z3_query(a);
-            b = optimize_z3_query(b);
-
-            e = Z3_mk_concat(ctx, a, b);
-            return optimize_z3_query(e);
+            BvReader reader = bv_reader(op1, low, high - low + 1);
+            e = bv_read(&reader, reader.remaining);
+            bv_reader_clear(&reader);
+            g_hash_table_insert(z3_opt_cache, original_e, e);
+            return e;
         }
 
         if (OP(op1) == Z3_OP_EXTRACT) {
@@ -7314,46 +7357,49 @@ static void smt_consistency_expr(Query* q)
 #endif
 }
 
-static inline Z3_ast build_stride_cmpeq(Z3_ast s1, Z3_ast s2,
-                                        size_t len)
+static Z3_ast build_strlen_constraint(Z3_ast s, size_t len, size_t n)
 {
-    // printf("SIZE: s1=%u s2=%u\n", SIZE(s1), SIZE(s2));
+    /* A bounded scan that reached n did not read a terminator. */
+    size_t bytes = len + (n == 0 || len < n);
+    BvReader reader = bv_reader(s, 0, 8 * bytes);
+    Z3_ast zero = smt_new_const(0, 8);
+    Z3_ast cc = NULL;
+    for (size_t i = 0; i < bytes; i++) {
+        Z3_ast byte = bv_read(&reader, 8);
+        uint64_t val;
+        if (is_const(byte, &val)) {
+            continue;
+        }
+        Z3_ast test = Z3_mk_eq(smt_solver.ctx, byte, zero);
+        if (i < len) {
+            test = Z3_mk_not(smt_solver.ctx, test);
+        }
+        Z3_ast args[] = { cc, test };
+        cc = cc ? Z3_mk_and(smt_solver.ctx, 2, args) : test;
+    }
+    bv_reader_clear(&reader);
+    return cc;
+}
 
+static Z3_ast build_stride_cmpeq(Z3_ast s1, Z3_ast s2, size_t len)
+{
     if (len == 0) {
         return Z3_mk_true(smt_solver.ctx);
     }
 
-    size_t start_offset = 0;
-    size_t end_offset = (8 * len);
-    size_t count = 0;
+    BvReader left = bv_reader(s1, 0, 8 * len);
+    BvReader right = bv_reader(s2, 0, 8 * len);
     Z3_ast cmpeq = NULL;
-    while (start_offset < end_offset) {
-
-        size_t offset = start_offset + 64;
-        if (offset > end_offset) {
-            offset = end_offset;
-        }
-
-        // printf("SLICE from=%lu to=%lu\n", offset - 1, start_offset);
-
-        Z3_ast a = Z3_mk_extract(smt_solver.ctx, offset - 1, start_offset, s1);
-        a = optimize_z3_query(a);
-        Z3_ast b = Z3_mk_extract(smt_solver.ctx, offset - 1, start_offset, s2);
-        b = optimize_z3_query(b);
-
-        // print_z3_ast(a);
-        // print_z3_ast(b);
-
-        if (cmpeq == NULL) {
-            cmpeq = Z3_mk_eq(smt_solver.ctx, a, b);
-        } else {
-            Z3_ast c[] = { Z3_mk_eq(smt_solver.ctx, a, b), cmpeq };
-            cmpeq = Z3_mk_and(smt_solver.ctx, 2, c);
-        }
-
-        count += 1;
-        start_offset = offset;
+    while (left.remaining) {
+        unsigned bits = MIN(left.remaining, 64u);
+        Z3_ast a = bv_read(&left, bits);
+        Z3_ast b = bv_read(&right, bits);
+        Z3_ast eq = Z3_mk_eq(smt_solver.ctx, a, b);
+        Z3_ast args[] = { eq, cmpeq };
+        cmpeq = cmpeq ? Z3_mk_and(smt_solver.ctx, 2, args) : eq;
     }
+    bv_reader_clear(&left);
+    bv_reader_clear(&right);
     return cmpeq;
 }
 
@@ -7637,37 +7683,7 @@ static void smt_model_expr(Query* q)
         printf("len: %lu\n", n);
         printf("s1_len: %u\n", s1_len);
 #endif
-        uint64_t val;
-        Z3_ast cc = NULL;
-        for (size_t i = 0; i < s1_len; i++) {
-            // printf("extract %lu %lu from %u\n", 8 * (i + 1) - 1, 8 * i, SIZE(s1_expr));
-            Z3_ast byte = Z3_mk_extract(smt_solver.ctx, 8 * (i + 1) - 1, 8 * i, s1_expr);
-            byte = optimize_z3_query(byte);
-            if (is_const(byte, &val)) {
-                continue;
-            }
-            byte = Z3_mk_eq(smt_solver.ctx, byte, smt_new_const(0, 8));
-            byte = Z3_mk_not(smt_solver.ctx, byte);
-            if (cc == NULL) {
-                cc = byte;
-            } else {
-                Z3_ast and[] = { cc, byte };
-                cc = Z3_mk_and(smt_solver.ctx, 2, and);
-            }
-        }
-        if (n == 0 || s1_len < n) {
-            Z3_ast byte = Z3_mk_extract(smt_solver.ctx, 8 * (s1_len + 1) - 1, 8 * s1_len, s1_expr);
-            byte = optimize_z3_query(byte);
-            if (!is_const(byte, &val)) {
-                byte = Z3_mk_eq(smt_solver.ctx, byte, smt_new_const(0, 8));
-                if (cc) {
-                    Z3_ast and[] = { cc, byte };
-                    cc = Z3_mk_and(smt_solver.ctx, 2, and);
-                } else {
-                    cc = byte;
-                }
-            }
-        }
+        Z3_ast cc = build_strlen_constraint(s1_expr, s1_len, n);
 
         z3_ast_exprs[checked_query_ast_index(GET_QUERY_IDX(q))] = cc;
         update_and_add_deps_to_solver(s1_inputs, GET_QUERY_IDX(q), NULL, NULL);
@@ -7735,14 +7751,14 @@ static void smt_model_expr(Query* q)
 
         uint64_t val;
         Z3_ast cc = NULL;
+        Z3_ast needle = smt_new_const(c, 8);
+        BvReader reader = bv_reader(p_expr, 0, 8 * len);
         for (size_t i = 0; i < len; i++) {
-            // printf("extract %lu %lu from %u\n", 8 * (i + 1) - 1, 8 * i, SIZE(p_expr));
-            Z3_ast byte = Z3_mk_extract(smt_solver.ctx, 8 * (i + 1) - 1, 8 * i, p_expr);
-            byte = optimize_z3_query(byte);
+            Z3_ast byte = bv_read(&reader, 8);
             if (is_const(byte, &val)) {
                 continue;
             }
-            byte = Z3_mk_eq(smt_solver.ctx, byte, smt_new_const(c, 8));
+            byte = Z3_mk_eq(smt_solver.ctx, byte, needle);
 
             if (is_interesting) {
                 sub_idx_offset = i;
@@ -7762,16 +7778,17 @@ static void smt_model_expr(Query* q)
                 break;
             }
         }
-        if (offset > 0) {
+        bv_reader_clear(&reader);
+        if (offset > 0 && offset <= len) {
             Z3_ast cc2 = NULL;
+            reader = bv_reader(p_expr, 8 * (offset - 1), 8 * (len - offset + 1));
             for (size_t i = offset - 1; i < len; i++) {
-                Z3_ast byte = Z3_mk_extract(smt_solver.ctx, 8 * (i + 1) - 1, 8 * i, p_expr);
-                byte = optimize_z3_query(byte);
+                Z3_ast byte = bv_read(&reader, 8);
                 if (is_const(byte, &val)) {
                     if (val == c) break;
                     else continue;
                 }
-                byte = Z3_mk_eq(smt_solver.ctx, byte, smt_new_const(c, 8));
+                byte = Z3_mk_eq(smt_solver.ctx, byte, needle);
                 if (i == offset - 1) {
                     cc2 = Z3_mk_not(smt_solver.ctx, byte);
                     continue;
@@ -7787,6 +7804,7 @@ static void smt_model_expr(Query* q)
                     cc2 = Z3_mk_and(smt_solver.ctx, 2, and2);
                 }
             }
+            bv_reader_clear(&reader);
         }
         sub_idx_offset = 0;
 
