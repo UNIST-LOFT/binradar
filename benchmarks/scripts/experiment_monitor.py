@@ -88,6 +88,23 @@ def _progress(cell: dict[str, Any], stage: str) -> str | None:
     return None
 
 
+def _plan_fallback(campaign: Path, subject: str) -> str | None:
+    """Annotate saved runner evidence, never reinterpret the scheduler's status."""
+    try:
+        record = _read_json(_log_paths(campaign, subject, "post-patch-plan")[0])
+    except _MonitorError:
+        return None
+    plan = record.get("observation_plan")
+    sources = record.get("sources")
+    flagged = isinstance(plan, dict) and plan.get("k0_fallback") is True
+    skipped = (isinstance(sources, dict)
+               and sources.get("binradar_skipped_reason") == "observation-k0-fallback")
+    if not (flagged or skipped):
+        return None
+    status = plan.get("analysis_status") if isinstance(plan, dict) else None
+    return f"K0 FALLBACK: {status}" if isinstance(status, str) else "K0 FALLBACK: unknown"
+
+
 def _elapsed(seconds: float) -> str:
     total = max(0, int(seconds))
     hours, remainder = divmod(total, 3600)
@@ -154,6 +171,10 @@ def _snapshot(campaign: Path, manifest: dict[str, Any], state: dict[str, Any],
                     label = phase
                     key = phase.lower()
                     phases[stage][key] = phases[stage].get(key, 0) + 1
+            if stage == "post-patch-plan" and status in {"ok", "failed"}:
+                annotation = _plan_fallback(campaign, subject)
+                if annotation is not None:
+                    label += f" [{annotation}]"
             if status == "failed":
                 details = [f"{k}={cell[k]}" for k in ("exit", "signal") if cell.get(k) is not None]
                 if cell.get("error"):
