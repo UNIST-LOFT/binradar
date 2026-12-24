@@ -238,7 +238,7 @@ def test_final_branch_difference_reduces_confidence_but_same_crash_rejects(
              + _group(0, 2, 0xDEAD, [0], [0, 2], source="guest-signal")
              + _group(1, 1, 0, [1], [1]))
     (tmp_path / "binradar.br").write_bytes(
-        evidence.HEADER_STRUCT.pack(evidence.MAGIC, 4, 3, 0)
+        evidence.HEADER_STRUCT.pack(evidence.MAGIC, 5, 3, 0)
         + b"".join(_frame(4, row) for row in (baseline, normal, crash)))
     executor = _stub_executor(tmp_path)
     executor.disable_binradar = False

@@ -37,12 +37,16 @@ SCHEMAS = {
 }
 _FIELDS = {name: re.findall(r"\[([\w-]+): (int|str|hex|bool)\]", schema)
            for name, schema in SCHEMAS.items()}
+_TRACE_STOP_FIELDS = [("finding-stopped", "bool"), ("process-outcome", "str")]
+_TRACE_STOP_SCHEMA = SCHEMAS["trace"] + " [finding-stopped: bool] [process-outcome: str]"
 _CLASSES = {"ground-truth-equivalent", "subset", "superset", "mixed", "insufficient-evidence"}
 _OBSERVATIONS = set(BINS) | {"ignored-other-fault", "unclassified", "unusable", "no-observation"}
 
 
 def write_row(stream, name: str, **values) -> None:
     fields = _FIELDS[name]
+    if name == "trace" and "finding-stopped" in values:
+        fields = fields + _TRACE_STOP_FIELDS
     if set(values) != {key for key, _ in fields}:
         raise ValueError(f"incorrect {name} feedback fields")
     parts = [f"[{name}]"]
@@ -66,6 +70,8 @@ def iter_rows(path: str | Path) -> Iterator[tuple[str, dict]]:
     parser = sbsv.parser()
     for schema in SCHEMAS.values():
         parser.add_schema(schema)
+    stop_parser = sbsv.parser()
+    stop_parser.add_schema(_TRACE_STOP_SCHEMA)
     counts = {"inputs": 0, "traces": 0, "observations": 0, "predicates": 0, "excluded": 0}
     plurals = {"input": "inputs", "trace": "traces", "observation": "observations",
                "predicate": "predicates", "excluded": "excluded"}
@@ -81,10 +87,14 @@ def iter_rows(path: str | Path) -> Iterator[tuple[str, dict]]:
             # The schema parser permits extras. The interchange contract does not.
             tokens = re.findall(r"\[([^\[\]]*)\]", line)
             keys = [token.split(" ", 1)[0] for token in tokens[1:]]
-            if (keys != [key for key, _ in _FIELDS[name]]
+            fields = _FIELDS[name]
+            extended = name == "trace" and "finding-stopped" in keys
+            if extended:
+                fields = fields + _TRACE_STOP_FIELDS
+            if (keys != [key for key, _ in fields]
                     or re.sub(r"\[[^\[\]]*\]", "", line).strip()):
                 raise ValueError("invalid/duplicate feedback fields")
-            parsed = parser.parse_line_detached(line)
+            parsed = (stop_parser if extended else parser).parse_line_detached(line)
             if parsed is None:
                 raise ValueError("malformed feedback row")
             row = dict(parsed.data)
@@ -343,6 +353,19 @@ def load_bundle(path: str | Path) -> FeedbackBundle:
                 raise ValueError("invalid feedback outcome")
             if row["outcome"] != "crash" and row["fault-valid"]:
                 raise ValueError("normal feedback trace carries a fault")
+            domain = bundle.inputs[row["input"]]["domain"]
+            current_mutation = (domain == "mutation" and metadata["oracles"]["mutation_policy"] == "coverage-v8")
+            if current_mutation and "finding-stopped" not in row:
+                raise ValueError("current mutation trace lacks explicit finding-stop state")
+            if "finding-stopped" in row:
+                finding = (row["outcome"] == "crash" and row["fault-valid"]
+                           and row["fault-source"] in ("provenance-access", "syscall-request"))
+                if (row["process-outcome"] not in ("normal", "crash", "unknown")
+                        or (row["finding-stopped"] and (not finding or row["process-outcome"] != "unknown"))
+                        or (current_mutation and row["finding-stopped"] != finding)
+                        or (row["process-outcome"] == "normal" and row["outcome"] != "normal")
+                        or (row["process-outcome"] == "crash" and row["outcome"] != "crash")):
+                    raise ValueError("inconsistent feedback finding-stop/process outcome")
             if (row["state"] == "none") != (row["state-reason"] != "none"):
                 raise ValueError("inconsistent feedback state availability")
             bundle.traces[row["key"]] = row

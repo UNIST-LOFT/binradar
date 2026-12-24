@@ -37,8 +37,8 @@ def _frame(record_type: int, payload: bytes, *, flags: int = 0) -> bytes:
 
 
 def _group(representative: int, outcome: int, fault_addr: int,
-           branches, members, *, source=None) -> bytes:
-    flags = 0 if branches is not None else 1
+           branches, members, *, source=None, finding_stopped=False) -> bytes:
+    flags = (0 if branches is not None else 1) | (4 if finding_stopped else 0)
     branches = [] if branches is None else branches
     packed = bytearray((len(branches) + 3) // 4)
     for index, branch in enumerate(branches):
@@ -57,10 +57,10 @@ def _group(representative: int, outcome: int, fault_addr: int,
 def _write_binradar(path: Path, *, truncated_tail: bool = False,
                     version: int = 2, attempts=(1, 2),
                     original_outcome: int = 1) -> None:
-    source = "guest-signal" if version == 4 else None
+    source = "guest-signal" if version >= 4 else None
     baseline = (struct.pack("<II", attempts[0], 1)
-                + _group(0, 2 if version == 4 else 1,
-                         0x1234 if version == 4 else 0, [0], [0], source=source))
+                + _group(0, 2 if version >= 4 else 1,
+                         0x1234 if version >= 4 else 0, [0], [0], source=source))
     payload = (struct.pack("<II", attempts[1], 2)
                + _group(0, original_outcome,
                         0x1234 if original_outcome == 2 else 0,
@@ -72,6 +72,39 @@ def _write_binradar(path: Path, *, truncated_tail: bool = False,
     if truncated_tail:
         data += struct.pack("<IHH", 50, 4, 0) + b"partial"
     path.write_bytes(data)
+
+
+@pytest.mark.parametrize("outcome,source,stopped", [
+    (1, None, False), (2, "guest-signal", False),
+    (2, "provenance-access", True), (2, "syscall-request", True),
+])
+def test_v5_preserves_explicit_oracle_stop_without_relabelling(tmp_path, outcome, source, stopped):
+    path = tmp_path / "stop.br"
+    group = _group(0, outcome, 0, [0], [0], source=source, finding_stopped=stopped)
+    path.write_bytes(binradar_evidence.HEADER_STRUCT.pack(
+        binradar_evidence.MAGIC, 5, 3, 0)
+        + _frame(4, struct.pack("<II", 1, 1) + group, flags=1))
+    frame, = binradar_evidence.read_binradar(path)
+    assert frame.groups[0].finding_stopped is stopped
+    assert frame.groups[0].outcome == ("normal" if outcome == 1 else "crash")
+    assert frame.timeout_excluded
+    assert binradar_evidence.evidence_version(path, binradar_evidence.EvidenceKind.BINRADAR) == 5
+
+
+@pytest.mark.parametrize("version,outcome,source,flags", [
+    (5, 1, None, 4), (5, 2, "guest-signal", 4),
+    (5, 2, "provenance-access", 0), (5, 2, "syscall-request", 0),
+    (5, 2, "provenance-access", 12), (4, 2, "provenance-access", 4),
+])
+def test_compact_stop_rejects_invalid_flags_sources_and_outcomes(tmp_path, version, outcome, source, flags):
+    path = tmp_path / "invalid-stop.br"
+    group = bytearray(_group(0, outcome, 0, [], [0], source=source))
+    group[5] = flags
+    path.write_bytes(binradar_evidence.HEADER_STRUCT.pack(
+        binradar_evidence.MAGIC, version, 3, 0)
+        + _frame(4, struct.pack("<II", 1, 1) + group))
+    with pytest.raises(binradar_evidence.EvidenceError, match="flags|finding-stop"):
+        list(binradar_evidence.read_binradar(path))
 
 
 def test_filter_and_verifier_round_trip_and_detect_corruption(tmp_path):
@@ -165,9 +198,10 @@ def test_binradar_v2_accepts_gaps_but_rejects_bad_ids(tmp_path):
 
 
 @pytest.mark.parametrize("original_outcome", [1, 2])
-@pytest.mark.parametrize("policy", ["coverage-v2", "coverage-v5", "coverage-v6", binradar_verifier.MEMCHECK_POLICY])
+@pytest.mark.parametrize("policy", ["coverage-v2", "coverage-v5", "coverage-v6", "coverage-v7", binradar_verifier.MEMCHECK_POLICY])
 def test_final_analysis_consumes_compact_equivalence_groups(tmp_path, policy, original_outcome):
-    _write_binradar(tmp_path / "binradar.br", version=4,
+    _write_binradar(tmp_path / "binradar.br",
+                    version=5 if policy == binradar_verifier.MEMCHECK_POLICY else 4,
                     original_outcome=original_outcome)
     binradar_evidence.write_verifier(
         tmp_path / "verifier.br",
@@ -201,6 +235,49 @@ def test_final_analysis_consumes_compact_equivalence_groups(tmp_path, policy, or
     for patch in (1, 2, 300):
         assert (f"[final] [binradar] [patch {patch}] [res rejected] "
                 f"[reason {'same-crash' if original_outcome == 2 else 'introduced-crash'}] [iter 2]") in final
+
+
+@pytest.mark.parametrize("source", ["provenance-access", "syscall-request"])
+@pytest.mark.parametrize("candidate_finding", [False, True])
+def test_current_final_uses_completed_finding_stop_only_as_oracle_rejection(tmp_path, source, candidate_finding):
+    import dataclasses
+    baseline = _group(0, 2, 0x1234, [0], [0], source=source, finding_stopped=True)
+    candidate = _group(1, 2 if candidate_finding else 1, 0x1234 if candidate_finding else 0,
+                       [1], [1], source=source if candidate_finding else None,
+                       finding_stopped=candidate_finding)
+    (tmp_path / "binradar.br").write_bytes(binradar_evidence.HEADER_STRUCT.pack(
+        binradar_evidence.MAGIC, 5, 3, 0)
+        + _frame(4, struct.pack("<II", 1, 1) + baseline, flags=1)
+        + _frame(4, struct.pack("<II", 2, 2) + baseline + candidate, flags=1))
+    binradar_evidence.write_verifier(tmp_path / "verifier.br", [
+        binradar_evidence.VerifierPatchResult(1, True, 0, 0, {})])
+    request = dataclasses.replace(_final_request(tmp_path, [1]),
+                                  probe_memcheck_policy=binradar_verifier.MEMCHECK_POLICY)
+    binradar_results.write_final_result(request)
+    text = (tmp_path / "final.sbsv").read_text()
+    assert "[fault-reference-valid true]" in text
+    assert ("[reason same-crash]" in text) is candidate_finding
+    assert f"[source {source}]" in text
+
+
+@pytest.mark.parametrize("policy,version,required", [
+    (binradar_verifier.MEMCHECK_POLICY, 1, 5),
+    (binradar_verifier.MEMCHECK_POLICY, 2, 5),
+    (binradar_verifier.MEMCHECK_POLICY, 3, 5),
+    (binradar_verifier.MEMCHECK_POLICY, 4, 5),
+    ("coverage-v7", 5, 4),
+])
+def test_final_rejects_mixed_live_and_historical_evidence(tmp_path, policy, version, required):
+    import dataclasses
+    _write_binradar(tmp_path / "binradar.br", version=version)
+    binradar_evidence.write_verifier(tmp_path / "verifier.br", [
+        binradar_evidence.VerifierPatchResult(patch, True, 0, 0, {})
+        for patch in (1, 2, 300)])
+    request = dataclasses.replace(_final_request(tmp_path, [1, 2, 300]),
+                                  probe_memcheck_policy=policy)
+    with pytest.raises(ValueError, match=f"canonical BINRADAR v{required}"):
+        binradar_results.write_final_result(request)
+    assert not (tmp_path / "final.sbsv").exists()
 
 
 @pytest.mark.parametrize("source,address,hard_rejection", [
@@ -714,7 +791,7 @@ def test_representative_budget_cutoff_is_never_complete_coverage(tmp_path,
     assert "[binradar-coverage complete]" not in report
 
 
-@pytest.mark.parametrize("policy", ["coverage-v5", "coverage-v6", binradar_verifier.MEMCHECK_POLICY])
+@pytest.mark.parametrize("policy", ["coverage-v5", "coverage-v6", "coverage-v7"])
 @pytest.mark.parametrize("reference_source", ["guest-signal", "provenance-access", "syscall-request"])
 def test_source_bearing_policy_never_uses_text_as_canonical(tmp_path, policy, reference_source):
     import dataclasses
@@ -736,18 +813,19 @@ def test_source_bearing_policy_never_uses_text_as_canonical(tmp_path, policy, re
 def test_source_wire_history_and_rendering(tmp_path, version, source):
     path = tmp_path / "source.br"
     payload = struct.pack("<II", 1, 1) + _group(
-        0, 2, 0, [1], [0], source=source if version == 4 else None)
+        0, 2, 0, [1], [0], source=source if version >= 4 else None)
     path.write_bytes(binradar_evidence.HEADER_STRUCT.pack(
         binradar_evidence.MAGIC, version, 3, 0) + _frame(4, payload))
     assert binradar_evidence.evidence_kind(path) == binradar_evidence.EvidenceKind.BINRADAR
     assert binradar_evidence.evidence_version(path, binradar_evidence.EvidenceKind.BINRADAR) == version
     group = next(binradar_evidence.read_binradar(path)).groups[0]
     assert group.fault_addr == 0
-    assert group.source == (source if version == 4 else None)
+    assert group.source == (source if version >= 4 else None)
+    assert not group.finding_stopped
     output = subprocess.run(
         [sys.executable, str(ROOT / "binradar-evidence-to-text.py"), str(path)],
         check=True, capture_output=True, text=True).stdout
-    assert f"[source {source if version == 4 else 'unknown'}]" in output
+    assert f"[source {source if version >= 4 else 'unknown'}]" in output
 
 
 @pytest.mark.parametrize("version,outcome,source", [
@@ -766,7 +844,7 @@ def test_invalid_source_outcome_pairs_with_valid_crc(tmp_path, version, outcome,
 
 
 @pytest.mark.parametrize("version", [1, 2, 3])
-@pytest.mark.parametrize("policy", ["coverage-v5", "coverage-v6", binradar_verifier.MEMCHECK_POLICY])
+@pytest.mark.parametrize("policy", ["coverage-v5", "coverage-v6", "coverage-v7"])
 def test_source_bearing_policy_rejects_source_less_canonical_evidence(tmp_path, version, policy):
     import dataclasses
     _write_binradar(tmp_path / "binradar.br", version=version)
@@ -785,7 +863,7 @@ def test_source_bearing_policy_rejects_source_less_canonical_evidence(tmp_path, 
     assert "[reason introduced-crash]" not in report
 
 @pytest.mark.parametrize("reference_source", ["guest-signal", "provenance-access", "syscall-request"])
-@pytest.mark.parametrize("policy", ["coverage-v4", "coverage-v5", "coverage-v6", binradar_verifier.MEMCHECK_POLICY])
+@pytest.mark.parametrize("policy", ["coverage-v4", "coverage-v5", "coverage-v6", "coverage-v7"])
 def test_source_bearing_final_site_equality_remains_source_independent(tmp_path, reference_source, policy):
     import dataclasses
     frames = [struct.pack("<II", 1, 1) + _group(

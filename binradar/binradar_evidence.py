@@ -21,11 +21,11 @@ from pathlib import Path
 from typing import BinaryIO
 
 MAGIC = b"BRDATAB1"
-# FILTER and VERIFIER stay at version 1. BINRADAR v4 retains explicit fault
-# source in the reserved u16; v3 adds paired image SHA-256/RVA fault sites.
-# Versions 2–4 allow discarded-attempt gaps; historical v1 is contiguous.
+# FILTER and VERIFIER stay at version 1. BINRADAR v5 adds explicit finding
+# stops to v4 source-bearing groups; v3 adds paired image SHA-256/RVA sites.
+# Versions 2–5 allow discarded-attempt gaps; historical v1 is contiguous.
 VERSION = 1
-BINRADAR_VERSION = 4
+BINRADAR_VERSION = 5
 HEADER_STRUCT = struct.Struct("<8sHHI")
 FRAME_HEADER_STRUCT = struct.Struct("<IHH")
 FRAME_CRC_STRUCT = struct.Struct("<I")
@@ -65,6 +65,7 @@ VERIFIER_FLAG_HAS_FEEDBACK = 1 << 1
 VERIFIER_FLAG_FEEDBACK_ACCEPTED = 1 << 2
 VERIFIER_FLAG_SECURITY_REJECTED = 1 << 3
 BINRADAR_GROUP_BRANCH_NULL = 1 << 0
+BINRADAR_GROUP_FINDING_STOP = 1 << 2
 # v4 iteration frame flags certify the native timeout-discard commit gate.
 # Historical unflagged frames remain readable, but cannot authorize reuse.
 BINRADAR_ITERATION_TIMEOUT_EXCLUDED = 1 << 0
@@ -119,6 +120,8 @@ class VerifierResult:
 
 @dataclasses.dataclass(frozen=True)
 class BinradarGroup:
+    """One complete oracle observation, not necessarily a guest process exit."""
+
     representative: int
     outcome: str
     fault_addr: int
@@ -127,6 +130,7 @@ class BinradarGroup:
     members: list[int]
     image_id: str | None = None
     image_offset: int | None = None
+    finding_stopped: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -189,7 +193,7 @@ def _open_frames(path: os.PathLike[str] | str, expected: EvidenceKind,
         magic, version, kind, reserved = HEADER_STRUCT.unpack(header)
         if magic != MAGIC:
             raise EvidenceError("invalid evidence magic")
-        accepted = ({BINRADAR_VERSION, 3, 2, VERSION}
+        accepted = ({BINRADAR_VERSION, 4, 3, 2, VERSION}
                     if expected == EvidenceKind.BINRADAR else {VERSION})
         if version not in accepted:
             raise EvidenceError(f"unsupported evidence version {version}")
@@ -435,16 +439,22 @@ def _parse_binradar_iteration(payload: bytes, version: int = BINRADAR_VERSION) -
             branch_count, member_count = BINRADAR_GROUP_STRUCT.unpack_from(
                 payload, offset)
         offset += BINRADAR_GROUP_STRUCT.size
-        allowed_flags = BINRADAR_GROUP_BRANCH_NULL | (2 if version in (3, 4) else 0)
+        allowed_flags = (BINRADAR_GROUP_BRANCH_NULL | (2 if version >= 3 else 0)
+                         | (BINRADAR_GROUP_FINDING_STOP if version >= 5 else 0))
         if (version < 4 and reserved != 0) or group_flags & ~allowed_flags:
             raise EvidenceError("invalid BINRADAR group flags")
+        finding_stopped = bool(group_flags & BINRADAR_GROUP_FINDING_STOP)
         source = None
-        if version == 4:
+        if version >= 4:
             sources = {1: "guest-signal", 2: "provenance-access", 3: "syscall-request"}
             if ((outcome_value == OUTCOME_NORMAL and reserved != 0)
                     or (outcome_value == OUTCOME_CRASH and reserved not in sources)):
                 raise EvidenceError("invalid BINRADAR outcome/source pair")
             source = sources.get(reserved)
+        if version >= 5 and finding_stopped != (
+                outcome_value == OUTCOME_CRASH
+                and source in ("provenance-access", "syscall-request")):
+            raise EvidenceError("invalid BINRADAR finding-stop outcome/source pair")
         image_id = image_offset = None
         if group_flags & 2:
             if outcome_value != OUTCOME_CRASH:
@@ -491,6 +501,7 @@ def _parse_binradar_iteration(payload: bytes, version: int = BINRADAR_VERSION) -
             members=members,
             image_id=image_id,
             image_offset=image_offset,
+            finding_stopped=finding_stopped,
         ))
     if offset != len(payload):
         raise EvidenceError("trailing bytes in BINRADAR iteration")
@@ -518,7 +529,7 @@ def read_binradar(path: os.PathLike[str] | str) -> Generator[BinradarIteration, 
     for record_type, flags, payload in _open_frames(
             path, EvidenceKind.BINRADAR, allow_truncated_tail=True):
         allowed_flags = (BINRADAR_ITERATION_TIMEOUT_EXCLUDED |
-                         BINRADAR_ITERATION_EXTERNAL_UNSUPPORTED) if version == 4 else 0
+                         BINRADAR_ITERATION_EXTERNAL_UNSUPPORTED) if version >= 4 else 0
         if record_type != RecordType.BINRADAR_ITERATION or flags & ~allowed_flags:
             raise EvidenceError("unexpected BINRADAR evidence frame")
         iteration = dataclasses.replace(
@@ -566,7 +577,7 @@ def evidence_kind(path: os.PathLike[str] | str) -> EvidenceKind:
     if version != _version_for(kind):
         # A version-1 BINRADAR file is the historical contiguous-id format and
         # stays readable; anything else is a header this reader cannot trust.
-        if not (kind == EvidenceKind.BINRADAR and version in (VERSION, 2, 3)):
+        if not (kind == EvidenceKind.BINRADAR and version in (VERSION, 2, 3, 4)):
             raise EvidenceError(
                 f"unsupported evidence version {version} for kind {raw_kind}")
     return kind

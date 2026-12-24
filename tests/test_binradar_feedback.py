@@ -11,7 +11,13 @@ from binradar import cli as binradar
 
 from binradar import binradar_evidence as evidence
 from binradar import binradar_taosc_predicates as predicates
-from test_binradar_evidence import _frame, _group
+from test_binradar_evidence import _frame, _group as _wire_group
+
+
+def _group(*args, source=None, **kwargs):
+    return _wire_group(*args, source=source,
+                       finding_stopped=source in ("provenance-access", "syscall-request"),
+                       **kwargs)
 
 
 def _feedback_executor(tmp_path, *, stack_size=0):
@@ -82,7 +88,7 @@ def _pair(run_dir, iteration=2, patch=1, branches=(1,), *, outcome="normal", fau
     valid = outcome == "crash"
     result = "benign" if outcome == "normal" else "malicious" if same else "ignored"
     header = (
-        f"[binradar-feedback] [version 3] [iteration {iteration}] [patch {patch}] "
+        f"[binradar-feedback] [version 4] [iteration {iteration}] [patch {patch}] "
         f"[snapshot-file {stem}.brch] [snapshot-count {len(branches or ())}] "
         f"[branches {'none' if branches is None else ','.join(map(str, branches)) if branches else 'none'}] "
         f"[outcome {outcome}] [fault-addr {fault:x}] "
@@ -94,14 +100,16 @@ def _pair(run_dir, iteration=2, patch=1, branches=(1,), *, outcome="normal", fau
         f"[same-fault {'true' if same else 'false'}] [result {result}] "
         f"[mutation-writes {int(writes)}] "
         "[fault-image none] [fault-image-offset 0] "
-        "[poc-fault-image none] [poc-fault-image-offset 0]\n")
+        "[poc-fault-image none] [poc-fault-image-offset 0] "
+        f"[finding-stopped {str(valid and source in ('provenance-access', 'syscall-request')).lower()}] "
+        f"[poc-finding-stopped {str(poc_fault is not None and poc_source in ('provenance-access', 'syscall-request')).lower()}]\n")
     body = ("[binradar-mutation] [index 0] [kind bytes] [addr 404080] [size 4] "
             "[value 00100000] [target-extent 0]\n") if writes else ""
     (directory / (stem + ".sbsv")).write_text(header + body)
     return directory / (stem + ".brch"), directory / (stem + ".sbsv")
 
 
-def _commits(run_dir, frames, *, truncated_tail=False, baseline=None, version=4):
+def _commits(run_dir, frames, *, truncated_tail=False, baseline=None, version=5):
     from binradar.binradar_feedback_capture import write_mutation_context
     workdir = run_dir.parents[1]
     write_mutation_context(str(run_dir), workdir=str(workdir),
@@ -351,6 +359,7 @@ def test_mutation_dso_identity_uses_image_offset_not_raw_poc_pc(tmp_path, commit
         f"[fault-image {image}] [fault-image-offset 123]").replace(
         "[poc-fault-addr 1234]", "[poc-fault-addr 7000123]").replace(
         "[poc-fault-source guest-signal]", "[poc-fault-source provenance-access]").replace(
+        "[poc-finding-stopped false]", "[poc-finding-stopped true]").replace(
         "[poc-fault-image none] [poc-fault-image-offset 0]",
         f"[poc-fault-image {image}] [poc-fault-image-offset 123]").replace(
         "[same-fault false] [result ignored]", "[same-fault true] [result malicious]"))
@@ -379,7 +388,8 @@ def test_mutation_dso_identity_uses_image_offset_not_raw_poc_pc(tmp_path, commit
 
 @pytest.mark.parametrize("defect", [
     "partial-brch", "count", "branches", "filename", "writes", "classification",
-    "committed-outcome", "poc-reference", "checksum", "old-policy", "coverage-v3-policy"])
+    "committed-outcome", "poc-reference", "checksum", "old-policy", "coverage-v3-policy",
+    "torn-header", "torn-write", "duplicate-stop"])
 def test_malformed_committed_pair_preserves_source_and_previous_export(tmp_path, defect):
     executor, run_dir, _ = _feedback_executor(tmp_path)
     (run_dir / "minimizer.sbsv").write_text("")
@@ -403,6 +413,13 @@ def test_malformed_committed_pair_preserves_source_and_previous_export(tmp_path,
         data = bytearray((run_dir / "binradar.br").read_bytes())
         data[-1] ^= 1
         (run_dir / "binradar.br").write_bytes(data)
+    elif defect == "torn-header":
+        sidecar.write_text(sidecar.read_text().splitlines()[0])
+    elif defect == "torn-write":
+        sidecar.write_text(sidecar.read_text().rstrip("\n"))
+    elif defect == "duplicate-stop":
+        sidecar.write_text(sidecar.read_text().replace(
+            "[finding-stopped false]", "[finding-stopped false] [finding-stopped false]"))
     else:
         executor.probe_result.memcheck_policy = (
             "coverage-v3" if defect == "coverage-v3-policy" else "coverage-v2")
@@ -414,6 +431,42 @@ def test_malformed_committed_pair_preserves_source_and_previous_export(tmp_path,
         executor.run_feedback()
     assert (existing / "keep").read_bytes() == b"historical"
     assert (brch.read_bytes(), sidecar.read_bytes()) == sources
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_live_feedback_rejects_old_compact_evidence_even_without_pairs(tmp_path, directory):
+    executor, run_dir, _ = _feedback_executor(tmp_path)
+    (run_dir / "minimizer.sbsv").write_text("")
+    _commits(run_dir, [], version=4)
+    if directory:
+        (run_dir / "binradar-feedback").mkdir()
+    with pytest.raises(ValueError, match="canonical BINRADAR v5"):
+        executor.run_feedback()
+    assert not (run_dir / "feedback").exists()
+
+
+def test_historical_v7_mutation_pairs_reexport_without_finding_stop_relabelling(tmp_path):
+    from binradar.binradar_feedback_bundle import load_bundle
+    executor, run_dir, _ = _feedback_executor(tmp_path)
+    executor.probe_result.memcheck_policy = "coverage-v7"
+    (run_dir / "minimizer.sbsv").write_text("")
+    _, sidecar = _pair(run_dir, outcome="crash", fault=0x1234,
+                       source="provenance-access", poc_source="provenance-access")
+    sidecar.write_text(sidecar.read_text().replace("[version 4]", "[version 3]").replace(
+        " [finding-stopped true] [poc-finding-stopped true]", ""))
+    _commits(run_dir, [(2, [_wire_group(1, 2, 0x1234, [1], [1], source="provenance-access")])],
+             baseline=_wire_group(0, 2, 0x1234, [], [0], source="provenance-access"), version=4)
+    context_path = run_dir / "feedback-capture/mutation.json"
+    context = json.loads(context_path.read_text())
+    context.pop("memcheck_policy")
+    context_path.write_text(json.dumps(context))
+    sources = {path: path.read_bytes() for path in (sidecar, context_path, run_dir / "binradar.br")}
+    executor.run_feedback()
+    assert all(path.read_bytes() == data for path, data in sources.items())
+    trace = load_bundle(run_dir / "feedback").traces["m2-r1"]
+    assert trace["outcome"] == "crash"
+    assert trace["finding-stopped"] is False
+    assert trace["process-outcome"] == "unknown"
 
 
 def test_feedback_same_fault_is_spatial_while_sources_are_authenticated(tmp_path):
@@ -430,7 +483,7 @@ def test_feedback_same_fault_is_spatial_while_sources_are_authenticated(tmp_path
 
 
 @pytest.mark.parametrize("source", ["guest-signal", "provenance-access", "syscall-request"])
-@pytest.mark.parametrize("tamper", [None, "child", "poc", "normal", "history", "coverage-v4", "coverage-v5", "coverage-v6"])
+@pytest.mark.parametrize("tamper", [None, "child", "poc", "normal", "history", "finding-stop", "poc-finding-stop", "missing-stop", "missing-poc-stop", "old-sidecar", "coverage-v4", "coverage-v5", "coverage-v6", "coverage-v7"])
 def test_current_feedback_authenticates_source_separately_from_site(tmp_path, source, tamper):
     executor, run_dir, _ = _feedback_executor(tmp_path)
     executor.probe_result.tracer_fault_reference = binradar.binradar_verifier.TracerFaultReference(0x1234, source)
@@ -451,7 +504,14 @@ def test_current_feedback_authenticates_source_separately_from_site(tmp_path, so
         mutation = struct.pack("<II", 2, 1) + _group(1, 2, 0x1234, [1], [1])
         (run_dir / "binradar.br").write_bytes(evidence.HEADER_STRUCT.pack(
             evidence.MAGIC, 3, 3, 0) + _frame(4, baseline) + _frame(4, mutation))
-    elif tamper in ("coverage-v4", "coverage-v5", "coverage-v6"):
+    elif tamper in ("finding-stop", "poc-finding-stop", "missing-stop", "missing-poc-stop"):
+        field = "poc-finding-stopped" if tamper in ("poc-finding-stop", "missing-poc-stop") else "finding-stopped"
+        value = str(source in ("provenance-access", "syscall-request")).lower()
+        replacement = "" if tamper.startswith("missing") else f" [{field} {'false' if value == 'true' else 'true'}]"
+        sidecar.write_text(sidecar.read_text().replace(f" [{field} {value}]", replacement))
+    elif tamper == "old-sidecar":
+        sidecar.write_text(sidecar.read_text().replace("[version 4]", "[version 3]"))
+    elif tamper in ("coverage-v4", "coverage-v5", "coverage-v6", "coverage-v7"):
         executor.probe_result.memcheck_policy = tamper
     if tamper is None:
         executor.run_feedback()
@@ -475,12 +535,12 @@ def test_unavailable_artifact_reference_never_falls_back_to_probe(tmp_path, lega
     _, sidecar = _pair(run_dir, poc_fault=poc_fault)
     _commits(run_dir, [(2, [_group(1, 1, 0, [1], [1])])],
              baseline=_group(0, 2, 0x1234, [], [0]) if legacy else _group(0, 1, 0, [], [0]),
-             version=3 if legacy else 4)
+             version=3 if legacy else 5)
     previous = run_dir / "feedback"
     previous.mkdir()
     (previous / "keep").write_bytes(b"prior export")
     if legacy or poc_fault is not None:
-        with pytest.raises(ValueError, match="canonical BINRADAR v4" if legacy else "POC reference mismatch"):
+        with pytest.raises(ValueError, match="canonical BINRADAR v5" if legacy else "POC reference mismatch"):
             executor.run_feedback()
         assert (previous / "keep").read_bytes() == b"prior export"
     else:

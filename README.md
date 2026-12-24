@@ -32,6 +32,14 @@ runs intact and regenerate dependent captures and prepared datasets separately.
 Concrete feedback now uses per-case `.sbsv` journals; readers can still read
 legacy `.jsonl` journals when no SBSV file exists.
 
+The tracer's `coverage-v8` policy ends an analysis execution at its first admitted
+memory violation instead of waiting for a later hardware crash. A completed
+`finding-stop` is an oracle failure with unknown eventual process outcome, not a
+normal exit or proof of repair. Timeouts and incomplete captures remain unusable.
+Upgrade Python and the rebuilt tracer together and start a fresh `--run-id n`:
+compact BINRADAR evidence is v5 and mutation sidecars are v4. Historical runs stay
+readable under their recorded policy; do not relabel or resume them as v8.
+
 Verify the CLI installation:
 ```sh
 uv run binradar --help

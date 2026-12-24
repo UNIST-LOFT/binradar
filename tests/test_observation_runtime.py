@@ -287,7 +287,7 @@ def _capture(tmp_path, runtime_artifact, engine, mode="l", descriptor="p0",
                    "BINRADAR_FORKSERVER_ENABLE": "0",
                    "BINRADAR_REPLAY_SERVER": "0", "BINRADAR_OSPREY_ENABLE": "0",
                    "BINRADAR_TRACE_FILE": "none", "BINRADAR_MEMCHECK_ENABLE": "1",
-                   "BINRADAR_MEMCHECK_POLICY": "coverage-v7",
+                   "BINRADAR_MEMCHECK_POLICY": "coverage-v8",
                    "PLT_INFO_FILE": str(work / "models.plt")}
     environment.update(artifact_observation_environment(artifact))
     if engine == "native":

@@ -149,7 +149,7 @@ ctrl = int(os.environ["BINRADAR_FORKSERVER_CTRL_R"])
 stat = int(os.environ["BINRADAR_FORKSERVER_STAT_W"])
 mode = os.environ.get("FAKE_MODE", "normal")
 log_path = os.environ.get("FAKE_LOG")
-version = int(os.environ.get("FAKE_VERSION", "0x41464c04"), 0)
+version = int(os.environ.get("FAKE_VERSION", "0x41464c05"), 0)
 wrong_ack = int(os.environ.get("FAKE_WRONG_ACK", "0x12345678"), 0)
 
 
@@ -256,7 +256,7 @@ if mode == "wrong_ack":
     raise SystemExit(0)
 
 send(version)
-if version == 0x41464c0a:
+if version == 0x41464c0b:
     cancel = int(os.environ["BINRADAR_REPLAY_CANCEL_FD"])
     while True:
         header = read_exact(ctrl, 8)
@@ -968,9 +968,10 @@ def test_wrong_acknowledgement_fails_handshake(monkeypatch, tmp_path, fake_scrip
     assert time.monotonic() - started < 1.5
 
 
-def test_old_word_tracer_fails_new_runner(monkeypatch, tmp_path, fake_script):
+@pytest.mark.parametrize("version", ["0x41464c03", "0x41464c04"])
+def test_old_word_tracer_fails_new_runner(monkeypatch, tmp_path, fake_script, version):
     executor, _ = make_executor(tmp_path, monkeypatch, fake_script, mode="normal")
-    executor.env["FAKE_VERSION"] = "0x41464c03"
+    executor.env["FAKE_VERSION"] = version
     started = time.monotonic()
     try:
         with pytest.raises(RuntimeError, match="Unexpected forkserver handshake"):
@@ -980,7 +981,8 @@ def test_old_word_tracer_fails_new_runner(monkeypatch, tmp_path, fake_script):
     assert time.monotonic() - started < 1.5
 
 
-def test_old_runner_fails_new_tracer(monkeypatch, tmp_path, fake_script):
+@pytest.mark.parametrize("old_word", [0x41464C03, 0x41464C04])
+def test_old_runner_fails_new_tracer(monkeypatch, tmp_path, fake_script, old_word):
     del monkeypatch
     log_path = tmp_path / "old-runner.log"
     ctrl_r, ctrl_w = os.pipe()
@@ -1005,7 +1007,6 @@ def test_old_runner_fails_new_tracer(monkeypatch, tmp_path, fake_script):
     try:
         banner = struct.unpack("<I", read_pipe(stat_r, 4))[0]
         assert banner == binradar_runtime.HANDSHAKE_EXPECTED
-        old_word = 0x41464C03
         os.write(ctrl_w, struct.pack("<I", old_word ^ 0xFFFFFFFF))
         proc.wait(timeout=1)
     finally:
@@ -1682,10 +1683,14 @@ typedef unsigned long word;
 /* Concrete nonzero scalars are not primitive mutation sources without taint.
  * A zero word is admitted by the existing null-pointer observation lane. */
 volatile word observed_value = 0;
+#ifdef REPLAY_FINDING_STOP
+extern void *malloc(word);
+void *finding_region;
+#endif
 #ifdef REPLAY_TESTCASE
 const char testcase_path[] = REPLAY_TESTCASE;
 #endif
-#if defined(REPLAY_SITE_MISS) || defined(REPLAY_ABORT)
+#if defined(REPLAY_SITE_MISS) || defined(REPLAY_ABORT) || defined(REPLAY_MARKER)
 volatile word extra_sources[4];
 #endif
 static long host_call(long number, long a, long b, long c) {
@@ -1721,6 +1726,10 @@ void prepare(char **environment) {
     long selector = id < 0 ? -1 : host_call(30, id, 0, 4096); /* read-only shmat */
     if (patch_fd < 3 || capture_fd < 3 || selector < 0)
         host_call(60, 91, 0, 0);
+#ifdef REPLAY_FINDING_STOP
+    finding_region = malloc(12);
+    if (!finding_region) host_call(60, 93, 0, 0);
+#endif
     replay_entry(patch_fd, capture_fd, (void *)selector);
 }
 __asm__(
@@ -1737,7 +1746,7 @@ __asm__(
     "mov %rsp,%rdi\nxor %esi,%esi\nmov $35,%eax\nsyscall\nadd $16,%rsp\n"
 #endif
     "mov observed_value(%rip),%r15\n"
-#if defined(REPLAY_SITE_MISS) || defined(REPLAY_ABORT)
+#if defined(REPLAY_SITE_MISS) || defined(REPLAY_ABORT) || defined(REPLAY_MARKER)
     "mov extra_sources(%rip),%rax\nmov extra_sources+8(%rip),%rax\n"
     "mov extra_sources+16(%rip),%rax\nmov extra_sources+24(%rip),%rax\n"
 #endif
@@ -1765,7 +1774,7 @@ __asm__(
     "mov (%r14),%eax\nmov %eax,branch_record+8(%rip)\n"
     "add $48,%al\nmov %al,patch_row+12(%rip)\n"
     "cmpl $0,(%r14)\nje replay_emit\n"
-#if defined(REPLAY_MANY_HITS) || defined(REPLAY_TESTCASE)
+#if defined(REPLAY_MANY_HITS) || defined(REPLAY_TESTCASE) || defined(REPLAY_MARKER) || defined(REPLAY_FINDING_STOP)
     "movl $1,branch_record+12(%rip)\nmovb $49,patch_row+19(%rip)\n"
 #endif
     "cmpb $47,16(%r14)\njne replay_emit\n" /* /p1p0, not guard-first AND */
@@ -1787,6 +1796,17 @@ __asm__(
 #ifdef REPLAY_MANY_HITS
     "dec %ebp\njnz replay_emit_hit\n"
 #endif
+#ifdef REPLAY_MARKER
+    /* Like the runtime, emit a header instead of the next full record,
+     * then continue the independent text stream. */
+    "cmpl $" REPLAY_MARKER_ITER ",4(%r14)\njne marker_done\n"
+    "cmpl $" REPLAY_MARKER_PATCH ",(%r14)\njne marker_done\n"
+    "movq $0,branch_record+16(%rip)\nmovq $" REPLAY_MARKER ",branch_record+24(%rip)\n"
+    "mov $1,%eax\nmov %r12,%rdi\nlea patch_row(%rip),%rsi\nmov $28,%edx\nsyscall\n"
+    "mov $1,%eax\nmov %r13,%rdi\nlea branch_record(%rip),%rsi\nmov $40,%edx\nsyscall\n"
+    "mov $1,%eax\nmov %r12,%rdi\nlea patch_row(%rip),%rsi\nmov $28,%edx\nsyscall\n"
+    "marker_done:\n"
+#endif
 #ifdef REPLAY_TRAP
     "cmpl $0,(%r14)\nje replay_exit\n"
 #if defined(REPLAY_MANY_NORMAL) || defined(REPLAY_TESTCASE)
@@ -1803,7 +1823,12 @@ __asm__(
 #endif
     "replay_exit:\n"
 #endif
-#ifndef REPLAY_NO_ORACLE
+#ifdef REPLAY_FINDING_STOP
+    /* Metadata-only invalid request: EBADF prevents any payload access.
+     * Without a finding stop the baseline loops until its deadline. */
+    "mov finding_region(%rip),%rsi\nadd $8,%rsi\nmov $8,%edx\n"
+    "mov $-1,%rdi\nmov $1,%eax\nsyscall\njmp replay_spin\n"
+#elif !defined(REPLAY_NO_ORACLE)
     /* Intentional benign UD2 supplies the independent artifact-baseline
      * oracle; no original-PROBE fault or vulnerable subject is involved. */
     "ud2\n"
@@ -1820,6 +1845,11 @@ __asm__(
     guest = tmp_path / "ignored-replay"
     command = ["cc", "-nostdlib", "-static", "-no-pie", "-fno-stack-protector",
                "-fno-builtin", "-O0", "-o", str(guest), str(source)]
+    if failure == "finding-stop":
+        command.remove("-nostdlib")
+        command.remove("-static")
+        command[1:1] = ["-nostartfiles", "-DREPLAY_FINDING_STOP",
+                        "-DREPLAY_TRAP", "-DREPLAY_MANY_NORMAL"]
     reopen = failure.startswith("reopen-")
     testcase = Path("/dev/null")
     if reopen:
@@ -1832,6 +1862,13 @@ __asm__(
         command.insert(1, "-DREPLAY_SITE_MISS")
     if failure == "mutation-abort":
         command.insert(1, "-DREPLAY_ABORT")
+    if failure.startswith("marker-"):
+        iteration = 1 if failure == "marker-baseline" else 3
+        patch = int(failure == "marker-candidate")
+        flags = 4 if failure == "marker-invalid" else 1
+        command[1:1] = ["-DREPLAY_TRAP", "-DREPLAY_MANY_NORMAL",
+                        f'-DREPLAY_MARKER_ITER="{iteration}"',
+                        f'-DREPLAY_MARKER_PATCH="{patch}"', f'-DREPLAY_MARKER="{flags}"']
     if failure == "missing-oracle":
         command.insert(1, "-DREPLAY_NO_ORACLE")
     if failure == "unsupported-boundary":
@@ -1878,6 +1915,12 @@ __asm__(
         "BINRADAR_REPLAY_STRICT_AUDIT": "1",
         "BRCACHE_STACK_SIZE": "8",
     }
+    if failure == "finding-stop":
+        from binradar.binradar_verifier import MEMCHECK_POLICY
+        table = tmp_path / "models.plt"
+        subprocess.run(paths.find_models_command(str(guest), str(table)),
+                       check=True, capture_output=True, timeout=15)
+        env.update(PLT_INFO_FILE=str(table), BINRADAR_MEMCHECK_POLICY=MEMCHECK_POLICY)
     if site_miss:
         env["BINRADAR_REPLAY_NO_OBSERVATION_LIMIT"] = "1" if failure == "site-miss-limit" else "0"
         if failure == "site-miss-limit":
@@ -1887,6 +1930,49 @@ __asm__(
         env["BINRADAR_FORKSERVER_BASELINE_TIMEOUT"] = "8"
     (tmp_path / "feedback").mkdir()
     return guest, testcase, env
+
+
+def test_real_resident_finding_stop_baseline_and_candidate_completion(tmp_path):
+    from binradar import binradar_evidence
+
+    guest, testcase, env = _resident_capture_guest(tmp_path, "finding-stop")
+    with binradar_runtime.PhaseSession("binradar", 15) as session:
+        session.shared_memory(env, include_patch_key=True)
+        executor = session.start_tracer(
+            mode="binradar", env=env, workdir=str(tmp_path), rundir=str(tmp_path),
+            binary=str(guest), test_cmd="", testcase=str(testcase), replay_mode=True)
+        baseline = executor.run()
+        assert baseline.success and not baseline.terminal
+        frames = list(binradar_evidence.read_binradar(tmp_path / "binradar.br"))
+        assert len(frames) == 1
+        original = frames[0].groups[0]
+        assert original.outcome == "crash" and original.source == "syscall-request"
+        assert original.finding_stopped is True and original.branches == [0]
+        for _ in range(8):
+            summary = executor.run()
+            if summary.retained_mutations:
+                break
+            assert not summary.terminal
+        ready = executor.finish_generation()
+        assert ready["mutation_ids"]
+        mutation = ready["mutation_ids"][0]
+        for candidate, source, outcome, stopped in (
+                ("p0", "cache", binradar_runtime.ReplayOutcome.TARGET_CRASH, True),
+                ("p1", "executed", binradar_runtime.ReplayOutcome.NORMAL, False),
+                ("p1", "cache", binradar_runtime.ReplayOutcome.NORMAL, False),
+                ("Ap0/p1p0", "cache", binradar_runtime.ReplayOutcome.TARGET_CRASH, True)):
+            result = executor.request_replay_case(mutation, candidate, 3)
+            assert result.source == source and result.outcome == outcome
+            assert result.capture is not None
+            assert result.capture["finding_stopped"] is stopped
+        executor.shutdown_replay()
+        assert executor.process.wait(timeout=5) == 0
+    frames = list(binradar_evidence.read_binradar(tmp_path / "binradar.br"))
+    assert len(frames) > 1
+    assert all(frame.timeout_excluded and frame.groups[0].finding_stopped for frame in frames)
+    log = Path(env["BINRADAR_TRACER_LOG_FILE"]).read_text()
+    assert "[finding-stop] [version 1] [process-outcome unknown]" in log
+    assert "[forkserver] [child-timeout]" not in log
 
 
 @pytest.mark.parametrize("failure", [
@@ -2041,6 +2127,7 @@ def test_real_resident_ignored_observations_never_admit_capture_or_cache(tmp_pat
                 assert [snapshot.branch for snapshot in snapshots] == [1] * 1024
                 assert {snapshot.patch_id for snapshot in snapshots} == {1}
                 assert result.capture["reuse"] == ("fresh" if index == 0 else "exact-descriptor")
+                assert result.capture["finding_stopped"] is False
                 continue
             assert result.outcome == (binradar_runtime.ReplayOutcome.UNAVAILABLE
                                       if trapping or corrupt
@@ -2056,6 +2143,7 @@ def test_real_resident_ignored_observations_never_admit_capture_or_cache(tmp_pat
             # generation representative, never the failed candidate prefix.
             assert guarded.outcome == binradar_runtime.ReplayOutcome.TARGET_CRASH
             assert guarded.source == "cache" and guarded.capture is not None
+            assert guarded.capture["finding_stopped"] is False
         after = set(replay_dir.iterdir()) if replay_dir.exists() else set()
         if failure == "normal":
             assert after - before == {Path(result.capture["path"])}
@@ -2116,6 +2204,80 @@ def test_real_resident_ignored_observations_never_admit_capture_or_cache(tmp_pat
         assert frames[0].groups[0].branches == [0] * 1024
 
 
+@pytest.mark.parametrize("resident", [True, False], ids=["patch-zero", "later-representative"])
+def test_real_capture_limit_discards_only_one_sweep(tmp_path, resident):
+    from binradar import binradar_evidence
+
+    guest, testcase, env = _resident_capture_guest(
+        tmp_path, "marker-mutation" if resident else "marker-candidate")
+    if not resident:
+        # A distinct branch forces a second representative after patch 0 has
+        # already staged feedback. Neither pair can survive the failed sweep.
+        env.update(BINRADAR_REPLAY_SERVER="0", BINRADAR_PATCH_CNT="1")
+        predicates.write_runtime_predicates(
+            Path(env["BINRADAR_PATCH_MANIFEST"]), predicates.PredicateFamily.GENERIC_ERM,
+            [predicates.PredicateRecord(1, 1, "p1", "p1")])
+    log = Path(env["BINRADAR_TRACER_LOG_FILE"])
+    with binradar_runtime.PhaseSession("binradar", 15) as session:
+        session.shared_memory(env, include_patch_key=True)
+        executor = session.start_tracer(
+            mode="binradar", env=env, workdir=str(tmp_path), rundir=str(tmp_path),
+            binary=str(guest), test_cmd="", testcase=str(testcase), replay_mode=resident)
+        baseline = executor.run()
+        assert baseline.remaining_plans >= 3, log.read_text()
+        first = executor.run()
+        assert first.attempt_result == binradar_runtime.AttemptResult.COMPLETED
+        failed = executor.run()
+        assert failed.attempt_result == binradar_runtime.AttemptResult.UNUSABLE_EXIT
+        assert failed.stop_reason == binradar_runtime.StopReason.CONTINUE
+        assert failed.remaining_plans == first.remaining_plans - 1
+        assert failed.representative_runs == (1 if resident else 2)
+        assert not list((tmp_path / "feedback").glob("*00000003*"))
+        last = executor.run()
+        assert last.attempt_result == binradar_runtime.AttemptResult.COMPLETED
+        assert last.remaining_plans == failed.remaining_plans - 1
+        if resident:
+            assert first.retained_mutations == failed.retained_mutations == 1
+            assert executor.finish_generation()["mutation_ids"] == [2, 4]
+            for mutation in (2, 4):
+                result = executor.request_replay_case(mutation, "p0", 5)
+                assert result.source == "cache" and result.capture is not None
+                assert result.outcome == binradar_runtime.ReplayOutcome.TARGET_CRASH
+            executor.shutdown_replay()
+            assert executor.process.wait(timeout=3) == 0
+    frames = list(binradar_evidence.read_binradar(tmp_path / "binradar.br"))
+    assert [frame.iteration for frame in frames] == [1, 2, 4]
+    assert all(frame.groups[0].branches == [0] for frame in frames)
+    assert {p.name for p in (tmp_path / "feedback").iterdir()} == {
+        f"iteration-{iteration:08d}-patch-{patch:08d}.{suffix}"
+        for iteration in (2, 4) for patch in range(1 if resident else 2)
+        for suffix in ("brch", "sbsv")}
+    discarded, = _audit_log_events(log.read_text(), "binradar", "attempt-discarded")
+    assert (discarded["iter"], discarded["reason"], discarded["patch"], discarded["hits"]) == (
+        "3", "capture-truncated", "0" if resident else "1", "3")
+
+
+@pytest.mark.parametrize("failure,iteration", [("marker-baseline", 1), ("marker-invalid", 3)])
+def test_real_required_capture_errors_stay_fatal(tmp_path, failure, iteration):
+    from binradar import binradar_evidence
+
+    guest, testcase, env = _resident_capture_guest(tmp_path, failure)
+    with binradar_runtime.PhaseSession("binradar", 15) as session:
+        session.shared_memory(env, include_patch_key=True)
+        executor = session.start_tracer(
+            mode="binradar", env=env, workdir=str(tmp_path), rundir=str(tmp_path),
+            binary=str(guest), test_cmd="", testcase=str(testcase), replay_mode=True)
+        for _ in range(1, iteration):
+            assert executor.run().attempt_result == binradar_runtime.AttemptResult.COMPLETED
+        with pytest.raises(EOFError):
+            executor.run()
+        assert executor.process.wait(timeout=3) == 1
+    log = Path(env["BINRADAR_TRACER_LOG_FILE"]).read_text()
+    assert f"[feedback] [error snapshot] [iter {iteration}] [patch 0]" in log
+    frames = binradar_evidence.read_binradar(tmp_path / "binradar.br")
+    assert [frame.iteration for frame in frames] == list(range(1, iteration))
+
+
 def test_real_generation_mutation_timeout_scales_with_baseline(tmp_path):
     """Slow patch-zero baselines scale mutation child timeouts up to the baseline cap."""
     guest, _, env = _resident_capture_guest(tmp_path, "normal", slow_baseline=True)
@@ -2149,11 +2311,11 @@ def test_real_generation_mutation_timeout_scales_with_baseline(tmp_path):
 def make_resident_executor(tmp_path, monkeypatch, fake_script, mode="resident"):
     executor, log_path = make_executor(tmp_path, monkeypatch, fake_script, mode=mode)
     executor.replay_mode = True
-    executor.env["FAKE_VERSION"] = "0x41464c0a"
+    executor.env["FAKE_VERSION"] = "0x41464c0b"
     return executor, log_path
 
 
-@pytest.mark.parametrize("invalid", [None, "mutation", "selector", "path", "digest", "reuse", "malformed", "observation", "missing-observation"])
+@pytest.mark.parametrize("invalid", [None, "mutation", "selector", "path", "digest", "reuse", "malformed", "observation", "missing-observation", "missing-finding-stop", "finding-stop-type", "normal-finding-stop"])
 def test_resident_capture_identity_is_bounded_and_owned(
         tmp_path, monkeypatch, fake_script, invalid):
     import json
@@ -2166,7 +2328,8 @@ def test_resident_capture_identity_is_bounded_and_owned(
                    "plan_sha256": "0" * 64, "plan_crc32": 0}
     identity = {"mutation": 7, "path": str(root / "capture.brch"),
                 "sha256": "a" * 64, "descriptor": "p0", "patch_id": 0,
-                "reuse": "full-vector-equivalent", "observation": observation}
+                "reuse": "full-vector-equivalent", "observation": observation,
+                "finding_stopped": False}
     if invalid == "mutation":
         identity["mutation"] = 8
     elif invalid == "selector":
@@ -2181,6 +2344,12 @@ def test_resident_capture_identity_is_bounded_and_owned(
         identity["observation"] = dict(observation, plan_sha256="b" * 64)
     elif invalid == "missing-observation":
         del identity["observation"]
+    elif invalid == "missing-finding-stop":
+        del identity["finding_stopped"]
+    elif invalid == "finding-stop-type":
+        identity["finding_stopped"] = 1
+    elif invalid == "normal-finding-stop":
+        identity["finding_stopped"] = True
     executor.env["FAKE_CASE_TEXT"] = "{" if invalid == "malformed" else json.dumps(
         {"mutation": 7, "capture": identity})
     try:
@@ -2195,6 +2364,34 @@ def test_resident_capture_identity_is_bounded_and_owned(
             assert result.capture["patch_id"] == 0
             assert result.capture["observation"] == observation
             executor.shutdown_replay(0.5)
+    finally:
+        stop_executor(executor)
+
+
+@pytest.mark.parametrize("outcome", [1, 2])
+@pytest.mark.parametrize("source,reuse,selector", [(0, "fresh", 1), (1, "exact-descriptor", 0),
+                                                   (1, "full-vector-equivalent", 0)])
+def test_resident_completed_finding_stop_preserves_unknown_guest_outcome(
+        tmp_path, monkeypatch, fake_script, outcome, source, reuse, selector):
+    import json
+    executor, _ = make_resident_executor(tmp_path, monkeypatch, fake_script, "resident_capture_identity")
+    root = tmp_path / "replay"
+    root.mkdir()
+    executor.env["BINRADAR_REPLAY_DIR"] = str(root)
+    identity = {"mutation": 7, "path": str(root / "capture.brch"), "sha256": "a" * 64,
+                "descriptor": "p0", "patch_id": selector, "reuse": reuse,
+                "observation": {"schema_version": 1, "count": 0, "plan_crc32": 0, "plan_sha256": "0" * 64},
+                "finding_stopped": True}
+    executor.env.update(FAKE_CASE_TEXT=json.dumps({"mutation": 7, "capture": identity}),
+                        FAKE_CASE_OUTCOME=str(outcome), FAKE_CASE_SOURCE=str(source))
+    try:
+        executor.start()
+        result = executor.request_replay_case(7, "p0", 0.5)
+        assert result.outcome in (binradar_runtime.ReplayOutcome.TARGET_CRASH,
+                                  binradar_runtime.ReplayOutcome.OTHER_CRASH)
+        assert result.capture["finding_stopped"] is True
+        assert result.capture == identity
+        executor.shutdown_replay(0.5)
     finally:
         stop_executor(executor)
 
@@ -2264,7 +2461,7 @@ def test_resident_rejects_invalid_ignored_contract(
         stop_executor(executor)
 
 
-@pytest.mark.parametrize("version", ["0x41464c05", "0x41464c06", "0x41464c07", "0x41464c08", "0x41464c09"])
+@pytest.mark.parametrize("version", ["0x41464c04", "0x41464c05", "0x41464c06", "0x41464c07", "0x41464c08", "0x41464c09", "0x41464c0a"])
 def test_old_resident_peer_is_rejected(tmp_path, monkeypatch, fake_script, version):
     executor, _ = make_resident_executor(tmp_path, monkeypatch, fake_script)
     executor.env["FAKE_VERSION"] = version

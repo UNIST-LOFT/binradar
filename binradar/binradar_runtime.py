@@ -29,17 +29,17 @@ SOLVER_TIMEOUT = 10.0
 SHM_KEYS = ("EXPR_POOL_SHM_KEY", "QUERY_SHM_KEY", "BITMAP_SHM_KEY")
 SHM_KEY_SEED_ENV = "BINRADAR_SHM_KEY_SEED"
 SHM_KEY_DRAW_LIMIT = 1024
-# Protocol v5 handshake word.  Mirrors BINRADAR_FORKSERVER_PROTOCOL_V5 in
+# Protocol v6 handshake word.  Mirrors BINRADAR_FORKSERVER_PROTOCOL_V6 in
 # tracer/linux-user/binradar-forkserver.h; tests/test_binradar_forkserver_protocol.py
 # pins both sides so a half-migrated deployment fails the handshake rather
 # than misreading packet bytes.
-HANDSHAKE_EXPECTED = 0x41464C04
+HANDSHAKE_EXPECTED = 0x41464C05
 FORKSERVER_SUMMARY_WORDS = 5
 # Resident replay protocol.  Mirrors BINRADAR_FORKSERVER_PROTOCOL_REPLAY and
 # the command/reply words in tracer/linux-user/binradar-forkserver.h.  The
 # resident handshake word is distinct so a generation-only tracer never
 # interprets a replay command as was-killed.
-REPLAY_HANDSHAKE_EXPECTED = 0x41464C0A
+REPLAY_HANDSHAKE_EXPECTED = 0x41464C0B
 REPLAY_SUMMARY_WORDS = 8
 REPLAY_COMMAND_GENERATE = 0
 REPLAY_COMMAND_FINISH = 1
@@ -583,7 +583,9 @@ class ReplayOutcome(enum.IntEnum):
     """One resident replay case outcome.
 
     Mirrors BinradarReplayOutcome in tracer/linux-user/binradar-cache.h.
-    UNAVAILABLE and IGNORED never provide a trusted observation.
+    UNAVAILABLE and IGNORED never provide a trusted observation. Crash names
+    include complete oracle finding stops, not only observed guest signals;
+    the capture's finding_stopped field preserves that distinction.
     """
 
     NORMAL = 0
@@ -927,7 +929,7 @@ class TracerExecutor:
 
         selected: List[str] = []
         markers = (
-            "[snapshot] [crash]", "[snapshot] [exit]",
+            "[snapshot] [crash]", "[snapshot] [exit]", "[snapshot] [finding-stop]",
             "[forkserver]", "[osprey] [fatal]", "[binradar] [attempt-discarded]")
         for line in reversed(text.splitlines()):
             if any(marker in line for marker in markers):
@@ -1342,9 +1344,12 @@ class TracerExecutor:
             if capture is not None or source_name != "executed":
                 raise RuntimeError("Unobserved resident case carries a capture or cache source")
         else:
-            fields = {"mutation", "path", "sha256", "descriptor", "patch_id", "reuse", "observation"}
+            fields = {"mutation", "path", "sha256", "descriptor", "patch_id", "reuse", "observation", "finding_stopped"}
             if not isinstance(capture, dict) or set(capture) != fields:
                 raise RuntimeError("Resident capture identity is missing or malformed")
+            if (type(capture["finding_stopped"]) is not bool
+                    or (capture["finding_stopped"] and parsed_outcome == ReplayOutcome.NORMAL)):
+                raise RuntimeError("Resident capture has inconsistent finding-stop outcome")
             from .binradar_taosc_predicates import validate_runtime_observation
             try:
                 binding = validate_runtime_observation(capture["observation"])

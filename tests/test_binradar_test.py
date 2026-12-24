@@ -20,7 +20,8 @@ def test_tracer_reference_requires_explicit_valid_v2_row():
 
 def test_standalone_current_request_reference_and_full_width_finding():
     row = ("[snapshot] [fault-reference] [version 3] [valid true] "
-           "[source syscall-request] [address 0] [image none] [image-offset 0]\n")
+           "[source syscall-request] [address 0] [image none] [image-offset 0]\n"
+           "[snapshot] [finding-stop] [version 1] [process-outcome unknown] [entrypoint-hit 1]\n")
     reference = binradar_test.extract_tracer_fault_reference(row, require_current=True)
     assert reference.source == "syscall-request"
     assert reference.identity_key == ("main", 0)
@@ -43,11 +44,11 @@ def test_standalone_live_probe_requires_current_policy(monkeypatch, tmp_path):
         log = (f"[memcheck] [policy {policy}]\n"
                "[snapshot] [fault-reference] [version 3] [valid true] "
                "[source syscall-request] [address 0] [image none] [image-offset 0]\n"
-               "[snapshot] [exit] [crash] [entrypoint-hit 1]\n")
+               "[snapshot] [finding-stop] [version 1] [process-outcome unknown] [entrypoint-hit 1]\n")
         def fake_execute(command, **kwargs):
             assert kwargs["env"]["BINRADAR_MEMCHECK_POLICY"] == MEMCHECK_POLICY
             return binradar_utils.ExecutionResult(
-                success=True, exit_code=-11, stdout="", stderr=log)
+                success=True, exit_code=0, stdout="", stderr=log)
         monkeypatch.setattr(binradar_test.binradar_utils, "execute", fake_execute)
         reference, exit_str, result, _ = binradar_test.run_tracer_probe(
             str(tmp_path), {"BINARY": "guest", "TEST_CMD": "@@"}, "poc", 5.0)
@@ -55,7 +56,7 @@ def test_standalone_live_probe_requires_current_policy(monkeypatch, tmp_path):
         if policy == MEMCHECK_POLICY:
             assert reference.source == "syscall-request"
             assert reference.address == 0
-            assert exit_str == "crash"
+            assert exit_str == "finding-stop"
         else:
             assert reference is None
             assert exit_str == ""

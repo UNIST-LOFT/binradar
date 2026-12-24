@@ -33,7 +33,10 @@ class FeedbackExportRequest:
 
 
 def _validate_feedback_identity(line: str) -> None:
-    fields = dict(re.findall(r"\[([\w-]+) ([^\[\]]*)\]", line))
+    pairs = re.findall(r"\[([\w-]+) ([^\[\]]*)\]", line)
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate feedback identity fields")
 
     def reference(prefix: str):
         valid = fields[prefix + "fault-valid"]
@@ -65,6 +68,14 @@ def _validate_feedback_identity(line: str) -> None:
                     and poc is not None and observed.identity_key == poc.identity_key)
         if fields["same-fault"] != str(expected).lower():
             raise ValueError("feedback same-fault claim disagrees with identity")
+        if fields["version"] == "4":
+            for prefix, ref in (("", observed), ("poc-", poc)):
+                expected_stop = ref is not None and ref.source in (
+                    "provenance-access", "syscall-request")
+                if fields[prefix + "finding-stopped"] != str(expected_stop).lower():
+                    raise ValueError("feedback finding-stop disagrees with fault source")
+        elif "finding-stopped" in fields or "poc-finding-stopped" in fields:
+            raise ValueError("historical feedback cannot carry finding-stop flags")
     except (KeyError, TypeError) as exc:
         raise ValueError("missing feedback fault identity fields") from exc
 
@@ -78,17 +89,20 @@ _FEEDBACK_SCHEMA = (
     "[same-fault: bool] [result: str] [mutation-writes: int] "
     "[fault-image: str] [fault-image-offset: hex] "
     "[poc-fault-image: str] [poc-fault-image-offset: hex]")
+_FEEDBACK_SCHEMA_V4 = (_FEEDBACK_SCHEMA
+                       + " [finding-stopped: bool] [poc-finding-stopped: bool]")
 _MUTATION_SCHEMA = (
     "[binradar-mutation] [index: int] [kind: str] [addr: hex] "
     "[size: int] [value: str] [target-extent: int]")
 
 
-def _validate_mutation_pair(reference, pair, iteration, group, parser, binding):
+def _validate_mutation_pair(reference, pair, iteration, group, parser, binding, *,
+                            poc_finding_stopped):
     snapshot_path, sidecar_path = pair
     with open(sidecar_path, "r", encoding="utf-8") as sidecar:
         line = sidecar.readline()
         header = parser.parse_line_detached(line)
-        if header is None or header.get_name() != "binradar-feedback":
+        if not line.endswith("\n") or header is None or header.get_name() != "binradar-feedback":
             raise ValueError(f"Invalid mutation feedback header: {sidecar_path}")
         _validate_feedback_identity(line)
         if (header["iteration"] != iteration or header["patch"] != group.representative
@@ -97,7 +111,7 @@ def _validate_mutation_pair(reference, pair, iteration, group, parser, binding):
         references = []
         for prefix in ("", "poc-"):
             references.append(binradar_verifier.decode_snapshot_fault_reference({
-                "version": header["version"], "valid": header[prefix + "fault-valid"],
+                "version": 3, "valid": header[prefix + "fault-valid"],
                 "source": header[prefix + "fault-source"], "address": header[prefix + "fault-addr"],
                 "image": header[prefix + "fault-image"],
                 "image-offset": header[prefix + "fault-image-offset"]}))
@@ -109,6 +123,10 @@ def _validate_mutation_pair(reference, pair, iteration, group, parser, binding):
                 or (poc.source if poc is not None else None)
                 != (expected_poc.source if expected_key is not None else None)):
             raise ValueError(f"Mutation feedback POC reference mismatch: {sidecar_path}")
+        if header["version"] == 4 and (
+                header["finding-stopped"] != group.finding_stopped
+                or header["poc-finding-stopped"] != poc_finding_stopped):
+            raise ValueError(f"Mutation feedback finding-stop mismatch: {sidecar_path}")
         expected_result = ("benign" if header["outcome"] == "normal" else
                            "malicious" if header["same-fault"] else "ignored")
         if (header["outcome"] != group.outcome or header["result"] != expected_result
@@ -120,7 +138,7 @@ def _validate_mutation_pair(reference, pair, iteration, group, parser, binding):
         writes = 0
         for line in sidecar:
             row = parser.parse_line_detached(line)
-            if (row is None or row.get_name() != "binradar-mutation"
+            if (not line.endswith("\n") or row is None or row.get_name() != "binradar-mutation"
                     or row["index"] != writes or row["size"] <= 0
                     or row["kind"] not in ("bytes", "pointer-null", "pointer-oob", "pointer-fresh")
                     or (row["kind"] == "pointer-fresh" and row["value"] != "dynamic")
@@ -158,9 +176,20 @@ def _validated_mutations(request: FeedbackExportRequest, reference, *, evidence_
     A split rename or truncated final evidence frame is an interruption remnant,
     not a published pair. Never recover it by recursively reading staging.
     """
+    current = request.poc_memcheck_policy == binradar_verifier.MEMCHECK_POLICY
+    historical = request.poc_memcheck_policy in ("coverage-v5", "coverage-v6", "coverage-v7")
+    required_evidence_version = 5 if current else 4
+    if evidence_path is None:
+        evidence_path = os.path.join(request.run_dir, "binradar.br")
+    if (current or historical) and os.path.isfile(evidence_path) and binradar_evidence.evidence_version(
+            evidence_path, binradar_evidence.EvidenceKind.BINRADAR) != required_evidence_version:
+        raise ValueError(f"Mutation feedback requires canonical BINRADAR v{required_evidence_version} evidence; use a fresh run")
     directory = os.path.join(request.run_dir, "binradar-feedback")
     if not os.path.isdir(directory):
         return
+    if not current and not historical:
+        raise ValueError("Mutation feedback requires a source-bearing memcheck policy; use a fresh run")
+    required_sidecar_version = 4 if current else 3
     version_parser = sbsv.parser()
     version_parser.add_schema("[binradar-feedback] [version: int]")
     names = set()
@@ -172,9 +201,9 @@ def _validated_mutations(request: FeedbackExportRequest, reference, *, evidence_
             if entry.name.endswith(".sbsv"):
                 with open(entry.path, "r", encoding="utf-8") as sidecar:
                     header = version_parser.parse_line_detached(sidecar.readline())
-                if header is None or header["version"] != 3:
+                if header is None or header["version"] != required_sidecar_version:
                     raise ValueError(
-                        "Mutation feedback requires fault-reference version 3; "
+                        f"Mutation feedback requires sidecar version {required_sidecar_version}; "
                         "use a fresh run rather than reclassifying archived pairs: " + entry.path)
             match = _PAIR_NAME.fullmatch(entry.name)
             if match is None:
@@ -205,15 +234,9 @@ def _validated_mutations(request: FeedbackExportRequest, reference, *, evidence_
             os.path.join(directory, peer), os.path.join(directory, name))
     if not candidates:
         return
-    if request.poc_memcheck_policy != binradar_verifier.MEMCHECK_POLICY:
-        raise ValueError("Mutation feedback requires current memcheck policy; use a fresh run")
     parser = sbsv.parser()
-    parser.add_schema(_FEEDBACK_SCHEMA)
+    parser.add_schema(_FEEDBACK_SCHEMA_V4 if current else _FEEDBACK_SCHEMA)
     parser.add_schema(_MUTATION_SCHEMA)
-    if evidence_path is None:
-        evidence_path = os.path.join(request.run_dir, "binradar.br")
-    if binradar_evidence.evidence_version(evidence_path, binradar_evidence.EvidenceKind.BINRADAR) != 4:
-        raise ValueError("Mutation feedback requires canonical BINRADAR v4 evidence; use a fresh run")
     from .observation_plan import load_observation_binding
     from .binradar_taosc_predicates import load_runtime_observation
     binding = load_observation_binding(Path(request.workdir))
@@ -222,12 +245,20 @@ def _validated_mutations(request: FeedbackExportRequest, reference, *, evidence_
     strict_audit = os.environ.get("BINRADAR_REPLAY_STRICT_AUDIT") == "1"
     if frames is None:
         frames = binradar_evidence.read_binradar(evidence_path)
+    poc_finding_stopped = None
     for frame in frames:
+        if frame.iteration == 1:
+            if binradar_baseline.reference_from_baseline(frame) != reference:
+                raise ValueError("Mutation feedback reference disagrees with immutable baseline")
+            poc_finding_stopped = frame.groups[0].finding_stopped
+        if poc_finding_stopped is None:
+            raise ValueError("Mutation feedback requires committed immutable baseline first")
         for group in frame.groups:
             pair = candidates.pop((frame.iteration, group.representative), None)
             if pair is not None and not (strict_audit and frame.external_unsupported):
                 data, raw, snapshots = _validate_mutation_pair(
-                    reference, pair, frame.iteration, group, parser, binding)
+                    reference, pair, frame.iteration, group, parser, binding,
+                    poc_finding_stopped=poc_finding_stopped)
                 yield pair, frame, group, data, raw, snapshots
                 del raw, snapshots
     for pair in candidates.values():

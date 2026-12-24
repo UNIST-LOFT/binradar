@@ -450,6 +450,7 @@ _TRACER_PARSER.add_schema(
     "[guest_cs_base: hex] [fault_addr: hex] [host_fault_addr: hex]")
 _TRACER_PARSER.add_schema("[snapshot] [exit] [crash] [entrypoint-hit: int]")
 _TRACER_PARSER.add_schema("[snapshot] [exit] [normal] [entrypoint-hit: int]")
+_TRACER_PARSER.add_schema(binradar_verifier.FINDING_STOP_SCHEMA)
 _TRACER_PARSER.add_schema(
     "[prov] [finalize] [finding] [reason: str] [origin: str] [access_pc: hex] "
     "[actual_pc: hex] "
@@ -464,8 +465,12 @@ def extract_tracer_fault_reference(log: str, *, require_current: bool = False) -
 
 
 def extract_tracer_exit(log: str) -> str:
-    """Return 'crash' if a [snapshot] [crash] line present, 'ok' if a
-    [snapshot] [exit] [normal] line present, else ''."""
+    """Return finding-stop, crash, ok, or unknown (empty string).
+
+    A completed oracle finding does not claim a guest exit or signal.
+    """
+    if binradar_verifier.read_snapshot_finding_stop(log):
+        return "finding-stop"
     for line in log.splitlines():
         row = _TRACER_PARSER.parse_line_detached(line)
         if row is None:
@@ -488,7 +493,9 @@ def extract_tracer_entrypoint_hit(log: str) -> int:
         row = _TRACER_PARSER.parse_line_detached(line)
         if row is None:
             continue
-        if row.get_name() in ("snapshot$exit$crash", "snapshot$exit$normal"):
+        if row.get_name() in ("snapshot$exit$crash", "snapshot$exit$normal", "snapshot$finding-stop"):
+            if row.get_name() == "snapshot$finding-stop":
+                binradar_verifier.read_snapshot_finding_stop(log)
             return row["entrypoint-hit"]
     return -1
 
@@ -657,8 +664,11 @@ def run_tracer_probe(workdir: str, env: Dict[str, str],
     # at its kill PC. That is not this subject's observed crash, so treat the
     # run as failed rather than reading the salvaged row. A genuine guest
     # SIGSEGV re-raised by QEMU stays usable.
-    if (binradar_verifier.tracer_execution_cancelled(result.exit_code)
+    if (result.timed_out or binradar_verifier.tracer_execution_cancelled(result.exit_code)
             or not binradar_verifier.tracer_memcheck_policy_acknowledged(result.stderr or "")):
+        result.success = False
+    if (result.success and binradar_verifier.read_snapshot_finding_stop(result.stderr)
+            and result.exit_code != 0):
         result.success = False
     fault_addr = extract_tracer_fault_reference(result.stderr, require_current=True) if result.success else None
     exit_str = extract_tracer_exit(result.stderr) if result.success else ""
@@ -798,8 +808,11 @@ def run_memcheck_reach_probe(workdir: str, env: Dict[str, str],
     # As in run_tracer_probe: an externally terminated tracer is reported as
     # success but may have salvaged the interrupted pc as a fault reference.
     # Treat the cancellation as a failed probe instead of reading it.
-    if (binradar_verifier.tracer_execution_cancelled(result.exit_code)
+    if (result.timed_out or binradar_verifier.tracer_execution_cancelled(result.exit_code)
             or not binradar_verifier.tracer_memcheck_policy_acknowledged(result.stderr or "")):
+        result.success = False
+    if (result.success and binradar_verifier.read_snapshot_finding_stop(result.stderr)
+            and result.exit_code != 0):
         result.success = False
     entry_hits = extract_tracer_entrypoint_hit(
         result.stderr) if result.success else -1
@@ -1245,7 +1258,7 @@ def run_memcheck_reach_subject(exp_dir: str, workdir_name: str,
             f"image:{fault_addr.image_id}+{fault_addr.image_offset:#x}"
             if fault_addr.image_id is not None else hex(fault_addr.address))
 
-    if exit_str == "crash" and entry_hits == 0:
+    if exit_str in ("crash", "finding-stop") and entry_hits == 0:
         result.status = Status.FAIL
         result.detail = ("crash before reaching the patch function "
                          f"(entrypoint-hit 0, reason: {crash_reason or 'unknown'})")
@@ -1260,7 +1273,7 @@ def run_memcheck_reach_subject(exp_dir: str, workdir_name: str,
     
     
     if entry_hits > 0:
-        if exit_str != "crash":
+        if exit_str not in ("crash", "finding-stop"):
             result.status = Status.FAIL
             result.detail = f"Could not detect crash: {exit_str}"
             return result
@@ -2249,7 +2262,7 @@ def _overhead_outcome(tool, result):
     if tool == "tracer":
         if not binradar_verifier.tracer_memcheck_policy_acknowledged(log):
             return "invalid-output"
-        if extract_tracer_exit(log) == "crash" or extract_tracer_prov_finding(log):
+        if extract_tracer_exit(log) in ("crash", "finding-stop") or extract_tracer_prov_finding(log):
             return "detected"
         if extract_tracer_exit(log) != "ok":
             return "invalid-output"

@@ -1297,6 +1297,10 @@ class BinRadarExecutor:
                 admission_reason = "reference-error"
                 tracer_fault_reference = binradar_verifier.read_snapshot_fault_reference(
                     tracer_result.stderr, require_current=True)
+                if (binradar_verifier.read_snapshot_finding_stop(tracer_result.stderr)
+                        and tracer_result.exit_code != 0):
+                    tracer_fault_reference = None
+                    raise ValueError("finding-stop publisher did not complete cleanly")
                 if tracer_fault_reference is not None:
                     admission_reason = "validated-reference"
                 elif diagnostics.record["terminal_kind"] == "normal":

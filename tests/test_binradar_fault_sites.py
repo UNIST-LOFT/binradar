@@ -176,7 +176,7 @@ def test_final_compares_dso_site_not_raw_pc(tmp_path, image, offset, expected, v
     evidence.write_verifier(tmp_path / "verifier.br", [evidence.VerifierPatchResult(
         1, True, 0, 0, {})])
     request = dataclasses.replace(_final_request(tmp_path, [1]),
-        probe_memcheck_policy=verifier.MEMCHECK_POLICY if version == 4 else "coverage-v4")
+        probe_memcheck_policy="coverage-v7" if version == 4 else "coverage-v4")
     binradar_results.write_final_result(request)
     report = (tmp_path / "final.sbsv").read_text()
     assert ("[reason same-crash]" in report) is (expected and version == 4)
@@ -195,10 +195,11 @@ def test_final_compares_dso_site_not_raw_pc(tmp_path, image, offset, expected, v
     (IMAGE, 0x124, binradar_baseline.BaselineStatus.DIFFERENT_FAULT),
 ])
 def test_baseline_compares_dso_sites_across_aslr(image, offset, expected):
-    result = SimpleNamespace(success=True, exit_code=-11, stderr=(
+    result = SimpleNamespace(success=True, timed_out=False, exit_code=0, stderr=(
         f"[memcheck] [policy {verifier.MEMCHECK_POLICY}]\n"
         "[snapshot] [fault-reference] [version 3] [valid true] "
-        f"[source provenance-access] [address 9000123] [image {image}] [image-offset {offset:x}]\n"))
+        f"[source provenance-access] [address 9000123] [image {image}] [image-offset {offset:x}]\n"
+        "[snapshot] [finding-stop] [version 1] [process-outcome unknown] [entrypoint-hit 1]\n"))
     reference = verifier.TracerFaultReference(0x7000123, "provenance-access", IMAGE, 0x123)
     check = binradar_baseline._classify(".orig", result, reference)
     assert check.status == expected

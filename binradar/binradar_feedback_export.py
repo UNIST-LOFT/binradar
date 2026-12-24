@@ -160,7 +160,10 @@ class _Writer:
             "fault-addr": trace["fault_addr"], "fault-image": trace["fault_image"],
             "fault-offset": trace["fault_offset"], "hits": trace["hits"], "branches": trace["branches"],
             "state": state, "state-sha256": trace["state_sha256"],
-            "state-reason": trace["state_reason"], "capture-id": trace["capture_id"], "sidecar": sidecar})
+            "state-reason": trace["state_reason"], "capture-id": trace["capture_id"], "sidecar": sidecar,
+            "finding-stopped": trace.get("finding_stopped", False),
+            "process-outcome": trace.get("process_outcome", trace["outcome"]
+                                         if trace["outcome"] in ("normal", "crash") else "unknown")})
 
     def observe(self, key, domain, trace, members, observation):
         self.emit("observation", **{"input": key, "trace": trace["key"],
@@ -270,7 +273,10 @@ class _Writer:
         path = Path(self.request.run_dir) / "binradar.br"
         if not path.exists():
             return
-        if evidence.evidence_version(path, evidence.EvidenceKind.BINRADAR) != 4:
+        expected_version = 5 if self.request.poc_memcheck_policy == verifier.MEMCHECK_POLICY else 4
+        if evidence.evidence_version(path, evidence.EvidenceKind.BINRADAR) != expected_version:
+            if self.request.poc_memcheck_policy in (verifier.MEMCHECK_POLICY, "coverage-v5", "coverage-v6", "coverage-v7"):
+                raise ValueError(f"Mutation feedback requires canonical BINRADAR v{expected_version} evidence")
             return  # Historical evidence is not upgraded into typed observations.
         pair_index = {}
         for pair in pairs:
@@ -296,6 +302,10 @@ class _Writer:
                 hits, branches = pack_branches(group.branches)
                 trace = {"key": f"{key}-r{group.representative}", "representative": group.representative,
                          "artifact": context["artifact"] if context else "unavailable", "outcome": group.outcome,
+                         "finding_stopped": group.finding_stopped,
+                         "process_outcome": ("unknown" if group.finding_stopped
+                                             or group.source in ("provenance-access", "syscall-request")
+                                             else group.outcome),
                          "fault_valid": group.outcome == "crash" and group.source is not None,
                          "fault_addr": group.fault_addr,
                          "fault_source": group.source or "unavailable", "fault_image": group.image_id or "none",
@@ -391,6 +401,9 @@ def write_classification(request, root, pairs, reference):
     mutation_context = json.loads(mutation_path.read_text()) if mutation_path.exists() else None
     if mutation_context is not None:
         if (mutation_context.get("version") != VERSION
+                or (mutation_context.get("memcheck_policy") != request.poc_memcheck_policy
+                    and ("memcheck_policy" in mutation_context
+                         or request.poc_memcheck_policy == verifier.MEMCHECK_POLICY))
                 or mutation_context.get("brpatches.json") is not None
                 or mutation_context.get("observation") != observation
                 or set(decode_ids(mutation_context["candidates"])) != selected

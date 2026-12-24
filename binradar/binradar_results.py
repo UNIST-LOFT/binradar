@@ -233,10 +233,11 @@ def write_final_result(request: FinalResultRequest) -> None:
     skip_binradar_analysis = (
         request.disable_binradar or request.binradar_failed)
     compact_binradar = False
-    # coverage-v5 introduced source-bearing canonical evidence. Historical
-    # coverage-v5/v6 FINAL retains this contract after the live-policy cutover.
+    # coverage-v5 introduced source-bearing canonical evidence.
+    # Historical coverage-v5/v6/v7 FINAL retains its recorded v4 contract.
     source_bearing_policy = request.probe_memcheck_policy in (
-        "coverage-v5", "coverage-v6", binradar_verifier.MEMCHECK_POLICY)
+        "coverage-v5", "coverage-v6", "coverage-v7", binradar_verifier.MEMCHECK_POLICY)
+    required_version = 5 if request.probe_memcheck_policy == binradar_verifier.MEMCHECK_POLICY else 4
     stop = _run_stop(request.run_dir, request.run_prefix, request.run_id)
     if request.disable_binradar:
         logger.info(
@@ -251,15 +252,15 @@ def write_final_result(request: FinalResultRequest) -> None:
     elif os.path.exists(binradar_evidence_file):
         version = binradar_evidence.evidence_version(
             binradar_evidence_file, binradar_evidence.EvidenceKind.BINRADAR)
-        if source_bearing_policy and version != 4:
+        if source_bearing_policy and version != required_version:
             raise ValueError(
-                f"{request.probe_memcheck_policy} FINAL requires canonical BINRADAR v4 evidence")
+                f"{request.probe_memcheck_policy} FINAL requires canonical BINRADAR v{required_version} evidence")
         compact_binradar = True
         binradar_iterations = binradar_evidence.read_binradar(
             binradar_evidence_file)
     elif os.path.exists(trace_msg_log_file):
         if source_bearing_policy:
-            raise ValueError("source-bearing FINAL requires canonical BINRADAR v4 evidence")
+            raise ValueError(f"source-bearing FINAL requires canonical BINRADAR v{required_version} evidence")
         binradar_iterations = iter_legacy_binradar_results(
             trace_msg_log_file)
     else:
@@ -292,8 +293,8 @@ def write_final_result(request: FinalResultRequest) -> None:
                         and fault_reference.source == "syscall-request"
                         and not source_bearing_policy):
                     raise ValueError(
-                        "syscall-request FINAL requires coverage-v5, coverage-v6, or coverage-v7 "
-                        "and canonical BINRADAR v4 evidence")
+                        "syscall-request FINAL requires source-bearing memcheck policy "
+                        "and matching canonical BINRADAR evidence")
                 fault_reference_valid = fault_reference is not None
                 poc_fault_loc = (fault_reference.identity_key
                                  if fault_reference_valid else None)

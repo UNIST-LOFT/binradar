@@ -44,6 +44,11 @@ def _file_identity(path, cwd):
 
 def _terminal_kind(result):
     """Describe complete terminal rows, never infer completion from success."""
+    try:
+        if binradar_verifier.read_snapshot_finding_stop(result.stderr or ""):
+            return "finding-stop"
+    except ValueError:
+        return "unknown"
     parser = sbsv.parser()
     parser.add_schema("[snapshot] [exit] [normal] [entrypoint-hit: int]")
     parser.add_schema(

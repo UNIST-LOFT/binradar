@@ -133,7 +133,7 @@ class ConcreteInputSweep:
         return index
 
 
-MEMCHECK_POLICY = "coverage-v7"
+MEMCHECK_POLICY = "coverage-v8"
 PROBE_RESULT_SCHEMA_V3 = PROBE_RESULT_SCHEMA_V2.replace(
     "[tracer-fault-addr: hex]", "[tracer-fault-addr: hex] "
     "[tracer-fault-image: str] [tracer-fault-image-offset: hex] "
@@ -330,6 +330,27 @@ def decode_snapshot_fault_reference(row: Any) -> Optional[TracerFaultReference]:
     return reference
 
 
+FINDING_STOP_SCHEMA = (
+    "[snapshot] [finding-stop] [version: int] [process-outcome: str] [entrypoint-hit: int]")
+
+
+def read_snapshot_finding_stop(log: str) -> bool:
+    """Authenticate a completed oracle stop, never a pending finding diagnostic."""
+    stopped = False
+    for line in log.splitlines(keepends=True):
+        if not line.strip().startswith("[snapshot] [finding-stop]"):
+            continue
+        if (not line.endswith("\n") or stopped or re.fullmatch(
+                r"\[snapshot\] \[finding-stop\] \[version 1\] "
+                r"\[process-outcome unknown\] \[entrypoint-hit (?:0|[1-9][0-9]*)\]",
+                line.strip()) is None):
+            raise ValueError("invalid completed snapshot finding-stop record")
+        stopped = True
+    if stopped and "[snapshot] [exit]" in log:
+        raise ValueError("finding stop cannot claim guest process completion")
+    return stopped
+
+
 def read_snapshot_fault_reference(log: str, *, require_current: bool = False) -> Optional[TracerFaultReference]:
     """Dispatch on the wire version before applying its exact field schema."""
     prefix = "[snapshot] [fault-reference]"
@@ -341,10 +362,18 @@ def read_snapshot_fault_reference(log: str, *, require_current: bool = False) ->
     current = sbsv.parser()
     current.add_schema(prefix + " [version: int] [valid: bool] "
                        "[source: str] [address: hex] [image: str] [image-offset: hex]")
+    if require_current and "[tracer] [host-fault]" in log:
+        raise ValueError("host fault cannot authorize a current snapshot reference")
     reference = None
-    for line in log.splitlines():
+    reference_seen = False
+    for line in log.splitlines(keepends=True):
         if not line.strip().startswith(prefix):
             continue
+        if require_current and reference_seen:
+            raise ValueError("duplicate current snapshot fault reference")
+        reference_seen = True
+        if require_current and not line.endswith("\n"):
+            raise ValueError("incomplete current snapshot fault reference")
         version = header.parse_line_detached(line)["version"]
         if version not in (2, 3, 4):
             raise ValueError(f"unsupported snapshot fault reference version: {version!r}")
@@ -354,6 +383,12 @@ def read_snapshot_fault_reference(log: str, *, require_current: bool = False) ->
             raise ValueError("historical snapshot cannot carry fault image fields")
         row = (current if version == 3 else historical).parse_line_detached(line)
         reference = decode_snapshot_fault_reference(row)
+    if require_current:
+        stopped = read_snapshot_finding_stop(log)
+        finding = reference is not None and reference.source in (
+            "provenance-access", "syscall-request")
+        if stopped != finding:
+            raise ValueError("current finding reference requires a completed finding-stop record")
     return reference
 
 

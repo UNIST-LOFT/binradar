@@ -177,7 +177,7 @@ def observation_native(tmp_path):
             "BINRADAR_FORKSERVER_ENABLE": "1",
             "BINRADAR_ENTRYPOINT": f"{symbols['replay_entry']:x}",
             "BINRADAR_FORKSERVER_CHILD_TIMEOUT": "2", "BINRADAR_OSPREY_ENABLE": "0",
-            "BINRADAR_MEMCHECK_ENABLE": "1", "BINRADAR_MEMCHECK_POLICY": "coverage-v7",
+            "BINRADAR_MEMCHECK_ENABLE": "1", "BINRADAR_MEMCHECK_POLICY": "coverage-v8",
             "BINRADAR_TRACE_FILE": "none", "BINRADAR_TRACER_LOG_FILE": str(log),
             "SYMBOLIC_INJECT_INPUT_MODE": "FROM_FILE", "SYMBOLIC_TESTCASE_NAME": "/dev/null",
             "BINRADAR_PATCH_CNT": "0", "BINRADAR_PATCH_CACHE_ENABLE": "1",

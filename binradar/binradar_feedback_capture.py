@@ -192,7 +192,9 @@ def write_mutation_context(run_dir: str, *, workdir: str, artifact: str,
     binding = load_observation_binding(Path(workdir))
     if load_runtime_observation(Path(workdir) / RUNTIME_MANIFEST_NAME) != binding:
         raise ValueError("mutation capture observation plan mismatch")
-    context = {"version": VERSION, "observation": binding, "candidates": encode_ids(candidates),
+    from .binradar_verifier import MEMCHECK_POLICY
+    context = {"version": VERSION, "memcheck_policy": MEMCHECK_POLICY,
+               "observation": binding, "candidates": encode_ids(candidates),
                "artifact": file_sha256(artifact), "artifact_name": Path(artifact).name,
                "input_sha256": file_sha256(input_file)}
     for name in (RUNTIME_MANIFEST_NAME, configuration_file):

@@ -31,6 +31,7 @@ from binradar import binradar_verifier
 
 
 REFERENCE = binradar_verifier.TracerFaultReference(0x44eced, "provenance-access")
+STOP_ROW = "[snapshot] [finding-stop] [version 1] [process-outcome unknown] [entrypoint-hit 1]"
 def _identity_runner(tmp_path, *, entry=0x400100):
     original = tmp_path / "guest.orig"
     header = bytearray(64)
@@ -66,8 +67,11 @@ def _log(*rows: str) -> str:
 
 def _reference_row(address: int, source: str = "provenance-access",
                    valid: str = "true") -> str:
-    return (f"[snapshot] [fault-reference] [version 3] [valid {valid}] "
-            f"[source {source}] [address {address:x}] [image none] [image-offset 0]")
+    row = (f"[snapshot] [fault-reference] [version 3] [valid {valid}] "
+           f"[source {source}] [address {address:x}] [image none] [image-offset 0]")
+    if valid == "true" and source in ("provenance-access", "syscall-request"):
+        row += "\n" + STOP_ROW
+    return row
 
 
 NORMAL_ROW = "[snapshot] [exit] [normal] [entrypoint-hit 1]"
@@ -92,7 +96,7 @@ def _classify(log, *, reference=REFERENCE, result=None):
     "", "[memcheck] [policy old]\n", "[memcheck] [policy coverage-v1]\n",
     "[memcheck] [policy coverage-v2]\n", "[memcheck] [policy coverage-v3]\n",
     "[memcheck] [policy coverage-v4]\n", "[memcheck] [policy coverage-v5]\n",
-    "[memcheck] [policy coverage-v6]\n"])
+    "[memcheck] [policy coverage-v6]\n", "[memcheck] [policy coverage-v7]\n"])
 @pytest.mark.parametrize("outcome", [NORMAL_ROW, _reference_row(REFERENCE.address)])
 def test_missing_or_mismatched_policy_ack_is_unusable(ack, outcome):
     check = _classify(ack + outcome + "\n")
@@ -100,7 +104,7 @@ def test_missing_or_mismatched_policy_ack_is_unusable(ack, outcome):
     assert check.reference is None
 
 
-@pytest.mark.parametrize("policy", [None, "old", "unavailable", "coverage-v1", "coverage-v2", "coverage-v3", "coverage-v4", "coverage-v5", "coverage-v6"])
+@pytest.mark.parametrize("policy", [None, "old", "unavailable", "coverage-v1", "coverage-v2", "coverage-v3", "coverage-v4", "coverage-v5", "coverage-v6", "coverage-v7"])
 def test_stale_probe_policy_prevents_baseline_execution(tmp_path, monkeypatch, policy):
     calls = []
     monkeypatch.setattr(binradar_baseline, "_run_tracer", lambda *a: calls.append(a))
@@ -136,6 +140,46 @@ def test_provably_different_instruction_is_different_fault():
     check = _classify(_log(_reference_row(0x403510, "guest-signal"), CRASH_ROW))
     assert check.status is binradar_baseline.BaselineStatus.DIFFERENT_FAULT
     assert "0x44eced" in check.detail
+
+
+@pytest.mark.parametrize("source", ["provenance-access", "syscall-request"])
+@pytest.mark.parametrize("defect", [None, "missing", "truncated", "version", "outcome", "negative-hit",
+                                    "duplicate", "guest-exit", "extra-field", "host-fault"])
+def test_current_finding_requires_completed_unknown_outcome_stop(source, defect):
+    reference = binradar_verifier.TracerFaultReference(0x1234, source)
+    row = _reference_row(reference.address, source).split("\n")[0]
+    stop = STOP_ROW
+    if defect == "missing":
+        stop = "[prov] [pending-finding] [version 1]"
+    elif defect == "version":
+        stop = stop.replace("version 1", "version 2")
+    elif defect == "outcome":
+        stop = stop.replace("process-outcome unknown", "process-outcome normal")
+    elif defect == "negative-hit":
+        stop = stop.replace("entrypoint-hit 1", "entrypoint-hit -1")
+    elif defect == "duplicate":
+        stop += "\n" + STOP_ROW
+    elif defect == "guest-exit":
+        stop += "\n" + NORMAL_ROW
+    elif defect == "extra-field":
+        stop += " [signal 11]"
+    elif defect == "host-fault":
+        stop += "\n[tracer] [host-fault] [signal 11]"
+    log = _log(row, stop)
+    if defect == "truncated":
+        log = log.rstrip("\n")
+    check = _classify(log, reference=reference)
+    assert check.status is (binradar_baseline.BaselineStatus.REPRODUCED if defect is None
+                            else binradar_baseline.BaselineStatus.UNUSABLE)
+
+
+@pytest.mark.parametrize("exit_code,timed_out", [(0, True), (-11, False), (127, False)])
+def test_completed_stop_does_not_override_interrupted_execution(exit_code, timed_out):
+    log = _log(_reference_row(REFERENCE.address))
+    result = _result(stderr=log, exit_code=exit_code, timed_out=timed_out)
+    check = _classify(log, result=result)
+    assert check.status is binradar_baseline.BaselineStatus.UNUSABLE
+    assert check.reference is None
 
 
 def test_clean_normal_exit_is_normal_not_unusable():
@@ -184,7 +228,7 @@ def test_genuine_guest_fault_signal_is_not_a_cancellation():
     must stay usable; only the external termination signals are rejected."""
     for signal_number in (signal.SIGSEGV, signal.SIGBUS, signal.SIGABRT):
         assert not binradar_verifier.tracer_execution_cancelled(-signal_number)
-    crash_log = _log(_reference_row(0x44eced), CRASH_ROW)
+    crash_log = _log(_reference_row(0x44eced, "guest-signal"), CRASH_ROW)
     check = _classify(
         crash_log,
         result=_result(exit_code=-int(signal.SIGSEGV), stderr=crash_log))
@@ -510,7 +554,7 @@ def test_real_baseline_signal_retains_host_stderr_and_guest_evidence(
     rundir.mkdir()
     tracer = tmp_path / "tracer"
     assertion = "symbolic.c:7804: Assertion `jump_table_finder_curr_instr.addr != to' failed."
-    output = (_log(_reference_row(REFERENCE.address), CRASH_ROW) if guest_fault
+    output = (_log(_reference_row(REFERENCE.address, "guest-signal"), CRASH_ROW) if guest_fault
               else _log(assertion))
     tracer.write_text(
         f"#!{sys.executable}\n"

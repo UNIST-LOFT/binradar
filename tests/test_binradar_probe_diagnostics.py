@@ -23,6 +23,7 @@ from binradar.binradar_probe_diagnostics import ProbeTraceDiagnostics
 
 POLICY = f"[memcheck] [policy {verifier.MEMCHECK_POLICY}]\n"
 NORMAL = "[snapshot] [exit] [normal] [entrypoint-hit 1]\n"
+STOP = "[snapshot] [finding-stop] [version 1] [process-outcome unknown] [entrypoint-hit 1]\n"
 CRASH = ("[snapshot] [crash] [hit-count 1] [reason unhandled_target_signal] "
          "[guest_pc 401234] [guest_cs_base 0] [fault_addr 0] "
          "[host_fault_addr 0]\n")
@@ -177,6 +178,21 @@ def test_reference_subprocess_admission(
     assert probe.calls == ["qasan", "filetrace"]
 
 
+@pytest.mark.parametrize("source", ["provenance-access", "syscall-request"])
+def test_completed_finding_probe_preserves_unknown_process_outcome(probe, monkeypatch, source):
+    stderr = POLICY + PENDING + REFERENCE.replace("source guest-signal", f"source {source}") + STOP
+    _emit(probe, monkeypatch, stderr)
+    probe.instance.run_probe()
+    record = _record(probe)
+    _assert_archive(probe, record, "validated-reference", stderr=stderr)
+    assert record["terminal_kind"] == "finding-stop"
+    assert record["exit_code"] == 0
+    assert record["timed_out"] is False
+    assert record["reference"]["source"] == source
+    assert probe.result.tracer_fault_reference.source == source
+    assert "[snapshot] [exit]" not in stderr
+
+
 @pytest.mark.parametrize("pending", [False, True], ids=["clean-loop", "pending-loop"])
 def test_managed_timeout_retains_drained_kill_pc_but_rejects_reference(probe, monkeypatch, pending):
     # Install the handler before publishing readiness/output; the deadline is
@@ -213,6 +229,13 @@ def test_managed_timeout_retains_drained_kill_pc_but_rejects_reference(probe, mo
      "reference-error", ValueError),
     (POLICY + CRASH + REFERENCE.replace("address 401234", "address not-hex"),
      "reference-error", Exception),
+    (POLICY + PENDING + REFERENCE.replace("source guest-signal", "source provenance-access"),
+     "reference-error", ValueError),
+    (POLICY + REFERENCE.replace("source guest-signal", "source syscall-request") + STOP.rstrip("\n"),
+     "reference-error", ValueError),
+    (POLICY + REFERENCE.replace("source guest-signal", "source provenance-access")
+     + STOP.replace("process-outcome unknown", "process-outcome normal"),
+     "reference-error", ValueError),
 ])
 def test_protocol_errors_preserve_logs_before_raising(probe, monkeypatch, stderr, reason, exception):
     _emit(probe, monkeypatch, stderr)

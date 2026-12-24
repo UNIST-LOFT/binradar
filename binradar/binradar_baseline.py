@@ -245,7 +245,7 @@ def _classify(artifact: str, result, reference, *,
     if result is None:
         return BaselineCheck(artifact, BaselineStatus.UNUSABLE, None,
                              "phase deadline reached before execution")
-    if not result.success:
+    if result.timed_out or not result.success:
         reason = "timeout" if result.timed_out else "execution unusable"
         return unusable(reason)
     # `execute_await` reports success for a process killed by an external
@@ -263,6 +263,8 @@ def _classify(artifact: str, result, reference, *,
             f"tracer did not acknowledge memcheck policy {binradar_verifier.MEMCHECK_POLICY}")
     try:
         observed = _parse_reference(log)
+        if binradar_verifier.read_snapshot_finding_stop(log) and result.exit_code != 0:
+            return unusable("finding-stop publisher did not complete cleanly")
     except ValueError as exc:
         return unusable(f"invalid fault identity ({exc})")
     if observed is None:

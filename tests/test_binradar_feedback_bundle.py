@@ -4,8 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from test_binradar_feedback import _commits, _feedback_executor, _full_row
-from test_binradar_evidence import _group
+from test_binradar_feedback import _commits, _feedback_executor, _full_row, _group
 from binradar import binradar_feedback_bundle as bundle_reader
 from binradar.binradar_feedback_capture import CaptureJournal, decode_ids, unpack_branches
 from binradar.binradar_taosc_predicates import (
@@ -354,6 +353,50 @@ def test_mutation_label_comes_from_baseline_and_write_sets_must_agree(tmp_path, 
     assert bundle.states(trace["key"])[0].branch == 1
 
 
+@pytest.mark.parametrize("defect", [None, "missing", "normal-stop", "fake-process-exit"])
+def test_normalized_mutation_finding_stop_is_explicit_and_never_normal_evidence(tmp_path, defect):
+    from test_binradar_feedback import _pair
+    run = _CaptureRun(tmp_path)
+    _pair(run.run_dir, patch=0, branches=(0,), outcome="crash", fault=0x1234,
+          source="provenance-access", poc_source="provenance-access")
+    _pair(run.run_dir, patch=1, branches=(1,), poc_source="provenance-access")
+    _commits(run.run_dir, [(2, [
+        _group(0, 2, 0x1234, [0], [0], source="provenance-access"),
+        _group(1, 1, 0, [1], [1])])],
+        baseline=_group(0, 2, 0x1234, [0], [0], source="provenance-access"))
+    bundle = run.export()
+    stopped, normal = bundle.traces["m2-r0"], bundle.traces["m2-r1"]
+    assert stopped["finding-stopped"] is True and stopped["process-outcome"] == "unknown"
+    assert normal["finding-stopped"] is False and normal["process-outcome"] == "normal"
+    assert bundle.observations[0]["bin"] == "crash-pass"
+    if defect is None:
+        return
+    path = bundle.root / "feedback.sbsv"
+    text = path.read_text()
+    if defect == "missing":
+        text = text.replace(" [finding-stopped true] [process-outcome unknown]", "")
+    elif defect == "normal-stop":
+        text = text.replace("[finding-stopped false] [process-outcome normal]",
+                            "[finding-stopped true] [process-outcome unknown]")
+    else:
+        text = text.replace("[finding-stopped true] [process-outcome unknown]",
+                            "[finding-stopped true] [process-outcome crash]")
+    path.write_text(text)
+    with pytest.raises(ValueError, match="finding-stop"):
+        bundle_reader.load_bundle(bundle.root)
+
+
+def test_normalized_historical_trace_rows_remain_readable_without_stop_relabelling(tmp_path):
+    run = _CaptureRun(tmp_path)
+    run.case(0)
+    run.trace(0, 1, observation="no-crash-pass-same-br")
+    bundle = run.export()
+    path = bundle.root / "feedback.sbsv"
+    path.write_text(path.read_text().replace(" [finding-stopped false] [process-outcome normal]", ""))
+    historical = bundle_reader.load_bundle(bundle.root)
+    assert all("finding-stopped" not in trace for trace in historical.traces.values())
+
+
 @pytest.mark.parametrize("artifact_fault", [0, 0x5678])
 def test_mutation_oracle_is_immutable_artifact_attempt_one_not_probe_or_later_baseline(tmp_path, artifact_fault):
     from test_binradar_feedback import _pair
@@ -391,7 +434,11 @@ def test_unavailable_mutation_oracle_metadata_never_inherits_original_probe(tmp_
             _group(1, 2, 0x1234, [0], [1], source=None if kind == "legacy" else "guest-signal")])],
             baseline=(_group(0, 1, 0, [], [0]) if kind == "normal"
                       else _group(0, 2, 0x1234, [], [0])),
-            version=3 if kind == "legacy" else 4)
+            version=3 if kind == "legacy" else 5)
+    if kind == "legacy":
+        with pytest.raises(ValueError, match="canonical BINRADAR v5"):
+            run.export()
+        return
     result = run.export()
     assert result.metadata["oracles"]["mutation_reference"] is None
     if kind == "normal":
