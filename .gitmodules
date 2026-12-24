@@ -12,9 +12,6 @@
 [submodule "utils/sbsv"]
 	path = utils/sbsv
 	url = https://github.com/hsh814/sbsv.git
-[submodule "utils/AFLplusplus"]
-	path = utils/AFLplusplus
-	url = https://github.com/hsh814/AFLplusplus.git
 [submodule "utils/binradar-aflplusplus"]
 	path = utils/binradar-aflplusplus
 	url = https://github.com/hsh814/AFLplusplus.git

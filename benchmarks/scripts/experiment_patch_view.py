@@ -94,7 +94,9 @@ def _measure(arm: dict, prefix: str, key: str) -> tuple[float | int | None, str]
     if key not in _RATES:
         return count, str(count)
     total = arm.get(prefix + _RATES[key][1])
-    if not total or not _candidate(arm):
+    if key in ('target_fixed', 'target_normal') and total is not None:
+        total -= arm.get(prefix + 'target_unobserved') or 0
+    if not total or total < 0 or not _candidate(arm):
         return None, 'N/A'
     if key == 'branch_match':
         count = total - count
@@ -349,5 +351,5 @@ def patch_page(monitor: Monitor, cache: PatchCache, params: dict[str, str], *, f
         <textarea aria-label="TSV results" readonly></textarea><form method="dialog"><button>Close</button></form>
       </dialog>
       <footer><div><b>Known outcomes</b> = (normal + target crashes + other crashes) / all cases, including unknowns.
-        This is not a pass rate.<br>Target removed includes other crashes. Branch match uses comparable normal-control vectors only.</div>
+        This is not a pass rate.<br>Target removed (includes other crashes) and Target → normal exclude unobserved/unknown outcomes from the denominator. Branch match uses comparable normal-control vectors only.</div>
         <span>Observed cases · not FINAL verification</span></footer></main></body></html>'''

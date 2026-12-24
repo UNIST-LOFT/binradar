@@ -131,8 +131,9 @@ only the current case page. If automatic copy is blocked, copy the selected text
 manually. Unpublished checkpoints are labeled separately. Select a subject for addresses and per-domain metrics;
 **Inspect cases** loads individual observations. **Known outcomes** counts normal
 terminations and both kinds of crash over all cases, including unknowns in the
-denominator. It is not a pass rate. Target removal includes transitions
-to other crashes; **Target → normal** does not. Branch match measures comparable
+denominator. It is not a pass rate. **Target removed** (including transitions
+to other crashes) and **Target → normal** exclude unobserved/unknown outcomes
+from the denominator (`target_baselines - target_unobserved`). Branch match measures comparable
 normal-control vectors only. These observations are not FINAL verification.
 Progress, `experiment-watch` and `experiment-status` do not load candidate reports.
 

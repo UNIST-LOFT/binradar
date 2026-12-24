@@ -34,7 +34,7 @@ For the CVE-2017-14745 `objdump.orig` benchmark, the expected command is:
 
 ```sh
 cd /workspace/binradar/benchmarks/loftix/binutils/CVE-2017-14745/workdir
-/workspace/binradar/utils/AFLplusplus/afl-qemu-trace \
+/workspace/binradar/utils/binradar-aflplusplus/afl-qemu-trace \
   --input /workspace/binradar/benchmarks/loftix/binutils/CVE-2017-14745/workdir/poc/crash_1 \
   --patch-loc 0x45eded \
   --asan host \
