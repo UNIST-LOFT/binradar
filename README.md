@@ -103,6 +103,13 @@ for successfully prepared ERMs. It **makes provider requests** using the
 [taosc-llm configuration](utils/taosc-llm/README.md#setup). It does not run FINAL.
 A failed subject is excluded from later stages and makes the overall exit nonzero.
 
+Campaign defaults are `--jobs 50 --llm-jobs 10 --llm-slots 3`. Up to ten independent
+LLM runners can be active, including at most three synthesizing in the shared
+local pool. The others can prepare, warm or wait for a slot. Synthesis includes candidate evaluation and review, not just
+HTTP requests. Waiting runners retain their resident processes. Use
+`--llm-jobs 3 --llm-slots 3` for the previous concurrency. Paired runners count
+against `--jobs`, not `--llm-jobs`, and share `--llm-slots` for the LLM arm.
+
 From the launch directory, run `just experiment-web [RUN] [--bind ADDRESS] [--port PORT]` and
 open `http://127.0.0.1:8080/` (default). The read-only dashboard pins `latest`
 on startup unless you specify a run ID or campaign directory. **History** shows

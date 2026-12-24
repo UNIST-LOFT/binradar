@@ -86,13 +86,13 @@ _experiment-taosc-llm-tmp taosc_mode recipe *args:
     export BINRADAR_QASAN_QEMU="$afl_qemu"
     just --justfile {{quote(justfile())}} "$recipe" "$@"
 
-# New streaming campaign: [WORKDIR [PATCHDIR [PLAN]]] [--from-stage STAGE] [--exp-list PATH] ...
+# New streaming campaign: [WORKDIR [PATCHDIR [PLAN]]] [--llm-jobs 10] [--llm-slots 3] [--from-stage STAGE] [--exp-list PATH] ...
 [positional-arguments]
 experiment-taosc-llm *args:
     #!/usr/bin/env bash
     exec uv run --no-project python {{quote(source_directory() / "experiment.py")}} run {{experiment_scope}} "$@"
 
-# New paired campaign: [WORKDIR [PATCHDIR [PLAN]]] [--from-stage STAGE] [--exp-list PATH] ...
+# New paired campaign: [WORKDIR [PATCHDIR [PLAN]]] [--jobs 50] [--llm-slots 3] [--from-stage STAGE] [--exp-list PATH] ...
 [positional-arguments]
 experiment-taosc-llm-paired *args:
     #!/usr/bin/env bash

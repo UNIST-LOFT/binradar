@@ -32,9 +32,9 @@ def positive(value: str) -> int:
     try:
         number = int(value)
     except ValueError:
-        raise argparse.ArgumentTypeError("jobs must be a positive integer") from None
+        raise argparse.ArgumentTypeError("expected a positive integer") from None
     if number < 1:
-        raise argparse.ArgumentTypeError("jobs must be a positive integer")
+        raise argparse.ArgumentTypeError("expected a positive integer")
     return number
 
 
@@ -207,6 +207,7 @@ class Campaign:
         inventories = _inventories(args.combined, args.exp_list)
         self.subjects = inventories[""]
         self.jobs, self.llm_jobs = args.jobs, args.llm_jobs
+        self.llm_slots = args.llm_slots
         self.grace_seconds = args.graceful_timeout
         self.paired = args.paired
         self.stages = STAGES[:4] + ("post-patch-paired",) if self.paired else STAGES
@@ -221,7 +222,7 @@ class Campaign:
         roots = _reserve_runs(inventories, self.stages)
         manifest: dict = dict(schema_version=1, created=time.time(), from_stage=self.from_stage,
                         workdir=self.work, patchdir=self.patch, plan=self.plan,
-                        jobs=self.jobs, llm_jobs=self.llm_jobs,
+                        jobs=self.jobs, llm_jobs=self.llm_jobs, llm_slots=self.llm_slots,
                         mode="paired" if self.paired else "independent", stages=self.stages,
                         llm_slot_dir=str(self.llm_slot_dir))
         self.cohorts: dict[str, _RunLog] = {}
@@ -355,7 +356,7 @@ class Campaign:
             environment["BINRADAR_EXPERIMENT_PROGRESS"] = progress
             details["progress_file"] = progress
             if stage != "post-patch-no-llm":
-                environment["BINRADAR_EXPERIMENT_LLM_SLOTS"] = str(self.llm_jobs)
+                environment["BINRADAR_EXPERIMENT_LLM_SLOTS"] = str(self.llm_slots)
                 environment["BINRADAR_EXPERIMENT_LLM_SLOT_DIR"] = str(self.llm_slot_dir)
         cmd = launch.command
         started = time.time()
@@ -490,8 +491,12 @@ def main() -> int:
     run.add_argument("--paired", action="store_true", help="share one resident across no-LLM then gated LLM synthesis")
     run.add_argument("--llm-slot-dir", type=Path, default=os.environ.get("BINRADAR_EXPERIMENT_LLM_SLOT_DIR") or None,
                      help="shared local LLM slot pool; default /tmp/binradar-llm-slots-UID")
-    run.add_argument("--jobs", type=positive, default=os.environ.get("BINRADAR_EXPERIMENT_JOBS") or "50")
-    run.add_argument("--llm-jobs", type=positive, default=os.environ.get("BINRADAR_EXPERIMENT_LLM_JOBS") or "3")
+    run.add_argument("--jobs", type=positive, default=os.environ.get("BINRADAR_EXPERIMENT_JOBS") or "50",
+                     help="active ordinary jobs, including entire paired runs (default 50)")
+    run.add_argument("--llm-jobs", type=positive, default=os.environ.get("BINRADAR_EXPERIMENT_LLM_JOBS") or "10",
+                     help="active independent LLM runners, including preparation and slot waits (default 10)")
+    run.add_argument("--llm-slots", type=positive, default=os.environ.get("BINRADAR_EXPERIMENT_LLM_SLOTS") or "3",
+                     help="concurrent LLM syntheses per shared slot directory, independent or paired (default 3)")
     run.add_argument("--graceful-timeout", type=positive_seconds,
                      default=os.environ.get("BINRADAR_EXPERIMENT_GRACE_SECONDS") or "15",
                      help="seconds after SIGINT/SIGTERM before escalating to SIGTERM/SIGKILL")
