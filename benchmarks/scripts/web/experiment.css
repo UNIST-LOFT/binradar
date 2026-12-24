@@ -35,7 +35,11 @@ h1 svg { height: 30px; color: var(--accent); }
 h1 span { font-weight: 450; }
 .scope, h1 span, footer, .overview, small, dt, .log-head code, .pause { color: var(--muted); }
 .scope { border-left: 1px solid var(--line); padding-left: 20px; font-size: 13px; }
-details { margin-left: auto; position: relative; }
+details { margin-left: auto; position: relative; min-width: 0; max-width: 42%; }
+summary b { color: var(--accent); font-weight: 500; }
+summary span, #runs span { display: block; overflow-wrap: anywhere; font-size: 12px; }
+summary span { color: var(--muted); }
+#runs span { color: var(--text); }
 summary, select, input[type=search], .pills {
   background: var(--panel); border: 1px solid var(--line); border-radius: 7px;
 }
@@ -45,9 +49,9 @@ summary::marker { color: var(--accent); }
 #runs {
   position: absolute; z-index: 5; right: 0; top: calc(100% + 6px); overflow: auto;
   background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
-  box-shadow: 0 12px 32px #0006; max-height: 45vh; min-width: 100%;
+  box-shadow: 0 12px 32px #0006; max-height: 60vh; min-width: 100%; width: min(405px, 92vw);
 }
-#runs a { display: block; white-space: nowrap; padding: 9px 14px; }
+#runs a { display: block; overflow-wrap: anywhere; padding: 9px 14px; border-bottom: 1px solid var(--line); }
 #runs a:hover, #runs a[aria-current=true] { background: #243341; color: var(--accent); }
 #summary, #dashboard, aside { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
 .overview { justify-content: space-between; padding: 11px 20px; border-bottom: 1px solid var(--line); font-size: 13px; }
@@ -118,7 +122,21 @@ footer { padding: 10px 2px 13px; justify-content: space-between; font-size: 12px
 #patch-results a:hover { text-decoration: underline; }
 #patch-results #summary { border: none; border-radius: 0; }
 .patch-title, .page-links { justify-content: space-between; padding: 14px 18px; flex-wrap: wrap; }
-.patch-title h2 { font-size: 16px; margin: 0; overflow-wrap: anywhere; }
+.patch-title h2 { font-size: 16px; margin: 0 auto 0 0; overflow-wrap: anywhere; }
+#copy-tsv, #copy-manual button {
+  color: var(--accent); background: #20373a; border: 1px solid #36585c; border-radius: 6px;
+  padding: 6px 12px; font-size: 13px; font-weight: 600;
+}
+#copy-tsv:disabled { color: var(--muted); cursor: wait; background: var(--panel); }
+#copy-tsv:enabled:hover, #copy-manual button:hover { border-color: var(--accent); }
+#copy-status:not(:empty) {
+  position: fixed; bottom: 24px; align-self: center; z-index: 6; padding: 8px 14px;
+  border-radius: 7px; background: var(--accent); color: var(--bg); font-weight: 600;
+}
+#copy-manual { width: min(680px, 92vw); background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; }
+#copy-manual::backdrop { background: #0009; }
+#copy-manual textarea { width: 100%; height: 32vh; white-space: pre; font: 12px var(--mono); }
+#copy-manual form { justify-content: end; margin: 8px 0 0; }
 .patch-title h2 a { font-size: 13px; font-weight: 500; margin-right: 14px; }
 .patch-title span, .patches p, .facts, .page-links, .patches h3 span { color: var(--muted); font-size: 13px; }
 .patches p { margin: 10px 18px; }
@@ -137,6 +155,10 @@ footer { padding: 10px 2px 13px; justify-content: space-between; font-size: 12px
 .patches td.failed a { color: var(--red) !important; }
 .patches small { font-size: 11px; font-weight: 400; }
 .results small { display: block; }
+.results .predicates td { text-align: left; vertical-align: top; padding: 7px 12px; background: #131923; }
+.predicates span { color: var(--muted); font: 11px system-ui, sans-serif; margin-right: 10px; }
+.predicates code { font: 12px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.patches footer b { color: var(--text); }
 .cards { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(370px,100%),1fr)); padding: 0 16px; gap: 14px; }
 .cards article { min-width: 0; background: var(--bg); border-radius: 8px; padding: 14px; overflow-wrap: anywhere; }
 .cards h3 { margin: 0; font-size: 14px; justify-content: space-between; color: var(--accent); }
@@ -163,7 +185,8 @@ footer { padding: 10px 2px 13px; justify-content: space-between; font-size: 12px
   .patches select { max-width: 48%; flex: 1; }
   .patch-title { gap: 3px; }
   .patch-title h2 { font-size: 14px; }
-  summary { font-size: 12px; padding: 6px; }
+  details { max-width: 100%; flex: 1 1 210px; }
+  summary { font-size: 12px; padding: 6px; overflow-wrap: anywhere; }
   dl > div { padding: 0 7px; }
   dt { font-size: 10px; }
   small { font-size: 12px; }

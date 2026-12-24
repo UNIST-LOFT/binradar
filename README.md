@@ -105,18 +105,26 @@ A failed subject is excluded from later stages and makes the overall exit nonzer
 
 From the launch directory, run `just experiment-web [RUN] [--bind ADDRESS] [--port PORT]` and
 open `http://127.0.0.1:8080/` (default). The read-only dashboard pins `latest`
-on startup unless you specify a run ID or campaign directory. Use the run menu
-for earlier campaigns, filter or sort subjects, and click a stage to inspect
-stdout/stderr. It uses Python's standard library and bundled HTMX, with no CDN
-or frontend build. Ctrl-C stops the dashboard, not the campaign. For remote
+on startup unless you specify a run ID or campaign directory. **History** shows
+run IDs and workdir names. Launch from `benchmarks/` to browse combined, Loftix
+and ARVO campaigns together, or from one cohort to limit access to that cohort.
+Filter or sort subjects and click a stage to inspect stdout/stderr. The viewer
+uses Python's standard library and bundled HTMX, with no CDN or frontend build. Ctrl-C stops the dashboard, not the campaign. For remote
 access, prefer SSH port forwarding. On a trusted network, `just experiment-web
 --bind 0.0.0.0` listens on all IPv4 interfaces. Anyone who can connect can read
 campaign histories and logs without authentication.
 
 The **Patches** tab uses the local `utils/taosc-llm` collector sources (no
 installation) to compare saved NO-LLM and LLM candidates. Keep their run directories
-available. Select a subject for predicates, addresses and per-domain metrics;
-**Inspect cases** loads individual observations. Target removal includes transitions
+available. **Hide Single** is the default, including after Reset. Choose **All
+patch types** or **Single only** to see native selections. **Copy TSV** copies the
+filtered, sorted table for pasting into Google Sheets, one subject per row with
+both arms, predicates, percentages and separate counts. **Copy page TSV** copies
+only the current case page. If automatic copy is blocked, copy the selected text
+manually. Unpublished checkpoints are labeled separately. Select a subject for addresses and per-domain metrics;
+**Inspect cases** loads individual observations. **Known outcomes** counts normal
+terminations and both kinds of crash over all cases, including unknowns in the
+denominator. It is not a pass rate. Target removal includes transitions
 to other crashes; **Target → normal** does not. Branch match measures comparable
 normal-control vectors only. These observations are not FINAL verification.
 Progress, `experiment-watch` and `experiment-status` do not load candidate reports.

@@ -17,6 +17,7 @@ from experiment_monitor import (
     _elapsed,
     _log_paths,
     _MonitorError,
+    _read_json,
     _Row,
     _Snapshot,
 )
@@ -143,7 +144,7 @@ def _selection(monitor: Monitor, frame: _Snapshot, params: dict[str, str]) -> st
                      for k in ("subject", "stage", "stream"))
     tabs = ''.join(f'<button hx-get="{_url("/dashboard", subject=subject, stage=stage, stream=s)}"'
                    f' aria-pressed="{str(s == params["stream"]).lower()}">{s}</button>' for s in _STREAMS)
-    raw = _url('/log', run=frame.campaign.name, subject=subject, stage=stage, stream=params['stream'])
+    raw = _url('/log', run=params['run'], subject=subject, stage=stage, stream=params['stream'])
     return f'''<aside id="selection" hx-swap-oob="true" aria-label="Stage log">{fields}
       <div class="log-head"><strong>{escape(subject)}</strong><code>{escape(stage)}</code>
         <span class="{cell.status}">{escape(cell.label())}</span>
@@ -166,7 +167,7 @@ def _page(monitor: Monitor, params: dict[str, str], *, fragment: bool) -> str:
     if fragment:
         # Swap only the table inside its scroll container. Keep controls and focus intact.
         return matrix + summary + selection
-    run = escape(frame.campaign.name)
+    run = escape(params['run'])
     manifest = monitor.manifest
     cohort = ''
     if manifest.get('cohorts'):
@@ -175,7 +176,7 @@ def _page(monitor: Monitor, params: dict[str, str], *, fragment: bool) -> str:
     pills = ''.join(f'<label><input type="radio" name="status" value="{key}"'
                     f'{" checked" if key == params.get("status", "all") else ""}><span>{label}</span></label>'
                     for key, label in _FILTERS.items())
-    return _header(monitor, patches=False) + f'''<main hx-target="#dashboard" hx-include="#filters" hx-sync="#dashboard:replace">
+    return _header(monitor, params['run'], patches=False) + f'''<main hx-target="#dashboard" hx-include="#filters" hx-sync="#dashboard:replace">
   {summary}
   <form id="filters" hx-get="/dashboard" hx-include="#selection" hx-swap="innerHTML scroll:#dashboard:top"
         hx-trigger="submit, input delay:160ms" hx-sync="#dashboard:queue last">
@@ -183,7 +184,7 @@ def _page(monitor: Monitor, params: dict[str, str], *, fragment: bool) -> str:
     {cohort}<select name="sort" aria-label="Sort subjects">{_options(_SORTS, params.get('sort', 'active'))}</select>
     <input id="query" type="search" name="q" placeholder="Find subject…" value="{escape(params.get('q', ''))}" aria-label="Find subject">
     <label class="pause"><input type="checkbox" name="pause" value="1"{' checked' if params.get('pause') else ''}>Pause</label>
-    <a href="{_url('/', run=frame.campaign.name)}">Reset</a>
+    <a href="{_url('/', run=params['run'])}">Reset</a>
   </form>
   <div id="dashboard">{matrix}</div>
   {selection}
@@ -191,25 +192,41 @@ def _page(monitor: Monitor, params: dict[str, str], *, fragment: bool) -> str:
 </main></body></html>'''
 
 
-def _header(monitor: Monitor, *, patches: bool) -> str:
+def _scope(root: Path, manifest: dict) -> str:
+    base = root.parent.parent
+    archived = base.name == 'old' and base.parent.name == 'logs'
+    directory = (base.parent if archived else base).parent.name
+    cohort = manifest.get('cohort') or directory
+    label = 'Combined' if manifest.get('cohorts') else {'arvo': 'ARVO', 'loftix': 'Loftix'}.get(cohort, 'Local')
+    return f'{label} · Archive' if archived else label
+
+
+def _workdir(root: Path, manifest: dict) -> str:
+    workdir = manifest.get('workdir') or _read_json(root / 'state.json').get('workdir')
+    return escape(workdir) if isinstance(workdir, str) and workdir else 'Workdir unavailable'
+
+
+def _header(monitor: Monitor, run_id: str, *, patches: bool) -> str:
     manifest = monitor.manifest
     run = escape(monitor.campaign.name)
-    scope = 'Combined' if manifest.get('cohorts') else manifest.get('cohort', 'Local').title()
+    scope = _scope(monitor.campaign, manifest)
+    workdir = _workdir(monitor.campaign, manifest)
     mode = 'Paired' if 'post-patch-paired' in monitor.stages else 'Independent'
     return f'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{run} · BinRadar Experiments</title>
+<title>{workdir} · {run} · BinRadar Experiments</title>
 <meta name="htmx-config" content='{{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}}'>
-<link rel="stylesheet" href="/experiment.css"><script defer src="/{_HTMX}"></script></head>
+<link rel="stylesheet" href="/experiment.css"><script defer src="/{_HTMX}"></script>
+{'<script defer src="/copy-tsv.js"></script>' if patches else ''}</head>
 <body hx-history="false"><header><h1><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
   <circle cx="16" cy="16" r="14"/><circle cx="16" cy="16" r="8"/><path d="M16 16 26 6"/>
   <circle cx="10" cy="21" r="2" fill="currentColor"/></svg>BinRadar <span>Experiments</span></h1>
   <nav class="views" aria-label="View">
-    <a href="{_url('/', run=monitor.campaign.name)}" aria-current="{str(not patches).lower()}">Progress</a>
-    <a href="{_url('/patches', run=monitor.campaign.name)}" aria-current="{str(patches).lower()}">Patches</a>
+    <a href="{_url('/', run=run_id)}" aria-current="{str(not patches).lower()}">Progress</a>
+    <a href="{_url('/patches', run=run_id)}" aria-current="{str(patches).lower()}">Patches</a>
   </nav><span class="scope">{escape(scope)} · {mode}</span>
-  <details><summary hx-get="{_url('/runs', run=monitor.campaign.name, view='patches' if patches else 'progress')}"
-    hx-target="#runs" hx-trigger="click">{run}</summary>
+  <details><summary hx-get="{_url('/runs', run=run_id, view='patches' if patches else 'progress')}"
+    hx-target="#runs" hx-trigger="click"><b>History</b> · {run}<span id="workdir">{workdir}</span></summary>
   <nav id="runs" aria-label="Campaigns"></nav></details></header>'''
 
 
@@ -217,9 +234,18 @@ class _Server(ThreadingHTTPServer):
     def __init__(self, run: str, stages: tuple[str, ...], address: tuple[str, int]):
         self.initial = _campaign(run)
         self.monitor = lru_cache(maxsize=4)(partial(Monitor, stages=stages))
-        self.monitor(self.initial)
+        initial = self.monitor(self.initial)
+        base = self.initial.parent
+        self.bases = {'': base}
+        if base.name == 'experiment-taosc-llm' and base.parent.name == 'logs':
+            launch = base.parent.parent
+            if launch.name == 'benchmarks' or initial.manifest.get('cohorts'):
+                for cohort in ('loftix', 'arvo'):
+                    self.bases[cohort + '/'] = launch / cohort / 'logs' / base.name
+            for prefix, directory in tuple(self.bases.items()):
+                self.bases[prefix + 'old/'] = directory.parent / 'old' / directory.name
         self.assets = {f'/{name}': (mime, (_ASSETS / name).read_bytes()) for name, mime in (
-            (_HTMX, 'text/javascript'), ('experiment.css', 'text/css'))}
+            (_HTMX, 'text/javascript'), ('copy-tsv.js', 'text/javascript'), ('experiment.css', 'text/css'))}
         self.patches = PatchCache(read_stage)
         super().__init__(address, _Handler)
 
@@ -228,20 +254,36 @@ class _Server(ThreadingHTTPServer):
         super().server_close()
 
     def campaign(self, name: str) -> Path:
-        # Only the CLI may supply a path. Browsers choose sibling run IDs, never aliases.
-        if name in ('.', '..', 'latest') or Path(name).name != name or '\0' in name:
+        # Prefixes select configured roots, never filesystem paths from a request.
+        prefix, sep, leaf = name.rpartition('/')
+        base = self.bases.get(prefix + sep)
+        if base is None or leaf in ('', '.', '..', 'latest') or '\0' in leaf:
             raise ValueError('Invalid campaign ID.')
-        root = self.initial.parent / name
+        root = base / leaf
         if root.is_symlink() or not (root / 'manifest.json').is_file():
             raise FileNotFoundError('Campaign not found.')
         return root
 
-    def runs(self, current: str, *, patches: bool) -> str:
+    def runs(self, current: Path, *, patches: bool) -> str:
         path = '/patches' if patches else '/'
-        names = sorted((p.name for p in self.initial.parent.iterdir() if p.name != 'latest' and not p.is_symlink()
-                        and (p / 'manifest.json').is_file() and (p / 'state.json').is_file()), reverse=True)
-        return ''.join(f'<a href="{_url(path, run=name)}" aria-current="{str(name == current).lower()}">'
-                       f'{escape(name)}</a>' for name in names)
+        entries = []
+        for prefix, base in self.bases.items():
+            if not base.is_dir():
+                continue
+            for root in base.iterdir():
+                if root.name == 'latest' or root.is_symlink() or not (root / 'state.json').is_file():
+                    continue
+                try:
+                    manifest = _read_json(root / 'manifest.json')
+                    workdir = _workdir(root, manifest)
+                except _MonitorError:
+                    continue  # An incomplete run should not hide the rest of the history.
+                link = _url(path, run=prefix + root.name)
+                item = (f'<a href="{link}" aria-current="{str(root == current).lower()}">'
+                        f'{escape(root.name)} · {_scope(root, manifest)}<span>{workdir}</span></a>')
+                entries.append((root.name, item))
+        entries.sort(key=lambda item: item[0], reverse=True)
+        return ''.join(link for _, link in entries)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -280,7 +322,7 @@ class _Handler(BaseHTTPRequestHandler):
                     return
             root = server.campaign(params['run'])
             if request.path == '/runs':
-                self._send(server.runs(root.name, patches=params.get('view') == 'patches').encode(), 'text/html')
+                self._send(server.runs(root, patches=params.get('view') == 'patches').encode(), 'text/html')
                 return
             monitor = server.monitor(root)
             if request.path == '/log':

@@ -10,7 +10,8 @@ from experiment_patch_data import MODES, PAIRED, SELECT
 from experiment_web import _header, _options, _url
 
 _DOMAINS = {'all': 'All cases', 'system': 'System', 'function': 'Function'}
-_FILTERS = {'all': 'All results', 'evaluated': 'Evaluated', 'single': 'Single', 'matched': 'Matched pairs',
+_SELECTIONS = {'all': 'All patch types', 'hide': 'Hide Single', 'single': 'Single only'}
+_FILTERS = {'all': 'All results', 'evaluated': 'Evaluated', 'matched': 'Matched pairs',
             'unavailable': 'Missing / invalid', 'none': 'No candidate', 'active': 'Running',
             'candidate_target_crashes': 'Target present', 'branch_regressions': 'Branch regressions',
             'candidate_other_crashes': 'Other crashes', 'candidate_unknown': 'Unknown outcomes',
@@ -45,9 +46,13 @@ def _candidate(arm: dict) -> bool:
                 and arm.get('final_admission') == 'eligible' and not arm.get('collection_error'))
 
 
+def _single(row: _Row) -> bool:
+    return any(cell.selection == 'single' for cell in row.cells)
+
+
 def _result(frame: _Snapshot, row: _Row, cache: PatchCache, detail: str | None = None) -> _Result:
     cells = dict(zip(frame.stages, row.cells))
-    if SELECT in cells and cells[SELECT].selection == 'single':
+    if _single(row):
         groups = {SELECT: ('single',)}
     elif PAIRED in cells:
         groups = {PAIRED: MODES}
@@ -113,8 +118,6 @@ def _matches(result: _Result, kind: str, prefix: str) -> bool:
     arms = result.arms.values()
     if kind == 'all':
         return True
-    if kind == 'single':
-        return 'single' in result.arms
     if kind == 'matched':
         return result.matched
     if kind == 'active':
@@ -130,6 +133,20 @@ def _matches(result: _Result, kind: str, prefix: str) -> bool:
 
 def _link(params: dict, **changes: str) -> str:
     return _url('/patches', **{k: v for k, v in (params | changes).items() if v})
+
+
+def _predicate(arm: dict) -> str:
+    if arm.get('collection_error'):
+        return ''
+    expression = arm.get('predicate')
+    if expression:
+        label = 'Predicate' if _candidate(arm) else 'Diagnostic only'
+    else:
+        expression = arm.get('checkpoint_predicate')
+        label = 'Checkpoint only'
+    if not expression:
+        return ''
+    return f'<span>{label}</span><code>{_text(expression)}</code>'
 
 
 def _overview(results: list[_Result], params: dict, prefix: str) -> str:
@@ -152,50 +169,60 @@ def _overview(results: list[_Result], params: dict, prefix: str) -> str:
     for result in rows:
         url = _link(params, subject=result.subject)
         badge = 'Matched pair' if result.matched else 'Single' if 'single' in result.arms else ''
-        parts.append(f'<tr><th><a href="{url}">{escape(result.subject)}</a><small>{badge}</small></th>')
+        expressions = [_predicate(arm) for arm in result.arms.values()]
+        span = ' rowspan="2"' if any(expressions) else ''
+        parts.append(f'<tr><th{span}><a href="{url}">{escape(result.subject)}</a><small>{badge}</small></th>')
         for mode, arm in result.arms.items():
             tone = 'failed' if arm.get('collection_error') or arm['stage'] == 'failed' else ''
             if mode == 'single':
-                parts.append(f'<td colspan="10" class="{tone}"><a href="{url}">{_text(_status(arm))} · '
-                             f'{_text(arm.get("patch_format"))} · Native selector, not synthesis</a></td>')
+                parts.append(f'<td colspan="10" class="{tone}" data-arm="single"><a href="{url}">'
+                             f'<span>{_text(_status(arm))}</span> · <span>{_text(arm.get("patch_format"))}</span>'
+                             ' · Native selector, not synthesis</a></td>')
             else:
-                notes = [f'{arm[prefix + k]} {label}' for k, label in (
-                    ('candidate_other_crashes', 'other'), ('candidate_unknown', 'unknown')) if arm.get(prefix + k)]
-                parts.append(f'<td class="{tone}"><a href="{url}">{_text(_status(arm))}</a>'
+                other = arm.get(prefix + 'candidate_other_crashes')
+                unknown = arm.get(prefix + 'candidate_unknown')
+                notes = [f'{count} {label}' for count, label in ((other, 'other'), (unknown, 'unknown')) if count]
+                parts.append(f'<td class="{tone}" data-arm="{mode}" data-other="{_text(other)}" '
+                             f'data-unknown="{_text(unknown)}"><a href="{url}">{_text(_status(arm))}</a>'
                              f'<small>{" · ".join(notes)}</small></td>')
                 parts.extend(f'<td>{_measure(arm, prefix, key)[1]}</td>' for key in _RATES)
         parts.append('</tr>')
+        if span:
+            parts.append('<tr class="predicates">')
+            parts.extend(f'<td colspan="5">{expr}</td>' for expr in expressions)
+            parts.append('</tr>')
     if not rows:
         parts.append('<tr><td colspan="11" class="empty">No matching results.</td></tr>')
     return ''.join(parts) + '</tbody></table>'
 
 
 def _card(mode: str, arm: dict, params: dict) -> str:
-    pieces = [f'<article><h3>{mode.upper()} <span>{_text(_status(arm))}</span></h3>']
+    pieces = [f'<article><h3>{mode.upper()} <span data-field="Result">{_text(_status(arm))}</span></h3>']
     if arm.get('collection_error'):
         pieces.append(f'<p class="failed">{_text(arm["collection_error"])}</p>')
     elif not arm.get('mode'):
         pieces.append('<p>No saved result yet.</p>')
     else:
-        pieces.append(f'<p>{_text(arm.get("patch_format"))} · {_text(arm.get("patch_location"))} → '
+        pieces.append(f'<p data-field="Patch">{_text(arm.get("patch_format"))} · {_text(arm.get("patch_location"))} → '
                       f'{_text(arm.get("patch_destination"))}</p>')
         if mode == 'single':
-            pieces.append(f'<pre>{_text(arm.get("artifact_path"))}</pre>')
+            pieces.append(f'<pre data-field="Artifact">{_text(arm.get("artifact_path"))}</pre>')
             counts = arm.get('native') or {}
-            pieces.append('<p>Selector observations: ' + ' · '.join(
+            pieces.append('<p data-field="Selector observations">Selector observations: ' + ' · '.join(
                 f'{k} {_text(counts.get(k))}' for k in ('repaired', 'preserved', 'rejected', 'unavailable')) + '</p>')
         elif arm.get('predicate'):
-            pieces.append(f'<pre>{_text(arm["predicate"])}</pre>')
+            label = 'Predicate' if _candidate(arm) else 'Diagnostic only'
+            pieces.append(f'<pre data-field="{label}">{_text(arm["predicate"])}</pre>')
         if arm.get('checkpoint_predicate'):
             pieces.append(f'<p>Checkpoint only · {_text(arm.get("checkpoint_status"))}</p>'
-                          f'<pre>{_text(arm["checkpoint_predicate"])}</pre>')
+                          f'<pre data-field="Checkpoint only">{_text(arm["checkpoint_predicate"])}</pre>')
         facts = {'Run': arm.get('run'), 'Stage': arm['stage'], 'Runner': arm.get('lifecycle'),
                  'Round': arm.get('selected_round'),
                  'Synthesis': arm.get('synthesis_status'), 'Stop': arm.get('termination'),
                  'Publication': arm.get('publication_status'), 'Admission': arm.get('final_admission'),
                  'Target': arm.get('target_status'), 'Verified': arm.get('verified'),
                  'BinRadar': arm.get('binradar_verification'), 'FINAL observed': arm.get('final_observed')}
-        pieces.append('<div class="facts">' + ''.join(f'<span>{k}: <b>{_text(v)}</b></span>'
+        pieces.append('<div class="facts">' + ''.join(f'<span>{k}: <b data-field="{k}">{_text(v)}</b></span>'
                                                       for k, v in facts.items() if v is not None) + '</div>')
         if mode == 'single' or arm.get('candidate_total'):
             pieces.append(f'<a href="{_link(params, cases=mode)}">Inspect cases →</a>')
@@ -254,7 +281,8 @@ def _controls(monitor: Monitor, params: dict) -> str:
     if not subject:
         if monitor.manifest.get('cohorts'):
             options['cohort'] = {'': 'All cohorts', **{c: c.title() for c in monitor.manifest['cohorts']}}
-        options.update(filter=_FILTERS, sort=_SORTS, direction={'desc': 'High first', 'asc': 'Low first'})
+        options.update(selection=_SELECTIONS, filter=_FILTERS, sort=_SORTS,
+                       direction={'desc': 'High first', 'asc': 'Low first'})
     if 'cases' in params:
         options['outcome'] = _CASE_FILTERS
     controls = ''.join(f'<select name="{key}" aria-label="{key.title()}">{_options(choices, params.get(key, ""))}</select>'
@@ -269,15 +297,17 @@ def _controls(monitor: Monitor, params: dict) -> str:
 
 
 def patch_page(monitor: Monitor, cache: PatchCache, params: dict[str, str], *, fragment: bool) -> str:
-    allowed = {'run', 'subject', 'cases', 'page', 'domain', 'filter', 'cohort', 'q', 'sort', 'direction', 'outcome'}
+    allowed = {'run', 'subject', 'cases', 'page', 'domain', 'selection', 'filter', 'cohort', 'q', 'sort', 'direction', 'outcome'}
     if params.keys() - allowed:
         raise ValueError('Unknown patch view parameter.')
     frame = monitor.snapshot()
     subject = params.get('subject')
     detail = params.get('cases', '')
     domain = params.get('domain', 'all')
+    selection = params.setdefault('selection', 'hide')
     page = int(params.get('page', '0'))
     if (domain not in _DOMAINS or params.get('filter', 'all') not in _FILTERS or page < 0
+            or selection not in _SELECTIONS
             or params.get('sort', 'subject') not in _SORTS or params.get('outcome', 'all') not in _CASE_FILTERS
             or (detail and (not subject or detail not in (*MODES, 'single')))):
         raise ValueError('Invalid patch view or filter.')
@@ -295,7 +325,8 @@ def patch_page(monitor: Monitor, cache: PatchCache, params: dict[str, str], *, f
     else:
         query, cohort = params.get('q', '').casefold(), params.get('cohort', '')
         results = [_result(frame, r, cache) for r in frame.rows if query in r.subject.casefold()
-                   and (not cohort or r.subject.startswith(cohort + '/'))]
+                   and (not cohort or r.subject.startswith(cohort + '/'))
+                   and (selection == 'all' or _single(r) == (selection == 'single'))]
         loading = sum(r.loading for r in results)
         active = not frame.terminal
         title = f'Patch results · {len(results) - loading}/{len(results)} rows loaded'
@@ -305,10 +336,18 @@ def patch_page(monitor: Monitor, cache: PatchCache, params: dict[str, str], *, f
         refresh = _link(params)
         poll = f' hx-get="{refresh}" hx-trigger="every 2s" hx-target="#patch-results" hx-sync="#patch-results:drop"'
     badge = 'Reading saved results…' if loading else 'Saved observations'
-    output = f'<div id="summary" class="patch-title"{poll}><h2>{title}</h2><span>{badge}</span></div>{body}'
+    copy = 'Copy page TSV' if detail else 'Copy TSV'
+    output = f'''<div id="summary" class="patch-title"{poll}><h2>{title}</h2><span>{badge}</span>
+      <button type="button" id="copy-tsv" data-domain="{domain}" data-subject="{escape(subject or '')}"
+        data-mode="{detail}"{' disabled' if loading else ''}>{copy}</button></div>{body}'''
     if fragment:
         return output
-    return _header(monitor, patches=True) + f'''<main class="patches">{_controls(monitor, params)}
+    return _header(monitor, params['run'], patches=True) + f'''<main class="patches">{_controls(monitor, params)}
       <div id="patch-results">{output}</div>
-      <footer>Target removed includes other crashes. Branch match uses comparable normal-control vectors only.
+      <output id="copy-status" aria-live="polite"></output>
+      <dialog id="copy-manual"><p>Automatic copy unavailable. Press Ctrl+C or ⌘C, then paste into Sheets.</p>
+        <textarea aria-label="TSV results" readonly></textarea><form method="dialog"><button>Close</button></form>
+      </dialog>
+      <footer><div><b>Known outcomes</b> = (normal + target crashes + other crashes) / all cases, including unknowns.
+        This is not a pass rate.<br>Target removed includes other crashes. Branch match uses comparable normal-control vectors only.</div>
         <span>Observed cases · not FINAL verification</span></footer></main></body></html>'''

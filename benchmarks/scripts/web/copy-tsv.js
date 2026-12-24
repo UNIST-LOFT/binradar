@@ -1,0 +1,123 @@
+// Read the displayed snapshot on click, not a second (possibly newer) HTTP response.
+(() => {
+  const results = document.getElementById('patch-results');
+  const text = node => node?.textContent.trim() ?? '';
+
+  function field(value) {
+    // Keep each value in one cell. Treat formula-like names/predicates as text.
+    const s = String(value ?? '').replace(/[\t\r\n\0]+/g, ' ').trim();
+    return /^[=+@\-"']/.test(s) ? "'" + s : s;
+  }
+
+  function measure(cell) {
+    // Separate numeric support from the percentage: Sheets parses e.g. 3/4 as a date.
+    const support = cell.querySelector('small');
+    return support ? [text(cell.firstChild), ...text(support).split('/')] : [text(cell), '', ''];
+  }
+
+  function overview(table) {
+    const groups = Array.from(table.tHead.rows[0].cells).slice(1);
+    const rates = Array.from(table.tHead.rows[1].cells).slice(1, groups[0].colSpan).map(text);
+    const columns = ['Result', 'Predicate', 'Diagnostic only', 'Checkpoint only',
+      ...rates.flatMap(name => [name, name + ' count', name + ' total']), 'Other crashes', 'Unknown'];
+    const rows = [['Subject', ...groups.flatMap(group => columns.map(name => text(group) + ' ' + name)),
+      'Matched pair', 'Single result', 'Single format']];
+    for (const row of table.tBodies[0].rows) {
+      const subject = row.querySelector('th a');
+      if (!subject) continue; // Predicate continuation or empty-state row.
+      const values = [text(subject)];
+      const single = row.querySelector('[data-arm="single"]');
+      if (single) {
+        values.push(...Array(groups.length * columns.length).fill(''), '', ...Array.from(single.querySelectorAll('span'), text));
+      } else {
+        const extra = row.nextElementSibling;
+        for (const [i, result] of row.querySelectorAll('[data-arm]').entries()) {
+          const expression = extra?.matches('.predicates') ? extra.cells[i] : null;
+          const label = text(expression?.querySelector('span'));
+          const code = text(expression?.querySelector('code'));
+          values.push(text(result.querySelector('a')), ...columns.slice(1, 4).map(k => k === label ? code : ''));
+          let cell = result;
+          for (const rate of rates) {
+            cell = cell.nextElementSibling;
+            values.push(...measure(cell));
+          }
+          values.push(result.dataset.other, result.dataset.unknown);
+        }
+        values.push(text(row.querySelector('th small')), '', '');
+      }
+      rows.push(values);
+    }
+    return rows;
+  }
+
+  function comparison(table) {
+    const cards = [...results.querySelectorAll('article')];
+    const rows = [['Metric', ...cards.flatMap(card => {
+      const name = text(card.querySelector('h3').firstChild);
+      return [name, name + ' count', name + ' total'];
+    }), 'Δ']];
+    const fields = new Set(Array.from(results.querySelectorAll('[data-field]'), el => el.dataset.field));
+    for (const label of fields) {
+      const cells = cards.map(card => text(card.querySelector(`[data-field="${label}"]`)));
+      rows.push([label, ...cells.flatMap(s => [s, '', '']), '']);
+    }
+    if (table) {
+      for (const {cells} of table.tBodies[0].rows) {
+        rows.push([text(cells[0]), ...measure(cells[1]), ...measure(cells[2]), text(cells[3])]);
+      }
+    }
+    return rows;
+  }
+
+  function snapshot({subject, mode, domain}) {
+    const table = results.querySelector('table');
+    let rows;
+    if (mode) {
+      if (!table) return [];
+      rows = Array.from(table.rows).filter(row => !row.querySelector('.empty')).map(row => Array.from(row.cells, text));
+    } else {
+      rows = subject ? comparison(table) : overview(table);
+    }
+    const context = [document.querySelector('#filters [name=run]').value, text(document.getElementById('workdir')), domain];
+    const labels = ['Run', 'Workdir', 'Domain'];
+    if (subject) { labels.push('Subject'); context.push(subject); }
+    if (mode) { labels.push('Mode'); context.push(mode); }
+    return rows.map((row, i) => row.concat(i ? context : labels).map(field).join('\t'));
+  }
+
+  async function copy(tsv) {
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(tsv);
+        return true;
+      } catch (error) {
+        if (!(error instanceof DOMException)) throw error;
+      }
+    }
+    // LAN HTTP often has no Clipboard API. Keep the selection if automatic copy is denied.
+    const dialog = document.getElementById('copy-manual');
+    const area = dialog.querySelector('textarea');
+    area.value = tsv;
+    dialog.showModal();
+    area.select();
+    if (!document.execCommand?.('copy')) return false;
+    dialog.close();
+    return true;
+  }
+
+  const status = document.getElementById('copy-status');
+  let timeout;
+  results.addEventListener('click', async event => {
+    const button = event.target.closest('#copy-tsv');
+    if (!button) return;
+    const rows = snapshot(button.dataset);
+    clearTimeout(timeout);
+    status.textContent = '';
+    if (rows.length < 2) status.textContent = 'No rows to copy';
+    else if (await copy(rows.join('\n'))) {
+      const count = rows.length - 1;
+      status.textContent = `Copied ${count} ${count === 1 ? 'row' : 'rows'} as TSV`;
+    }
+    timeout = setTimeout(() => { status.textContent = ''; }, 3000);
+  });
+})();
