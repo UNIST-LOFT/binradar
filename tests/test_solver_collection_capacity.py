@@ -71,6 +71,71 @@ int main(int argc, char **argv)
         memset(&terminal, 0, sizeof(terminal));
     }
     queries[2] = terminal;
+    if (!strcmp(argv[1], "two-branches")) {
+        expressions[2] = expressions[0];
+        expressions[2].op1 = EXPR_CONST_OP(1);
+        expressions[2].op3 = EXPR_CONST_OP('B');
+        expressions[3] = expressions[1];
+        expressions[3].op1 = remote + 2;
+        expressions[3].op2 = EXPR_CONST_OP('B');
+        queries[2] = queries[1];
+        queries[2].query = remote + 3;
+        queries[2].address += 16;
+        terminal.address = 4 * sizeof(Expr);
+        queries[3] = terminal;
+    }
+    if (!strncmp(argv[1], "prefix-", 7)) {
+        const char *kind = argv[1] + 7;
+        expressions[2] = expressions[0];
+        expressions[2].op1 = EXPR_CONST_OP(1);
+        expressions[2].op3 = EXPR_CONST_OP('B');
+        /* Negating the last branch requires equal bytes. Constraints on the
+         * first byte must force the second to become A, not the reverse. */
+        expressions[3] = (Expr){.opkind = NE, .op1 = remote, .op2 = remote + 2,
+            .op3 = EXPR_CONST_OP(1), .op3_is_const = 1};
+        queries[2] = (Query){.query = remote + 3, .address = 0x401010,
+                             .args8 = {.arg0 = 1}};
+        expressions[4] = (Expr){.opkind = IS_CONST, .op1 = EXPR_CONST_OP('A')};
+        expressions[5] = (Expr){.opkind = ZEXT, .op1 = remote, .op2 = EXPR_CONST_OP(8)};
+        Expr *q = &expressions[1];
+        q->opkind = MODEL;
+        queries[1].model = MODEL_ATOI;
+        if (!strcmp(kind, "numeric") || !strcmp(kind, "strlen")) {
+            if (!strcmp(kind, "numeric")) {
+                q->op3 = EXPR_CONST_OP(PACK_1(1, 10));
+            } else {
+                queries[1].model = MODEL_STRLEN;
+                q->op2 = EXPR_CONST_OP(PACK_1(1, 1)); /* bounded, no NUL */
+            }
+            expressions[3] = (Expr){.opkind = EQ, .op1 = remote + 2,
+                .op2 = EXPR_CONST_OP('B'), .op3 = EXPR_CONST_OP(1),
+                .op2_is_const = 1, .op3_is_const = 1};
+        } else if (!strcmp(kind, "memcmp") || !strcmp(kind, "strcmp")) {
+            queries[1].model = !strcmp(kind, "memcmp") ? MODEL_MEMCMP : MODEL_STRCMP;
+            q->op2 = remote + 4;
+            q->op2_is_const = 0;
+            q->op3 = EXPR_CONST_OP(PACK_2(PACK_1(0, 1), 1));
+        } else if (!strcmp(kind, "memchr")) {
+            queries[1].model = MODEL_MEMCHR;
+            q->op2 = EXPR_CONST_OP(PACK_2(PACK_1(1, 1), 'A'));
+        } else if (!strcmp(kind, "slice")) {
+            queries[1].query = remote + 6;
+            expressions[6] = (Expr){.opkind = MEMORY_INPUT_SLICE_ACCESS,
+                .op1 = remote + 5, .op2 = EXPR_CONST_OP('A'), .op3 = EXPR_CONST_OP(MAX_INPUT_SIZE)};
+            expressions[7] = (Expr){.opkind = IS_SYMBOLIC,
+                .op1 = EXPR_CONST_OP(MAX_INPUT_SIZE), .op2 = EXPR_CONST_OP(1)};
+            expressions[8] = (Expr){.opkind = INPUT_SLICE, .op1 = EXPR_CONST_OP('A'),
+                .op2 = EXPR_CONST_OP('B'), .op3 = EXPR_CONST_OP(0)};
+        } else {
+            if (!strcmp(kind, "load")) q->opkind = SYMBOLIC_LOAD;
+            else if (!strcmp(kind, "store")) q->opkind = SYMBOLIC_STORE;
+            else if (!strcmp(kind, "concrete")) q->opkind = BINRADAR_CONCRETIZATION;
+            else return 4;
+            q->op1 = remote + 5;
+        }
+        terminal.address = 9 * sizeof(Expr);
+        queries[3] = terminal;
+    }
     if (!strcmp(argv[1], "unterminated")) {
         for (size_t i = 2; i < EXPR_QUERY_CAPACITY; ++i)
             queries[i] = queries[1];
@@ -88,20 +153,42 @@ int main(int argc, char **argv)
     return producer
 
 
-@pytest.mark.parametrize("mode,engine,boundary", [
-    ("original", "smt", "expr-capacity"),
-    ("reverse", "smt", "expr-capacity"),
-    ("binradar", "smt", "expr-capacity"),
-    ("original", "fuzzy", "expr-capacity"),
-    ("original", "smt", "complete"),
-    ("original", "smt", "unknown"),
-    ("original", "smt", "invalid-reason"),
-    ("original", "smt", "short-query-capacity"),
-    ("original", "smt", "invalid-expression"),
-    ("original", "smt", "unterminated"),
+@pytest.mark.parametrize("mode,engine,boundary,window", [
+    ("original", "smt", "expr-capacity", None),
+    ("reverse", "smt", "expr-capacity", None),
+    ("binradar", "smt", "expr-capacity", None),
+    ("original", "fuzzy", "expr-capacity", None),
+    ("original", "smt", "complete", None),
+    ("original", "smt", "unknown", None),
+    ("original", "smt", "invalid-reason", None),
+    ("original", "smt", "short-query-capacity", None),
+    ("original", "smt", "invalid-expression", None),
+    ("original", "smt", "unterminated", None),
+    ("binradar", "smt", "complete", (0, 0)),
+    ("binradar", "smt", "complete", (0, -1)),
+    ("binradar", "smt", "complete", (1, 0)),
+    ("binradar", "smt", "two-branches", (1, 1)),
+    ("binradar", "fuzzy", "two-branches", (1, 1)),
+    ("binradar", "smt", "two-branches", (2, 1)),
+    ("reverse", "smt", "two-branches", (2, 1)),
+    ("original", "smt", "two-branches", (2, 1)),
+    ("binradar", "smt", "two-branches", "missing"),
+    ("binradar", "smt", "two-branches", "malformed"),
+    ("binradar", "smt", "two-branches", (2, 0)),
+    ("binradar", "smt", "two-branches", (0, 2)),
+    ("binradar", "smt", "prefix-numeric", (0, 0)),
+    ("binradar", "smt", "prefix-numeric", (0, 1)),
+    ("binradar", "fuzzy", "prefix-numeric", (0, 1)),
+    ("reverse", "smt", "prefix-numeric", "malformed"),
+    *[("binradar", engine, "prefix-" + kind, (1, 1))
+      for engine in ("smt", "fuzzy")
+      for kind in ("numeric", "strlen", "memcmp", "strcmp", "memchr",
+                   "load", "store", "concrete", "slice")],
+    *[("binradar", "smt", "prefix-" + kind, (2, 1))
+      for kind in ("numeric", "strlen", "memcmp", "memchr", "slice")],
 ])
 def test_solver_retains_only_bounded_prefix(
-        tmp_path, collection_producer, mode, engine, boundary):
+        tmp_path, collection_producer, mode, engine, boundary, window):
     binary = ROOT / "solver" / "build" / f"solver-{engine}"
     if not binary.is_file():
         pytest.skip("built solver required for transport integration")
@@ -110,14 +197,25 @@ def test_solver_retains_only_bounded_prefix(
                 "BINRADAR_REVERSE_DIRECTED": "1" if mode == "reverse" else "0",
                 "SOLVER_TIMEOUT": "30000"})
     env.pop("BINRADAR_QUERY_WINDOW_FILE", None)
+    if window is not None:
+        window_path = tmp_path / "query-window.sbsv"
+        env["BINRADAR_QUERY_WINDOW_FILE"] = str(window_path)
+        if window == "malformed":
+            window_path.write_text("[query-window] [start bad] [end 1]\n")
+        elif window != "missing":
+            window_path.write_text(f"[query-window] [start {window[0]}] [end {window[1]}]\n")
     manager = binradar_runtime.SharedMemoryManager(env)
     manager.assign_random_keys()
     manager._assign_random_key("MUTATION_REQ_SHM_KEY")
     testcase = tmp_path / "input"
-    testcase.write_bytes(b"A")
+    paired = boundary == "two-branches" or boundary.startswith("prefix-")
+    seed = b"AB" if paired else b"A"
+    testcase.write_bytes(seed)
     output = tmp_path / "cases"
     output.mkdir()
     command = [str(binary), "-i", str(testcase), "-o", str(output)]
+    if boundary == "prefix-slice":
+        command.append("-a")
     for flag, name in (("-b", "branches"), ("-c", "context"), ("-m", "memory")):
         path = tmp_path / name
         path.write_bytes(b"")
@@ -133,17 +231,42 @@ def test_solver_retains_only_bounded_prefix(
             process.send_signal(signal.SIGUSR1)
         data, _ = process.communicate(timeout=45)
         log = data.decode(errors="replace")
-        if boundary in {"invalid-reason", "short-query-capacity",
-                        "invalid-expression", "unterminated"}:
+        invalid_window = mode == "binradar" and window in ("malformed", (2, 0), (0, 2))
+        if invalid_window or boundary in {"invalid-reason", "short-query-capacity",
+                                         "invalid-expression", "unterminated"}:
             assert process.returncode != 0, log
             assert not list(output.glob("test_case_*.dat")), log
             assert "[processed-prefix]" not in log
         else:
             assert process.returncode == 0, log
-            reason = "none" if boundary == "complete" else boundary
-            assert f"[incomplete {int(boundary != 'complete')}] [reason {reason}]" in log
-            cases = [path.read_bytes() for path in output.glob("test_case_*.dat")]
-            assert cases and all(len(case) == 1 and case != b"A" for case in cases), log
+            complete = boundary == "complete" or paired
+            reason = "none" if complete else boundary
+            assert f"[incomplete {int(not complete)}] [reason {reason}]" in log
+            outputs = {path.name: path.read_bytes() for path in output.glob("test_case_*.dat")}
+            cases = list(outputs.values())
+            if mode == "binradar" and isinstance(window, tuple) and window[1] < window[0]:
+                assert not cases, log
+            elif boundary.startswith("prefix-") and mode == "binradar":
+                model = [data for name, data in outputs.items() if name.startswith("test_case_binradar_0_")]
+                suffix = [data for name, data in outputs.items() if name.startswith("test_case_binradar_1_")]
+                if window[0] == 0:
+                    assert b"0B" in model and all(len(data) == 2 and data[1:] == b"B" for data in model), log
+                else:
+                    assert not model, log
+                if window[1] == 0:
+                    assert not suffix, log
+                elif boundary in ("prefix-numeric", "prefix-strlen"):
+                    assert len(suffix) == 1 and suffix[0][:1] == b"A" and suffix[0] != seed, log
+                else:
+                    assert suffix == [b"AA"], log
+            else:
+                assert cases and all(len(case) == len(seed) and case != seed for case in cases), log
+                if mode == "binradar" and window == (1, 1):
+                    assert all(case[0] == ord("A") and case[1] != ord("B") for case in cases), log
+                elif boundary == "two-branches":
+                    assert any(case[0] != ord("A") for case in cases), log
+            if window is not None:
+                assert log.count("[solver] [query-window]") == (mode == "binradar"), log
     finally:
         if process is not None and process.poll() is None:
             process.kill()

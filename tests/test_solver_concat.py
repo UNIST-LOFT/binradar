@@ -18,6 +18,7 @@ def test_concat_slices_and_model_constraints(tmp_path):
     binary = tmp_path / "solver-concat"
     subprocess.run([
         "cc", "-std=gnu11", "-ffunction-sections", "-fdata-sections",
+        "-I", str(root / "solver/fuzzy-sat/fuzzolic-z3/src/api"),
         "-Wl,--gc-sections", str(Path(__file__).with_suffix(".c")),
         f"-Wl,-rpath,{z3}", f"-L{z3}", "-lz3", *shlex.split(glib), "-o", str(binary),
     ], check=True, timeout=20)

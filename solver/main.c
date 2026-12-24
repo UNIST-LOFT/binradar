@@ -1,4 +1,5 @@
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <sys/ipc.h>
 #include <sys/shm.h>
@@ -183,7 +184,7 @@ enum query_range_mode {
     QUERY_IGNORE = 3,
 };
 static enum query_range_mode get_query_range_mode(ssize_t idx) {
-    if (idx < 0 || query_start_idx < 0 || query_end_idx < 0) {
+    if (idx < 0 || query_start_idx < 0) {
         return QUERY_DEFAULT;
     } else if (idx < query_start_idx) {
         return QUERY_ADD_DEP;
@@ -335,28 +336,18 @@ static inline void add_deps_to_solver_upto(GHashTable* inputs, Z3_solver solver,
 
 static int load_query_window_config(void)
 {
-    static int warned_missing_env = 0;
-    static int warned_open_fail = 0;
-
+    query_start_idx = query_end_idx = -1;
     const char* path = getenv("BINRADAR_QUERY_WINDOW_FILE");
-    if (!path || !path[0]) {
-        if (!warned_missing_env) {
-            fprintf(stderr, "[solver] [query-window] BINRADAR_QUERY_WINDOW_FILE is not set. query-window config disabled.\n");
-            warned_missing_env = 1;
-        }
-        return 0;
-    }
-    warned_missing_env = 0;
+    if (!path || !path[0]) return 0;
 
     FILE* fp = fopen(path, "r");
     if (!fp) {
-        if (!warned_open_fail) {
-            fprintf(stderr, "[solver] [query-window] query-window file is not ready yet: %s\n", path);
-            warned_open_fail = 1;
-        }
-        return 0;
+        int error = errno;
+        fprintf(stderr, "[solver] [query-window] %s: %s\n", path, strerror(error));
+        /* A pre-entry capacity stop has no window. Other failures must not
+         * silently turn a restricted collection into an unrestricted one. */
+        return error == ENOENT ? 0 : -1;
     }
-    warned_open_fail = 0;
 
     sbsv_parser *parser = sbsv_parser_new(SBSV_PARSER_DEFAULT);
     sbsv_parser_add_schema(parser, "[query-window] [start: int] [end: int]");
@@ -364,7 +355,7 @@ static int load_query_window_config(void)
         fclose(fp);
         fprintf(stderr, "[solver] [query-window] failed to load query window config from %s \n- %s\n", path, sbsv_parser_last_error(parser));
         sbsv_parser_free(parser);
-        return 0;
+        return -1;
     }
 
     const sbsv_row** rows = NULL;
@@ -376,9 +367,14 @@ static int load_query_window_config(void)
     if (valid) {
         // Get most recent row
         const sbsv_row* row = rows[num_rows - 1];
-        int64_t start = sbsv_row_get_int(row, "start", &valid);
-        int64_t end = sbsv_row_get_int(row, "end", &valid);
-        if (valid && start >= 0 && end > start) {
+        int valid_start = 0, valid_end = 0;
+        int64_t start = sbsv_row_get_int(row, "start", &valid_start);
+        int64_t end = sbsv_row_get_int(row, "end", &valid_end);
+        valid = valid_start && valid_end;
+        /* Query ordinals exclude the handshake slot. An inclusive end of
+         * start - 1 is an empty suffix, not an unrestricted collection. */
+        if (valid && start >= 0 && end >= start - 1 &&
+            end < (int64_t)collection_query_count) {
             query_start_idx = start;
             query_end_idx = end;
         } else {
@@ -393,7 +389,7 @@ static int load_query_window_config(void)
     sbsv_free_row_ref_array(rows);
     sbsv_parser_free(parser);
     fclose(fp);
-    return valid ? 1 : 0;
+    return valid ? 1 : -1;
 }
 
 static uint32_t hash_u32(uint32_t x) {
@@ -672,48 +668,43 @@ static inline void update_and_add_deps_to_solver(GHashTable* inputs,
     gpointer       key, value;
     gboolean       res;
 
-    GHashTable* to_be_deallocated = f_hash_table_new(NULL, NULL);
-    Dependency* current           = NULL;
-
+    Dependency* current = NULL;
+    /* Inputs are the expression's borrowed set. Each component owns its own
+     * sets, so only new or moved keys need a graph update. Redirecting them
+     * immediately also handles later keys from the same merged component. */
     g_hash_table_iter_init(&iter, inputs);
-    while (g_hash_table_iter_next(&iter, &key, &value)) {
-
-        // printf("Checking deps for input %lu\n", (size_t)key);
-
-        size_t      input_idx = (size_t)key;
-        Dependency* dep       = dependency_graph[input_idx];
-        if (dep && dep == current) {
-            continue;
-        } else if (current == NULL) {
-            if (dep) {
-                current = dep;
-            } else {
-                current         = malloc(sizeof(Dependency));
+    while (g_hash_table_iter_next(&iter, &key, NULL)) {
+        Dependency* dep = dependency_graph[(size_t)key];
+        if (!dep) {
+            if (!current) {
+                current = malloc(sizeof(*current));
                 current->inputs = f_hash_table_new(NULL, NULL);
-                current->exprs  = f_hash_table_new(NULL, NULL);
-                res             = g_hash_table_add(current->inputs, key);
-                assert(res == TRUE);
+                current->exprs = f_hash_table_new(NULL, NULL);
             }
-        } else if (dep == NULL) {
             g_hash_table_add(current->inputs, key);
-        } else if (g_hash_table_contains(to_be_deallocated, dep) == TRUE) {
-            assert(dep && current && dep != current);
-            // already merged into current
-        } else {
-            // we have to merge current and dep
-            assert(dep && current && dep != current);
-            // merge inputs
-            g_hash_table_iter_init(&iter2, dep->inputs);
-            while (g_hash_table_iter_next(&iter2, &key, &value)) {
-                g_hash_table_add(current->inputs, key);
+            dependency_graph[(size_t)key] = current;
+        } else if (!current) {
+            current = dep;
+        } else if (dep != current) {
+            /* Merge the smaller component into the larger one. */
+            if ((size_t)g_hash_table_size(dep->inputs) + g_hash_table_size(dep->exprs) >
+                (size_t)g_hash_table_size(current->inputs) + g_hash_table_size(current->exprs)) {
+                Dependency* tmp = current;
+                current = dep;
+                dep = tmp;
             }
-            // merge exprs
+            g_hash_table_iter_init(&iter2, dep->inputs);
+            while (g_hash_table_iter_next(&iter2, &key, NULL)) {
+                g_hash_table_add(current->inputs, key);
+                dependency_graph[(size_t)key] = current;
+            }
             g_hash_table_iter_init(&iter2, dep->exprs);
-            while (g_hash_table_iter_next(&iter2, &key, &value)) {
+            while (g_hash_table_iter_next(&iter2, &key, NULL)) {
                 g_hash_table_add(current->exprs, key);
             }
-            // deallocate later
-            g_hash_table_add(to_be_deallocated, dep);
+            f_hash_table_destroy(dep->inputs);
+            f_hash_table_destroy(dep->exprs);
+            free(dep);
         }
     }
 
@@ -764,73 +755,55 @@ static inline void update_and_add_deps_to_solver(GHashTable* inputs,
     res = g_hash_table_add(current->exprs, (gpointer)query_idx);
     assert(res == TRUE);
 
-    // update dependency graph for each input in current
-    g_hash_table_iter_init(&iter, current->inputs);
-    while (g_hash_table_iter_next(&iter, &key, &value)) {
-        size_t input_idx            = (size_t)key;
-        dependency_graph[input_idx] = current;
-        // printf("Update dep list for input %lu\n", input_idx);
-    }
-
-    // housekeeping
-    g_hash_table_iter_init(&iter, to_be_deallocated);
-    while (g_hash_table_iter_next(&iter, &key, &value)) {
-        Dependency* dep = (Dependency*)key;
-        f_hash_table_destroy(dep->inputs);
-        f_hash_table_destroy(dep->exprs);
-        free(dep);
-    }
-    f_hash_table_destroy(to_be_deallocated);
-
 #if CHECK_SAT_PI
     check_pi(inputs, query_idx);
 #endif
 }
 
-static inline void add_deps_to_solver(GHashTable* inputs, Z3_solver solver, int skip_expr)
+/* Registration puts each query in one component. Multiple requested inputs
+ * can name it, but its constraints must only be traversed once. The common
+ * single-component case needs no scratch table. */
+static inline Z3_ast visit_dependencies(GHashTable* inputs, Z3_solver solver,
+                                        int skip_expr)
 {
-    GHashTableIter iter, iter2;
-    gpointer       key, value;
-    gboolean       res;
-
-    GHashTable* added_exprs = f_hash_table_new(NULL, NULL);
-
-    g_hash_table_iter_init(&iter, inputs);
-    while (g_hash_table_iter_next(&iter, &key, &value)) {
-        size_t      input_idx = (size_t)key;
-        Dependency* dep       = dependency_graph[input_idx];
-
-        // printf("Input: %lu\n", input_idx);
-
-        if (!dep) {
-            continue;
+    GHashTableIter it, exprs;
+    gpointer key;
+    Dependency* first = NULL;
+    GHashTable* others = NULL;
+    Z3_ast result = NULL;
+    g_hash_table_iter_init(&it, inputs);
+    while (g_hash_table_iter_next(&it, &key, NULL)) {
+        Dependency* dep = dependency_graph[(size_t)key];
+        if (!dep || dep == first) continue;
+        if (!first) {
+            first = dep;
+        } else {
+            if (!others) others = f_hash_table_new(NULL, NULL);
+            if (!g_hash_table_add(others, dep)) continue;
         }
-#if 0
-        g_hash_table_iter_init(&iter2, dep->inputs);
-        while (g_hash_table_iter_next(&iter2, &key, &value)) {
-            printf("Input 2: %lu\n", key);
-        }
-#endif
-        g_hash_table_iter_init(&iter2, dep->exprs);
-        while (g_hash_table_iter_next(&iter2, &key, &value)) {
-            // ToDo: can we remove this check?
-            if (g_hash_table_contains(added_exprs, key) != TRUE) {
-                g_hash_table_add(added_exprs, key);
-                size_t query_dep_idx = (size_t)key;
-                if (query_dep_idx >= EXPR_QUERY_CAPACITY) {
-                    continue;
-                }
-                if (skip_expr == query_dep_idx) {
-                    continue;
-                }
-                assert(z3_ast_exprs[checked_query_ast_index(query_dep_idx)]);
-                Z3_solver_assert(smt_solver.ctx, solver,
-                                 z3_ast_exprs[checked_query_ast_index(query_dep_idx)]);
+        g_hash_table_iter_init(&exprs, dep->exprs);
+        while (g_hash_table_iter_next(&exprs, &key, NULL)) {
+            size_t idx = checked_query_ast_index((size_t)key);
+            if (skip_expr == (int)idx) continue;
+            Z3_ast constraint = z3_ast_exprs[idx];
+            assert(constraint);
+            if (solver) {
+                Z3_solver_assert(smt_solver.ctx, solver, constraint);
+            } else if (result) {
+                Z3_ast args[] = {result, constraint};
+                result = Z3_mk_and(smt_solver.ctx, 2, args);
+            } else {
+                result = constraint;
             }
         }
     }
+    if (others) f_hash_table_destroy(others);
+    return result;
+}
 
-    f_hash_table_destroy(added_exprs);
+static inline void add_deps_to_solver(GHashTable* inputs, Z3_solver solver, int skip_expr)
+{
+    visit_dependencies(inputs, solver, skip_expr);
 }
 
 static inline void add_deps_to_solver_upto(GHashTable* inputs, Z3_solver solver,
@@ -873,77 +846,8 @@ static inline void add_deps_to_solver_upto(GHashTable* inputs, Z3_solver solver,
 
 static inline Z3_ast get_deps(GHashTable* inputs)
 {
-    assert(inputs);
-    Z3_ast r = NULL;
-
-    GHashTableIter iter, iter2;
-    gpointer       key, value;
-    gboolean       res;
-
-    GHashTable* added_exprs = f_hash_table_new(NULL, NULL);
-#if 0
-    GHashTable* added_inputs = g_hash_table_new(NULL, NULL);
-#endif
-    g_hash_table_iter_init(&iter, inputs);
-    while (g_hash_table_iter_next(&iter, &key, &value)) {
-        size_t      input_idx = (size_t)key;
-        Dependency* dep       = dependency_graph[input_idx];
-
-        // printf("DEPS: Input_%lu\n", input_idx);
-
-        if (!dep) {
-            continue;
-        }
-#if 0
-        g_hash_table_iter_init(&iter2, dep->inputs);
-        while (g_hash_table_iter_next(&iter2, &key, &value)) {
-            g_hash_table_add(added_inputs, key);
-        }
-#endif
-        g_hash_table_iter_init(&iter2, dep->exprs);
-        while (g_hash_table_iter_next(&iter2, &key, &value)) {
-            // ToDo: can we remove this check?
-            if (g_hash_table_contains(added_exprs, key) != TRUE) {
-                g_hash_table_add(added_exprs, key);
-                size_t query_dep_idx = (size_t)key;
-                if (query_dep_idx >= EXPR_QUERY_CAPACITY) {
-                    continue;
-                }
-                assert(z3_ast_exprs[checked_query_ast_index(query_dep_idx)]);
-#if 0
-                for (size_t i = 0; i < testcase.size; i++) {
-                    eval_data[i] = testcase.data[i];
-                }
-                uintptr_t solution = conc_query_eval_value(smt_solver.ctx, z3_ast_exprs[checked_query_ast_index(query_dep_idx)], eval_data,
-                                                    symbols_sizes, symbols_count, NULL);
-                if (solution == 0) {
-                    printf("Expr id=%lu is UNSAT\n", query_dep_idx);
-                    ABORT();
-                }
-#endif
-                if (!r) {
-                    r = z3_ast_exprs[checked_query_ast_index(query_dep_idx)];
-                } else {
-                    Z3_ast args[2] = {r, z3_ast_exprs[checked_query_ast_index(query_dep_idx)]};
-                    r              = Z3_mk_and(smt_solver.ctx, 2, args);
-                }
-            }
-        }
-    }
-
-    if (r == NULL) {
-        r = Z3_mk_true(smt_solver.ctx);
-    }
-#if 0
-    g_hash_table_iter_init(&iter2, added_inputs);
-    while (g_hash_table_iter_next(&iter2, &key, &value)) {
-        g_hash_table_add(inputs, key);
-    }
-
-    g_hash_table_destroy(added_inputs);
-#endif
-    f_hash_table_destroy(added_exprs);
-    return r;
+    Z3_ast deps = visit_dependencies(inputs, NULL, -1);
+    return deps ? deps : Z3_mk_true(smt_solver.ctx);
 }
 
 static inline Z3_ast get_deps_upto(GHashTable* inputs, ssize_t max_query_idx,
@@ -1092,6 +996,20 @@ static void atomic_output_publish(FILE* fp,
     }
 }
 
+/* Ordinary and model inputs are packed bytes. Concrete evaluator results
+ * instead expose the low byte of each machine-word slot. */
+static void write_testcase_span(FILE *fp, const void *bytes, size_t count,
+                                size_t stride)
+{
+    if (!count) return;
+    const uint8_t *data = bytes;
+    if (stride == 1) {
+        fwrite(data, 1, count, fp);
+    } else {
+        for (size_t i = 0; i < count; ++i) fputc(data[i * stride], fp);
+    }
+}
+
 static void perform_mutations(size_t idx,
                               size_t sub_idx,
                               const char* data,
@@ -1141,25 +1059,25 @@ static void perform_mutations(size_t idx,
                 break;
             }
             case REPLACE: {
-                for (size_t i = 0; i < (size + 1) * stride; i += stride) {
-                    if (i / stride == mutations[mutation_count].offset) {
-                        for (size_t k = 0; k < mutations[mutation_count].len; k++) {
-                            Z3_ast byte = Z3_mk_extract(smt_solver.ctx,
-                                                                8 * (k + 1) - 1, 8 * k,
-                                                                mutations[mutation_count].data);
-                            // print_z3_ast(byte);
-                            uint8_t value = conc_query_eval_value(smt_solver.ctx, byte, eval_data,
-                                                                symbols_sizes, symbols_count, NULL);
-                            fwrite(&value, sizeof(char), 1, fp);
+                const TestcaseMutation *edit = &mutations[mutation_count];
+                size_t pos = MIN(edit->offset, size);
+                write_testcase_span(fp, data, pos, stride);
+                if (edit->offset <= size) {
+                    if (edit->len && data != (const char *)eval_data) {
+                        for (size_t i = 0; i < size && i < MAX_INPUTS_EXPRS; ++i) {
+                            eval_data[i] = (uint8_t)data[i * stride];
                         }
-                        i += mutations[mutation_count].len * stride;
-                        continue;
                     }
-                    if (i < size * stride) {
-                        uint8_t byte = data[i];
-                        fwrite(&byte, sizeof(char), 1, fp);
+                    for (size_t k = 0; k < edit->len; k++) {
+                        Z3_ast byte = Z3_mk_extract(smt_solver.ctx, 8 * k + 7,
+                                                   8 * k, edit->data);
+                        uint8_t value = conc_query_eval_value(smt_solver.ctx, byte,
+                            eval_data, symbols_sizes, symbols_count, NULL);
+                        fwrite(&value, 1, 1, fp);
                     }
+                    pos += MIN(edit->len, size - pos);
                 }
+                write_testcase_span(fp, data + pos * stride, size - pos, stride);
                 break;
             }
             case EXTEND:
@@ -1226,14 +1144,10 @@ static void smt_dump_solution(Z3_context ctx, Z3_model m, size_t idx,
     SAYF("Dumping solution into %s\n", testcase_name);
 #endif
 
-    Testcase last_testcase;
-    last_testcase.data = NULL;
-    last_testcase.size = 0;
-    if (mutations[0].type != NO_MUTATION) {
-        last_testcase.data = malloc(testcase.size);
-        memcpy(last_testcase.data, testcase.data, testcase.size);
-        last_testcase.size = testcase.size;
-    }
+    /* Every byte is produced below. Only a model with pending edits needs a
+     * second view of the solution after the ordinary file is published. */
+    uint8_t *solution_bytes = mutations[0].type != NO_MUTATION
+        ? g_malloc(input_size) : NULL;
 
     char    var_name[128];
     Z3_sort bv_sort = Z3_mk_bv_sort(ctx, 8);
@@ -1271,14 +1185,14 @@ static void smt_dump_solution(Z3_context ctx, Z3_model m, size_t idx,
             // printf("Input slice is not used by the formula\n");
             solution_byte = i < testcase.size ? testcase.data[i] : 0;
         }
-        if (last_testcase.data) {
-            last_testcase.data[i] = solution_byte;
-        }
+        if (solution_bytes) solution_bytes[i] = solution_byte;
         fwrite(&solution_byte, sizeof(char), 1, fp);
     }
     atomic_output_publish(fp, partial_name, testcase_name);
-    //
-    perform_mutations(idx, sub_idx, last_testcase.data, testcase.size, 1);
+    if (solution_bytes) {
+        perform_mutations(idx, sub_idx, (const char *)solution_bytes, input_size, 1);
+        g_free(solution_bytes);
+    }
 }
 
 static void smt_dump_testcase(const uint8_t* data, size_t size, size_t stride,
@@ -1296,15 +1210,7 @@ static void smt_dump_testcase(const uint8_t* data, size_t size, size_t stride,
     char partial_name[sizeof(testcase_name) + sizeof(BINRADAR_PART_SUFFIX)];
     FILE* fp = atomic_output_open(
         testcase_name, partial_name, sizeof(partial_name));
-    for (size_t i = 0; i < size * stride; i += stride) {
-        uint8_t byte = data[i];
-#if 0
-        if (byte != testcase.data[i / stride]) {
-            printf("Solution[%ld]: 0x%x\n", i / stride, byte);
-        }
-#endif
-        fwrite(&byte, sizeof(char), 1, fp);
-    }
+    write_testcase_span(fp, data, size, stride);
     atomic_output_publish(fp, partial_name, testcase_name);
     //
     perform_mutations(idx, sub_idx, data, size, stride);
@@ -5821,7 +5727,7 @@ static inline int smt_check(Query* q, Z3_ast query, GHashTable* inputs,
 #endif
 }
 
-static void smt_branch_query(Query* q)
+static void smt_branch_query(Query* q, enum query_range_mode range)
 {
 #if 0
     smt_stats(smt_solver.solver);
@@ -5861,7 +5767,11 @@ static void smt_branch_query(Query* q)
 #if 0
     get_inputs_expr(z3_query);
 #endif
-    Z3_ast z3_neg_query = Z3_mk_not(smt_solver.ctx, z3_query); // invert branch
+    if (range == QUERY_ADD_DEP) {
+        update_and_add_deps_to_solver(inputs, GET_QUERY_IDX(q), NULL, NULL);
+        smt_notify_fuzzy_constraint(z3_query);
+        return;
+    }
 
 #if 0
     Z3_set_ast_print_mode(smt_solver.ctx, Z3_PRINT_LOW_LEVEL);
@@ -5907,7 +5817,7 @@ static void smt_branch_query(Query* q)
                                                      q->args8.arg1)) {
             ReverseCandidate candidate = {
                 .query = q,
-                .alternate = z3_neg_query,
+                .alternate = Z3_mk_not(smt_solver.ctx, z3_query),
                 .inputs = inputs,
             };
             g_array_append_val(reverse_candidates, candidate);
@@ -5922,22 +5832,10 @@ static void smt_branch_query(Query* q)
         return;
     }
 
-    uintptr_t query_idx = GET_QUERY_IDX(q);
-    if (has_real_inputs && query_start_idx >= 0 && current_query_mode == QUERY_MODE_BINRADAR) {
-        switch (get_query_range_mode(query_idx)) {
-            case QUERY_DEFAULT:
-                break;
-            case QUERY_ADD_DEP:
-                // update_and_add_deps_to_solver(inputs, query_idx, NULL, NULL);
-                break;
-            case QUERY_NEGATE: {
-                smt_check(q, z3_neg_query, inputs, 2);
-                smt_notify_fuzzy_constraint(z3_query);
-                return;
-            }
-            case QUERY_IGNORE:
-                return;
-        }
+    if (has_real_inputs && range == QUERY_NEGATE) {
+        smt_check(q, Z3_mk_not(smt_solver.ctx, z3_query), inputs, 2);
+        smt_notify_fuzzy_constraint(z3_query);
+        return;
     }
 
     if (has_real_inputs) {
@@ -6029,7 +5927,8 @@ static void smt_branch_query(Query* q)
             // print_z3_ast(z3_neg_query);
             // print_z3_original(z3_neg_query);
             // print_expr(q->query);
-            smt_check(q, z3_neg_query, inputs, config.optimistic_solving);
+            smt_check(q, Z3_mk_not(smt_solver.ctx, z3_query), inputs,
+                      config.optimistic_solving);
         } else {
 #if 0
             printf("Branch (addr=%lx id=%lu) is not interesting. Skipping it.\n", 
@@ -6629,7 +6528,7 @@ static Z3_ast get_input_from_slice_array(uintptr_t addr, size_t size,
     return z3_expr;
 }
 
-static void smt_slice_query(Query* q)
+static void smt_slice_query(Query* q, bool emit_addresses)
 {
     Expr*     addr_expr = q->query->op1;
     uintptr_t addr_conc = CONST(q->query->op2);
@@ -6720,7 +6619,7 @@ static void smt_slice_query(Query* q)
             }
             assert(slices_count > 0);
 
-            if (config.address_reasoning) {
+            if (emit_addresses) {
                 for (size_t i = 0; i < slices_count; i++) {
                     uintptr_t ss = CONST(slices_addrs[i]->op1);
                     uintptr_t se = CONST(slices_addrs[i]->op1) + SLICE_SIZE - s_load_size;
@@ -6746,18 +6645,18 @@ static void smt_slice_query(Query* q)
     GHashTable* conc_addrs = f_hash_table_new(NULL, NULL);
     g_hash_table_add(conc_addrs, (gpointer)addr_conc);
     int r = 0;
-    if (inputs && (config.memory_slice_reasoning || config.address_reasoning)) {
+    if (inputs && (config.memory_slice_reasoning || emit_addresses)) {
         struct timespec start, end;
         get_time(&start);
 #if ADDRESS_REASONING == FUZZ_INTERESTING
         r = fuzz_query_eval(inputs, z3_addr, conc_addrs,
-                config.address_reasoning ? GET_QUERY_IDX(q) : -1,
+                emit_addresses ? GET_QUERY_IDX(q) : -1,
                 slice_start, slice_end);
 #elif ADDRESS_REASONING == SMT_SOLVE_ALL
         r = smt_all_solutions(inputs, z3_addr, conc_addrs, addr_conc);
 #elif ADDRESS_REASONING == FUZZ_GD
         r = gd_solutions(inputs, z3_addr, conc_addrs, addr_conc,
-                config.address_reasoning ? GET_QUERY_IDX(q) : -1,
+                emit_addresses ? GET_QUERY_IDX(q) : -1,
                 slice_start, slice_end);
 #elif
 #error "Not yet implemented"
@@ -6981,7 +6880,7 @@ static void smt_slice_query(Query* q)
 }
 
 static int count_addr_testcase = 0;
-static void smt_expr_query(Query* q, OPKIND opkind)
+static void smt_expr_query(Query* q, OPKIND opkind, enum query_range_mode range)
 {
 #if 0
     SAYF("\nTranslating %s %lu (0x%lx) to Z3...\n", opkind_to_str(opkind),
@@ -7036,13 +6935,14 @@ static void smt_expr_query(Query* q, OPKIND opkind)
 
     uintptr_t solution = (uintptr_t)q->query->op2;
 
-    if (reverse_directed_lowering) {
+    if (reverse_directed_lowering || range == QUERY_ADD_DEP) {
         if (opkind == SYMBOLIC_LOAD || opkind == SYMBOLIC_STORE) {
             Z3_ast c = Z3_mk_eq(smt_solver.ctx, z3_query,
                                 smt_new_const(solution,
                                               sizeof(uintptr_t) * 8));
             z3_ast_exprs[checked_query_ast_index(GET_QUERY_IDX(q))] = c;
             update_and_add_deps_to_solver(inputs, GET_QUERY_IDX(q), NULL, NULL);
+            if (!reverse_directed_lowering) smt_notify_fuzzy_constraint(c);
         }
         return;
     }
@@ -7054,7 +6954,7 @@ static void smt_expr_query(Query* q, OPKIND opkind)
     }
 #endif
     if (current_query_mode == QUERY_MODE_BINRADAR) {
-        switch (get_query_range_mode(GET_QUERY_IDX(q))) {
+        switch (range) {
         case QUERY_DEFAULT:
             break;
         case QUERY_ADD_DEP:
@@ -7192,7 +7092,7 @@ static inline uint64_t u64_mask_bits(size_t n_bits)
     return (1ULL << n_bits) - 1ULL;
 }
 
-static void smt_binradar_concr_query(Query* q)
+static void smt_binradar_concr_query(Query* q, enum query_range_mode range)
 {
     GHashTable* inputs = NULL;
     Z3_ast memory_expr = smt_query_to_z3_wrapper(q->query->op1, 0, 0, &inputs);
@@ -7228,7 +7128,7 @@ static void smt_binradar_concr_query(Query* q)
     Z3_ast c = Z3_mk_eq(smt_solver.ctx, memory_expr,
                         smt_new_const(concrete_val, expr_n_bits));
 
-    if (reverse_directed_lowering) {
+    if (reverse_directed_lowering || range == QUERY_ADD_DEP) {
         z3_ast_exprs[checked_query_ast_index(GET_QUERY_IDX(q))] = c;
         update_and_add_deps_to_solver(inputs, GET_QUERY_IDX(q), NULL, NULL);
         smt_notify_fuzzy_constraint(c);
@@ -7237,7 +7137,7 @@ static void smt_binradar_concr_query(Query* q)
 
     if (current_query_mode == QUERY_MODE_BINRADAR) {
         // Negate the check for BINRADAR mode to find out-of-bounds accesses.
-        switch (get_query_range_mode(GET_QUERY_IDX(q))) {
+        switch (range) {
             case QUERY_DEFAULT:
                 break;
             case QUERY_ADD_DEP:
@@ -7254,7 +7154,7 @@ static void smt_binradar_concr_query(Query* q)
 
 }
 
-static void smt_binradar_heap_bound_check(Query* q)
+static void smt_binradar_heap_bound_check(Query* q, enum query_range_mode range)
 {
     GHashTable* inputs = NULL;
     Z3_ast offset_expr = smt_query_to_z3_wrapper(q->query->op1, 0, 0, &inputs);
@@ -7273,21 +7173,26 @@ static void smt_binradar_heap_bound_check(Query* q)
     }
     if (current_query_mode == QUERY_MODE_BINRADAR) {
         // Negate the check for BINRADAR mode to find out-of-bounds accesses.
-        switch (get_query_range_mode(GET_QUERY_IDX(q))) {
+        switch (range) {
             case QUERY_DEFAULT:
                 break;
             case QUERY_ADD_DEP:
                 break;
             case QUERY_NEGATE: {
-                Z3_ast may_crash = Z3_mk_not(smt_solver.ctx, check);
-                smt_check(q, may_crash, inputs, 2);
+                if (inputs) {
+                    Z3_ast may_crash = Z3_mk_not(smt_solver.ctx, check);
+                    smt_check(q, may_crash, inputs, 2);
+                }
                 return;
             }
             case QUERY_IGNORE:
                 return;
         }
     }
-    update_and_add_deps_to_solver(inputs, GET_QUERY_IDX(q), NULL, NULL);
+    if (inputs) {
+        update_and_add_deps_to_solver(inputs, GET_QUERY_IDX(q), NULL, NULL);
+    }
+    smt_notify_fuzzy_constraint(check);
 }
 
 static void smt_consistency_expr(Query* q)
@@ -7589,7 +7494,7 @@ static void smt_model_numeric_mutations(Query* q, int is_signed)
     perform_mutations(query_idx, 999, testcase.data, testcase.size, 1);
 }
 
-static void smt_model_expr(Query* q)
+static void smt_model_expr(Query* q, bool generate)
 {
     uintptr_t pc = q->address;
     printf("\n%s query (id=%lu) at %lx\n", model_to_str(q->model), GET_QUERY_IDX(q), pc);
@@ -7608,7 +7513,7 @@ static void smt_model_expr(Query* q)
 
         int res = UNPACK_0(CONST(q->query->op3));
 #if BRANCH_COVERAGE == QSYM
-        int is_interesting = is_interesting_branch(q->address, res != 0, 1);
+        int is_interesting = generate && is_interesting_branch(q->address, res != 0, 1);
 #elif BRANCH_COVERAGE == AFL
 #error "Not yet implemented"
 #elif BRANCH_COVERAGE == FUZZOLIC
@@ -7689,7 +7594,7 @@ static void smt_model_expr(Query* q)
         update_and_add_deps_to_solver(s1_inputs, GET_QUERY_IDX(q), NULL, NULL);
 
 #if BRANCH_COVERAGE == QSYM
-        int is_interesting = is_interesting_branch(q->address, s1_len == 0, 1);
+        int is_interesting = generate && is_interesting_branch(q->address, s1_len == 0, 1);
 #elif BRANCH_COVERAGE == AFL
 #error "Not yet implemented"
 #elif BRANCH_COVERAGE == FUZZOLIC
@@ -7738,7 +7643,7 @@ static void smt_model_expr(Query* q)
         uintptr_t c      = UNPACK_2(CONST(q->query->op2));
 
 #if BRANCH_COVERAGE == QSYM
-        int is_interesting = is_interesting_branch(q->address, offset == 0, 1);
+        int is_interesting = generate && is_interesting_branch(q->address, offset == 0, 1);
 #elif BRANCH_COVERAGE == AFL
 #error "Not yet implemented"
 #elif BRANCH_COVERAGE == FUZZOLIC
@@ -7815,7 +7720,7 @@ static void smt_model_expr(Query* q)
 
         int res = UNPACK_0(CONST(q->query->op3));
 #if BRANCH_COVERAGE == QSYM
-        int is_interesting = is_interesting_branch(q->address, res != 0, 1);
+        int is_interesting = generate && is_interesting_branch(q->address, res != 0, 1);
 #elif BRANCH_COVERAGE == AFL
 #error "Not yet implemented"
 #elif BRANCH_COVERAGE == FUZZOLIC
@@ -7889,7 +7794,7 @@ static void smt_model_expr(Query* q)
         uint64_t size = UNPACK_0(CONST(q->query->op2));
 
 #if BRANCH_COVERAGE == QSYM
-        int is_interesting = is_interesting_branch(q->address, size == 0, 1);
+        int is_interesting = generate && is_interesting_branch(q->address, size == 0, 1);
 #elif BRANCH_COVERAGE == AFL
 #error "Not yet implemented"
 #elif BRANCH_COVERAGE == FUZZOLIC
@@ -7939,7 +7844,7 @@ static void smt_model_expr(Query* q)
                          q->model == MODEL_ATOLL ||
                          q->model == MODEL_STRTOL ||
                          q->model == MODEL_STRTOLL);
-        smt_model_numeric_mutations(q, is_signed);
+        if (generate) smt_model_numeric_mutations(q, is_signed);
     
     } else {
         ABORT("Not yet implemented");
@@ -7950,8 +7855,13 @@ static void smt_model_expr(Query* q)
 
 static void smt_query(Query* q)
 {
-    checked_query_ast_index(GET_QUERY_IDX(q));
+    size_t idx = checked_query_ast_index(GET_QUERY_IDX(q));
     check_collection_expr(q->query);
+    enum query_range_mode range = current_query_mode == QUERY_MODE_BINRADAR
+        ? get_query_range_mode(idx) : QUERY_DEFAULT;
+    if (range == QUERY_IGNORE) return;
+    /* Model mutations belong to this query only, never to a later solution. */
+    mutations[0].type = NO_MUTATION;
     fprintf(stderr, "[query] [index %lu] [addr %lx] [op %s] [model %d]\n",  
         GET_QUERY_IDX(q), q->address,
         opkind_to_str(q->query->opkind), q->model);
@@ -7959,24 +7869,25 @@ static void smt_query(Query* q)
     switch (q->query->opkind) {
         case SYMBOLIC_PC:
             // printf("\nSymbolic PC\n");
-            smt_expr_query(q, q->query->opkind);
+            smt_expr_query(q, q->query->opkind, range);
             break;
         case SYMBOLIC_JUMP_TABLE_ACCESS:
             // printf("\nSymbolic JUMP access\n");
-            smt_expr_query(q, q->query->opkind);
+            smt_expr_query(q, q->query->opkind, range);
             break;
         case MEMORY_SLICE_ACCESS:
         case MEMORY_INPUT_SLICE_ACCESS:
             // printf("\nSymbolic SLICE access %lu\n", GET_QUERY_IDX(q));
-            smt_slice_query(q);
+            smt_slice_query(q, config.address_reasoning && !reverse_directed_lowering &&
+                            range != QUERY_ADD_DEP);
             break;
         case SYMBOLIC_LOAD:
             // printf("\nSymbolic LOAD access\n");
-            smt_expr_query(q, q->query->opkind);
+            smt_expr_query(q, q->query->opkind, range);
             break;
         case SYMBOLIC_STORE:
             // printf("\nSymbolic LOAD access\n");
-            smt_expr_query(q, q->query->opkind);
+            smt_expr_query(q, q->query->opkind, range);
             break;
         case MEMORY_CONCRETIZATION:
             // printf("\nMEMORY CONCRETIZATION\n");
@@ -7986,17 +7897,17 @@ static void smt_query(Query* q)
             smt_consistency_expr(q);
             break;
         case MODEL:
-            smt_model_expr(q);
+            smt_model_expr(q, range != QUERY_ADD_DEP);
             break;
         case BINRADAR_CONCRETIZATION:
-            smt_binradar_concr_query(q);
+            smt_binradar_concr_query(q, range);
             break;
         case BINRADAR_HEAP_BOUND_CHECK:
-            smt_binradar_heap_bound_check(q);
+            smt_binradar_heap_bound_check(q, range);
             break;
         default:
             // printf("\nBranch at 0x%lx\n", q->address);
-            smt_branch_query(q);
+            smt_branch_query(q, range);
     }
 }
 
@@ -8507,9 +8418,6 @@ static int handle_query_forward(enum query_mode mode)
                 break;
             }
         }
-        if (query_start_idx < 0) {
-            load_query_window_config();
-        }
         smt_query(next_query);
         next_query++;
     }
@@ -8586,12 +8494,12 @@ int main(int argc, char* argv[])
     MEM_BARRIER();
 
     pool = shmat(expr_pool_shm_id, EXPR_POOL_ADDR, 0);
-    if (!pool)
+    if (pool == (void *)-1)
         PFATAL("shmat() failed");
 
     next_query  = shmat(query_shm_id, NULL, 0);
     query_queue = next_query;
-    if (!next_query)
+    if (next_query == (void *)-1)
         PFATAL("shmat() failed");
 
     printf("[SOLVER] Attached to shared memories...\n");
@@ -8600,7 +8508,7 @@ int main(int argc, char* argv[])
 
 #if BRANCH_COVERAGE == FUZZOLIC
     branch_bitmap = shmat(bitmap_shm_id, NULL, 0);
-    if (!branch_bitmap)
+    if (branch_bitmap == (void *)-1)
         PFATAL("shmat() failed");
 #else
     branch_bitmap = calloc(1, BRANCH_BITMAP_SIZE);
@@ -8641,13 +8549,13 @@ int main(int argc, char* argv[])
         MEM_BARRIER();
         prepare_collection();
 
-        load_query_window_config();
-
         if (forkserver_mode) {
             if (reverse_directed_mode) {
                 handle_query_reverse_directed();
             } else {
-                // reset_solver_session();
+                /* The producer is finished before go_signal. Read once for
+                 * this collection, never probe the filesystem per record. */
+                if (load_query_window_config() < 0) return 1;
                 int status = handle_query_binradar();
                 if (status) {
                     return status;

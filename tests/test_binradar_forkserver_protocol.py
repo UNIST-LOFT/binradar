@@ -573,7 +573,63 @@ def test_real_empty_manifest_executes_patch_zero(tmp_path, reentered_guest, fami
         assert summary.attempt_result == binradar_runtime.AttemptResult.COMPLETED
 
 
-def test_real_externally_killed_child_remains_resource_failure(tmp_path, monkeypatch):
+@pytest.mark.parametrize("logging", [False, True])
+def test_real_sparse_copy_observes_only_tagged_bytes(tmp_path, logging):
+    if not Path(paths.TRACER_BIN).is_file():
+        pytest.skip("built tracer required")
+    source = tmp_path / "sparse-copy.c"
+    source.write_text(r'''
+#include <fcntl.h>
+#include <string.h>
+#include <unistd.h>
+static unsigned char pages[3 * 65536] __attribute__((aligned(65536)));
+__attribute__((noinline)) static int trace_entry(void) {
+    volatile unsigned char *p = pages;
+    return p[0x18000] != 'A' || p[0x18001] != 0 || p[0x20000] != 0;
+}
+int main(int argc, char **argv) {
+    int fd = open(argv[1], O_RDONLY);
+    if (fd < 0 || read(fd, pages + 0x8000, 1) != 1) return 2;
+    /* The first half creates a leaf whose untagged head is the next source. */
+    memmove(pages + 0x18000, pages + 0x8000, 65536);
+    return trace_entry();
+}
+''', encoding="ascii")
+    guest = tmp_path / "sparse-copy"
+    subprocess.run(["cc", "-O0", "-fno-builtin", "-fno-pie", "-no-pie", source, "-o", guest],
+                   check=True, capture_output=True, timeout=15)
+    symbols = {row[2]: int(row[0], 16) for line in subprocess.check_output(
+        ["nm", guest], text=True).splitlines() if len(row := line.split()) == 3}
+    table = tmp_path / "models.plt"
+    subprocess.run(paths.find_models_command(str(guest), str(table)),
+                   check=True, capture_output=True, timeout=15)
+    testcase = tmp_path / "input"
+    testcase.write_bytes(b"A")
+    log = tmp_path / "tracer.log"
+    env = {
+        "PATH": os.environ["PATH"], "NO_EXTERNAL_SOLVER": "1",
+        "BINRADAR_FORKSERVER_ENABLE": "1", "BINRADAR_OSPREY_ENABLE": "0",
+        "BINRADAR_ENTRYPOINT": f"{symbols['trace_entry']:x}",
+        "BINRADAR_FORKSERVER_CHILD_TIMEOUT": "5", "PLT_INFO_FILE": str(table),
+        "BINRADAR_TRACE_FILE": str(tmp_path / "memory.log") if logging else "none",
+        "BINRADAR_TRACER_LOG_FILE": str(log), "SYMBOLIC_INJECT_INPUT_MODE": "FROM_FILE",
+        "SYMBOLIC_TESTCASE_NAME": str(testcase), "BINRADAR_PATCH_CNT": "0",
+        "BINRADAR_PATCH_CACHE_ENABLE": "1", "BINRADAR_PATCH_MANIFEST": str(_empty_manifest(tmp_path)),
+        "BINRADAR_EVIDENCE_FILE": str(tmp_path / "binradar.br"), "BRCACHE_STACK_SIZE": "0",
+    }
+    with binradar_runtime.PhaseSession("binradar", 10) as session:
+        session.shared_memory(env, include_patch_key=True)
+        executor = session.start_tracer(mode="binradar", env=env, workdir=str(tmp_path),
+            rundir=str(tmp_path), binary=str(guest), test_cmd="@@", testcase=str(testcase))
+        summary = executor.run()
+        assert summary.attempt_result == binradar_runtime.AttemptResult.COMPLETED
+    offsets = [int(addr, 16) - symbols["pages"] for addr in re.findall(
+        r"\[analyze\] \[primitive\] \[index \d+\] \[addr ([0-9a-f]+)\]", log.read_text())]
+    assert [off for off in offsets if 0 <= off < 3 * 65536] == [0x18000]
+
+
+@pytest.mark.parametrize("mode", ["binradar", "directed"])
+def test_real_externally_killed_child_remains_resource_failure(tmp_path, monkeypatch, mode):
     """A successful QEMU parent exit cannot hide its SIGKILLed child."""
     import signal
 
@@ -642,10 +698,13 @@ int main(int argc, char **argv)
 
     killer = threading.Thread(target=kill_ready_child)
     try:
-        with binradar_runtime.PhaseSession("binradar", 20) as session:
-            session.shared_memory(env, include_patch_key=True)
+        with binradar_runtime.PhaseSession(mode, 20) as session:
+            if mode == "directed":
+                env = {key: value for key, value in env.items()
+                       if not key.startswith(("BINRADAR_PATCH", "BRCACHE_", "BINRADAR_EVIDENCE"))}
+            session.shared_memory(env, include_patch_key=mode == "binradar")
             executor = session.start_tracer(
-                mode="binradar", env=env, workdir=str(tmp_path), rundir=str(tmp_path),
+                mode=mode, env=env, workdir=str(tmp_path), rundir=str(tmp_path),
                 binary=str(guest), test_cmd=str(ready), testcase="/dev/null")
             killer.start()
             summary = executor.run()
@@ -673,7 +732,8 @@ int main(int argc, char **argv)
         os.close(ready_fd)
 
 
-def test_real_child_timeout_records_killed_child_cpu(tmp_path):
+@pytest.mark.parametrize("mode", ["binradar", "directed"])
+def test_real_child_timeout_records_killed_child_cpu(tmp_path, mode):
     """A killed child must report its own CPU time, not a shared total.
 
     Without this row a CPU-saturated child and a blocked child produce the
@@ -722,12 +782,17 @@ int main(void)
         "BINRADAR_EVIDENCE_FILE": str(tmp_path / "binradar.br"),
         "BRCACHE_STACK_SIZE": "0",
     }
-    with binradar_runtime.PhaseSession("binradar", 120) as session:
-        session.shared_memory(env, include_patch_key=True)
+    if mode == "directed":
+        env = {key: value for key, value in env.items()
+               if not key.startswith(("BINRADAR_PATCH", "BRCACHE_", "BINRADAR_EVIDENCE"))}
+    with binradar_runtime.PhaseSession(mode, 10) as session:
+        session.shared_memory(env, include_patch_key=mode == "binradar")
         executor = session.start_tracer(
-            mode="binradar", env=env, workdir=str(tmp_path), rundir=str(tmp_path),
+            mode=mode, env=env, workdir=str(tmp_path), rundir=str(tmp_path),
             binary=str(guest), test_cmd="", testcase="/dev/null")
         summary = executor.run()
+        assert summary.success is (mode == "binradar")
+        assert summary.collection.complete is None
         assert summary.attempt == 1
         assert summary.attempt_result == binradar_runtime.AttemptResult.TIMEOUT
         assert summary.stop_reason == \
@@ -742,6 +807,86 @@ int main(void)
         fields[match.group(1)] = match.group(2).strip()
     assert int(fields["pid"]) > 0
     assert int(fields["user-ms"]) + int(fields["sys-ms"]) > 0
+
+
+@pytest.mark.parametrize("suffix", [0, 1, 2])
+@pytest.mark.parametrize("termination", ["normal", "nonzero", "signal", "publication-error"])
+def test_real_directed_publishes_exact_query_suffix(tmp_path, suffix, termination):
+    if not Path(paths.TRACER_BIN).is_file():
+        pytest.skip("built tracer required")
+    source = tmp_path / "window.S"
+    branches = "cmp $66, %r12d; jne fail\n" * suffix
+    finish = "ud2" if termination == "signal" else (
+        "mov $7, %edi; jmp done" if termination == "nonzero" else "xor %edi, %edi; jmp done")
+    source.write_text(r'''
+.globl _start, trace_entry
+_start:
+    mov 16(%rsp), %rdi; xor %esi, %esi; mov $2, %eax; syscall
+    mov %eax, %edi; lea data(%rip), %rsi; mov $2, %edx; xor %eax, %eax; syscall
+    movzbl data+1(%rip), %r12d
+    cmpb $65, data(%rip); jne fail
+trace_entry:
+''' + branches + finish + r'''
+fail:
+    mov $1, %edi
+done:
+    mov $60, %eax; syscall
+.bss
+data: .skip 2
+.section .note.GNU-stack,"",@progbits
+''', encoding="ascii")
+    guest = tmp_path / "window"
+    subprocess.run(["cc", "-nostdlib", "-static", "-no-pie", source, "-o", guest],
+                   check=True, capture_output=True, timeout=15)
+    symbols = subprocess.check_output(["nm", guest], text=True)
+    entrypoint = next(row.split()[0] for row in symbols.splitlines()
+                      if row.split()[-1] == "trace_entry")
+    testcase = tmp_path / "input"
+    testcase.write_bytes(b"AB")
+    window = tmp_path / "window.sbsv"
+    if termination == "publication-error":
+        window.mkdir()
+    else:
+        window.write_text("[query-window] [start 999] [end 999]\n")
+    env = {
+        "PATH": os.environ["PATH"], "NO_EXTERNAL_SOLVER": "1",
+        "BINRADAR_FORKSERVER_ENABLE": "1", "BINRADAR_ENTRYPOINT": entrypoint,
+        "BINRADAR_FORKSERVER_CHILD_TIMEOUT": "3", "BINRADAR_OSPREY_ENABLE": "0",
+        "BINRADAR_TRACE_FILE": "none", "BINRADAR_QUERY_WINDOW_FILE": str(window),
+        "BINRADAR_TRACER_LOG_FILE": str(tmp_path / "tracer.log"),
+        "SYMBOLIC_INJECT_INPUT_MODE": "FROM_FILE", "SYMBOLIC_TESTCASE_NAME": str(testcase),
+    }
+    with binradar_runtime.PhaseSession("directed", 10) as session:
+        executor = session.start_tracer(
+            mode="directed", env=env, workdir=str(tmp_path), rundir=str(tmp_path),
+            binary=str(guest), test_cmd="@@", testcase=str(testcase))
+        if termination == "publication-error":
+            with pytest.raises(EOFError):
+                executor.run()
+            assert executor.process.wait(timeout=3) == 1
+            return
+        summary = executor.run()
+        assert summary.success and summary.terminal
+        assert summary.attempt_result == binradar_runtime.AttemptResult.COMPLETED
+        assert summary.stop_reason == binradar_runtime.StopReason.EXHAUSTED
+        assert window.read_text() == f"[query-window] [start 1] [end {suffix}]\n"
+        if termination != "signal":
+            assert summary.collection.complete is True
+            assert summary.collection.queries == 1 + suffix
+
+
+@pytest.mark.parametrize("result,stop", [(1, 1), (2, 2), (3, 2)])
+def test_directed_discard_is_not_a_successful_trace(tmp_path, monkeypatch, fake_script, result, stop):
+    executor, _ = make_executor(
+        tmp_path, monkeypatch, fake_script, statuses=[(1, 1, 0, result, stop)])
+    executor.mode = "directed"
+    try:
+        executor.start()
+        summary = executor.run()
+        assert not summary.success and summary.terminal
+        assert summary.collection.complete is None
+    finally:
+        stop_executor(executor)
 
 
 @pytest.fixture

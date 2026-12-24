@@ -18,6 +18,7 @@ _REGS = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
          "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15")
 _WIDTHS = (8, 4, 2, 1)
 _MAX_EVENTS = 2_000_000
+_MAX_SNAPSHOT_BRANCHES = 1024
 _MAX_OBJECTS = 65536
 _MAX_CONFIGURED_LIMIT = 2_147_483_647
 _MAX_BYTES = 16 * 1024 * 1024
@@ -118,7 +119,12 @@ def resolve_snapshot_payloads(records, check=lambda: None, *, max_events: int | 
                      header["schema_version"] != 2 or
                      set(header) - _TRACE_HEADER_FIELDS - {"snapshot_payloads"}):
         raise _Reject("unsupported_trace_schema")
-    if extended and len(records) > max_events + 1026 + _MAX_SNAPSHOT_PAYLOADS:
+    # Snapshot collection bypasses the full-event budget and retains only a
+    # bounded branch window, plus an optional fault and terminal signal.
+    event_limit = (_MAX_SNAPSHOT_BRANCHES + 2
+                   if isinstance(header, dict) and header.get("capture_mode") == "snapshot"
+                   else max_events)
+    if extended and len(records) > event_limit + 1026 + _MAX_SNAPSHOT_PAYLOADS:
         raise _Reject("window_overflow")
     payloads = {}
     definition_bytes = logical_bytes = 0
@@ -653,8 +659,6 @@ def _parse_run(run, patch_location, fault_reference, check=lambda: None, *, reco
     if records and isinstance(records[0], dict) and "snapshot_payloads" in records[0]:
         records = resolve_snapshot_payloads(records, check, max_events=max_events,
                                             max_objects=max_objects)
-    if len(records) > max_events + 1026:
-        raise _Reject("window_overflow")
     if (not records or not isinstance(records[0], dict) or
             records[0].get("kind") != "header" or
             type(records[0].get("schema_version")) is not int or
@@ -665,6 +669,11 @@ def _parse_run(run, patch_location, fault_reference, check=lambda: None, *, reco
     if (("capture_mode" in records[0] and mode not in ("full", "snapshot")) or
             (mode == "snapshot" and run["outcome"] == "target_crash" and not stability_only)):
         raise _Reject("malformed_trace")
+    event_limit = _MAX_SNAPSHOT_BRANCHES if mode == "snapshot" else max_events
+    # The snapshot fault is outside the native branch budget; framing allows
+    # the header, end and up to 1024 retained patch snapshots in either mode.
+    if len(records) > event_limit + 1026 + (mode == "snapshot"):
+        raise _Reject("window_overflow")
     architecture = records[0].get("architecture", {
         "scratch_base": 16, "hidden_base": 528, "saved_base": 1404, "saved_limit": 65536})
     if (not isinstance(architecture, dict) or
@@ -771,8 +780,11 @@ def _parse_run(run, patch_location, fault_reference, check=lambda: None, *, reco
             if not visits or fault_count:
                 raise _Reject("malformed_event_order")
             _event(record)
-            events += 1
-            if events > max_events:
+            if mode == "snapshot" and record["kind"] not in ("branch", "fault"):
+                raise _Reject("malformed_trace")
+            if mode != "snapshot" or record["kind"] != "fault":
+                events += 1
+            if events > event_limit:
                 raise _Reject("window_overflow")
             visits[-1].events.append(record)
             if record["kind"] == "fault":

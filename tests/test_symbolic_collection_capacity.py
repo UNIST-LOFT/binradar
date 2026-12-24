@@ -199,7 +199,10 @@ def test_capacity_before_and_after_forkserver_banner(
         "BINRADAR_FORKSERVER_ENABLE": "1",
         "BINRADAR_ENTRYPOINT": addresses[entry],
         "BINRADAR_FORKSERVER_CHILD_TIMEOUT": "120",
+        "BINRADAR_QUERY_WINDOW_FILE": str(tmp_path / "query-window.sbsv"),
     })
+    # A previous empty suffix is in bounds even for a full new collection.
+    Path(env["BINRADAR_QUERY_WINDOW_FILE"]).write_text("[query-window] [start 1] [end 0]\n")
     marker = tmp_path / "completed"
     executor = binradar_runtime.TracerExecutor(
         "directed", env, str(tmp_path), str(tmp_path), str(guest),
@@ -216,6 +219,11 @@ def test_capacity_before_and_after_forkserver_banner(
         assert status["complete"] is False
         assert status["reason"] == "query-capacity"
         assert status["queries"] == status["query_capacity"] - 2
+        window = Path(env["BINRADAR_QUERY_WINDOW_FILE"])
+        if entry == "trace_entry":
+            assert f"[end {status['queries'] - 1}]" in window.read_text()
+        else:
+            assert not window.exists()
     finally:
         executor.stop()
 

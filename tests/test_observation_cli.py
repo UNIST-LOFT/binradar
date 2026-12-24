@@ -772,7 +772,7 @@ def test_complete_unknown_effect_trace_reaches_admission(tmp_path, observation_g
         trace = scratch / "trace.jsonl"
         records = _trace_records(trace)
         faults = [record for record in records if record["kind"] == "fault"]
-        if faults:
+        if faults and records[0].get("capture_mode") != "snapshot":
             record = {"kind": "unknown", "pc": symbols["fault_site"], "reason": "test-unknown-result",
                       "regs": faults[0]["regs"] if consumed else [15], "mem": [],
                       "all_regs": False, "all_mem": False, "lifetime": False}
@@ -2765,6 +2765,43 @@ def test_trace_reader_normalizes_snapshot_payloads_before_consumers(tmp_path, de
         assert remaining == 0 and [row["kind"] for row in decoded] == ["header", "patch", "end"]
         resolved = decoded[1]["regions"][0]
         assert resolved["data"] == "ab" * 8 and resolved["init"] == "ff" and "payload_id" not in resolved
+
+
+@pytest.mark.parametrize("mode", [None, "full", "snapshot"])
+def test_trace_reader_snapshot_branch_framing_preserves_terminal_signal(tmp_path, monkeypatch, mode):
+    from binradar import observation_analysis as analysis
+
+    monkeypatch.setattr(analysis, "_MAX_SNAPSHOT_PAYLOADS", 1)
+    header = {"kind": "header", "schema_version": 2, "snapshot_payloads": 1}
+    if mode is not None:
+        header["capture_mode"] = mode
+    definition = {"kind": "snapshot_payload", "id": 1, "size": 1, "data": "ab", "init": "01"}
+    region = {"kind": "heap", "base": 4096, "size": 1, "payload_id": 1}
+    patches = [{"kind": "patch", "pc": 0x401000, "hit_id": hit, "regions": [region]}
+               for hit in range(1024)]
+    branches = [{"kind": "branch", "pc": 0x401008, "src": [], "taken": True}] * 1024
+    fault = {"kind": "fault", "pc": 0x402000, "fault_kind": "heap-buffer-overflow",
+             "regs": [], "mem": []}
+    terminal = {"kind": "terminal_signal", "pc": 0x403000, "actual_pc": 0x403000,
+                "fault_kind": "signal-11"}
+    end = {"kind": "end", "status": "ok", "sampling": {
+        "total_visits": 2048, "retained_visits": 1024, "policy": "geometric"}}
+    records = [header, definition, *patches, *branches, fault, terminal, end]
+    path = tmp_path / "trace.jsonl"
+    payload = "".join(json.dumps(row) + "\n" for row in records)
+    path.write_text(payload)
+    if mode != "snapshot":
+        with pytest.raises(AnalysisError, match="window_overflow"):
+            _read_trace(path, len(payload), max_events=1)
+        return
+    decoded, remaining = _read_trace(path, len(payload), max_events=1)
+    assert remaining == 0
+    assert decoded[-3:] == [fault, terminal, end]
+    assert decoded[1]["regions"][0]["data"] == "ab"
+    records.insert(-3, branches[0])
+    path.write_text("".join(json.dumps(row) + "\n" for row in records))
+    with pytest.raises(AnalysisError, match="window_overflow"):
+        _read_trace(path, path.stat().st_size, max_events=1)
 
 
 def test_queued_seed_releases_buffer_capacity_without_losing_retained_charge(tmp_path, monkeypatch):

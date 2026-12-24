@@ -24,8 +24,11 @@ target_link_libraries(solver-fuzzy PRIVATE libz3 Z3Fuzzy_static sbsv)
 # glib
 find_package(PkgConfig REQUIRED)
 pkg_search_module(GLIB REQUIRED glib-2.0)
-target_include_directories(solver-smt PRIVATE ${GLIB_INCLUDE_DIRS})
-target_include_directories(solver-fuzzy PRIVATE ${GLIB_INCLUDE_DIRS})
+# The custom 64-bit evaluators are not declared by the system Z3 headers.
+foreach(engine solver-smt solver-fuzzy)
+    target_include_directories(${engine} PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/fuzzy-sat/fuzzolic-z3/src/api" ${GLIB_INCLUDE_DIRS})
+endforeach()
 target_link_libraries(solver-smt PRIVATE ${GLIB_LDFLAGS})
 target_link_libraries(solver-fuzzy PRIVATE ${GLIB_LDFLAGS})
 

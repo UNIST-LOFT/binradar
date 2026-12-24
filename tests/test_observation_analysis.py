@@ -474,6 +474,117 @@ def test_event_limit_on_extended_runs(monkeypatch, lazy):
         assert scalar["offsets"] == [8] and scalar["width"] == 4
 
 
+@pytest.mark.parametrize("outcome,perturb,stability", [
+    ("normal", 85, False), ("normal", 170, True), ("target_crash", 170, True)])
+@pytest.mark.parametrize("extended", [False, True])
+@pytest.mark.parametrize("limit", [1, 4096])
+def test_snapshot_branch_cap_is_independent_of_full_event_limit(
+        outcome, perturb, stability, extended, limit):
+    from binradar import observation_analysis as analysis
+
+    branches = [{"kind": "branch", "pc": PATCH + 8, "src": [7], "taken": True}
+                for _ in range(1024)]
+    events = [*branches, *([_fault()] if outcome == "target_crash" else [])]
+    run = _run("case", outcome, perturb, _patch([_region()]), events)
+    run["stability_only"] = stability
+    run["records"][0]["capture_mode"] = "snapshot"
+    if extended:
+        run["records"] = _intern_records(run["records"])
+    visit, = analysis._parse_run(run, PATCH, FAULT, max_events=limit)
+    assert visit.read(BASE, 1)[:2] == ("OK", 0)
+    assert visit.events == ([] if stability else branches)
+    run["records"].insert(-1 - (outcome == "target_crash"), dict(branches[0]))
+    with pytest.raises(analysis._Reject, match="window_overflow"):
+        analysis._parse_run(run, PATCH, FAULT, max_events=limit)
+
+
+@pytest.mark.parametrize("stability", [False, True])
+def test_snapshot_branch_budget_preserves_shared_payload_framing_and_sampling(monkeypatch, stability):
+    from binradar import observation_analysis as analysis
+
+    monkeypatch.setattr(analysis, "_MAX_SNAPSHOT_PAYLOADS", 1)
+    run = _run("case", "target_crash" if stability else "normal", 170 if stability else 85,
+               _patch([_region(size=1)]), [])
+    run["stability_only"] = stability
+    records = run["records"]
+    records[0]["capture_mode"] = "snapshot"
+    records[1:2] = [dict(deepcopy(records[1]), hit_id=hit) for hit in range(1024)]
+    branches = [{"kind": "branch", "pc": PATCH + 8, "src": [7], "taken": True}
+                for _ in range(1024)]
+    records[-1:-1] = [*branches, *([_fault()] if stability else [])]
+    records[-1]["sampling"] = {"total_visits": 2048, "retained_visits": 1024,
+                               "policy": "geometric"}
+    run["records"] = _intern_records(records)
+    normalized = analysis.resolve_snapshot_payloads(run["records"], max_events=1)
+    assert normalized[-1] == records[-1]
+    visits = analysis._parse_run(run, PATCH, FAULT, max_events=1)
+    assert [visit.hit for visit in visits] == list(range(1024))
+    assert visits[-1].events == ([] if stability else branches)
+    run["records"].insert(-1 - stability, dict(branches[0]))
+    with pytest.raises(analysis._Reject, match="window_overflow"):
+        analysis._parse_run(run, PATCH, FAULT, max_events=1)
+
+
+@pytest.mark.parametrize("mode", [None, "full"])
+@pytest.mark.parametrize("stability", [False, True])
+@pytest.mark.parametrize("extended", [False, True])
+def test_snapshot_branch_allowance_does_not_relax_full_or_unmarked_runs(mode, stability, extended):
+    from binradar import observation_analysis as analysis
+
+    branches = [{"kind": "branch", "pc": PATCH + 8, "src": [], "taken": True}] * 2
+    run = _run("normal", "normal", 170 if stability else 85, _patch([]), branches)
+    run["stability_only"] = stability
+    if mode is not None:
+        run["records"][0]["capture_mode"] = mode
+    if extended:
+        run["records"] = _intern_records(run["records"])
+    assert len(analysis._parse_run(run, PATCH, FAULT, max_events=2)[0].events) == (
+        0 if stability else 2)
+    with pytest.raises(analysis._Reject, match="window_overflow"):
+        analysis._parse_run(run, PATCH, FAULT, max_events=1)
+
+
+@pytest.mark.parametrize("stability", [False, True])
+@pytest.mark.parametrize("event", [
+    _load(), {"kind": "branch", "pc": PATCH + 8, "src": [], "taken": 1},
+    {"kind": "branch", "pc": PATCH + 8, "src": [True], "taken": True}])
+def test_snapshot_branch_allowance_still_validates_event_schema(stability, event):
+    from binradar import observation_analysis as analysis
+
+    run = _run("normal", "normal", 170 if stability else 85, _patch([]), [event])
+    run["stability_only"] = stability
+    run["records"][0]["capture_mode"] = "snapshot"
+    with pytest.raises(analysis._Reject, match="malformed_trace"):
+        analysis._parse_run(run, PATCH, FAULT, max_events=1)
+
+
+@pytest.mark.parametrize("storage", ["direct", "lazy_raw", "lazy_normalized"])
+def test_small_event_limit_admits_snapshot_normals_and_stability_partners(storage):
+    from binradar import observation_analysis as analysis
+
+    runs = _corpus()
+    for run in runs:
+        if run["outcome"] == "normal" or run["perturb"] == 170:
+            run["records"][0]["capture_mode"] = "snapshot"
+            run["records"][2:-1] = [
+                {"kind": "branch", "pc": PATCH + 8, "src": [7], "taken": True}
+                for _ in range(1024)]
+        if run["perturb"] == 170:
+            run["stability_only"] = True
+        records = _intern_records(run.pop("records"))
+        if storage == "direct":
+            run["records"] = records
+        else:
+            def load(records=records):
+                return (analysis.resolve_snapshot_payloads(records, max_events=2)
+                        if storage == "lazy_normalized" else records)
+            run["records_loader"] = load
+    plan = _plan(runs, max_events=2, require_stability=True)
+    assert plan["analysis_status"] == "ok" and plan["discovery_complete"]
+    scalar, = _scalars(plan)
+    assert scalar["offsets"] == [8] and scalar["width"] == 4
+
+
 @pytest.mark.parametrize("field", ["max_events", "max_objects"])
 @pytest.mark.parametrize("value", [0, -1, 2_147_483_648, True, "10"])
 def test_invalid_analysis_limits_rejected_before_admission(field, value):
@@ -3471,6 +3582,7 @@ def _geometric_snapshot_runs():
         if snapshot:
             records[-1]["sampling"]["policy"] = "geometric"
             records[3]["hit_id"] = 1024
+            records[:] = [record for record in records if record["kind"] != "load"]
         for patch in records[1:3]:
             data = bytearray.fromhex(patch["regions"][0]["data"])
             data[8:12] = (7).to_bytes(4, "little")

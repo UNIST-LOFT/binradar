@@ -1235,10 +1235,12 @@ class TracerExecutor:
             raise
         return RunSummary(
             elapsed_ms=int((time.monotonic() - started) * 1000),
-            # Resource failure is a valid terminal packet but not a successful
-            # phase.  Returning it lets the orchestrator persist the real stop
-            # row before it raises the phase failure.
-            success=self.stop_reason != StopReason.RESOURCE_FAILURE,
+            # DIRECTED has just one child. Only a completed run or an explicit
+            # capacity cutoff can hand its trace to the solver. A BINRADAR
+            # sweep can instead discard a child and continue with another plan.
+            success=(self.stop_reason != StopReason.RESOURCE_FAILURE and
+                     (self.mode != "directed" or self.attempt_result in
+                      (AttemptResult.COMPLETED, AttemptResult.CAPACITY))),
             attempt=attempt,
             representative_runs=representative_runs,
             remaining_plans=remaining_plans,

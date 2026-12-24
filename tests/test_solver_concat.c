@@ -123,9 +123,52 @@ static void check_spines(unsigned len)
     check_no_mismatch();
 }
 
+static void check_dependency_merges(void)
+{
+    Z3_context ctx = smt_solver.ctx;
+    /* Join two disjoint groups and then add another constraint through one
+     * old member. Every peer must see that update; the fifth byte must not. */
+    const unsigned masks[] = {3, 12, 16, 6, 1};
+    GHashTable *inputs = g_hash_table_new(NULL, NULL);
+    collection_query_count = G_N_ELEMENTS(masks);
+    for (unsigned i = 0; i < collection_query_count; i++) {
+        g_hash_table_remove_all(inputs);
+        for (unsigned j = 0; j < 5; j++) {
+            if (masks[i] & (1u << j)) g_hash_table_add(inputs, GUINT_TO_POINTER(j));
+        }
+        Z3_ast x = z3_new_symbol_int(i, 8);
+        z3_ast_exprs[i] = Z3_mk_eq(ctx, x, smt_new_const(i, 8));
+        update_and_add_deps_to_solver(inputs, i, NULL, NULL);
+    }
+    mismatch = Z3_mk_false(ctx);
+    Z3_ast connected[] = {z3_ast_exprs[0], z3_ast_exprs[1], z3_ast_exprs[3], z3_ast_exprs[4]};
+    for (unsigned i = 0; i < 5; i++) {
+        g_hash_table_remove_all(inputs);
+        g_hash_table_add(inputs, GUINT_TO_POINTER(i));
+        compare(get_deps(inputs), i == 4 ? z3_ast_exprs[2] : Z3_mk_and(ctx, 4, connected));
+    }
+    for (unsigned i = 0; i < 4; i++) g_hash_table_add(inputs, GUINT_TO_POINTER(i));
+    compare(get_deps(inputs), Z3_mk_and(ctx, 5, z3_ast_exprs));
+    check_no_mismatch();
+    Z3_solver solver = smt_new_solver();
+    add_deps_to_solver(inputs, solver, 3);
+    Z3_ast_vector assertions = Z3_solver_get_assertions(ctx, solver);
+    g_assert_cmpuint(Z3_ast_vector_size(ctx, assertions), ==, 4);
+    Z3_solver_assert(ctx, solver, Z3_mk_not(ctx, z3_ast_exprs[3]));
+    g_assert_cmpint(Z3_solver_check(ctx, solver), ==, Z3_L_TRUE);
+    smt_del_solver(solver);
+    g_hash_table_destroy(inputs);
+}
+
 int main(void)
 {
     smt_init();
+    const uint64_t wide = UINT64_C(0x1234567887654321);
+    Z3_ast literal = smt_new_const(wide, 64);
+    uint32_t depth;
+    g_assert_cmpuint(conc_query_eval_value(smt_solver.ctx, literal, NULL, NULL, 0, NULL), ==, wide);
+    g_assert_cmpuint(conc_query_eval_value(smt_solver.ctx, literal, NULL, NULL, 0, &depth), ==, wide);
+    check_dependency_merges();
     check_semantics();
     check_spines(257);
     check_spines(32768);
