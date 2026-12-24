@@ -1,12 +1,8 @@
 #!/usr/bin/env python3
-"""Phase A contract tests: freeze the Taosc 61f9f3a predicate formats.
+"""Taosc 61f9f3a predicate parsing, lowering and runtime compatibility.
 
-These tests pin the exact Taosc output contract that the CWE-119
-compatibility cutover (TAOSC_PREDICATE_COMPATIBILITY_PLAN.md) must satisfy.
-They are written against the *current* binradar-setup.py behavior: the
-generic family must keep converting, and the CWE-119 family must fail
-loudly (never silently mis-parse).  Later phases replace the failure
-assertions with typed-descriptor parsing.
+Generic predicates use the generic converter. CWE-119 bounds expressions
+require typed CWE-805 descriptors and must never silently parse as generic.
 
 Fixtures under tests/fixtures/taosc-61f9f3a/ are verbatim copies of Taosc
 revision 61f9f3a6ad09bb0a7a6712a71c32d9da922333ed output, taken from the
@@ -51,7 +47,7 @@ load_predicates = binradar_setup.load_predicates
 REGISTERS = ("rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rsp", "rbp",
              "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15")
 
-# The closed CWE-119 grammar emitted by CWE805/filter.zig (plan §2.1).
+# The closed CWE-119 grammar emitted by CWE805/filter.zig.
 POINTER_REGEX = re.compile(
     r"^(?P<c1>s->(?:rax|rbx|rcx|rdx|rsi|rdi|rsp|rbp|r8|r9|r10|r11|r12|r13|r14|r15)"
     r"|\(\(uint64_t \*\)s->rsp\)\[[0-9]+\]) >= i->begin && "
@@ -203,11 +199,7 @@ def test_taosc_specialized_fixture_manifest():
 
 
 def test_current_converter_rejects_CWE805_erm():
-    """The current converter must fail loudly on CWE-119 lines.
-
-    This is the Phase A regression pin: the plan's §2.3 observed breakage.
-    Later phases replace this with typed-descriptor parsing.
-    """
+    """The generic converter must reject CWE-119 bounds expressions."""
     for line in _load_lines("cwe805-erm"):
         try:
             predicate_to_branch_patch_str(line)
@@ -250,7 +242,7 @@ def test_load_predicates_keeps_physical_lines():
 
 
 # ---------------------------------------------------------------------------
-# Phase B: typed parser and lowering (TAOSC_PREDICATE_COMPATIBILITY_PLAN §6)
+# Typed parser and lowering
 # ---------------------------------------------------------------------------
 
 def test_strict_generic_lexer():
@@ -581,7 +573,7 @@ def test_filter_meta_identity(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Phase C: runtime parity (TAOSC_PREDICATE_COMPATIBILITY_PLAN §7)
+# Runtime parity
 # ---------------------------------------------------------------------------
 
 # Scenario table shared with tests/test_brpatch_dest.c.  Each entry is
@@ -975,7 +967,7 @@ def test_c_runtime_parity_overflow_and_boundary():
 
 
 # ---------------------------------------------------------------------------
-# Phase D: multipoint E9 build (TAOSC_PREDICATE_COMPATIBILITY_PLAN §6.3/§6.4)
+# Multipoint E9 build
 # ---------------------------------------------------------------------------
 
 def test_parse_e9tool_patch_metadata_all_offsets(tmp_path):

@@ -1,16 +1,9 @@
 #!/usr/bin/env python3
-"""Phase 0 contract tests: pin the two P0 E9 runtime-metadata defects.
+"""E9 runtime metadata must preserve disjoint intervals and artifact identity.
 
-FIX_E9PATCH_RUNTIME_METADATA.md Phase 0 — these tests fail on the current
-production code and pass once the exact-interval and relocated-call
-propagation contracts land (Phases 1-2).
-
-P0-1: disjoint E9 trampoline/reserve maps are collapsed into one min..max
-      envelope by binradar.binradar_setup.extract_trampoline_info,
-      excluding unmapped gaps (39.5 MiB for xmllint, 1.93 GiB for tiffcp).
-P0-2: phase-environment construction must set E9_RELOCATED_CALL_JUMPS for the
-      selected symbolic tracer artifact, and the .orig memcheck run receives the
-      patched binary's range values.
+A single min..max envelope would exclude unmapped gaps (39.5 MiB for xmllint,
+1.93 GiB for tiffcp). Relocated calls and ranges must follow the selected
+tracer artifact; an original memcheck run must not inherit patched mappings.
 
 The synthetic E9 binaries embed a minimal e9_config_s (the same layout
 parsed by parse_e9patch_config) so the tests exercise the real production
@@ -1342,8 +1335,7 @@ def test_invalid_artifact_trap_records_remove_stale_map(tmp_path, defect):
 def test_extract_relocated_call_jumps_synthetic(tmp_path):
     """One instrumented direct call maps to its trampoline jump (guard).
 
-    Validates the synthetic fixture machinery end to end; Phase 2 reuses
-    the same artifacts to test typed metadata extraction.
+    The jump list and typed metadata must agree for the same artifact.
     """
     original, metadata, patched = _write_call_artifacts(tmp_path)
     jumps = binradar_setup.extract_relocated_call_jumps(

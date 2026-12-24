@@ -61,7 +61,7 @@ the published `patch-selection.json` and `observation-plan.json`.
 2. br-gen-con                 -> original-only concrete corpus (out/br-gen-con)
 3. binradar-select-patch      -> fresh <workdir>-patch with patch-selection.json
    ├─ Single accepted         -> run BinRadar FINAL verification
-   └─ ERM selected            -> 4. plan observations (observation-plan.json, BRCH v3)
+   └─ ERM selected            -> 4. plan observations (observation-plan.json, BRCH v4)
                               -> 5. synthesize predicate (no-llm / llm / other)
                               -> 6. run BinRadar FINAL & collect results
 ```
