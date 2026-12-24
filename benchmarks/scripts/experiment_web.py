@@ -20,6 +20,8 @@ from experiment_monitor import (
     _Row,
     _Snapshot,
 )
+from experiment_patch_cache import PatchCache
+from experiment_patch_data import read_stage
 
 _ASSETS = Path(__file__).with_name("web")
 _HTMX = "htmx-2.0.11.min.js"
@@ -173,20 +175,7 @@ def _page(monitor: Monitor, params: dict[str, str], *, fragment: bool) -> str:
     pills = ''.join(f'<label><input type="radio" name="status" value="{key}"'
                     f'{" checked" if key == params.get("status", "all") else ""}><span>{label}</span></label>'
                     for key, label in _FILTERS.items())
-    scope = 'Combined' if manifest.get('cohorts') else manifest.get('cohort', 'Local').title()
-    mode = 'Paired' if 'post-patch-paired' in frame.stages else 'Independent'
-    return f'''<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{run} · BinRadar Experiments</title>
-<meta name="htmx-config" content='{{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}}'>
-<link rel="stylesheet" href="/experiment.css"><script defer src="/{_HTMX}"></script></head>
-<body hx-history="false"><header><h1><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-  <circle cx="16" cy="16" r="14"/><circle cx="16" cy="16" r="8"/><path d="M16 16 26 6"/>
-  <circle cx="10" cy="21" r="2" fill="currentColor"/></svg>BinRadar <span>Experiments</span></h1>
-  <span class="scope">{escape(scope)} · {mode}</span>
-  <details><summary hx-get="/runs" hx-target="#runs" hx-include="#filters" hx-trigger="click">{run}</summary>
-  <nav id="runs" aria-label="Campaigns"></nav></details></header>
-<main hx-target="#dashboard" hx-include="#filters" hx-sync="#dashboard:replace">
+    return _header(monitor, patches=False) + f'''<main hx-target="#dashboard" hx-include="#filters" hx-sync="#dashboard:replace">
   {summary}
   <form id="filters" hx-get="/dashboard" hx-include="#selection" hx-swap="innerHTML scroll:#dashboard:top"
         hx-trigger="submit, input delay:160ms" hx-sync="#dashboard:queue last">
@@ -202,6 +191,28 @@ def _page(monitor: Monitor, params: dict[str, str], *, fragment: bool) -> str:
 </main></body></html>'''
 
 
+def _header(monitor: Monitor, *, patches: bool) -> str:
+    manifest = monitor.manifest
+    run = escape(monitor.campaign.name)
+    scope = 'Combined' if manifest.get('cohorts') else manifest.get('cohort', 'Local').title()
+    mode = 'Paired' if 'post-patch-paired' in monitor.stages else 'Independent'
+    return f'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{run} · BinRadar Experiments</title>
+<meta name="htmx-config" content='{{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}}'>
+<link rel="stylesheet" href="/experiment.css"><script defer src="/{_HTMX}"></script></head>
+<body hx-history="false"><header><h1><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+  <circle cx="16" cy="16" r="14"/><circle cx="16" cy="16" r="8"/><path d="M16 16 26 6"/>
+  <circle cx="10" cy="21" r="2" fill="currentColor"/></svg>BinRadar <span>Experiments</span></h1>
+  <nav class="views" aria-label="View">
+    <a href="{_url('/', run=monitor.campaign.name)}" aria-current="{str(not patches).lower()}">Progress</a>
+    <a href="{_url('/patches', run=monitor.campaign.name)}" aria-current="{str(patches).lower()}">Patches</a>
+  </nav><span class="scope">{escape(scope)} · {mode}</span>
+  <details><summary hx-get="{_url('/runs', run=monitor.campaign.name, view='patches' if patches else 'progress')}"
+    hx-target="#runs" hx-trigger="click">{run}</summary>
+  <nav id="runs" aria-label="Campaigns"></nav></details></header>'''
+
+
 class _Server(ThreadingHTTPServer):
     def __init__(self, run: str, stages: tuple[str, ...], address: tuple[str, int]):
         self.initial = _campaign(run)
@@ -209,7 +220,12 @@ class _Server(ThreadingHTTPServer):
         self.monitor(self.initial)
         self.assets = {f'/{name}': (mime, (_ASSETS / name).read_bytes()) for name, mime in (
             (_HTMX, 'text/javascript'), ('experiment.css', 'text/css'))}
+        self.patches = PatchCache(read_stage)
         super().__init__(address, _Handler)
+
+    def server_close(self) -> None:
+        self.patches.close()
+        super().server_close()
 
     def campaign(self, name: str) -> Path:
         # Only the CLI may supply a path. Browsers choose sibling run IDs, never aliases.
@@ -220,10 +236,11 @@ class _Server(ThreadingHTTPServer):
             raise FileNotFoundError('Campaign not found.')
         return root
 
-    def runs(self, current: str) -> str:
+    def runs(self, current: str, *, patches: bool) -> str:
+        path = '/patches' if patches else '/'
         names = sorted((p.name for p in self.initial.parent.iterdir() if p.name != 'latest' and not p.is_symlink()
                         and (p / 'manifest.json').is_file() and (p / 'state.json').is_file()), reverse=True)
-        return ''.join(f'<a href="{_url("/", run=name)}" aria-current="{str(name == current).lower()}">'
+        return ''.join(f'<a href="{_url(path, run=name)}" aria-current="{str(name == current).lower()}">'
                        f'{escape(name)}</a>' for name in names)
 
 
@@ -253,26 +270,33 @@ class _Handler(BaseHTTPRequestHandler):
                 mime, data = server.assets[request.path]
                 self._send(data, mime)
                 return
-            if request.path not in ('/', '/runs', '/dashboard', '/log'):
+            if request.path not in ('/', '/runs', '/dashboard', '/log', '/patches'):
                 raise FileNotFoundError('Not found.')
             params = dict(parse_qsl(request.query, max_num_fields=20))
             if 'run' not in params:
                 params['run'] = server.initial.name
-                if request.path == '/':
-                    self._send(b'', 'text/plain', status=303, url='/?' + urlencode(params))
+                if request.path in ('/', '/patches'):
+                    self._send(b'', 'text/plain', status=303, url=request.path + '?' + urlencode(params))
                     return
             root = server.campaign(params['run'])
             if request.path == '/runs':
-                self._send(server.runs(root.name).encode(), 'text/html')
+                self._send(server.runs(root.name, patches=params.get('view') == 'patches').encode(), 'text/html')
                 return
             monitor = server.monitor(root)
             if request.path == '/log':
                 self._send(_log(monitor, params).encode(), 'text/plain')
                 return
-            fragment = request.path == '/dashboard'
-            html = _page(monitor, params, fragment=fragment)
+            if request.path == '/patches':
+                from experiment_patch_view import patch_page
+                fragment = self.headers.get('HX-Request') == 'true'
+                html = patch_page(monitor, server.patches, params, fragment=fragment)
+                path = '/patches'
+            else:
+                fragment = request.path == '/dashboard'
+                html = _page(monitor, params, fragment=fragment)
+                path = '/'
             update_url = fragment and self.headers.get('HX-Trigger') != 'summary'
-            url = '/?' + urlencode(params) if update_url else ''
+            url = path + '?' + urlencode(params) if update_url else ''
             self._send(html.encode(), 'text/html', url=url)
         except ValueError as exc:
             self._send(str(exc).encode(), 'text/plain', status=400)

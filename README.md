@@ -113,6 +113,14 @@ access, prefer SSH port forwarding. On a trusted network, `just experiment-web
 --bind 0.0.0.0` listens on all IPv4 interfaces. Anyone who can connect can read
 campaign histories and logs without authentication.
 
+The **Patches** tab uses the local `utils/taosc-llm` collector sources (no
+installation) to compare saved NO-LLM and LLM candidates. Keep their run directories
+available. Select a subject for predicates, addresses and per-domain metrics;
+**Inspect cases** loads individual observations. Target removal includes transitions
+to other crashes; **Target → normal** does not. Branch match measures comparable
+normal-control vectors only. These observations are not FINAL verification.
+Progress, `experiment-watch` and `experiment-status` do not load candidate reports.
+
 For smaller batches, existing artifacts or a shared live corpus, use the stages
 separately instead. Start at the first unfinished stage; do not replace a concrete
 corpus referenced by an existing selection.
