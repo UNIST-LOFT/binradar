@@ -96,12 +96,13 @@ experiment-taosc-llm-paired *args:
     #!/usr/bin/env bash
     exec uv run --no-project python {{quote(source_directory() / "experiment.py")}} run {{experiment_scope}} --paired "$@"
 
-# Read-only campaign views; RUN may be a timestamp or a campaign directory.
+# Print one campaign snapshot and exit. RUN may be a timestamp or a campaign directory.
 [positional-arguments]
 experiment-status run="latest":
     #!/usr/bin/env bash
     exec uv run --no-project python {{quote(source_directory() / "experiment.py")}} status "$@"
 
+# Follow a pinned campaign. In a terminal: / search, Space pause, q quit the monitor.
 [positional-arguments]
 experiment-watch run="latest":
     #!/usr/bin/env bash

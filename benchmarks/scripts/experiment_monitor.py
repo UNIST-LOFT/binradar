@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, NamedTuple
+from unicodedata import combining, east_asian_width
 
 
 _SUCCESS = frozenset({"ok", "skipped"})
@@ -102,7 +104,7 @@ def _plan_fallback(campaign: Path, subject: str) -> str | None:
     if not (flagged or skipped):
         return None
     status = plan.get("analysis_status") if isinstance(plan, dict) else None
-    return f"K0 FALLBACK: {status}" if isinstance(status, str) else "K0 FALLBACK: unknown"
+    return status if isinstance(status, str) and status else "unknown"
 
 
 def _elapsed(seconds: float) -> str:
@@ -127,8 +129,66 @@ def _owner_dead(state: dict[str, Any]) -> str | None:
     return None
 
 
+_SHORT = {"failed": "FAIL", "queued": "Q", "blocked": "·", "skipped": "-",
+          "cancelled": "CANC", "missing": "MISS", "unknown": "?"}
+_PREFIX = {"WAIT_LLM": "W:", "NO_LLM": "N:", "LLM": "L:"}
+
+
+class _Cell(NamedTuple):
+    status: str
+    phase: str | None
+    elapsed: int | None
+    fallback: str | None
+
+    def label(self, width: int = 0) -> str:
+        if not width:
+            value = self.phase or self.status.upper()
+            if self.elapsed is not None:
+                value += f" ({_elapsed(self.elapsed)})"
+            elif self.status == "running":
+                value += " (elapsed unknown)"
+        elif self.status == "running":
+            prefix = _PREFIX.get(self.phase or "", "")
+            value = prefix + "RUN"
+            if self.elapsed is not None:
+                elapsed = _elapsed(self.elapsed).removeprefix("0:")
+                if len(prefix + elapsed) > width:
+                    hours, minutes = divmod(self.elapsed // 60, 60)
+                    elapsed = f"{hours}h{minutes:02}" if hours else f"{minutes}m"
+                    if len(prefix + elapsed) > width:
+                        elapsed = f"{hours}h"
+                value = prefix + elapsed
+        else:
+            value = _SHORT.get(self.status, self.status.upper())
+        return value + ("*" if self.fallback else "")
+
+
+class _Row(NamedTuple):
+    subject: str
+    cells: list[_Cell]
+    failures: list[str]
+    active: bool
+    fallback: str | None
+
+
+class _Snapshot(NamedTuple):
+    campaign: Path
+    stages: tuple[str, ...]
+    rows: list[_Row]
+    status: str
+    elapsed: str
+    terminal: bool
+    completed: int
+    failed: int
+    cancelled: int
+
+    @property
+    def pending(self) -> int:
+        return len(self.rows) - self.completed - self.failed - self.cancelled
+
+
 def _snapshot(campaign: Path, manifest: dict[str, Any], state: dict[str, Any],
-              default_stages: tuple[str, ...]) -> tuple[str, bool]:
+              default_stages: tuple[str, ...], fallbacks: dict[str, str | None]) -> _Snapshot:
     stages = tuple(manifest.get("stages") or default_stages)
     subjects: list[str] = manifest.get("subjects") or []
     if not subjects:
@@ -136,118 +196,176 @@ def _snapshot(campaign: Path, manifest: dict[str, Any], state: dict[str, Any],
     now = time.time()
     owner_problem = _owner_dead(state)
     saved_status = str(state.get("status", "unknown"))
+    terminal = saved_status in _CAMPAIGN_TERMINAL or owner_problem is not None
     all_cells = state.get("subjects", {})
-    counts = {stage: {status: 0 for status in _STATUS_ORDER} for stage in stages}
-    phases: dict[str, dict[str, int]] = {stage: {} for stage in stages}
     rows = []
     completed = failed = cancelled = 0
-    finished_times: list[float] = []
-    failures: list[str] = []
-
-    for index, subject in enumerate(subjects):
+    last_finish = None
+    for subject in subjects:
         cells = all_cells.get(subject, {})
-        statuses = [
-            s if (s := cells.get(stage, {}).get("status", "missing")) in _STATUS_ORDER else "unknown"
-            for stage in stages
-        ]
-        subject_failed = "failed" in statuses
-        failed += subject_failed
-        completed += bool(statuses) and all(status in _SUCCESS for status in statuses)
-        cancelled += "cancelled" in statuses and not subject_failed
-        starts: list[float] = []
-        rendered: list[str] = []
-        for stage, status in zip(stages, statuses):
+        rendered = []
+        failures = []
+        first_start = now
+        for stage in stages:
             cell = cells.get(stage, {})
+            status = cell.get("status", "missing")
+            if status not in _STATUS_ORDER:
+                status = "unknown"
             start = cell.get("started")
             finish = cell.get("finished")
             if isinstance(finish, (int, float)):
-                finished_times.append(float(finish))
-            shown = "unknown" if owner_problem and status == "running" else status
-            counts[stage][shown] += 1
-            label = shown.upper()
-            if status == "running" and not owner_problem and saved_status not in _CAMPAIGN_TERMINAL:
-                phase = _progress(cell, stage)
-                if phase is not None:
-                    label = phase
-                    key = phase.lower()
-                    phases[stage][key] = phases[stage].get(key, 0) + 1
+                last_finish = max(last_finish, finish) if last_finish is not None else finish
+            elapsed = phase = fallback = None
+            if status == "running":
+                if isinstance(start, (int, float)):
+                    first_start = min(first_start, start)
+                    elapsed = max(0, int(now - start))
+                if owner_problem:
+                    status = "unknown"
+                elif not terminal:
+                    phase = _progress(cell, stage)
             if stage == "post-patch-plan" and status in {"ok", "failed"}:
-                annotation = _plan_fallback(campaign, subject)
-                if annotation is not None:
-                    label += f" [{annotation}]"
+                # Completed jobs have closed their stdout in this pinned run.
+                if subject not in fallbacks:
+                    fallbacks[subject] = _plan_fallback(campaign, subject)
+                fallback = fallbacks[subject]
             if status == "failed":
                 details = [f"{k}={cell[k]}" for k in ("exit", "signal") if cell.get(k) is not None]
                 if cell.get("error"):
                     error = " ".join(str(cell["error"]).split())
                     details.append(error if len(error) <= 240 else error[:237] + "...")
-                if details:
-                    failures.append(f"  {subject} | {stage}: {'; '.join(details)}")
-            if status == "running":
-                if isinstance(start, (int, float)):
-                    starts.append(float(start))
-                    label += f" ({_elapsed(now - float(start))})"
-                else:
-                    label += " (elapsed unknown)"
-            rendered.append(label)
+                failures.append(f"{stage}: {'; '.join(details)}" if details else stage)
+            rendered.append(_Cell(status, phase, elapsed, fallback))
+        statuses = {cell.status for cell in rendered}
         active = "running" in statuses
-        key = (0, min(starts) if starts else now, index) if active else (1 if subject_failed else 2, 0, index)
-        rows.append((key, [subject, *rendered]))
+        failed += bool(failures)
+        completed += statuses <= _SUCCESS
+        cancelled += int("cancelled" in statuses and not failures)
+        row = _Row(subject, rendered, failures, active, fallbacks.get(subject))
+        key = (0, first_start) if active else (1 if failures else 2, 0)
+        rows.append((key, row))
 
     overall = f"UNKNOWN — {owner_problem}" if owner_problem else saved_status.upper()
     start = state.get("created") or manifest.get("created")
     end = now
     if saved_status in _CAMPAIGN_TERMINAL:
-        end = state.get("finished") or state.get("updated") or max(finished_times, default=now)
+        end = state.get("finished") or state.get("updated") or last_finish or now
     elapsed = _elapsed(float(end) - float(start)) if isinstance(start, (int, float)) else "unknown"
-    pending = len(subjects) - completed - failed - cancelled
+    return _Snapshot(campaign, stages, [row for _, row in sorted(rows, key=lambda item: item[0])],
+                     overall, elapsed, terminal, completed, failed, cancelled)
+
+
+def _char_width(char: str) -> int:
+    return 0 if combining(char) else 1 + (east_asian_width(char) in "WF")
+
+
+def _width(text: str) -> int:
+    return len(text) if text.isascii() else sum(map(_char_width, text))
+
+
+def _fit(text: str, width: int) -> str:
+    """Pad or clip to terminal columns without wrapping wide subject names."""
+    if not text.isprintable():
+        text = ''.join(c if c.isprintable() else ' ' for c in text)
+    if text.isascii():
+        if len(text) <= width:
+            return text.ljust(width)
+        # The last digits distinguish many subjects with the same project prefix.
+        tail = min(10, width // 3)
+        return text[:width - tail - 1] + "~" + text[len(text) - tail:]
+    used = 0
+    for index, char in enumerate(text):
+        size = _char_width(char)
+        if used + size > width:
+            return text[:index] + " " * (width - used)
+        used += size
+    return text + " " * (width - used)
+
+
+def _columns(stages: tuple[str, ...], width: int) -> tuple[list[str], int, int]:
+    cell = min(10, max(5, (width - 28) // len(stages) - 1))
+    name = width - len(stages) * (cell + 1)
+    labels = [_LABELS.get(stage, stage) for stage in stages]
+    if cell < 6:
+        short = {"SELECT": "SEL", "PAIRED": "PAIR", "NO-LLM": "NO-L"}
+        labels = [short.get(label, label) for label in labels]
+    return labels, name, cell
+
+
+def _text(frame: _Snapshot, width: int = 0) -> str:
+    rows = frame.rows
+    total = len(rows)
     lines = [
-        f"Campaign: {campaign}",
-        f"Status: {overall} | Elapsed: {elapsed}",
-        f"Subjects: completed {completed}/{len(subjects)} | failed {failed}/{len(subjects)}"
-        f" | cancelled {cancelled}/{len(subjects)} | pending {pending}/{len(subjects)}",
+        f"Campaign: {frame.campaign}",
+        f"Status: {frame.status} | Elapsed: {frame.elapsed}",
+        f"Subjects: completed {frame.completed}/{total} | failed {frame.failed}/{total}"
+        f" | cancelled {frame.cancelled}/{total} | pending {frame.pending}/{total}",
         "Stages:",
     ]
-    for stage in stages:
+    for index, stage in enumerate(frame.stages):
+        counts = dict.fromkeys(_STATUS_ORDER, 0)
+        phases: dict[str, int] = {}
+        for row in rows:
+            cell = row.cells[index]
+            counts[cell.status] += 1
+            if cell.phase:
+                key = cell.phase.lower()
+                phases[key] = phases.get(key, 0) + 1
         parts = []
-        for status in _STATUS_ORDER:
-            if not counts[stage][status]:
-                continue
-            part = f"{status}={counts[stage][status]}"
-            if status == "running" and phases[stage]:
-                detail = ", ".join(f"{p}={n}" for p, n in sorted(phases[stage].items()))
-                part += f" ({detail})"
-            parts.append(part)
+        for status, count in counts.items():
+            if count:
+                part = f"{status}={count}"
+                if status == "running" and phases:
+                    detail = ", ".join(f"{p}={n}" for p, n in sorted(phases.items()))
+                    part += f" ({detail})"
+                parts.append(part)
         lines.append(f"  {stage}: {', '.join(parts)}")
-    if failures:
-        lines.extend(("Failures:", *failures))
-    headers = ["Subject", *(_LABELS.get(stage, stage) for stage in stages)]
-    table = [headers, *(row for _, row in sorted(rows, key=lambda item: item[0]))]
-    widths = [max(len(row[col]) for row in table) for col in range(len(headers))]
-    lines.extend(("", "  ".join(t.ljust(w) for t, w in zip(headers, widths)).rstrip()))
-    lines.append("  ".join("-" * w for w in widths))
-    lines.extend("  ".join(t.ljust(w) for t, w in zip(row, widths)).rstrip() for row in table[1:])
-    return "\n".join(lines), saved_status in _CAMPAIGN_TERMINAL or owner_problem is not None
+    labels, name_width, cell_width = _columns(frame.stages, width)
+    compact = name_width >= 10
+    if not compact:
+        labels = [_LABELS.get(stage, stage) for stage in frame.stages]
+        cell_width = 0
+    table = [["Subject", *labels], *([r.subject, *(c.label(cell_width) for c in r.cells)] for r in rows)]
+    if compact:
+        widths = [name_width] + [cell_width] * len(labels)
+    else:
+        widths = [max(_width(row[col]) for row in table) for col in range(len(labels) + 1)]
+    gap = " " if compact else "  "
+    lines.append("")
+    for index, row in enumerate(table):
+        lines.append(gap.join(_fit(value, size) for value, size in zip(row, widths)).rstrip())
+        if index == 0:
+            lines.append(gap.join("-" * w for w in widths))
+    if any(r.fallback for r in rows):
+        lines.append("K0 FALLBACK (*):")
+        lines.extend(f"  {r.subject}: {r.fallback}" for r in rows if r.fallback)
+    if frame.failed:
+        lines.append("Failures:")
+        lines.extend(f"  {r.subject} | {failure}" for r in rows for failure in r.failures)
+    return "\n".join(lines)
 
 
 def display(run: str, stages: tuple[str, ...], *, watch: bool = False) -> int:
-    """Display one campaign snapshot, or refresh that pinned campaign until final."""
+    """Print once or follow one resolved campaign, never a moving latest link."""
     try:
         campaign = _campaign(run)
         manifest = _read_json(campaign / "manifest.json")
-        tty = watch and sys.stdout.isatty()
-        first = True
+        fallbacks: dict[str, str | None] = {}
+
+        def snapshot() -> _Snapshot:
+            return _snapshot(campaign, manifest, _read_json(campaign / "state.json"), stages, fallbacks)
+
+        tty = sys.stdout.isatty()
+        if watch and tty and sys.stdin.isatty() and os.environ.get("TERM") not in (None, "", "dumb"):
+            from experiment_watch import interactive
+            return interactive(snapshot)
         while True:
-            state = _read_json(campaign / "state.json")
-            snapshot, terminal = _snapshot(campaign, manifest, state, stages)
-            if tty:
-                sys.stdout.write("\033[H\033[2J")
-            elif not first:
-                print()
-            print(snapshot, flush=True)
-            if not watch or terminal:
+            frame = snapshot()
+            print(_text(frame, shutil.get_terminal_size().columns if tty else 0), flush=True)
+            if not watch or frame.terminal:
                 return 0
-            first = False
             time.sleep(1)
+            print()
     except KeyboardInterrupt:
         return 0
     except _MonitorError as exc:
