@@ -6,6 +6,7 @@ import argparse
 import asyncio
 from collections import deque
 from datetime import datetime
+from ipaddress import IPv4Address
 from itertools import chain, zip_longest
 import json
 import math
@@ -497,6 +498,11 @@ def main() -> int:
     for name in ("status", "watch"):
         command = commands.add_parser(name, help="read existing campaign state")
         command.add_argument("run", nargs="?", default="latest")
+    web = commands.add_parser("web", help="serve a read-only campaign dashboard (default 127.0.0.1:8080)")
+    web.add_argument("run", nargs="?", default="latest", help="campaign ID or directory (default latest)")
+    web.add_argument("--bind", type=IPv4Address, default="127.0.0.1", metavar="ADDRESS",
+                     help="IPv4 address (default 127.0.0.1; 0.0.0.0 exposes logs on all interfaces without authentication)")
+    web.add_argument("--port", type=int, default=8080, help="local port (default 8080, 0 for automatic)")
     command = commands.add_parser("log", help="follow retained stdout and stderr")
     command.add_argument("subject")
     command.add_argument("stage", nargs="?", default="")
@@ -507,6 +513,11 @@ def main() -> int:
             return asyncio.run(Campaign(args).run())
         if args.command in ("status", "watch"):
             return display(args.run, STAGES, watch=args.command == "watch")
+        if args.command == "web":
+            from experiment_web import serve
+            if not 0 <= args.port <= 65535:
+                parser.error("--port must be between 0 and 65535")
+            return serve(args.run, STAGES, args.bind, args.port)
         return log(args.subject, args.stage, args.run, STAGES)
     except (OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)

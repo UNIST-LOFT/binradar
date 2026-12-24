@@ -103,6 +103,16 @@ for successfully prepared ERMs. It **makes provider requests** using the
 [taosc-llm configuration](utils/taosc-llm/README.md#setup). It does not run FINAL.
 A failed subject is excluded from later stages and makes the overall exit nonzero.
 
+From the launch directory, run `just experiment-web [RUN] [--bind ADDRESS] [--port PORT]` and
+open `http://127.0.0.1:8080/` (default). The read-only dashboard pins `latest`
+on startup unless you specify a run ID or campaign directory. Use the run menu
+for earlier campaigns, filter or sort subjects, and click a stage to inspect
+stdout/stderr. It uses Python's standard library and bundled HTMX, with no CDN
+or frontend build. Ctrl-C stops the dashboard, not the campaign. For remote
+access, prefer SSH port forwarding. On a trusted network, `just experiment-web
+--bind 0.0.0.0` listens on all IPv4 interfaces. Anyone who can connect can read
+campaign histories and logs without authentication.
+
 For smaller batches, existing artifacts or a shared live corpus, use the stages
 separately instead. Start at the first unfinished stage; do not replace a concrete
 corpus referenced by an existing selection.
@@ -135,7 +145,9 @@ results, see [`utils/taosc-llm/README.md`](utils/taosc-llm/README.md#result-coll
 #### ARVO cohort (`benchmarks/arvo`)
 
 Use the individual subject and batch stages under [`benchmarks/arvo`](benchmarks/arvo),
-independently of the Loftix cohort. `experiment-taosc-llm` is Loftix-only.
+independently of the Loftix cohort. Run `experiment-taosc-llm` and `experiment-web`
+from either cohort for a local view, or from `benchmarks/` for a combined campaign
+with a shared job budget and cohort-qualified subject names.
 Recipes resolve local Guix packages through `LOFTIX_ARVO_PATH` (default
 `/home/shhan/code/loftix`); set it to an empty string after channel publication.
 Direct Python commands instead require `GUIX_PACKAGE_PATH` explicitly.

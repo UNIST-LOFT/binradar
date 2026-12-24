@@ -139,6 +139,7 @@ class _Cell(NamedTuple):
     phase: str | None
     elapsed: int | None
     fallback: str | None
+    selection: str | None
 
     def label(self, width: int = 0) -> str:
         if not width:
@@ -169,6 +170,7 @@ class _Row(NamedTuple):
     failures: list[str]
     active: bool
     fallback: str | None
+    elapsed: int | None
 
 
 class _Snapshot(NamedTuple):
@@ -206,6 +208,7 @@ def _snapshot(campaign: Path, manifest: dict[str, Any], state: dict[str, Any],
         rendered = []
         failures = []
         first_start = now
+        row_start = row_finish = None
         for stage in stages:
             cell = cells.get(stage, {})
             status = cell.get("status", "missing")
@@ -213,8 +216,10 @@ def _snapshot(campaign: Path, manifest: dict[str, Any], state: dict[str, Any],
                 status = "unknown"
             start = cell.get("started")
             finish = cell.get("finished")
+            if isinstance(start, (int, float)):
+                row_start = start if row_start is None else min(row_start, start)
             if isinstance(finish, (int, float)):
-                last_finish = max(last_finish, finish) if last_finish is not None else finish
+                row_finish = finish if row_finish is None else max(row_finish, finish)
             elapsed = phase = fallback = None
             if status == "running":
                 if isinstance(start, (int, float)):
@@ -235,13 +240,19 @@ def _snapshot(campaign: Path, manifest: dict[str, Any], state: dict[str, Any],
                     error = " ".join(str(cell["error"]).split())
                     details.append(error if len(error) <= 240 else error[:237] + "...")
                 failures.append(f"{stage}: {'; '.join(details)}" if details else stage)
-            rendered.append(_Cell(status, phase, elapsed, fallback))
+            selection = cell.get("selection") if status == "ok" and stage == "binradar-select-patch" else None
+            rendered.append(_Cell(status, phase, elapsed, fallback, selection))
         statuses = {cell.status for cell in rendered}
         active = "running" in statuses
         failed += bool(failures)
         completed += statuses <= _SUCCESS
         cancelled += int("cancelled" in statuses and not failures)
-        row = _Row(subject, rendered, failures, active, fallbacks.get(subject))
+        if row_finish is not None:
+            last_finish = row_finish if last_finish is None else max(last_finish, row_finish)
+        # Parallel arms overlap. Measure the subject's span, not the sum of its jobs.
+        end = now if active and not terminal else row_finish
+        duration = max(0, int(end - row_start)) if row_start is not None and end is not None else None
+        row = _Row(subject, rendered, failures, active, fallbacks.get(subject), duration)
         key = (0, first_start) if active else (1 if failures else 2, 0)
         rows.append((key, row))
 
@@ -345,15 +356,24 @@ def _text(frame: _Snapshot, width: int = 0) -> str:
     return "\n".join(lines)
 
 
+class Monitor:
+    """Read one pinned campaign, caching only immutable manifest and completed plans."""
+
+    def __init__(self, campaign: Path, stages: tuple[str, ...]):
+        self.campaign = campaign
+        self.manifest = _read_json(campaign / "manifest.json")
+        self.stages = tuple(self.manifest.get("stages") or stages)
+        self.fallbacks: dict[str, str | None] = {}
+
+    def snapshot(self) -> _Snapshot:
+        state = _read_json(self.campaign / "state.json")
+        return _snapshot(self.campaign, self.manifest, state, self.stages, self.fallbacks)
+
+
 def display(run: str, stages: tuple[str, ...], *, watch: bool = False) -> int:
     """Print once or follow one resolved campaign, never a moving latest link."""
     try:
-        campaign = _campaign(run)
-        manifest = _read_json(campaign / "manifest.json")
-        fallbacks: dict[str, str | None] = {}
-
-        def snapshot() -> _Snapshot:
-            return _snapshot(campaign, manifest, _read_json(campaign / "state.json"), stages, fallbacks)
+        snapshot = Monitor(_campaign(run), stages).snapshot
 
         tty = sys.stdout.isatty()
         if watch and tty and sys.stdin.isatty() and os.environ.get("TERM") not in (None, "", "dumb"):
@@ -382,8 +402,8 @@ def log(subject: str, stage: str, run: str, stages: tuple[str, ...]) -> int:
     """Follow both stdout and stderr logs for a subject without moving latest links."""
     try:
         campaign = _campaign(run)
-        manifest = _read_json(campaign / "manifest.json")
-        stages = tuple(manifest.get("stages") or stages)
+        monitor = Monitor(campaign, stages)
+        manifest, stages = monitor.manifest, monitor.stages
         subjects: list[str] = manifest.get("subjects") or []
         if subject not in subjects:
             normalized = str(Path(subject))

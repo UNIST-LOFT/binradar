@@ -110,6 +110,12 @@ experiment-watch run="latest":
     #!/usr/bin/env bash
     exec uv run --no-project python {{quote(source_directory() / "experiment.py")}} watch "$@"
 
+# Read-only dashboard: [RUN] [--bind ADDRESS] [--port PORT] (default latest, 127.0.0.1:8080; no authentication).
+[positional-arguments]
+experiment-web *args:
+    #!/usr/bin/env bash
+    exec uv run --no-project python {{quote(source_directory() / "experiment.py")}} web "$@"
+
 [positional-arguments]
 experiment-log subject stage="" run="latest":
     #!/usr/bin/env bash
