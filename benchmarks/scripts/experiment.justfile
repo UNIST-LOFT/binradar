@@ -57,6 +57,7 @@ _experiment-taosc-llm-tmp taosc_mode recipe *args:
     SCM
     if [[ "$taosc_mode" == patched ]]; then
         cp "$patches/taosc-stack-measure-guard-minimal.patch" "$overlay/patches/"
+        cp "$patches/taosc-measure-stack-qasan-fallback-minimal.patch" "$overlay/patches/"
         cp "$patches/taosc-alpha14-cwe823-filter-minimal.patch" "$overlay/patches/"
         cp "$patches/taosc-init-dest-timeout-minimal.patch" "$overlay/patches/"
         cat >> "$overlay/loftix/synthesis.scm" <<'SCM'
@@ -70,6 +71,7 @@ _experiment-taosc-llm-tmp taosc_mode recipe *args:
               (patches
                 (append (origin-patches (package-source base))
                         (search-patches "patches/taosc-stack-measure-guard-minimal.patch"
+                                        "patches/taosc-measure-stack-qasan-fallback-minimal.patch"
                                         "patches/taosc-alpha14-cwe823-filter-minimal.patch"
                                         "patches/taosc-init-dest-timeout-minimal.patch"))))))))
     SCM
