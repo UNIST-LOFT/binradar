@@ -2,7 +2,7 @@ import "../../Justfile"
 import? 'dev.justfile'
 
 # Preserve an inherited temporary overlay ahead of the ARVO package checkout.
-export GUIX_PACKAGE_PATH := if env("GUIX_PACKAGE_PATH", "") == "" { env("LOFTIX_ARVO_PATH", "/home/shhan/code/loftix") } else { env("GUIX_PACKAGE_PATH") + ":" + env("LOFTIX_ARVO_PATH", "/home/shhan/code/loftix") }
+export GUIX_PACKAGE_PATH := if env("GUIX_PACKAGE_PATH", "") == "" { env("LOFTIX_ARVO_PATH", FUZZOLIC_ROOT + "/utils/loftix") } else { env("GUIX_PACKAGE_PATH") + ":" + env("LOFTIX_ARVO_PATH", FUZZOLIC_ROOT + "/utils/loftix") }
 
 poc_input := env("POC_INPUT")
 poc_dir := env("POC_DIR", "input/poc")
