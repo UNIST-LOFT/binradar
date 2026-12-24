@@ -17,6 +17,104 @@ from test_binradar_forkserver_protocol import (
     resident_audit_guest,
     zero_plan_guest,
 )
+from test_symbolic_isolation import arena_driver
+
+
+@pytest.mark.parametrize("address,prepare,access", [
+    pytest.param(0xfffffffecdae4210, "mov buffer(%rip), %rbx\n",
+                 "mov %rbx, (%rax)", id="reported-symbolic-scalar-store"),
+    pytest.param(0xfffffffecdae4210, "mov $37, %ebx\n",
+                 "mov %rbx, (%rax)", id="reported-concrete-scalar-store"),
+    pytest.param(0x1000000000000, "mov buffer(%rip), %rbx\n",
+                 "mov %rbx, (%rax)", id="first-excluded-symbolic-scalar-store"),
+    pytest.param(0xffffffffffffffe0, "", "mov (%rax), %rbx",
+                 id="near-uintptr-max-scalar-load"),
+    pytest.param(0xffffffffffffffe0, "movdqu buffer(%rip), %xmm0\n",
+                 "movdqu %xmm0, (%rax)", id="near-uintptr-max-xmm-store"),
+])
+def test_out_of_shadow_access_keeps_guest_fault(
+        tmp_path, resident_audit_guest, address, prepare, access):
+    testcase = tmp_path / "input"
+    testcase.write_bytes(b"ABCDEFGHIJKLMNOP")
+    prefix = (_audit_guest_syscall(2, "$named_path", "$0") +
+              "test %rax,%rax\njs audit_fail\n" +
+              _audit_guest_syscall(0, "%rax", "$buffer", "$16", result=16))
+    # The symbolic pre-store helper must leave the real access in place. A
+    # skipped access reaches UD2 instead of producing the required guest SEGV.
+    # Seed symbolic registers before the snapshot: the fault-only child has
+    # no successful symbolic read to schedule unrelated mutation attempts.
+    prefix += prepare
+    body = f"movabs ${address}, %rax\n{access}\nud2\n"
+    text = resident_audit_guest(prefix, body, resident=False,
+                                testcase=str(testcase), expected_signal=signal.SIGSEGV)
+    faults = _audit_log_events(text, "snapshot", "fault-address")
+    expected_addresses = {address}
+    if address == 0x1000000000000:
+        # Noncanonical on 48-bit hosts: Linux may supply si_addr=0 for #GP.
+        # On hosts with wider virtual addresses it is an ordinary page fault.
+        expected_addresses.add(0)
+    assert any(int(row["guest_fault_addr"], 16) in expected_addresses
+               for row in faults), text
+    assert _audit_log_events(text, "snapshot", "crash"), text
+    assert not _audit_log_events(text, "analyze", "normal"), text
+    assert not _audit_log_events(text, "binradar", "attempt-discarded"), text
+    assert "[tracer] [host-fault]" not in text
+
+
+@pytest.mark.parametrize("prepare,access", [
+    pytest.param("movzbl 0x20002020, %ebx\n", "mov %bl, (%rax)",
+                 id="symbolic-scalar-store"),
+    pytest.param("mov $90, %ebx\n", "mov %bl, (%rax)",
+                 id="concrete-scalar-store"),
+    pytest.param("movdqu 0x20002020, %xmm0\n", "movdqu %xmm0, (%rax)",
+                 id="symbolic-xmm-store"),
+])
+def test_out_of_shadow_store_does_not_alias_low_shadow(
+        tmp_path, arena_driver, prepare, access):
+    # Recover from the real guest fault, then consume the low-48-bit alias.
+    # Masking a high shadow index would replace its input-0 dependency with
+    # input 16 (symbolic store), or erase it entirely (concrete store).
+    guest = _assemble(tmp_path,
+        _audit_guest_syscall(9, "$0x20002000", "$4096", "$3", "$0x32",
+                             "$-1", "$0", result=0x20002000) +
+        _audit_guest_syscall(2, "16(%rsp)", "$0") +
+        "test %rax,%rax\njs audit_fail\nmov %rax,%r12\n" +
+        _audit_guest_syscall(0, "%r12", "$0x20002010", "$32", result=32) +
+        _audit_guest_syscall(3, "%r12", result=0) +
+        _audit_guest_syscall(13, "$11", "$fault_action", "$0", "$8", result=0) +
+        prepare + "movabs $0xffff000020002010, %rax\n"
+        "fault_store:\n" + access + "\nud2\n"
+        "fault_recovered:\ncmpb $65,0x20002010\njne audit_fail\n" +
+        _audit_guest_syscall(60, "$0") +
+        "audit_fail:\nud2\n"
+        "fault_handler:\ncmp $11,%edi\njne audit_fail\n"
+        "cmpq $fault_store,168(%rdx)\njne audit_fail\n"
+        "movq $fault_recovered,168(%rdx)\nret\n"
+        "fault_restorer:\nmov $15,%eax\nsyscall\nud2\n"
+        ".data\n.balign 8\n"
+        "fault_action: .quad fault_handler,0x4000004,fault_restorer,0\n")
+    testcase = tmp_path / "input"
+    testcase.write_bytes(b"A" * 16 + b"B" * 16)
+    log = tmp_path / "tracer.log"
+    env = {
+        "PATH": os.environ["PATH"],
+        "BINRADAR_FORKSERVER_ENABLE": "0",
+        "BINRADAR_OSPREY_ENABLE": "0",
+        "BINRADAR_MEMCHECK_ENABLE": "0",
+        "BINRADAR_TRACE_FILE": "none",
+        "BINRADAR_TRACER_LOG_FILE": str(log),
+        "SYMBOLIC_INJECT_INPUT_MODE": "FROM_FILE",
+        "SYMBOLIC_TESTCASE_NAME": str(testcase),
+        "EXPECTED_INPUT_IDS": "0",
+    }
+    binradar_runtime.SharedMemoryManager(env).assign_random_keys()
+    result = subprocess.run([arena_driver, paths.TRACER_BIN, guest, "unused"],
+                            env=env, capture_output=True, timeout=15)
+    text = log.read_text()
+    assert result.returncode == 0, (result.stdout, result.stderr, text)
+    assert b"[tracer] [host-fault]" not in result.stderr, result.stderr
+    assert "[tracer] [host-fault]" not in text
+    assert not _audit_log_events(text, "snapshot", "crash"), text
 
 
 @pytest.fixture(scope="module")

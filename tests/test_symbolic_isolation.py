@@ -33,6 +33,8 @@ static void reap(pid_t pid, int expected)
 {
     int status;
     CHECK(pid > 0 && waitpid(pid, &status, 0) == pid);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != expected)
+        fprintf(stderr, "Traced child status=0x%x, expected exit=%d\n", status, expected);
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == expected);
 }
 
@@ -104,6 +106,171 @@ static uint64_t input_mask(const Expr *remote, const Expr *pool, size_t bytes)
     return (e->op1_is_const ? 0 : input_mask(e->op1, pool, bytes)) |
            (e->op2_is_const ? 0 : input_mask(e->op2, pool, bytes)) |
            (e->op3_is_const ? 0 : input_mask(e->op3, pool, bytes));
+}
+
+static const Expr *expression(const Expr *remote, const Expr *pool, size_t bytes)
+{
+    uintptr_t offset = (uintptr_t)remote - (uintptr_t)EXPR_POOL_ADDR;
+    CHECK(offset < bytes && offset % sizeof(*remote) == 0);
+    return pool + offset / sizeof(*remote);
+}
+
+static uint64_t low_bits(unsigned bits)
+{
+    CHECK(bits > 0 && bits <= 64);
+    return bits == 64 ? UINT64_MAX : (UINT64_C(1) << bits) - 1;
+}
+
+/* Deliberately small consumer-side evaluator, not a replacement solver. Unknown
+ * operations fail closed, so new tracer DAG shapes cannot silently pass. */
+static uint64_t evaluate(const Expr *remote, bool constant, const Expr *pool,
+                         size_t bytes, const uint8_t inputs[64], unsigned depth)
+{
+    if (constant) return CONST(remote);
+    CHECK(depth < 128);
+    const Expr *e = expression(remote, pool, bytes);
+    if (e->opkind == IS_CONST) return CONST(e->op1);
+    if (e->opkind == IS_SYMBOLIC) {
+        CHECK(CONST(e->op1) < 64);
+        return inputs[CONST(e->op1)];
+    }
+    uint64_t a = evaluate(e->op1, e->op1_is_const, pool, bytes, inputs, depth + 1);
+    switch (e->opkind) {
+    case MOV: return a;
+    case ZEXT: return a & low_bits(CONST(e->op2));
+    case SEXT: {
+        unsigned bits = CONST(e->op2);
+        a &= low_bits(bits);
+        uint64_t sign = UINT64_C(1) << (bits - 1);
+        return (a ^ sign) - sign;
+    }
+    case EXTRACT8:
+        CHECK(CONST(e->op2) < 8);
+        return (a >> (8 * CONST(e->op2))) & 255;
+    case CONCAT8R:
+        return (a << 8) | (evaluate(e->op2, e->op2_is_const, pool, bytes,
+                                   inputs, depth + 1) & 255);
+    case CONCAT8L: {
+        unsigned shift = 8;
+        const Expr *tail = e;
+        while (!tail->op2_is_const) {
+            tail = expression(tail->op2, pool, bytes);
+            if (tail->opkind != CONCAT8L) break;
+            shift += 8;
+        }
+        CHECK(shift < 64);
+        return ((a & 255) << shift) |
+            evaluate(e->op2, e->op2_is_const, pool, bytes, inputs, depth + 1);
+    }
+    case ADD:
+    case SUB: {
+        uint64_t b = evaluate(e->op2, e->op2_is_const, pool, bytes, inputs, depth + 1);
+        uint64_t result = e->opkind == ADD ? a + b : a - b;
+        return e->op3_is_const ? result & low_bits(8 * CONST(e->op3)) : result;
+    }
+    case AND:
+        return a & evaluate(e->op2, e->op2_is_const, pool, bytes, inputs, depth + 1);
+    case OR:
+        return a | evaluate(e->op2, e->op2_is_const, pool, bytes, inputs, depth + 1);
+    default:
+        fprintf(stderr, "Unsupported byte-layout operation: %u\n", e->opkind);
+        exit(1);
+    }
+}
+
+static uint64_t layout_value(const int lanes[8], unsigned width, bool sign,
+                             const uint8_t inputs[64])
+{
+    uint64_t value = 0;
+    for (unsigned i = 0; i < width; ++i) {
+        unsigned byte = lanes[i] >= 0 ? inputs[lanes[i]] : -lanes[i] - 1;
+        value |= (uint64_t)byte << (8 * i);
+    }
+    if (sign && width < 8 && (value & (UINT64_C(1) << (8 * width - 1))))
+        value |= ~low_bits(8 * width);
+    return value;
+}
+
+static void check_layout(const Query *query, const Expr *pool, size_t bytes,
+                         const char **layout, const uint8_t original[64])
+{
+    /* Records: z:i0,cab,i2;s:i3,ce1. Lanes are least-significant first;
+     * iN names a file byte, cHH a concrete byte, z/s selects extension. */
+    const char *p = *layout;
+    CHECK((*p == 'z' || *p == 's') && p[1] == ':');
+    bool sign = *p == 's';
+    p += 2;
+    int lanes[8];
+    unsigned width = 0;
+    uint64_t expected_mask = 0;
+    do {
+        CHECK(width < 8 && (*p == 'i' || *p == 'c'));
+        bool symbolic = *p++ == 'i';
+        char *next;
+        unsigned value = strtoul(p, &next, symbolic ? 10 : 16);
+        CHECK(next != p && value < (symbolic ? 64 : 256));
+        lanes[width++] = symbolic ? (int)value : -(int)value - 1;
+        if (symbolic) expected_mask |= UINT64_C(1) << value;
+        p = next;
+        if (*p != ',') break;
+        ++p;
+    } while (true);
+    CHECK(!*p || *p == ';');
+    *layout = *p == ';' ? p + 1 : p;
+    /* EXTRACT8 can retain a wider stored root; syntactic ancestors are a
+     * conservative superset. Perturbations below check exact byte influence. */
+    CHECK((input_mask(query->query, pool, bytes) & expected_mask) == expected_mask);
+    const Expr *root = expression(query->query, pool, bytes);
+    CHECK(root->opkind == EQ && root->op1_is_const != root->op2_is_const);
+    const Expr *value = root->op1_is_const ? root->op2 : root->op1;
+    uint64_t concrete = CONST((root->op1_is_const ? root->op1 : root->op2));
+    /* x86 CMP may lower to EQ(SUB(value, constant), 0), not EQ(value,
+     * constant). Inspect the load value rather than assuming one lowering. */
+    const Expr *difference = expression(value, pool, bytes);
+    if (concrete == 0 && difference->opkind == SUB) {
+        CHECK(difference->op1_is_const != difference->op2_is_const);
+        concrete = CONST((difference->op1_is_const ? difference->op1 : difference->op2));
+        value = difference->op1_is_const ? difference->op2 : difference->op1;
+    }
+    CHECK(concrete == layout_value(lanes, width, sign, original));
+    CHECK(evaluate(value, false, pool, bytes, original, 0) == concrete);
+    /* Independently perturb every possible input identity, including neighboring
+     * tags, to distinguish byte permutations, stale fillers and sign extension. */
+    const uint8_t probes[] = {0, 0x7f, 0x80, 0xff};
+    uint8_t inputs[64];
+    memcpy(inputs, original, sizeof(inputs));
+    for (unsigned id = 0; id < 64; ++id) {
+        for (unsigned i = 0; i < sizeof(probes); ++i) {
+            inputs[id] = probes[i];
+            uint64_t expected = layout_value(lanes, width, sign, inputs);
+            uint64_t actual = evaluate(value, false, pool, bytes, inputs, 0);
+            if (actual != expected) {
+                fprintf(stderr, "Byte-layout mismatch: pc=0x%lx input=%u probe=%u "
+                        "expected=0x%016llx actual=0x%016llx\n",
+                        (unsigned long)query->address, id, inputs[id],
+                        (unsigned long long)expected, (unsigned long long)actual);
+                exit(1);
+            }
+        }
+        inputs[id] = original[id];
+    }
+}
+
+static void check_query_value(const Query *query, const Expr *pool, size_t bytes,
+                              const uint8_t inputs[64])
+{
+    const Expr *root = expression(query->query, pool, bytes);
+    CHECK(root->opkind == EQ || root->opkind == NE);
+    unsigned width = CONST(root->op3) ? 8 * CONST(root->op3) : 64;
+    uint64_t a = evaluate(root->op1, root->op1_is_const, pool, bytes, inputs, 0) & low_bits(width);
+    uint64_t b = evaluate(root->op2, root->op2_is_const, pool, bytes, inputs, 0) & low_bits(width);
+    bool matches = root->opkind == EQ ? a == b : a != b;
+    if (!matches) {
+        fprintf(stderr, "Query disagrees with actual input: pc=0x%lx op=%u a=0x%llx b=0x%llx\n",
+                (unsigned long)query->address, root->opkind,
+                (unsigned long long)a, (unsigned long long)b);
+        exit(1);
+    }
 }
 
 static int ids[3] = {-1, -1, -1};
@@ -205,7 +372,16 @@ int main(int argc, char **argv)
         return 0;
     }
     const char *identities = getenv("EXPECTED_INPUT_IDS");
-    if (identities) {
+    const char *layouts = getenv("EXPECTED_QUERY_BYTES");
+    bool check_values = getenv("CHECK_QUERY_VALUES") != NULL;
+    if (identities || layouts || check_values) {
+        uint8_t original[64] = {0};
+        if (layouts) CHECK(!identities);
+        if (layouts || check_values) {
+            int fd = open(getenv("SYMBOLIC_TESTCASE_NAME"), O_RDONLY);
+            CHECK(fd >= 0 && read(fd, original, sizeof(original)) == sizeof(original));
+            CHECK(close(fd) == 0);
+        }
         __atomic_store_n(&queue[0].query, (void *)SHM_READY, __ATOMIC_RELEASE);
         trace(argv, argv[3], 0);
         CHECK(queue[0].query == SHM_DONE);
@@ -214,6 +390,10 @@ int main(int argc, char **argv)
         CHECK(end < 128 && queue[end].args64 == 0);
         CHECK(queue[end].address <= EXPR_POOL_CAPACITY * sizeof(*pool));
         for (size_t i = 1; i < end; ++i) {
+            if (layouts) {
+                check_layout(queue + i, pool, queue[end].address, &layouts, original);
+                continue;
+            }
             if (!*identities) {
                 fprintf(stderr, "Unexpected query: slot=%zu pc=0x%lx root=%p\n",
                         i, (unsigned long)queue[i].address, (void *)queue[i].query);
@@ -235,7 +415,9 @@ int main(int argc, char **argv)
             }
             identities = *next == ',' ? next + 1 : next;
         }
-        if (*identities) {
+        if (layouts) {
+            CHECK(!*layouts);
+        } else if (*identities) {
             fprintf(stderr, "Missing queries after slot=%zu: expected-ids=%s\n",
                     end - 1, identities);
             exit(1);
@@ -871,3 +1053,288 @@ int main(int argc, char **argv)
     result = subprocess.run([arena_driver, paths.TRACER_BIN, guest, "unused"],
                             env=env, capture_output=True, timeout=15)
     assert result.returncode == 0, result.stderr
+
+
+class _ScalarShadowGuest:
+    """Straight-line scalar instructions with independently specified byte DAGs."""
+
+    def __init__(self, boundary):
+        self.boundary = boundary
+        self.regions = 0
+        self.code = []
+        self.layouts = []
+        self.inputs = bytes((0x81 + 17 * i) & 255 for i in range(64))
+
+    def region(self, width, *, ending=False):
+        # Give every operation its own 4-GiB subtrees. A second-leaf-only tag
+        # must not accidentally find an upper table left by an earlier case.
+        edge = 0x2000000000 + self.regions * 0x200000000
+        edge += {"same-leaf": 0x1000, "64kib": 0x10000, "4gib": 0}[self.boundary]
+        self.regions += 1
+        start = edge - (width if ending else width // 2)
+        concrete = [0x39 + 19 * i for i in range(width)]
+        concrete[-1] = 0xe3
+        self.code.append(f'''
+    movabs ${edge - 4096}, %rdi
+    mov $8192, %esi; mov $3, %edx; mov $0x32, %r10d
+    mov $-1, %r8; xor %r9d, %r9d; mov $9, %eax; syscall
+    cmp %rdi, %rax; jne fail
+    movabs ${start}, %rbx
+''')
+        for i, byte in enumerate(concrete):
+            self.code.append(f"    movb ${byte}, {i}(%rbx)\n")
+        return start, [f"c{byte:02x}" for byte in concrete]
+
+    def pread(self, address, identity, width=1):
+        self.code.append(f'''
+    mov %r12d, %edi; movabs ${address}, %rsi; mov ${width}, %edx
+    mov ${identity}, %r10d; mov $17, %eax; syscall
+    cmp ${width}, %rax; jne fail
+''')
+
+    def expect(self, address, lanes, *, signed=False):
+        width = len(lanes)
+        instruction, register = {
+            (1, False): ("movzbq", "%rax"),
+            (2, False): ("movzwq", "%rax"),
+            (2, True): ("movswq", "%rax"),
+            (4, False): ("movl", "%eax"),
+            (4, True): ("movslq", "%rax"),
+            (8, False): ("movq", "%rax"),
+        }[width, signed]
+        data = bytes(self.inputs[int(lane[1:])] if lane[0] == "i"
+                     else int(lane[1:], 16) for lane in lanes)
+        expected = int.from_bytes(data, "little", signed=signed) & ((1 << 64) - 1)
+        self.code.append(f'''
+    movabs ${address}, %rbx
+    {instruction} (%rbx), {register}
+    movabs ${expected}, %r11
+    cmp %r11, %rax; jne fail
+''')
+        if any(lane[0] == "i" for lane in lanes):
+            self.layouts.append(("s:" if signed else "z:") + ",".join(lanes))
+
+    def run(self, tmp_path, arena_driver):
+        if not Path(paths.TRACER_BIN).is_file():
+            pytest.skip("built tracer required")
+        source = tmp_path / "scalar-shadow.S"
+        source.write_text(r'''
+.globl _start
+_start:
+    mov 16(%rsp), %rdi; xor %esi, %esi; mov $2, %eax; syscall
+    test %eax, %eax; js fail; mov %eax, %r12d
+''' + "".join(self.code) + r'''
+    xor %edi, %edi; jmp done
+fail:
+    mov $1, %edi
+done:
+    mov $60, %eax; syscall
+.section .note.GNU-stack,"",@progbits
+''', encoding="ascii")
+        guest = tmp_path / "scalar-shadow"
+        subprocess.run(["cc", "-nostdlib", "-static", "-no-pie", source, "-o", guest],
+                       check=True, capture_output=True, timeout=15)
+        (tmp_path / "input").write_bytes(self.inputs)
+        env = _symbolic_env(tmp_path)
+        env["EXPECTED_QUERY_BYTES"] = ";".join(self.layouts)
+        binradar_runtime.SharedMemoryManager(env).assign_random_keys()
+        result = subprocess.run([arena_driver, paths.TRACER_BIN, guest, "unused"],
+                                env=env, capture_output=True, timeout=15)
+        assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("boundary", ["64kib", "4gib"])
+@pytest.mark.parametrize("tags", ["both", "first", "second", "concrete"])
+def test_real_scalar_cross_leaf_load_byte_layout(tmp_path, arena_driver, boundary, tags):
+    program = _ScalarShadowGuest(boundary)
+    for width, signed in [(2, False), (2, True), (4, False), (4, True), (8, False)]:
+        address, lanes = program.region(width)
+        for i in range(width):
+            if tags == "both" or tags == ("first" if i < width // 2 else "second"):
+                program.pread(address + i, i)
+                lanes[i] = f"i{i}"
+        # Neighbors share only already-populated leaves in sparse cases. In
+        # particular, second-only at 4 GiB leaves the entire first subtree absent.
+        neighbors = []
+        if tags != "second":
+            program.pread(address - 1, 24)
+            neighbors.append((address - 1, "i24"))
+        if tags != "first":
+            program.pread(address + width, 25)
+            neighbors.append((address + width, "i25"))
+        program.expect(address, lanes, signed=signed)
+        for neighbor, identity in neighbors:
+            program.expect(neighbor, [identity])
+    # A completely absent shadow range is concrete too, independently of the
+    # allocated-but-empty range between neighboring tags above.
+    address, lanes = program.region(8)
+    program.expect(address, lanes)
+    program.run(tmp_path, arena_driver)
+
+
+@pytest.mark.parametrize("boundary", ["64kib", "4gib"])
+def test_real_scalar_cross_leaf_store_reuse_and_clear(tmp_path, arena_driver, boundary):
+    program = _ScalarShadowGuest(boundary)
+    # Build stored values from another mapped range, producing EXTRACT8 entries
+    # on the destination. Cover split stores and both reuse positions: a normal
+    # leaf-local value and an eight-byte value ending exactly at a leaf boundary.
+    source, _ = program.region(8)
+    program.pread(source, 0, 8)
+    for width, ending, inset, sides in [
+        (2, False, 0, "both"), (4, False, 0, "both"), (8, False, 0, "both"),
+        (8, False, 0, "first"), (8, False, 0, "second"),
+        (8, True, 0, "first"), (8, True, 8, "both"),
+    ]:
+        address, _ = program.region(width, ending=ending)
+        address -= inset
+        # Sparse split stores must allocate an absent head/tail themselves. The
+        # exact-end case deliberately has no ninth shadow entry/next leaf.
+        neighbors = []
+        if sides != "second":
+            neighbors.append((address - 1, 24))
+        if sides != "first":
+            neighbors.append((address + width, 25))
+        for neighbor, identity in neighbors:
+            program.pread(neighbor, identity)
+        load, target = {2: ("movzwq", "%rax"), 4: ("movl", "%eax"),
+                        8: ("movq", "%rax")}[width]
+        store, value = {2: ("movw", "%ax"), 4: ("movl", "%eax"),
+                        8: ("movq", "%rax")}[width]
+        program.code.append(f'''
+    movabs ${source}, %rbx; {load} (%rbx), {target}
+    movabs ${address}, %rbx; {store} {value}, (%rbx)
+''')
+        program.expect(address, [f"i{i}" for i in range(width)])
+        for i in range(width):
+            program.expect(address + i, [f"i{i}"])
+        for neighbor, identity in neighbors:
+            program.expect(neighbor, [f"i{identity}"])
+    for tags in ["first", "second", "both"]:
+        address, _ = program.region(8)
+        neighbors = []
+        for i in range(8):
+            if tags == "both" or tags == ("first" if i < 4 else "second"):
+                program.pread(address + i, i)
+        if tags != "second":
+            program.pread(address - 1, 24)
+            neighbors.append((address - 1, 24))
+        if tags != "first":
+            program.pread(address + 8, 25)
+            neighbors.append((address + 8, 25))
+        cleared = bytes.fromhex("193b5d7f91b3d5f7")
+        value = int.from_bytes(cleared, "little")
+        program.code.append(f'''
+    movabs ${address}, %rbx; movabs ${value}, %rax; movq %rax, (%rbx)
+''')
+        # No cleared byte may publish a query; both outside tags must survive.
+        program.expect(address, [f"c{byte:02x}" for byte in cleared])
+        for i, byte in enumerate(cleared):
+            program.expect(address + i, [f"c{byte:02x}"])
+        for neighbor, identity in neighbors:
+            program.expect(neighbor, [f"i{identity}"])
+    program.run(tmp_path, arena_driver)
+
+
+@pytest.mark.parametrize("boundary", ["same-leaf", "64kib", "4gib"])
+@pytest.mark.parametrize("replacement", ["concrete", "symbolic"])
+def test_real_scalar_partial_register_store_dependencies(
+        tmp_path, arena_driver, boundary, replacement):
+    program = _ScalarShadowGuest(boundary)
+    source, _ = program.region(8)
+    program.pread(source, 0, 8)
+    program.pread(source + 32, 8, 2)
+    for tags in ["absent", "first", "second", "both", "neighbors"]:
+        address, _ = program.region(2)
+        neighbors = []
+        # Crossing cases independently exercise an absent head, an absent tail,
+        # two populated leaves, and populated leaves with concrete destinations.
+        if tags in ("first", "both"):
+            program.pread(address, 24)
+        if tags in ("second", "both"):
+            program.pread(address + 1, 25)
+        if tags in ("first", "both", "neighbors"):
+            program.pread(address - 1, 26)
+            neighbors.append((address - 1, 26))
+        if tags in ("second", "both", "neighbors"):
+            program.pread(address + 2, 27)
+            neighbors.append((address + 2, 27))
+        replace = ("movw $0x1234, %ax" if replacement == "concrete" else
+                   f"movabs ${source + 32}, %rsi; movw (%rsi), %ax")
+        program.code.append(f'''
+    movabs ${source}, %rsi; movq (%rsi), %rax
+    {replace}
+    movabs ${address}, %rbx; movw %ax, (%rbx)
+''')
+        lanes = ["c34", "c12"] if replacement == "concrete" else ["i8", "i9"]
+        # Constant stores must publish no query, including a formerly tagged
+        # tail. Symbolic stores must evaluate using only the replacement word;
+        # the strict consumer intentionally cannot evaluate a residual DEPOSIT.
+        program.expect(address, lanes)
+        for i, lane in enumerate(lanes):
+            program.expect(address + i, [lane])
+        for neighbor, identity in neighbors:
+            program.expect(neighbor, [f"i{identity}"])
+    program.run(tmp_path, arena_driver)
+
+
+@pytest.mark.parametrize("boundary", ["same-leaf", "64kib", "4gib"])
+def test_real_scalar_concat_store_clears_concrete_bytes(tmp_path, arena_driver, boundary):
+    program = _ScalarShadowGuest(boundary)
+    source, lanes = program.region(8)
+    for i in [0, 2, 5, 7]:
+        program.pread(source + i, i)
+        lanes[i] = f"i{i}"
+    for tags in ["absent", "first", "second", "both"]:
+        address, _ = program.region(8)
+        neighbors = []
+        if tags in ("first", "both"):
+            program.pread(address, 16, 4)
+            program.pread(address - 1, 24)
+            neighbors.append((address - 1, 24))
+        if tags in ("second", "both"):
+            program.pread(address + 4, 20, 4)
+            program.pread(address + 8, 25)
+            neighbors.append((address + 8, 25))
+        program.code.append(f'''
+    movabs ${source}, %rsi; movq (%rsi), %rax
+    movabs ${address}, %rbx; movq %rax, (%rbx)
+''')
+        program.expect(address, lanes)
+        # A mixed CONCAT8R store must clear concrete lanes, not merely leave
+        # EXTRACT8 tags whose DAG happens to evaluate to a constant there.
+        for i, lane in enumerate(lanes):
+            program.expect(address + i, [lane])
+        for neighbor, identity in neighbors:
+            program.expect(neighbor, [f"i{identity}"])
+    program.run(tmp_path, arena_driver)
+
+
+@pytest.mark.parametrize("boundary", ["same-leaf", "64kib", "4gib"])
+@pytest.mark.parametrize("repeated", [False, True], ids=["cold", "visit-cutoff"])
+def test_real_scalar_store_visit_cutoff(tmp_path, arena_driver, boundary, repeated):
+    program = _ScalarShadowGuest(boundary)
+    source, _ = program.region(8)
+    program.pread(source, 0, 8)
+    address, _ = program.region(8)
+    program.pread(address - 1, 24)
+    program.pread(address + 8, 25)
+    program.code.append(f'''
+    movabs ${source}, %rsi; movq (%rsi), %rax
+    movabs ${address}, %rbx; movq %rax, (%rbx)
+''')
+    program.expect(address, [f"i{i}" for i in range(8)])
+    # Exceed the visit budget without a symbolic branch or a hot source load.
+    # A cross-leaf store must not bypass the same cutoff as a leaf-local store.
+    program.code.append(f'''
+    movabs ${source}, %rsi; movq (%rsi), %rax
+    movabs ${address}, %rbx; mov ${8192 if repeated else 1}, %r13d
+store_loop:
+    movq %rax, (%rbx)
+    dec %r13d; jnz store_loop
+''')
+    lanes = ([f"c{byte:02x}" for byte in program.inputs[:8]] if repeated else
+             [f"i{i}" for i in range(8)])
+    program.expect(address, lanes)
+    program.expect(address - 1, ["i24"])
+    program.expect(address + 8, ["i25"])
+    program.run(tmp_path, arena_driver)
