@@ -35,10 +35,11 @@ _experiment-taosc-llm-tmp taosc_mode recipe *args:
     esac
     overlay=$(mktemp -d)
     trap 'rm -rf -- "$overlay"' EXIT
-    patches=../../agent-docs/resources
+    repo={{quote(source_directory() / "../..")}}
+    patches="$repo/agent-docs/resources"
     mkdir "$overlay/loftix" "$overlay/patches"
-    cp ../../utils/loftix/loftix/{emulation,fuzzing,logging,synthesis}.scm "$overlay/loftix/"
-    for p in ../../utils/loftix/patches/*; do
+    cp "$repo/utils/loftix/"loftix/{emulation,fuzzing,logging,synthesis}.scm "$overlay/loftix/"
+    for p in "$repo/utils/loftix/"patches/*; do
         [[ -f "$p" ]] && cp "$p" "$overlay/patches/"
     done
     cp "$patches/qemuafl-guest-base-null-guard-minimal.patch" "$overlay/patches/"
@@ -87,26 +88,96 @@ _experiment-taosc-llm-tmp taosc_mode recipe *args:
 [positional-arguments]
 experiment-taosc-llm *args:
     #!/usr/bin/env bash
-    exec uv run --no-project python {{quote(justfile_directory() / "../scripts/experiment.py")}} run "$@"
+    exec uv run --no-project python {{quote(source_directory() / "experiment.py")}} run {{experiment_scope}} "$@"
 
 # New paired campaign: [WORKDIR [PATCHDIR [PLAN]]] [--from-stage STAGE] [--exp-list PATH] ...
 [positional-arguments]
 experiment-taosc-llm-paired *args:
     #!/usr/bin/env bash
-    exec uv run --no-project python {{quote(justfile_directory() / "../scripts/experiment.py")}} run --paired "$@"
+    exec uv run --no-project python {{quote(source_directory() / "experiment.py")}} run {{experiment_scope}} --paired "$@"
 
 # Read-only campaign views; RUN may be a timestamp or a campaign directory.
 [positional-arguments]
 experiment-status run="latest":
     #!/usr/bin/env bash
-    exec uv run --no-project python {{quote(justfile_directory() / "../scripts/experiment.py")}} status "$@"
+    exec uv run --no-project python {{quote(source_directory() / "experiment.py")}} status "$@"
 
 [positional-arguments]
 experiment-watch run="latest":
     #!/usr/bin/env bash
-    exec uv run --no-project python {{quote(justfile_directory() / "../scripts/experiment.py")}} watch "$@"
+    exec uv run --no-project python {{quote(source_directory() / "experiment.py")}} watch "$@"
 
 [positional-arguments]
 experiment-log subject stage="" run="latest":
     #!/usr/bin/env bash
-    exec uv run --no-project python {{quote(justfile_directory() / "../scripts/experiment.py")}} log "$@"
+    exec uv run --no-project python {{quote(source_directory() / "experiment.py")}} log "$@"
+
+# Extract process outcomes from campaign and GNU Parallel joblogs.
+[positional-arguments]
+_extract-joblog command mode out run_id:
+    #!/usr/bin/env -S uv run --no-project python
+    import re, shlex, sys
+    from pathlib import Path
+
+    cmd, mode, out_path, run_id = sys.argv[1:5]
+    log_dir = Path("logs") / cmd
+    if run_id == "latest":
+        candidates = [log_dir / "latest.tsv", Path("logs") / f"{cmd}.tsv"]
+        joblog = next((p for p in candidates if p.is_file()), None)
+        if joblog is None:
+            sys.exit(f"Joblog not found: {candidates[0]} (or legacy {candidates[1]})")
+    else:
+        explicit = Path(run_id)
+        if explicit.is_file():
+            joblog = explicit
+        else:
+            name = run_id if run_id.endswith(".tsv") else f"{run_id}.tsv"
+            joblog = log_dir / name
+            if not joblog.is_file():
+                sys.exit(f"Joblog not found: {joblog}")
+
+    def extract_subject(command: str) -> str:
+        try:
+            tokens = shlex.split(command)
+        except ValueError:
+            tokens = []
+        for idx, tok in enumerate(tokens):
+            if tok == "--justfile" and idx + 1 < len(tokens) and tokens[idx + 1].endswith("/Justfile"):
+                return tokens[idx + 1][:-len("/Justfile")]
+        match = re.search(r'cd\s+"([^"]+)"', command) or re.search(r"cd\s+'([^']+)'", command)
+        return match.group(1) if match else command
+
+    latest_by_seq = {}
+    order = []
+    for lineno, line in enumerate(joblog.read_text(encoding="utf-8").splitlines(), 1):
+        if lineno == 1 or not line.strip():
+            continue
+        parts = line.split("\t", 8)
+        if len(parts) < 9:
+            continue
+        seq, exitval, sig, command = parts[0], int(parts[6]), int(parts[7]), parts[8]
+        if seq not in latest_by_seq:
+            order.append(seq)
+        latest_by_seq[seq] = (exitval, sig, extract_subject(command))
+
+    want_ok = mode == "success"
+    selected = [
+        subj for seq in order
+        for exitval, sig, subj in (latest_by_seq[seq],)
+        if (exitval == 0 and sig == 0) == want_ok
+    ]
+    Path(out_path).write_text(("\n".join(selected) + "\n") if selected else "", encoding="utf-8")
+    label = "Successes" if want_ok else "Failures"
+    print(f"{label} ({out_path}): {len(selected)}")
+
+[positional-arguments]
+failed command out="failed.list" run_id="latest":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just --justfile {{quote(justfile())}} _extract-joblog "$1" failed "$2" "$3"
+
+[positional-arguments]
+success command out="success.list" run_id="latest":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just --justfile {{quote(justfile())}} _extract-joblog "$1" success "$2" "$3"

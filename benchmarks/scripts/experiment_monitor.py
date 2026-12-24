@@ -1,4 +1,4 @@
-"""Read-only status, watch, and pinned log views for Loftix campaigns."""
+"""Read-only status, watch, and pinned logs for local and combined campaigns."""
 
 from __future__ import annotations
 
@@ -270,6 +270,10 @@ def log(subject: str, stage: str, run: str, stages: tuple[str, ...]) -> int:
         if subject not in subjects:
             normalized = str(Path(subject))
             matches = [entry for entry in subjects if str(Path(entry)) == normalized]
+            if not matches and manifest.get("cohorts"):
+                matches = [entry for entry in subjects if entry.partition("/")[2] == normalized]
+                if len(matches) > 1:
+                    raise _MonitorError(f"Ambiguous subject {subject!r}; choose one of: {', '.join(matches)}")
             if len(matches) != 1:
                 raise _MonitorError(f"Subject {subject!r} is not in campaign {campaign}")
             subject = matches[0]

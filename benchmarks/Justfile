@@ -1,0 +1,6 @@
+# Run Loftix and ARVO in one scheduler, with a single pair of job limits.
+default:
+    @just --list
+
+experiment_scope := "--combined"
+import "scripts/experiment.justfile"

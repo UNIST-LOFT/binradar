@@ -6,6 +6,7 @@ import argparse
 import asyncio
 from collections import deque
 from datetime import datetime
+from itertools import chain, zip_longest
 import json
 import math
 import os
@@ -60,6 +61,141 @@ def link(path: Path, target: Path) -> None:
     temporary.replace(path)
 
 
+def _read_subjects(path: Path) -> list[str]:
+    subjects = list(dict.fromkeys(
+        relative(line.strip()) for line in path.read_text().splitlines() if line.strip()
+    ))
+    if not subjects:
+        raise ValueError(f"{path}: contains no subjects")
+    names = {subject.replace("/", "_") for subject in subjects}
+    if len(names) != len(subjects) or any(f"{name}.err" in names for name in names):
+        raise ValueError("Subject names collide in log filenames")
+    return subjects
+
+
+def _inventories(combined: bool, exp_list: Path | None) -> dict[str, list[str]]:
+    # The empty scope is the launch directory. Local views never include a cohort prefix.
+    if not combined:
+        return {"": _read_subjects(exp_list or Path("exp.list"))}
+    cohorts = ("loftix", "arvo")
+    if exp_list is not None:
+        subjects = _read_subjects(exp_list)
+        groups: dict[str, list[str]] = {}
+        for subject in subjects:
+            cohort, _, name = subject.partition("/")
+            if cohort not in cohorts or not name:
+                raise ValueError(f"{exp_list}: expected loftix/SUBJECT or arvo/SUBJECT, got {subject!r}")
+            groups.setdefault(cohort, []).append(name)
+    else:
+        groups = {cohort: _read_subjects(Path(cohort) / "exp.list") for cohort in cohorts}
+        # Interleave initial admissions so a small job budget starts both cohorts.
+        subjects = [f"{cohort}/{name}" for row in zip_longest(*groups.values())
+                    for cohort, name in zip(cohorts, row) if name is not None]
+    return {"": subjects, **groups}
+
+
+def _reserve_runs(inventories: dict[str, list[str]], stages: tuple[str, ...]) -> dict[str, Path]:
+    bases = {scope: Path(scope) / "logs/experiment-taosc-llm" for scope in inventories}
+    for base in bases.values():
+        base.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d_%H-%M-%S")
+    suffix = 0
+    while True:
+        run_id = stamp + (f"_{suffix:02d}" if suffix else "")
+        suffix += 1
+        if any((base.parent / stage / name).exists() for base in bases.values()
+               for stage in stages for name in (run_id, f"{run_id}.tsv")):
+            continue
+        reserved = {}
+        try:
+            for scope, base in bases.items():
+                root = base / run_id
+                root.mkdir()
+                reserved[scope] = root
+            return reserved
+        except FileExistsError:
+            # A standalone campaign can reserve a local ID at the same time.
+            for root in reserved.values():
+                root.rmdir()
+
+
+class _JobLog:
+    def __init__(self, view: _RunLog, name: str, stage: str, command: list[str]):
+        self.seq, results, self.joblog = view.admit(stage)
+        self.command = command
+        flat = name.replace("/", "_")
+        self.stdout = results / flat
+        self.stderr = results / f"{flat}.err"
+        self.progress = None
+        if stage.startswith("post-patch-") and stage != "post-patch-plan":
+            self.progress = view.root / "progress" / stage / f"{flat}.json"
+            self.progress.parent.mkdir(parents=True, exist_ok=True)
+
+    def link_to(self, local: _JobLog) -> None:
+        # Follow atomic sidecar replacements, never a moving `latest` link.
+        link(self.stdout, local.stdout)
+        link(self.stderr, local.stderr)
+        if self.progress is not None and local.progress is not None:
+            link(self.progress, local.progress)
+
+    def record(self, outcome: str) -> None:
+        with self.joblog.open("a", encoding="utf-8") as stream:
+            stream.write(f"{self.seq}{outcome}{shlex.join(self.command)}\n")
+
+
+class _RunLog:
+    """One independently readable campaign view, using paths relative to its scope."""
+
+    def __init__(self, root: Path, subjects: list[str], source: Path | None, **manifest):
+        self.root = root
+        self.run_id = root.name
+        inventory = root / "subjects.list"
+        inventory.write_text("\n".join(subjects) + "\n")
+        manifest.update(subjects=subjects, exp_list=os.path.abspath(source or inventory))
+        (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        self.state: dict = dict(pid=os.getpid(), created=manifest["created"], workdir=manifest["workdir"],
+                          status="running", subjects={
+            subject: {stage: {"status": "blocked"} for stage in manifest["stages"]} for subject in subjects
+        })
+        self.events = (root / "events.jsonl").open("a", buffering=1)
+        self.counts = {stage: 0 for stage in manifest["stages"]}
+        self.failed = False
+        self.save()
+        link(root.parent / "latest", root)
+
+    def save(self, **changes) -> None:
+        self.state.update(updated=time.time(), **changes)
+        temporary = self.root / "state.json.tmp"
+        temporary.write_text(json.dumps(self.state) + "\n")
+        temporary.replace(self.root / "state.json")
+
+    def transition(self, subject: str, stage: str, status: str, when: float, details: dict) -> None:
+        entry = self.state["subjects"][subject][stage]
+        entry.update(status=status, **details)
+        self.failed |= status == "failed"
+        self.events.write(json.dumps(dict(time=when, subject=subject, stage=stage, **entry)) + "\n")
+        self.save()
+
+    def finish(self, interrupted: bool) -> None:
+        status = "interrupted" if interrupted else "failed" if self.failed else "completed"
+        self.save(status=status, finished=time.time())
+
+    def admit(self, stage: str) -> tuple[int, Path, Path]:
+        directory = self.root.parent.parent / stage
+        results = directory / self.run_id
+        joblog = directory / f"{self.run_id}.tsv"
+        if not self.counts[stage]:
+            directory.mkdir(parents=True, exist_ok=True)
+            results.mkdir()
+            joblog.write_text(HEADER)
+            link(directory / "latest", results)
+            link(directory / "latest.tsv", joblog)
+            link(self.root / stage, results)
+            link(self.root / f"{stage}.tsv", joblog)
+        self.counts[stage] += 1
+        return self.counts[stage], results, joblog
+
+
 class Campaign:
     def __init__(self, args: argparse.Namespace):
         self.work = relative(args.workdir)
@@ -67,15 +203,8 @@ class Campaign:
         self.plan = relative(args.plan if args.plan is not None else f"{self.patch}/out/observations")
         if Path(self.patch) == Path(self.work) or Path(self.work) in Path(self.patch).parents:
             raise ValueError("patchdir must be outside workdir")
-        self.exp_list = os.path.abspath(args.exp_list)
-        self.subjects = list(dict.fromkeys(
-            relative(line.strip()) for line in args.exp_list.read_text().splitlines() if line.strip()
-        ))
-        if not self.subjects:
-            raise ValueError(f"{args.exp_list}: contains no subjects")
-        names = [subject.replace("/", "_") for subject in self.subjects]
-        if len(set(names)) != len(names):
-            raise ValueError("Subject names collide in log filenames")
+        inventories = _inventories(args.combined, args.exp_list)
+        self.subjects = inventories[""]
         self.jobs, self.llm_jobs = args.jobs, args.llm_jobs
         self.grace_seconds = args.graceful_timeout
         self.paired = args.paired
@@ -88,59 +217,40 @@ class Campaign:
         else:
             self.start_index = self.stages.index(self.from_stage)
         self.llm_slot_dir = (args.llm_slot_dir or Path(f"/tmp/binradar-llm-slots-{os.getuid()}")).resolve()
-        base = Path("logs/experiment-taosc-llm")
-        base.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d_%H-%M-%S")
-        suffix = 0
-        while True:
-            self.run_id = stamp + (f"_{suffix:02d}" if suffix else "")
-            self.root = base / self.run_id
-            occupied = any((Path("logs") / stage / self.run_id).exists() or
-                           (Path("logs") / stage / f"{self.run_id}.tsv").exists() for stage in self.stages)
-            try:
-                if occupied:
-                    raise FileExistsError
-                self.root.mkdir()
-                break
-            except FileExistsError:
-                suffix += 1
-        created = time.time()
-        manifest = dict(schema_version=1, created=created, subjects=self.subjects,
-                        exp_list=str(self.exp_list), from_stage=self.from_stage,
+        roots = _reserve_runs(inventories, self.stages)
+        manifest: dict = dict(schema_version=1, created=time.time(), from_stage=self.from_stage,
                         workdir=self.work, patchdir=self.patch, plan=self.plan,
                         jobs=self.jobs, llm_jobs=self.llm_jobs,
                         mode="paired" if self.paired else "independent", stages=self.stages,
                         llm_slot_dir=str(self.llm_slot_dir))
-        (self.root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-        (self.root / "subjects.list").write_text("\n".join(self.subjects) + "\n")
-        self.state = dict(pid=os.getpid(), created=created, updated=created,
-                          workdir=self.work, status="running", subjects={
-            subject: {stage: {"status": "blocked"} for stage in self.stages} for subject in self.subjects
-        })
-        self.events = (self.root / "events.jsonl").open("a", buffering=1)
-        self.counts = {stage: 0 for stage in self.stages}
+        self.cohorts: dict[str, _RunLog] = {}
+        source = args.exp_list
+        if args.combined:
+            for scope, names in inventories.items():
+                if scope:
+                    local = None if source else Path(scope) / "exp.list"
+                    self.cohorts[scope] = _RunLog(roots[scope], names, local, cohort=scope, **manifest)
+            manifest["cohorts"] = list(self.cohorts)
+        else:
+            source = source or Path("exp.list")
+        self.output = _RunLog(roots[""], self.subjects, source, **manifest)
         self.ready: deque[tuple[str, str]] = deque()
         self.active: dict[asyncio.Task, tuple[str, str]] = {}
         self.processes: set[asyncio.subprocess.Process] = set()
         self.stop_signal: int | None = None
         self.force_kill = False
         self._escalate_task: asyncio.Task | None = None
-        self.failed = False
-        self.save()
-        link(base / "latest", self.root)
 
-    def save(self) -> None:
-        self.state["updated"] = time.time()
-        temporary = self.root / "state.json.tmp"
-        temporary.write_text(json.dumps(self.state) + "\n")
-        temporary.replace(self.root / "state.json")
+    def _views(self, subject: str):
+        if self.cohorts:
+            cohort, _, name = subject.partition("/")
+            yield self.cohorts[cohort], name
+        yield self.output, subject
 
     def transition(self, subject: str, stage: str, status: str, **details) -> None:
-        entry = self.state["subjects"][subject][stage]
-        entry.update(status=status, **details)
-        self.events.write(json.dumps(dict(time=time.time(), subject=subject, stage=stage,
-                                          **entry)) + "\n")
-        self.save()
+        when = time.time()
+        for view, name in self._views(subject):
+            view.transition(name, stage, status, when, details)
 
     def enqueue(self, subject: str, stage: str) -> None:
         self.transition(subject, stage, "queued")
@@ -167,7 +277,6 @@ class Campaign:
                     self.transition(subject, stage, "skipped", reason="selected Single; no synthesis or FINAL")
                 return
         except (OSError, ValueError) as exc:
-            self.failed = True
             for stage in initial:
                 self.transition(subject, stage, "failed", finished=time.time(), error=str(exc))
             return
@@ -201,8 +310,9 @@ class Campaign:
         if self.stop_signal is None:
             self.stop_signal = signum
             self.ready.clear()
-            self.state["status"] = "interrupting"
-            self.save()
+            for view in (self.output, *self.cohorts.values()):
+                if view.state["status"] == "running":
+                    view.save(status="interrupting")
             count = len(self.processes)
             if count:
                 print(f"Interrupted; sending {signal.Signals(signum).name} to {count} active job(s) "
@@ -226,42 +336,27 @@ class Campaign:
             return command + [stage, self.work, f"{self.work}/out/br-gen-con", "--output", self.patch]
         return command + ["post-patch", stage.removeprefix("post-patch-"), self.patch, self.plan]
 
-    def logs(self, stage: str) -> tuple[int, Path, Path]:
-        directory = Path("logs") / stage
-        results = directory / self.run_id
-        joblog = directory / f"{self.run_id}.tsv"
-        if not self.counts[stage]:
-            directory.mkdir(parents=True, exist_ok=True)
-            results.mkdir()
-            joblog.write_text(HEADER)
-            link(directory / "latest", results)
-            link(directory / "latest.tsv", joblog)
-            link(self.root / stage, results)
-            link(self.root / f"{stage}.tsv", joblog)
-        self.counts[stage] += 1
-        return self.counts[stage], results, joblog
-
     async def execute(self, subject: str, stage: str) -> None:
         if self.stop_signal is not None:
             return
-        seq, results, joblog = self.logs(stage)
-        flat = subject.replace("/", "_")
-        stdout_path = results / flat
-        stderr_path = results / f"{flat}.err"
+        logs = [_JobLog(view, name, stage, self.command(name, stage)) for view, name in self._views(subject)]
+        local, launch = logs[0], logs[-1]
+        if launch is not local:
+            launch.link_to(local)
+        stdout_path, stderr_path = local.stdout, local.stderr
         environment = os.environ.copy()
         for key in ("BINRADAR_EXPERIMENT_PROGRESS", "BINRADAR_EXPERIMENT_LLM_SLOTS",
                     "BINRADAR_EXPERIMENT_LLM_SLOT_DIR"):
             environment.pop(key, None)
         details: dict[str, object] = {}
-        if stage in ("post-patch-paired", "post-patch-llm", "post-patch-no-llm"):
-            progress = (self.root / "progress" / stage / f"{flat}.json").resolve()
-            progress.parent.mkdir(parents=True, exist_ok=True)
-            environment["BINRADAR_EXPERIMENT_PROGRESS"] = str(progress)
-            details["progress_file"] = str(progress)
+        if local.progress is not None:
+            progress = str(local.progress.resolve())
+            environment["BINRADAR_EXPERIMENT_PROGRESS"] = progress
+            details["progress_file"] = progress
             if stage != "post-patch-no-llm":
                 environment["BINRADAR_EXPERIMENT_LLM_SLOTS"] = str(self.llm_jobs)
                 environment["BINRADAR_EXPERIMENT_LLM_SLOT_DIR"] = str(self.llm_slot_dir)
-        cmd = self.command(subject, stage)
+        cmd = launch.command
         started = time.time()
         started_mono = time.monotonic()
         self.transition(subject, stage, "running", started=started, **details)
@@ -283,16 +378,16 @@ class Campaign:
         exitval = code if code >= 0 else 0
         sig = -code if code < 0 else 0
         receive = stdout_path.stat().st_size if stdout_path.exists() else 0
-        with joblog.open("a", encoding="utf-8") as stream:
-            stream.write(f"{seq}\t:\t{started:.3f}\t{runtime:10.3f}\t0\t{receive}\t{exitval}\t{sig}\t{shlex.join(cmd)}\n")
-        details = dict(finished=finished, exit=exitval, signal=sig)
+        outcome = f"\t:\t{started:.3f}\t{runtime:10.3f}\t0\t{receive}\t{exitval}\t{sig}\t"
+        for job in logs:
+            job.record(outcome)
+        details = {"finished": finished, "exit": exitval, "signal": sig}
         if code:
             if self.stop_signal is not None:
                 self.transition(subject, stage, "cancelled", **details, reason="campaign interrupted")
             else:
-                self.failed = True
                 self.transition(subject, stage, "failed", **details,
-                                error=f"exit {exitval}, signal {sig}; stderr: {stderr_path}")
+                                error=f"exit {exitval}, signal {sig}; stderr: {stderr_path.absolute()}")
             return
         try:
             if stage == STAGES[2]:
@@ -309,20 +404,25 @@ class Campaign:
             elif stage in STAGES[:3]:
                 self.enqueue(subject, STAGES[STAGES.index(stage) + 1])
         except (OSError, ValueError) as exc:
-            self.failed = True
             self.transition(subject, stage, "failed", **details, error=str(exc))
 
     async def run(self) -> int:
         loop = asyncio.get_running_loop()
         for signum in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(signum, self.stop, signum)
-        print(f"Campaign: {self.root}\nMonitor: just experiment-watch {self.run_id}", flush=True)
+        print(f"Campaign: {self.output.root}\nMonitor: just experiment-watch {self.output.run_id}", flush=True)
         try:
             for subject in self.subjects:
                 self.start_subject(subject)
-            while self.ready or self.active:
+            while True:
                 if self.stop_signal is not None:
                     self.ready.clear()
+                elif self.cohorts:
+                    # Check only between dispatches, after all successor jobs have been queued.
+                    pending = {subject.partition("/")[0] for subject, _ in chain(self.ready, self.active.values())}
+                    for cohort, view in self.cohorts.items():
+                        if cohort not in pending and view.state["status"] == "running":
+                            view.finish(interrupted=False)
                 slots = {False: self.jobs, True: self.llm_jobs}
                 for _, stage in self.active.values():
                     slots[stage == STAGES[5]] -= 1
@@ -343,23 +443,26 @@ class Campaign:
                     try:
                         task.result()
                     except (OSError, ValueError) as exc:
-                        self.failed = True
                         self.transition(subject, stage, "failed", finished=time.time(), error=str(exc))
             if self.stop_signal is not None:
-                for subject in self.subjects:
-                    for stage in self.stages:
-                        if self.state["subjects"][subject][stage]["status"] in ("blocked", "queued"):
+                for subject, cells in self.output.state["subjects"].items():
+                    if self.cohorts and self.cohorts[subject.partition("/")[0]].state["status"] != "interrupting":
+                        continue
+                    for stage, cell in cells.items():
+                        if cell["status"] in ("blocked", "queued"):
                             self.transition(subject, stage, "cancelled", reason="campaign interrupted")
-            self.state["status"] = "interrupted" if self.stop_signal is not None else "failed" if self.failed else "completed"
-            self.state["finished"] = time.time()
-            self.save()
-            display(str(self.root), self.stages)
-            return 128 + self.stop_signal if self.stop_signal is not None else int(self.failed)
+                for view in self.cohorts.values():
+                    if view.state["status"] == "interrupting":
+                        view.finish(interrupted=True)
+            self.output.finish(interrupted=self.stop_signal is not None)
+            display(str(self.output.root), self.stages)
+            return 128 + self.stop_signal if self.stop_signal is not None else int(self.output.failed)
         finally:
             if self._escalate_task is not None and not self._escalate_task.done():
                 self._escalate_task.cancel()
                 await asyncio.gather(self._escalate_task, return_exceptions=True)
-            self.events.close()
+            for view in (self.output, *self.cohorts.values()):
+                view.events.close()
             for signum in (signal.SIGINT, signal.SIGTERM):
                 loop.remove_signal_handler(signum)
 
@@ -374,8 +477,10 @@ def main() -> int:
                      help="selection output directory (default WORKDIR-patch)")
     run.add_argument("plan", nargs="?", default=None,
                      help="fresh preparation output, or existing prepared run for synthesis (default PATCHDIR/out/observations)")
-    run.add_argument("--exp-list", type=Path, default=Path("exp.list"),
-                     help="subject list (default exp.list); subject paths remain relative to the working directory")
+    run.add_argument("--combined", action="store_true",
+                     help="from benchmarks/, share slots across loftix/exp.list and arvo/exp.list")
+    run.add_argument("--exp-list", type=Path,
+                     help="replace the default list(s); paths relative to cwd, prefixed with loftix/ or arvo/ in combined mode")
     run.add_argument("--from-stage",
                      choices=(*STAGES[:4], "post-patch-synthesis", *STAGES[4:], "post-patch-paired"),
                      default=STAGES[0],
