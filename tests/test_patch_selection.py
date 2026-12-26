@@ -2067,3 +2067,166 @@ def test_erm_fallback_prefers_destination_that_repaired_target_over_other_crash(
         ("0x401a1f", "other_crash"),
         ("0x401b59", "normal_repair_fired"),
     ]
+
+
+@pytest.mark.parametrize("stop", ["normal-fire", "target_crash", "repair_not_observed"])
+@pytest.mark.parametrize("normal_first", [False, True])
+def test_site_stop_inspects_each_rejection_and_preserves_first_reason(
+        tmp_path, monkeypatch, single_subject, stop, normal_first):
+    subject_dir, source, run = single_subject
+    if normal_first:
+        lines = (run / "minimizer.sbsv").read_text().splitlines()
+        lines[1:3] = reversed(lines[1:3])
+        _write(run / "minimizer.sbsv", "\n".join(lines) + "\n")
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+
+    def observe(workdir, settings, input_path, **kwargs):
+        result = backend.observe(workdir, settings, input_path, **kwargs)
+        if kwargs["artifact"].endswith(".orig"):
+            return result
+        if Path(input_path).read_bytes() == b"malicious":
+            if stop != "repair_not_observed":
+                result["outcome"] = {"outcome": "crash", "fault_valid": True,
+                                     "fault_addr": 0x409999 if stop == "normal-fire" else 0x401c30}
+            result["branches"] = [1] if stop == "normal-fire" else [0]
+        elif stop == "normal-fire":
+            result["branches"] = [1]
+        else:
+            result["outcome"] = {"outcome": "crash", "fault_addr": 0x409999,
+                                 "fault_valid": True}
+        return result
+
+    monkeypatch.setattr(selector, "observe", observe)
+    output = tmp_path / "patch"
+    selector.select(_select_args(subject_dir, source, run, output))
+    saved = selector.load_patch_selection(output, strict_verify=True)
+    assert saved["selection"] == "erm" and len(backend.setups) == 1
+    assert saved["patch_destination"] == "0x401b59"
+    trial, = saved["trials"]
+    proof = json.loads((output / trial["evaluation"]["path"]).read_text())
+    target_reason = "other_crash" if stop == "normal-fire" else stop
+    normal_reason = "normal_repair_fired" if stop == "normal-fire" else "other_crash"
+    assert trial["reason"] == proof["reason"] == (normal_reason if normal_first else target_reason)
+    assert [case["status"] for case in proof["observations"]] == ["rejected", "rejected"]
+    assert proof["setup"]["rejection_scope"] == "site"
+    assert proof["setup"]["skipped_destinations"] == 1
+    if stop != "normal-fire":
+        assert proof["setup"]["site"] == "repair-not-fired"
+
+
+@pytest.mark.parametrize("branches,hits", [
+    (None, 1), ([], 0), ([], 1), ([0, 0], 1), ([0], 2),
+    ([True], 1), ([False], 1), ([2], 1), (["0"], 1), ("0", 1),
+    ([0], True), ([0], -1), ([0, 1], 2),
+])
+@pytest.mark.parametrize("reason", ["target_crash", "repair_not_observed"])
+def test_guard_never_fired_requires_observed_complete_zero_branches(branches, hits, reason):
+    result = selector._evaluation_result([
+        {"id": 0, "scope": "normal", "status": "rejected", "reason": "other_crash"},
+        {"id": 1, "scope": "target", "status": "rejected", "reason": reason,
+         "candidate": {"branches": branches, "patch_hits": hits}},
+    ])
+    assert not selector._single_guard_never_fired(result)
+
+
+@pytest.mark.parametrize("target_gap", [False, True])
+def test_erm_fallback_does_not_count_normal_only_chunk_as_repair(
+        tmp_path, monkeypatch, single_subject, target_gap):
+    subject_dir, source, run = single_subject
+    lines = (run / "minimizer.sbsv").read_text().splitlines()
+    lines[1:3] = reversed(lines[1:3])
+    _write(run / "minimizer.sbsv", "\n".join(lines) + "\n")
+    backend = FakeBackend(tmp_path, mode="reject")
+    _install(monkeypatch, backend)
+    monkeypatch.setattr(selector, "_CHUNK", 1)
+
+    def observe(workdir, settings, input_path, **kwargs):
+        if (target_gap and kwargs["artifact"].endswith(".brpatched")
+                and Path(input_path).read_bytes() == b"malicious"):
+            raise selector.ExecutionUnavailable("timeout")
+        result = backend.observe(workdir, settings, input_path, **kwargs)
+        if (kwargs["artifact"].endswith(".brpatched")
+                and workdir.name.endswith("0x401b59")
+                and Path(input_path).read_bytes() == b"normal"):
+            result["branches"] = [1]
+        return result
+
+    monkeypatch.setattr(selector, "observe", observe)
+    output = tmp_path / "patch"
+    selector.select(_select_args(subject_dir, source, run, output))
+    saved = selector.load_patch_selection(output, strict_verify=True)
+    assert saved["selection"] == "erm" and saved["patch_destination"] == "0x401a1f"
+    assert [trial["reason"] for trial in saved["trials"]] == [
+        "no-target-repair" if target_gap else "target_crash", "normal_repair_fired"]
+    proof = json.loads((output / saved["trials"][1]["evaluation"]["path"]).read_text())
+    assert proof["summary"]["repaired"] == 0
+    assert [case["scope"] for case in proof["observations"]] == ["normal"]
+
+
+@pytest.mark.parametrize("failure", ["target_crash", "repair_not_observed", "other_crash",
+                                     "invalid-observation", "unavailable", None])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_erm_destination_requires_repair_without_observed_target_failure(failure, reverse):
+    cases = [
+        {"id": 0, "scope": "normal", "status": "rejected", "reason": "normal_repair_fired"},
+        {"id": 1, "scope": "target", "status": "repaired"},
+    ]
+    if failure is not None:
+        cases.append({"id": 2, "scope": "target", "reason": failure,
+                      "status": "unavailable" if failure == "unavailable" else "rejected"})
+    if reverse:
+        cases.reverse()
+    metadata = {"destinations": [0x401a1f, 0x401b59, 0], "destination": 0x401a1f}
+    trials = [
+        {"destination": "401a1f", "status": "unavailable", "reason": "trial-preparation-unavailable"},
+        {"destination": "401b59", **selector._evaluation_result(cases)},
+        {"destination": "0", **selector._evaluation_result([
+            {"id": 0, "scope": "target", "status": "repaired"},
+            {"id": 1, "scope": "normal", "status": "unavailable", "reason": "timeout"},
+        ])},
+    ]
+    expected = 0x401b59 if failure in (None, "unavailable") else 0
+    assert selector._erm_destination(metadata, trials) == expected
+
+
+@pytest.mark.parametrize("scope", ["target", "normal", "other-crash"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_erm_destination_considers_hidden_new_crashes_but_not_diagnostics(scope, reverse):
+    cases = [
+        {"id": 0, "scope": "normal", "status": "rejected", "reason": "normal_repair_fired"},
+        {"id": 1, "scope": "target", "status": "repaired"},
+        {"id": 2, "scope": scope, "status": "diagnostic" if scope == "other-crash" else "rejected",
+         "reason": "non-target-crash" if scope == "other-crash" else "other_crash"},
+    ]
+    if reverse:
+        cases.reverse()
+    metadata = {"destinations": [0x401a1f, 0x401b59], "destination": 0x401a1f}
+    trials = [{"destination": "401a1f", **selector._evaluation_result(cases)}]
+    assert selector._erm_destination(metadata, trials) == (
+        0x401a1f if scope == "other-crash" else 0x401b59)
+
+
+@pytest.mark.parametrize("gap", ["no-target", "unavailable", "reason-only"])
+def test_erm_destination_never_infers_repairs_from_normal_fire_reason(gap):
+    cases = [{"id": 0, "scope": "normal", "status": "rejected", "reason": "normal_repair_fired"}]
+    if gap == "unavailable":
+        cases.append({"id": 1, "scope": "target", "status": "unavailable", "reason": "timeout"})
+    record = {"destination": "401b59", **selector._evaluation_result(cases)}
+    if gap == "reason-only":
+        record.pop("observations")
+    metadata = {"destinations": [0x401a1f, 0x401b59], "destination": 0x401a1f}
+    assert selector._erm_destination(metadata, [record]) == 0x401a1f
+
+
+def test_erm_destination_keeps_upstream_order_and_never_invents_destination():
+    metadata = {"destinations": [0x401b59, 0x401a1f, 0], "destination": 0x409999}
+    repaired = {"id": 0, "scope": "target", "status": "repaired"}
+    trials = [{"destination": destination, **selector._evaluation_result([repaired])}
+              for destination in ("409999", "0", "401a1f", "401b59")]
+    assert selector._erm_destination(metadata, trials) == 0x401b59
+    assert selector._erm_destination(metadata, trials[:1]) == 0x401b59
+    unsafe = [{"destination": f"{destination:x}", **selector._evaluation_result([
+        {"id": 0, "scope": "target", "status": "rejected", "reason": "other_crash"},
+    ])} for destination in metadata["destinations"]]
+    assert selector._erm_destination(metadata, unsafe) == 0x401b59

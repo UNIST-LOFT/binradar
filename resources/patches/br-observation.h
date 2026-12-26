@@ -48,6 +48,10 @@ static uint32_t brobs_recent_head;
 static uint64_t brobs_live_min = UINT64_MAX;
 static uint64_t brobs_live_max;
 static mutex_t brobs_mutex = MUTEX_INITIALIZER;
+#if BROBS_COUNT > 0
+static uint64_t brobs_last[BROBS_ALLOC_SITE_COUNT ? BROBS_ALLOC_SITE_COUNT : 1];
+static int brobs_tracker_failed;
+#endif
 
 static void brobs_lock(void)
 {
@@ -159,22 +163,15 @@ static void brobs_note_live_object(struct brobs_object *object)
 
 #ifdef BRPATCH_CWE805_PLT
 struct cwe805_plt_call {
-	uint64_t ret_addr, post_ret_rsp, old, size;
-	uint32_t kind;
-	uint8_t invalid;
+	uint64_t entry_addr, ret_addr, post_ret_rsp, old, size, old_size, old_extent;
+	uint32_t kind, old_site;
+	uint8_t invalid, had_old;
 };
 static struct cwe805_plt_call cwe805_plt_calls[BROBS_CALL_DEPTH];
 static unsigned cwe805_plt_depth;
 
-static void cwe805_pop_stale_call(void)
-{
-	const struct cwe805_plt_call stale = cwe805_plt_calls[--cwe805_plt_depth];
-	if (stale.kind == 2)
-		brobs_forget_realloc(stale.old);
-}
-
-void cwe805_alloc_entry(uint32_t kind, uint64_t rdi, uint64_t rsi,
-                        uint64_t stack_pointer)
+void cwe805_alloc_entry(uint64_t entry_addr, uint32_t kind, uint64_t rdi,
+                        uint64_t rsi, uint64_t stack_pointer)
 {
 	brobs_lock();
 	if (kind == 3) {
@@ -189,8 +186,11 @@ void cwe805_alloc_entry(uint32_t kind, uint64_t rdi, uint64_t rsi,
 	}
 	const uint64_t ret_addr = *(const uint64_t *)(uintptr_t)stack_pointer;
 	const uint64_t post_ret_rsp = stack_pointer + 8;
-	/* Lazy PLT.sec -> PLT trampoline re-entry for the same call. */
+	/* Lazy PLT.sec -> PLT crosses distinct entries for the same allocator.
+	 * Reusing the same entry/return/SP after an unwind is a fresh call. */
 	if (cwe805_plt_depth > 0
+	    && cwe805_plt_calls[cwe805_plt_depth - 1].entry_addr != entry_addr
+	    && cwe805_plt_calls[cwe805_plt_depth - 1].kind == kind
 	    && cwe805_plt_calls[cwe805_plt_depth - 1].post_ret_rsp == post_ret_rsp
 	    && cwe805_plt_calls[cwe805_plt_depth - 1].ret_addr == ret_addr) {
 		mutex_unlock(&brobs_mutex);
@@ -198,15 +198,14 @@ void cwe805_alloc_entry(uint32_t kind, uint64_t rdi, uint64_t rsi,
 	}
 	while (cwe805_plt_depth > 0
 	       && cwe805_plt_calls[cwe805_plt_depth - 1].post_ret_rsp <= post_ret_rsp)
-		cwe805_pop_stale_call();
+		--cwe805_plt_depth;
 	if (cwe805_plt_depth == BROBS_CALL_DEPTH) {
-		if (cwe805_plt_calls[0].kind == 2)
-			brobs_forget_realloc(cwe805_plt_calls[0].old);
 		memmove(&cwe805_plt_calls[0], &cwe805_plt_calls[1],
 		        (BROBS_CALL_DEPTH - 1) * sizeof(cwe805_plt_calls[0]));
 		--cwe805_plt_depth;
 	}
 	struct cwe805_plt_call call = {
+		.entry_addr = entry_addr,
 		.ret_addr = ret_addr,
 		.post_ret_rsp = post_ret_rsp,
 		.kind = kind,
@@ -215,18 +214,38 @@ void cwe805_alloc_entry(uint32_t kind, uint64_t rdi, uint64_t rsi,
 	switch (kind) {
 	case 0: call.size = rdi; break;
 	case 1: call.invalid |= __builtin_mul_overflow(rdi, rsi, &call.size); break;
-	case 2: call.old = rdi; call.size = rsi; break;
+	case 2: {
+		call.old = rdi;
+		call.size = rsi;
+		const struct brobs_object *old = brobs_exact(rdi);
+		if (old && old->state == 1) {
+			call.had_old = 1;
+			call.old_size = old->size;
+			call.old_extent = old->extent;
+			call.old_site = old->site;
+		}
+		/* A missing return (e.g. a DSO boundary or unwind) must not leave
+		 * the old bounds live. Only an observed positive-size failure may
+		 * restore them; successful returns install the new bounds below. */
+		brobs_forget_realloc(rdi);
+		break;
+	}
 	}
 	cwe805_plt_calls[cwe805_plt_depth++] = call;
 	mutex_unlock(&brobs_mutex);
 }
 
-void cwe805_alloc_leave(uint64_t ret_addr, uint64_t rax, uint64_t stack_pointer)
+void cwe805_alloc_leave(uint32_t site, uint64_t ret_addr, uint64_t rax,
+                        uint64_t stack_pointer)
 {
+	/* Fast lock-free exit for unrelated indirect call returns when no
+	 * main-binary allocator PLT call is currently in flight. */
+	if (!__atomic_load_n(&cwe805_plt_depth, __ATOMIC_ACQUIRE))
+		return;
 	brobs_lock();
 	while (cwe805_plt_depth > 0
 	       && cwe805_plt_calls[cwe805_plt_depth - 1].post_ret_rsp < stack_pointer)
-		cwe805_pop_stale_call();
+		--cwe805_plt_depth;
 	if (!cwe805_plt_depth
 	    || cwe805_plt_calls[cwe805_plt_depth - 1].post_ret_rsp != stack_pointer
 	    || cwe805_plt_calls[cwe805_plt_depth - 1].ret_addr != ret_addr) {
@@ -235,20 +254,40 @@ void cwe805_alloc_leave(uint64_t ret_addr, uint64_t rax, uint64_t stack_pointer)
 	}
 	const struct cwe805_plt_call call = cwe805_plt_calls[--cwe805_plt_depth];
 	if (call.invalid) goto done;
-	struct brobs_object *old = call.kind == 2 ? brobs_exact(call.old) : NULL;
-	uint64_t previous_extent = old && old->state == 1 ? old->extent : 0;
-	if (call.kind == 2 && (rax || !call.size)) brobs_retire(call.old);
-	if (!rax || rax > UINT64_MAX - call.size) goto done;
+	if (call.kind == 2 && !rax && call.size) {
+		if (call.had_old) {
+			struct brobs_object *old = brobs_object_slot(call.old);
+			if (!old) goto lost;
+			old->size = call.old_size;
+			old->extent = call.old_extent;
+			old->site = call.old_site;
+			old->state = 1;
+			brobs_note_live_object(old);
+		}
+		goto done;
+	}
+	if (call.kind == 2) brobs_retire(call.old);
+	if (!rax) goto done;
+	if (rax > UINT64_MAX - call.size) goto lost;
 	struct brobs_object *object = brobs_object_slot(rax);
-	if (!object) goto done;
+	if (!object) goto lost;
 	uint64_t extent = call.size;
-	if (call.kind == 2 && call.old == rax && previous_extent > extent)
-		extent = previous_extent;
+	if (call.kind == 2 && call.old == rax && call.old_extent > extent)
+		extent = call.old_extent;
 	object->size = call.size;
 	object->extent = extent;
-	object->site = 0;
+	object->site = site;
 	object->state = 1;
 	brobs_note_live_object(object);
+#if BROBS_COUNT > 0 && BROBS_ALLOC_SITE_COUNT > 0
+	if (site < BROBS_ALLOC_SITE_COUNT)
+		brobs_last[site] = rax;
+#endif
+	goto done;
+ lost:
+#if BROBS_COUNT > 0
+	brobs_tracker_failed = 1;
+#endif
  done:
 	mutex_unlock(&brobs_mutex);
 }
@@ -268,12 +307,10 @@ __asm__(".text\n.globl brobs_probe_syscall\n.hidden brobs_probe_syscall\n"
 #define BROBS_F_GETFL 3
 #define BROBS_FD_CLOEXEC 1
 static struct brobs_call brobs_calls[BROBS_CALL_DEPTH];
-static uint64_t brobs_last[BROBS_ALLOC_SITE_COUNT ? BROBS_ALLOC_SITE_COUNT : 1];
 static unsigned brobs_call_depth, brobs_call_overflow, brobs_pending_allocations;
 static uint64_t brobs_overflow_stack_pointer;
 static uint32_t brobs_overflow_site;
 #define BROBS_NOT_ENTERED 4u
-static int brobs_tracker_failed;
 static int brobs_pipe[2] = {-1, -1};
 static struct stat brobs_pipe_identity;
 static long brobs_pipe_flags[2];
@@ -353,12 +390,10 @@ void brobs_alloc_entry(uint32_t kind, uint64_t rdi, uint64_t rsi,
 void brobs_alloc_leave(uint32_t site, uint64_t rax, uint64_t stack_pointer)
 {
 	brobs_lock();
-#ifndef BRPATCH_CWE805_PLT
 	if (!brobs_site_valid(site)) {
 		mutex_unlock(&brobs_mutex);
 		return;
 	}
-#endif
 	if (brobs_call_overflow) {
 		/* Arbitrary return/join hooks inside the overflowing frame do not
 		 * consume it. Its exact outer boundary restores frame accounting. */

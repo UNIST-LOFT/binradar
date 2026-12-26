@@ -579,6 +579,7 @@ def test_cwe805_cached_build_uses_allocator_hooks(tmp_path, monkeypatch):
         return subprocess.CompletedProcess(cmd, 0)
 
     monkeypatch.setattr(binradar_setup.subprocess, "run", fake_run)
+    monkeypatch.setattr(binradar_setup.subprocess, "check_output", lambda *args, **kwargs: "")
     monkeypatch.setattr(
         binradar_setup, "extract_e9_runtime_metadata",
         lambda *args, **kwargs: binradar_setup.E9RuntimeMetadata((), ()))

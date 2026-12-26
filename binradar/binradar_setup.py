@@ -22,6 +22,7 @@ from . import binradar_taosc_predicates
 from . import binradar_utils, qasan_execution
 from .observation_plan import (
     cwe805_instrumentation,
+    cwe805_optional_indirect_returns,
     load_observation_binding,
     observation_instrumentation,
     prepare_observation_plan,
@@ -235,19 +236,21 @@ def build_cached_binary(
         raise RuntimeError(f"no destination found in {destinations_file}")
 
     compile_defines = [f"-DTAOSC_DEST={dest}"]
+    use_plt = False
+    patch_action = "if dest(state)@brpatch-cached goto"
     if family == PredicateFamily.CWE805_ERM:
         if allocator is None:
             raise RuntimeError("CWE-805 cache requires an allocator trace")
         spec, use_plt = cwe805_instrumentation(
             workdir, original_binary, allocator, patch_loc,
-            "if dest(state)@brpatch-cached goto", "brpatch-cached")
+            patch_action, "brpatch-cached")
         compile_defines += ["-DBRPATCH_CWE805",
                             f"-DBRPATCH_ALLOC_{allocator.kind.upper()}"]
         if use_plt:
             compile_defines.append("-DBRPATCH_CWE805_PLT")
     else:
         spec = InstrumentationSpec(
-            ((patch_loc, "if dest(state)@brpatch-cached goto"),))
+            ((patch_loc, patch_action),))
         spec = observation_instrumentation(workdir, original_binary, spec, "brpatch-cached")
     cmd = [paths.e9compile(), "brpatch-cached.c"] + compile_defines
     print(" ".join(cmd))
@@ -256,18 +259,11 @@ def build_cached_binary(
         raise RuntimeError(
             f"e9compile failed with exit code {result.returncode}")
 
-    for output, fmt in ((metadata, "json"), (brcached, None)):
-        cmd = (e9tool_command(spec, output, original_binary, fmt=fmt)
-               if fmt is not None else _prepare_e9_backend_command(metadata, brcached))
-        print(" ".join(cmd))
-        result = subprocess.run(cmd, cwd=workdir)
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"{Path(cmd[0]).name} failed with exit code {result.returncode}: "
-                f"cannot create {output.name}")
-
-    e9_metadata = extract_e9_runtime_metadata(
-        brcached, metadata, original_binary, int(patch_loc, 0), require_qemu_compatible=True)
+    e9_metadata = _build_e9_and_extract_metadata(
+        workdir, original_binary, metadata, brcached, patch_loc, spec,
+        allocator=allocator if family == PredicateFamily.CWE805_ERM else None,
+        use_plt=use_plt, patch_action=patch_action, plugin_name="brpatch-cached",
+        raise_on_cmd_fail=True)
     publish_artifact_observations(brcached, original_binary)
     if persist_metadata:
         persist_e9_metadata(workdir, "brcached", e9_metadata)
@@ -361,6 +357,16 @@ E9_CONFIG_MAGIC = b"E9PATCH\0"
 E9_MEM0_ACCESS = "&mem[0],mem[0].size"
 E9_CONFIG_STRUCT = struct.Struct("<8s16sIIqqqqIIII" + "II" * 5 + "I")
 E9_MAP_STRUCT = struct.Struct("<iII")
+E9_TRAP_STRUCT = struct.Struct("<qq")
+
+
+class QEMUIncompatibleE9ArtifactError(ValueError):
+    """Raised when an E9 artifact uses B0 traps incompatible with QEMU."""
+
+    def __init__(self, message: str, *, num_traps: int, trap_addrs: Tuple[int, ...] = ()):
+        super().__init__(message)
+        self.num_traps = num_traps
+        self.trap_addrs = trap_addrs
 
 
 @dataclass(frozen=True, order=True)
@@ -1326,11 +1332,19 @@ def parse_e9patch_config(path: Path) -> Dict:
         "loader_size": loader_size,
         "entry": entry,
         "num_traps": num_traps,
+        "trap_addrs": (),
         "maps": [],
         "reserves": [],
         "trampolines": [],
         "refactors": [],
     }
+    if (num_traps > 0 and traps_off > 0
+            and pos + traps_off + num_traps * E9_TRAP_STRUCT.size <= len(data)):
+        trap_start = pos + traps_off
+        result["trap_addrs"] = tuple(
+            E9_TRAP_STRUCT.unpack_from(data, trap_start + i * E9_TRAP_STRUCT.size)[0]
+            for i in range(num_traps)
+        )
 
     for level, num_maps, maps_off in [
         (0, num_maps0, maps0_off),
@@ -1374,6 +1388,89 @@ def parse_e9patch_config(path: Path) -> Dict:
     return result
 
 
+def prune_cwe805_b0_optional_returns(
+    error: QEMUIncompatibleE9ArtifactError,
+    workdir: Path,
+    original_binary: Path,
+    allocator,
+    already_excluded: Set[int],
+) -> Set[int]:
+    """Return B0 trap PCs only when every trap is an optional CWE-805 return.
+
+    Required hooks (patch_loc, PLT entries, direct allocator returns, PoC trace
+    returns, and observation-plan returns) are never eligible for pruning.
+    """
+    traps = set(error.trap_addrs)
+    if not error.num_traps or len(traps) != error.num_traps:
+        return set()
+    optional = cwe805_optional_indirect_returns(workdir, original_binary, allocator)
+    if traps <= (optional - already_excluded):
+        return traps
+    return set()
+
+
+def _build_e9_and_extract_metadata(
+    workdir: Path,
+    original_binary: Path,
+    metadata_path: Path,
+    output_binary: Path,
+    patch_addr: str,
+    spec: InstrumentationSpec,
+    *,
+    allocator=None,
+    use_plt: bool = False,
+    patch_action: Optional[str] = None,
+    plugin_name: Optional[str] = None,
+    raise_on_cmd_fail: bool = False,
+) -> E9RuntimeMetadata:
+    """Build an E9 artifact pair, pruning optional CWE-805 B0 traps if needed."""
+    excluded: Set[int] = set()
+    current_spec = spec
+    for _ in range(4):
+        for output, fmt in ((metadata_path, "json"), (output_binary, None)):
+            cmd = (e9tool_command(current_spec, output, original_binary, fmt=fmt)
+                   if fmt is not None else _prepare_e9_backend_command(metadata_path, output_binary))
+            print(" ".join(cmd))
+            result = subprocess.run(cmd, cwd=workdir)
+            if result.returncode != 0:
+                if raise_on_cmd_fail:
+                    raise RuntimeError(
+                        f"{Path(cmd[0]).name} failed with exit code {result.returncode}: "
+                        f"cannot create {output.name}")
+                label = "dumping patch metadata" if fmt is not None else "preparing patch"
+                print(f"Error {label}: {result.stderr}")
+                exit(1)
+            if not raise_on_cmd_fail:
+                if fmt is not None:
+                    print("Patch metadata dumped successfully")
+                else:
+                    print(f"Prepare patch succeeded, patched binary at {output_binary}")
+        try:
+            return extract_e9_runtime_metadata(
+                output_binary,
+                metadata_path,
+                original_binary,
+                int(patch_addr, 0),
+                require_qemu_compatible=True,
+            )
+        except QEMUIncompatibleE9ArtifactError as error:
+            if not (use_plt and allocator is not None and patch_action and plugin_name):
+                raise
+            new_traps = prune_cwe805_b0_optional_returns(
+                error, workdir, original_binary, allocator, excluded)
+            if not new_traps:
+                raise
+            excluded |= new_traps
+            print(
+                f"Pruning {len(new_traps)} optional CWE-805 indirect return(s) "
+                f"requiring E9 B0 traps ({len(excluded)} total)"
+            )
+            current_spec, use_plt = cwe805_instrumentation(
+                workdir, original_binary, allocator, patch_addr,
+                patch_action, plugin_name, exclude_optional_returns=excluded)
+    raise RuntimeError(f"failed to eliminate E9 B0 traps for {output_binary.name}")
+
+
 def run_fix(configdir: Path, config_path: Path, workdir: Path):
     print(f"Running fix command in {workdir} with config {config_path}")
     result = subprocess.run(["just", "fix", str(workdir)], cwd=configdir, env=os.environ.copy(), capture_output=True, text=True)
@@ -1409,10 +1506,13 @@ def extract_e9_runtime_metadata(
     cfg = parse_e9patch_config(patched_binary)
     if require_qemu_compatible and cfg["num_traps"]:
         Path(str(patched_binary) + ".brobs.json").unlink(missing_ok=True)
-        raise ValueError(
+        raise QEMUIncompatibleE9ArtifactError(
             f"QEMU-incompatible E9 artifact {patched_binary.name}: "
             f"num_patched_B0={cfg['num_traps']} requires loader seccomp support; "
-            "required hooks were not dropped; regenerate a trap-free artifact")
+            "required hooks were not dropped; regenerate a trap-free artifact",
+            num_traps=cfg["num_traps"],
+            trap_addrs=cfg["trap_addrs"],
+        )
     loader_base = cfg["loader_base"]
     loader_size = cfg["loader_size"]
     ranges: List[Tuple[int, int]] = [
@@ -1536,29 +1636,11 @@ def prepare_patch(
 
         # E9 supplies the effective address and width at the matched site;
         # allocator hooks and the decision share the exact metadata/build spec.
-        cmd = e9tool_command(spec, metadata_path, original_binary, fmt="json")
-        print(" ".join(cmd))
-        result = subprocess.run(cmd, cwd=workdir)
-        if result.returncode != 0:
-            print(f"Error dumping patch metadata: {result.stderr}")
-            exit(1)
-        else:
-            print(f"Patch metadata dumped successfully")
-        cmd = _prepare_e9_backend_command(metadata_path, brpatched_binary)
-        print(" ".join(cmd))
-        result = subprocess.run(cmd, cwd=workdir)
-        if result.returncode != 0:
-            print(f"Error preparing patch: {result.stderr}")
-            exit(1)
-        else:
-            print(f"Prepare patch succeeded, patched binary at {brpatched_binary}")
-
-        metadata = extract_e9_runtime_metadata(
-            brpatched_binary,
-            metadata_path,
-            original_binary,
-            int(patch_addr, 0),
-            require_qemu_compatible=True,
+        metadata = _build_e9_and_extract_metadata(
+            workdir, original_binary, metadata_path, brpatched_binary,
+            patch_addr, spec, allocator=allocator, use_plt=use_plt,
+            patch_action=f"if jnz({E9_MEM0_ACCESS},{dest})@brpatch goto",
+            plugin_name="brpatch",
         )
         binradar_utils.set_e9_metadata(
             binradar_env, "brpatched",
@@ -1666,27 +1748,30 @@ def prepare_patch(
     patch_addr = binradar_env["PATCH_LOC"]
     metadata_path = workdir / f"{binradar_env['BINARY']}.brpatched.json"
     compile_defines = [f"-DTAOSC_DEST={dest}"]
+    use_plt = False
+    patch_action = "if dest(state)@brpatch goto"
     if family == PredicateFamily.CWE805_ERM:
         assert allocator is not None
         spec, use_plt = cwe805_instrumentation(
             workdir, original_binary, allocator, patch_addr,
-            "if dest(state)@brpatch goto", "brpatch")
+            patch_action, "brpatch")
         compile_defines.append("-DBRPATCH_CWE805")
         compile_defines.append(f"-DBRPATCH_ALLOC_{allocator.kind.upper()}")
         if use_plt:
             compile_defines.append("-DBRPATCH_CWE805_PLT")
     elif family == PredicateFamily.CWE805_DIRECT:
         assert allocator is not None
+        patch_action = f"if jnz({E9_MEM0_ACCESS},{dest})@brpatch goto"
         spec, use_plt = cwe805_instrumentation(
             workdir, original_binary, allocator, patch_addr,
-            f"if jnz({E9_MEM0_ACCESS},{dest})@brpatch goto", "brpatch")
+            patch_action, "brpatch")
         compile_defines.append("-DBRPATCH_CWE805")
         compile_defines.append(f"-DBRPATCH_ALLOC_{allocator.kind.upper()}")
         if use_plt:
             compile_defines.append("-DBRPATCH_CWE805_PLT")
     else:
         spec = InstrumentationSpec(
-            ((patch_addr, "if dest(state)@brpatch goto"),))
+            ((patch_addr, patch_action),))
         spec = observation_instrumentation(workdir, original_binary, spec, "brpatch")
     cmd = [paths.e9compile(), "brpatch.c"] + compile_defines
     print(" ".join(cmd))
@@ -1701,30 +1786,11 @@ def prepare_patch(
     # commands use one identical ordered instrumentation specification
     # (plan §6.3): generic ERM patches the single PATCH_LOC site; CWE-805
     # ERM and direct builds add allocator hooks before the patch site.
-    # dump metadata
-    cmd = e9tool_command(spec, metadata_path, original_binary, fmt="json")
-    print(" ".join(cmd))
-    result = subprocess.run(cmd, cwd=workdir)
-    if result.returncode != 0:
-        print(f"Error dumping patch metadata: {result.stderr}")
-        exit(1)
-    else:
-        print(f"Patch metadata dumped successfully")
-    cmd = _prepare_e9_backend_command(metadata_path, brpatched_binary)
-    print(" ".join(cmd))
-    result = subprocess.run(cmd, cwd=workdir)
-    if result.returncode != 0:
-        print(f"Error preparing patch: {result.stderr}")
-        exit(1)
-    else:
-        print(f"Prepare patch succeeded, patched binary at {brpatched_binary}")
-
-    metadata = extract_e9_runtime_metadata(
-        brpatched_binary,
-        metadata_path,
-        original_binary,
-        int(patch_addr, 0),
-        require_qemu_compatible=True,
+    metadata = _build_e9_and_extract_metadata(
+        workdir, original_binary, metadata_path, brpatched_binary,
+        patch_addr, spec,
+        allocator=allocator if family in (PredicateFamily.CWE805_ERM, PredicateFamily.CWE805_DIRECT) else None,
+        use_plt=use_plt, patch_action=patch_action, plugin_name="brpatch",
     )
     binradar_utils.set_e9_metadata(
         binradar_env, "brpatched",

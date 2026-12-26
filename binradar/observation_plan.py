@@ -264,6 +264,8 @@ def _disassemble_allocator_graph_uncached(
 ) -> tuple[dict[int, int], dict[int, int], list[tuple[int, int, int | None]]]:
     output = subprocess.check_output([paths.OBJDUMP_BIN, "-d", "--wide", "--", original_path],
                                      text=True, timeout=120)
+    if not output:
+        return {}, {}, []
     instructions, entries = {}, {}
     for line in output.splitlines():
         label = re.match(r"^([0-9a-fA-F]+) <([^>]+)>:$", line)
@@ -319,7 +321,8 @@ def _disassemble_allocator_graph(
     return _disassemble_allocator_graph_uncached(original_path)
 
 
-def _allocator_routes(original: Path, *, required_returns: set[int] | None = None
+def _allocator_routes(original: Path, *, required_returns: set[int] | None = None,
+                      max_calls: int | None = 4096
                       ) -> tuple[list[tuple[int, int]], list[tuple[int, int, int]]]:
     """Find allocator entries and the main return boundaries they can reach.
 
@@ -358,7 +361,7 @@ def _allocator_routes(original: Path, *, required_returns: set[int] | None = Non
                 found.append((pc, ret, kind))
         elif target is None and (required_returns is None or ret in required_returns):
             found.append((pc, ret, -1))
-    if len(found) > 4096:
+    if max_calls is not None and len(found) > max_calls:
         raise ValueError("observation allocator call-site capacity exceeded")
     return sorted(entries.items()), sorted(found)
 
@@ -483,8 +486,67 @@ def observation_instrumentation(workdir: Path, original: Path, spec, plugin_name
     return InstrumentationSpec(tuple([*entries, *spec.entries]), o0=True, plt=True)
 
 
-def cwe805_instrumentation(workdir: Path, original: Path, allocator,
-                           patch_loc: str, patch_action: str, plugin_name: str):
+def _cwe805_plt_plan(workdir: Path, original: Path, allocator):
+    """Resolve PLT allocator routes, observation site bindings, and return sets.
+
+    Returns ``None`` when the binary lacks a supported main PLT allocator route
+    for ``allocator`` (legacy/DSO fallback). Otherwise returns
+    ``(allocators, calls, sites, required_returns, optional_indirect_returns)``.
+    """
+    workdir, original = Path(workdir), Path(original)
+    kind_id = _ALLOCATORS.get(allocator.kind)
+    primary_return = int(allocator.returns[0], 16) if allocator.returns else None
+    if kind_id is None or primary_return is None or not original.is_file():
+        return None
+    try:
+        # A normal path can use an indirect allocator call absent from the
+        # representative trace. Match all main return boundaries; only an
+        # actual PLT entry with the same return PC and SP can complete one.
+        # CSV matching does not allocate an observation slot per return.
+        allocators, calls = _allocator_routes(original, max_calls=None)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if not (any(k == kind_id for _, k in allocators)
+            and any(ret == primary_return for _, ret, _ in calls)):
+        return None
+
+    sites = {}
+    plan_path = workdir / "observation-plan.json"
+    if plan_path.exists():
+        slots = _validate_plan(_read_json(plan_path))
+        if any(slot["kind"] in ("deref_chain", "heap_meta") for slot in slots):
+            _, obs_calls = _runtime_allocator_routes(original, slots)
+            # Preserve the indices emitted in brobs_plan.inc. Extra CWE-805
+            # returns update the shared heap, not an unrelated alloc_site root.
+            sites = {ret: index for index, (_, ret, _) in enumerate(obs_calls)}
+
+    trace_returns = {int(addr, 16) for addr in allocator.returns}
+    direct_returns = {ret for _, ret, kind in calls if kind >= 0}
+    required_returns = frozenset(trace_returns | direct_returns | set(sites))
+    optional_indirect_returns = frozenset(
+        {ret for _, ret, kind in calls if kind < 0} - required_returns)
+    return allocators, calls, sites, required_returns, optional_indirect_returns
+
+
+def cwe805_optional_indirect_returns(
+    workdir: Path, original: Path, allocator
+) -> frozenset[int]:
+    """Return indirect main-image return PCs that are optional for CWE-805.
+
+    Direct/wrapper allocator returns, PoC trace returns, and active
+    observation-plan returns are excluded so required hooks are never pruned.
+    """
+    resolved = _cwe805_plt_plan(workdir, original, allocator)
+    if resolved is None:
+        return frozenset()
+    return resolved[4]
+
+
+def cwe805_instrumentation(
+    workdir: Path, original: Path, allocator,
+    patch_loc: str, patch_action: str, plugin_name: str,
+    *, exclude_optional_returns: set[int] | frozenset[int] = frozenset(),
+):
     """Build CWE-805 instrumentation using PLT live heap tracking when supported.
 
     Uses actual main-binary allocator PLT entries (so tail-call wrappers report
@@ -492,66 +554,36 @@ def cwe805_instrumentation(workdir: Path, original: Path, allocator,
     Falls back to legacy mark/set_size/set_base when the binary lacks a main
     PLT entry for allocator.kind (e.g. DSO-internal allocations or non-PLT
     fixtures). Merges cleanly with observation-plan allocator hooks when active.
+    Optional indirect returns listed in ``exclude_optional_returns`` (for
+    example, sites where E9Patch would otherwise require a QEMU-incompatible B0
+    trap) are omitted; required direct, trace, and observation returns are
+    never excluded.
     """
     from .binradar_taosc_predicates import InstrumentationSpec, build_instrumentation_spec
 
     workdir, original = Path(workdir), Path(original)
-    kind_id = _ALLOCATORS.get(allocator.kind)
-    primary_return = int(allocator.returns[0], 16) if allocator.returns else None
-    required = {int(addr, 16) for addr in allocator.returns}
-
-    plt_routes = None
-    if kind_id is not None and primary_return is not None and original.is_file():
-        try:
-            allocators, calls = _allocator_routes(original, required_returns=required)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            allocators, calls = [], []
-        if (any(k == kind_id for _, k in allocators)
-                and any(ret == primary_return for _, ret, _ in calls)):
-            plt_routes = (allocators, calls)
-
-    if plt_routes is None:
+    resolved = _cwe805_plt_plan(workdir, original, allocator)
+    if resolved is None:
         spec = build_instrumentation_spec(
             allocator, patch_loc, patch_action, plugin_name=plugin_name)
         return observation_instrumentation(workdir, original, spec, plugin_name), False
 
-    cwe_allocators, cwe_calls = plt_routes
-    plan_path = workdir / "observation-plan.json"
-    obs_slots = None
-    if plan_path.exists():
-        plan = _read_json(plan_path)
-        slots = _validate_plan(plan)
-        if any(slot["kind"] in ("deref_chain", "heap_meta") for slot in slots):
-            obs_slots = slots
+    cwe_allocators, cwe_calls, sites, _required, optional_indirect = resolved
+    drop = set(exclude_optional_returns) & optional_indirect
 
-    if obs_slots is not None:
-        obs_allocators, obs_calls = _runtime_allocator_routes(original, obs_slots)
-        merged_allocators = sorted(set(obs_allocators) | set(cwe_allocators))
-        seen_pairs = {(pc, ret) for pc, ret, _ in obs_calls}
-        merged_calls = list(obs_calls)
-        for call in cwe_calls:
-            if (call[0], call[1]) not in seen_pairs:
-                seen_pairs.add((call[0], call[1]))
-                merged_calls.append(call)
-        entries = [(hex(pc), f"brobs_alloc_entry({kind},rdi,rsi,rsp)@{plugin_name}")
-                   for pc, kind in merged_allocators]
-        for index, (pc, ret, _) in enumerate(merged_calls):
-            entries.append((hex(pc), f"brobs_alloc_arm({index},rsp)@{plugin_name}"))
-            entries.append((hex(ret), f"brobs_alloc_leave({index},rax,rsp)@{plugin_name}"))
-        entries.append((patch_loc, patch_action))
-        return InstrumentationSpec(tuple(entries), o0=True, plt=True), True
-
-    entries = [(hex(pc), f"cwe805_alloc_entry({kind},rdi,rsi,rsp)@{plugin_name}")
+    entries = [(hex(pc), f"cwe805_alloc_entry(addr,{kind},rdi,rsi,rsp)@{plugin_name}")
                for pc, kind in cwe_allocators]
-    rets = sorted({ret for _, ret, _ in cwe_calls})
+    rets = sorted({ret for _, ret, _ in cwe_calls} - drop)
     if len(rets) > 32:
         (workdir / "cwe805_rets.csv").write_text(
-            "\n".join(hex(ret) for ret in rets) + "\n", encoding="ascii")
+            "\n".join(f"{hex(ret)},{sites.get(ret, 0xffffffff)}" for ret in rets) + "\n",
+            encoding="ascii")
         entries.append(("defined(cwe805_rets[0])",
-                        f"cwe805_alloc_leave(addr,rax,rsp)@{plugin_name}"))
+                        f"cwe805_alloc_leave(cwe805_rets[1],addr,rax,rsp)@{plugin_name}"))
     else:
         for ret in rets:
-            entries.append((hex(ret), f"cwe805_alloc_leave(addr,rax,rsp)@{plugin_name}"))
+            entries.append((hex(ret),
+                            f"cwe805_alloc_leave({sites.get(ret, 0xffffffff)},addr,rax,rsp)@{plugin_name}"))
     entries.append((patch_loc, patch_action))
     return InstrumentationSpec(tuple(entries), o0=True, plt=True), True
 

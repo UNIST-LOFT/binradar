@@ -830,51 +830,55 @@ def _single_guard_never_fired(result: dict) -> bool:
     site guard evaluated br=0 on every hit (e.g. CWE-823 jsegv on a
     QASAN redzone inside a mapped page).
     """
-    if result.get("reason") not in ("target_crash", "repair_not_observed"):
-        return False
-    observations = result.get("observations")
-    if not isinstance(observations, list):
-        return False
-    for case in observations:
+    for case in result.get("observations", ()):
         if (case.get("status") == "rejected"
                 and case.get("scope") == "target"
                 and case.get("reason") in ("target_crash", "repair_not_observed")):
             candidate = case.get("candidate")
-            branches = candidate.get("branches") if isinstance(candidate, dict) else None
-            if isinstance(branches, list) and 1 not in branches:
+            if not isinstance(candidate, dict):
+                continue
+            branches, hits = candidate.get("branches"), candidate.get("patch_hits")
+            if (type(hits) is int and hits > 0 and isinstance(branches, list)
+                    and len(branches) == hits
+                    and all(type(branch) is int and branch == 0 for branch in branches)):
                 return True
     return False
 
 
 def _erm_destination(metadata: dict, trial_records: list[dict]) -> int:
-    """Choose an upstream destination for ERM fallback using Single trial evidence.
+    """Rank upstream destinations by individual observed Single outcomes.
 
-    Prefer a destination that already repaired target cases (rejected only for
-    normal_repair_fired, which ERM predicates suppress). Otherwise avoid
-    destinations that caused other_crash when another upstream destination exists.
+    Prefer an actual target repair without an observed target failure or a new
+    crash on any required case. Gaps are not repairs or failures. Otherwise avoid
+    observed new crashes where possible, preserving upstream order in each tier.
     """
     destinations = metadata["destinations"]
-    if not trial_records or len(destinations) <= 1:
-        return metadata["destination"]
-    by_dest: dict[int, dict] = {}
+    if not trial_records or len(destinations) == 1:
+        return destinations[0]
+    repaired, failed_targets, other_crashes = set(), set(), set()
     for record in trial_records:
-        dest_text = record.get("destination")
-        if isinstance(dest_text, str):
-            try:
-                by_dest[_parse_hex(dest_text, allow_zero=True)[0]] = record
-            except SelectionError:
-                pass
-    for dest in destinations:
-        rec = by_dest.get(dest)
-        if rec is not None and rec.get("reason") == "normal_repair_fired":
-            return dest
-    first_rec = by_dest.get(destinations[0])
-    if first_rec is not None and first_rec.get("reason") == "other_crash":
-        for dest in destinations[1:]:
-            rec = by_dest.get(dest)
-            if rec is None or rec.get("reason") != "other_crash":
-                return dest
-    return metadata["destination"]
+        try:
+            destination = _parse_hex(record.get("destination"), allow_zero=True)[0]
+        except SelectionError:
+            continue
+        for case in record.get("observations", ()):
+            scope, status = case.get("scope"), case.get("status")
+            if scope == "target":
+                if status == "repaired":
+                    repaired.add(destination)
+                elif status == "rejected":
+                    failed_targets.add(destination)
+            if (scope in ("target", "normal") and status == "rejected"
+                    and case.get("reason") == "other_crash"):
+                other_crashes.add(destination)
+    for destination in destinations:
+        if (destination in repaired and destination not in failed_targets
+                and destination not in other_crashes):
+            return destination
+    for destination in destinations:
+        if destination not in other_crashes:
+            return destination
+    return destinations[0]
 
 
 def select(args) -> int:
@@ -974,7 +978,9 @@ def select(args) -> int:
                 except (RuntimeError, OSError, ValueError) as error:
                     result = {"status": "rejected", "reason": "trial-observation-invalid",
                               "detail": str(error)}
-            if result.get("reason") == "normal_repair_fired":
+            if any(case.get("scope") == "normal" and case.get("status") == "rejected"
+                   and case.get("reason") == "normal_repair_fired"
+                   for case in result.get("observations", ())):
                 site_rejected = True
                 record["setup"].update(rejection_scope="site",
                                        skipped_destinations=len(metadata["destinations"]) - index - 1)

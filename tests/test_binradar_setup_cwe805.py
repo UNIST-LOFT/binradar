@@ -1117,8 +1117,10 @@ int main(int argc, char **argv) {
             (str(patch_id), str(expected_branch), "0")]
 
 
+@pytest.mark.parametrize("with_observations", [False, True])
+@pytest.mark.parametrize("extra_returns", [0, 36], ids=["inline-matcher", "csv-matcher"])
 def test_real_plt_tail_wrappers_free_realloc_and_brch_parity(
-        tmp_path, monkeypatch, _e9_executables):
+        tmp_path, monkeypatch, _e9_executables, with_observations, extra_returns):
     """PLT live heap tracking handles tail wrappers, free/realloc retirement,
     >256 live objects, and bit-exact BRCH v4 / .brpatched / Python parity."""
     import shutil
@@ -1135,7 +1137,8 @@ def test_real_plt_tail_wrappers_free_realloc_and_brch_parity(
 #include <stdint.h>
 #include <stdlib.h>
 
-/* Tail-call wrappers with non-libc argument positions (cjpeg/mutool/wasm3 patterns). */
+/* Tail-call wrappers with non-libc argument positions. Volatile pointers
+ * ensure normal-path calls remain indirect and absent from the PoC trace. */
 __attribute__((noinline)) void *wrap_malloc(void *ctx, size_t n) {
     (void)ctx;
     return malloc(n);
@@ -1151,6 +1154,13 @@ __attribute__((noinline)) void wrap_free(void *ctx, void *p) {
     (void)ctx;
     free(p);
 }
+static void *(*volatile indirect_malloc)(void *, size_t) = wrap_malloc;
+static void *(*volatile indirect_realloc)(void *, void *, size_t) = wrap_realloc;
+extern void *primary_malloc(size_t);
+__asm__(".text\n.globl primary_malloc, plt_primary_call, plt_primary_return\n"
+        "primary_malloc: sub $8,%rsp\n"
+        "plt_primary_call: call malloc@PLT\n"
+        "plt_primary_return: add $8,%rsp\nret\n");
 
 __attribute__((noinline)) int check_access(uint8_t *p) {
     int v;
@@ -1173,41 +1183,52 @@ __attribute__((noinline)) int check_erm_site(uint8_t *p, uint64_t len) {
 int main(int argc, char **argv) {
     if (argc != 2) return 99;
     void *ctx = (void *)(uintptr_t)0xdeadbeefULL;
-    /* Allocate via tail-call wrappers (rdi is dummy ctx / rsi is garbage). */
-    uint8_t *a = wrap_malloc(ctx, 16);
+    uint8_t *seed = primary_malloc(32);
+    uint8_t *a = indirect_malloc(ctx, 16);
     uint8_t *b = wrap_calloc1(24);
     uint8_t *c = wrap_realloc(ctx, NULL, 8);
-    if (!a || !b || !c) return 98;
-    a[0] = 5; b[0] = 6; c[0] = 7;
+    if (!seed || !a || !b || !c) return 98;
+    seed[0] = 42; a[0] = 5; a[15] = 8; b[0] = 6; c[0] = 7;
 
-    /* Allocate 280 extra live objects to overflow a 256-entry ring buffer. */
+    /* Keep more than 256 objects alive after the indirect allocation. */
     void *churn[280];
     for (int i = 0; i < 280; ++i)
         churn[i] = malloc(32);
+    /* Distinct indirect boundaries force the CSV matcher path. */
+    if (argv[1][0] == 'x') {
+''' + "\n".join(f"        free(indirect_malloc(ctx, {i + 1}));" for i in range(extra_returns)) + r'''
+    }
 
     int mode = argv[1][0];
     int rc = 17;
     if (mode == 'a') {
-        /* a is older than 280 live allocations, still live and in-bounds. */
-        rc = check_access(a + 15) == 0 ? 17 : 17;
+        rc = check_access(a + 15) == 8 ? 17 : 96;
     } else if (mode == 'b') {
-        /* calloc_wrap(24) real size is 24 bytes (not 24 * garbage_rsi). */
-        rc = check_access(b + 23) == 0 ? 17 : 17;
+        rc = check_access(b + 23) == 0 ? 17 : 96;
     } else if (mode == 'r') {
-        /* Grow c from 8 to 40 bytes via realloc tail wrapper; byte 39 is in-bounds. */
-        uint8_t *c2 = wrap_realloc(ctx, c, 40);
+        uint8_t *c2 = indirect_realloc(ctx, c, 40);
         if (!c2) return 97;
         c2[39] = 9;
         rc = check_access(c2 + 39) == 9 ? 17 : 96;
         c = c2;
+    } else if (mode == 's') {
+        uint8_t *a2 = indirect_realloc(ctx, a, 8);
+        if (!a2) return 97;
+        check_access(a2 + 12); /* Old 16-byte bounds must not survive. */
+        a = a2;
+    } else if (mode == 'n') {
+        if (indirect_realloc(ctx, a, SIZE_MAX)) return 97;
+        rc = check_access(a + 15) == 8 ? 17 : 96;
+    } else if (mode == 'z') {
+        uintptr_t old = (uintptr_t)a;
+        a = indirect_realloc(ctx, a, 0);
+        if (a) return 97;
+        check_access((void *)old);
     } else if (mode == 'f') {
-        /* Free a via tail wrapper, then probe a+0 -> must fire (retired)! */
         wrap_free(ctx, a);
-        rc = check_access(a) ? 17 : 17;
+        check_access(a);
         a = NULL;
     } else if (mode == 'e') {
-        /* ERM check: hit 1 in-bounds (a, older than 280 churn objects!),
-         * hit 2 in-bounds (b), hit 3 retired/oob after free(a). */
         check_erm_site(a, 16);
         check_erm_site(b, 24);
         wrap_free(ctx, a);
@@ -1215,7 +1236,7 @@ int main(int argc, char **argv) {
         a = NULL;
     }
     for (int i = 0; i < 280; ++i) free(churn[i]);
-    free(a); free(b); free(c);
+    free(seed); free(a); free(b); free(c);
     return rc;
 }
 ''')
@@ -1229,13 +1250,45 @@ int main(int argc, char **argv) {
     _, routes = observation_plan._allocator_routes(original)
     assert routes, "expected PLT allocator routes in dynamically linked fixture"
     trace = binradar_setup.AllocatorTrace(
-        "malloc", [(0, f"{routes[0][0]:x}")], [f"{routes[0][1]:x}"])
+        "malloc", [(0, f"{addrs['plt_primary_call']:x}")],
+        [f"{addrs['plt_primary_return']:x}"])
+
+    def prepare_observations(directory, location):
+        import json
+        if with_observations:
+            original_path = directory / original.name
+            plan = {
+                "schema_version": 1, "analysis_status": "ok",
+                "artifact_orig_sha256": observation_plan._sha256(original_path),
+                "patch_location": hex(location),
+                "slots": [
+                    {"id": 0, "kind": "heap_meta", "width": 8, "signed": False,
+                     "root": {"kind": "reg", "reg": "rdi"}, "meta_op": "obj_size",
+                     "allocator_ret_pcs": [hex(addrs["plt_primary_return"])]},
+                    {"id": 1, "kind": "deref_chain", "width": 1, "signed": False,
+                     "root": {"kind": "alloc_site", "site_pc": hex(addrs["plt_primary_return"]),
+                              "selection": "last"}, "offsets": [0]},
+                ],
+            }
+            (directory / "observation-plan.json").write_text(json.dumps(plan))
+        observation_plan.prepare_observation_plan(directory, directory / original.name, location)
+
+    def build_runtime(spec, target, location):
+        directory = target.parent
+        metadata = Path(str(target) + ".json")
+        for output, fmt in ((metadata, "json"), (target, None)):
+            subprocess.run(
+                binradar_setup.e9tool_command(spec, output, directory / original.name, fmt=fmt),
+                cwd=directory, check=True, capture_output=True, text=True, timeout=20)
+        mapping = binradar_setup.extract_e9_runtime_metadata(
+            target, metadata, directory / original.name, location, require_qemu_compatible=True)
+        assert mapping.relocated_calls_str() == ""
 
     # 1. Direct CWE-805 (jnz) test: tail wrappers, >280 live objects, free/realloc retirement.
     direct_dir = tmp_path / "direct"
     direct_dir.mkdir()
     shutil.copy2(original, direct_dir / original.name)
-    observation_plan.prepare_observation_plan(direct_dir, direct_dir / original.name, addrs["plt_direct_site"])
+    prepare_observations(direct_dir, addrs["plt_direct_site"])
     shutil.copyfile(ROOT / "resources/patches/brpatch.c", direct_dir / "brpatch.c")
     binradar_taosc_predicates._emit_brpatches_inc(direct_dir / "brpatches.inc", [])
     direct_spec, use_plt = observation_plan.cwe805_instrumentation(
@@ -1247,11 +1300,10 @@ int main(int argc, char **argv) {
          "-DBRPATCH_ALLOC_MALLOC", "-DBRPATCH_CWE805_PLT"],
         cwd=direct_dir, check=True, capture_output=True, text=True, timeout=20)
     direct_bin = direct_dir / "plt_fixture.brpatched"
-    subprocess.run(
-        binradar_setup.e9tool_command(direct_spec, direct_bin, direct_dir / original.name),
-        cwd=direct_dir, check=True, capture_output=True, text=True, timeout=20)
+    build_runtime(direct_spec, direct_bin, addrs["plt_direct_site"])
     env_clean = {k: v for k, v in os.environ.items() if k not in ("PATCH_FD", "BINRADAR_PATCH_SHM_KEY")}
-    for mode, exp_rc, exp_br in [("a", 17, 0), ("b", 17, 0), ("r", 17, 0), ("f", 128, 1)]:
+    for mode, exp_rc, exp_br in [("a", 17, 0), ("b", 17, 0), ("r", 17, 0),
+                                ("s", 128, 1), ("n", 17, 0), ("z", 128, 1), ("f", 128, 1)]:
         res = subprocess.run([str(direct_bin), mode], env={**env_clean, "PATCH_ID": "1"},
                              capture_output=True, text=True, timeout=5)
         assert res.returncode == exp_rc, (mode, res.returncode, res.stderr)
@@ -1262,12 +1314,11 @@ int main(int argc, char **argv) {
     erm_dir = tmp_path / "erm"
     erm_dir.mkdir()
     shutil.copy2(original, erm_dir / original.name)
-    observation_plan.prepare_observation_plan(erm_dir, erm_dir / original.name, addrs["plt_erm_site"])
+    prepare_observations(erm_dir, addrs["plt_erm_site"])
     shutil.copyfile(ROOT / "resources/patches/brpatch.c", erm_dir / "brpatch.c")
     shutil.copyfile(ROOT / "resources/patches/brpatch-cached.c", erm_dir / "brpatch-cached.c")
     pred_src = "s->rdi >= i->begin && s->rdi < i->end"
     pred_parsed = binradar_taosc_predicates.parse_CWE805_predicate(pred_src)
-    pred_desc = binradar_taosc_predicates.predicate_descriptor(pred_parsed)
     binradar_taosc_predicates._emit_brpatches_inc(
         erm_dir / "brpatches.inc",
         [binradar_taosc_predicates.PredicateRecord(1, 1, pred_src, pred_parsed)])
@@ -1285,10 +1336,8 @@ int main(int argc, char **argv) {
             cwd=erm_dir, check=True, capture_output=True, text=True, timeout=20)
     cached_bin = erm_dir / "plt_fixture.brcached"
     patched_bin = erm_dir / "plt_fixture.brpatched"
-    subprocess.run(binradar_setup.e9tool_command(cached_spec, cached_bin, erm_dir / original.name),
-                   cwd=erm_dir, check=True, capture_output=True, text=True, timeout=20)
-    subprocess.run(binradar_setup.e9tool_command(patched_spec, patched_bin, erm_dir / original.name),
-                   cwd=erm_dir, check=True, capture_output=True, text=True, timeout=20)
+    build_runtime(cached_spec, cached_bin, addrs["plt_erm_site"])
+    build_runtime(patched_spec, patched_bin, addrs["plt_erm_site"])
 
     # Capture BRCH v4 with p0 (never fires -> captures all 3 hits!)
     brch_file = erm_dir / "capture.brch"
@@ -1305,6 +1354,9 @@ int main(int argc, char **argv) {
     assert res_c.returncode == 17, res_c.stderr
     snaps, trunc = binradar_taosc_predicates.parse_cached_snapshots(brch_file.read_bytes())
     assert trunc is None and len(snaps) == 3
+    if with_observations:
+        assert [s.observation_status for s in snaps] == [(0, 0), (0, 0), (3, 0)]
+        assert [s.observation_values for s in snaps] == [(16, 42), (24, 42), (0, 42)]
     # Evaluate pred_parsed against captured BRCH v4 in Python:
     # hit 0: a (live, prioritized despite 280 churn objects!) -> br=0
     # hit 1: b (live) -> br=0
@@ -1325,10 +1377,43 @@ int main(int argc, char **argv) {
     assert guest_branches == py_branches == [0, 0, 1]
 
 
-def test_cwe805_instrumentation_merges_with_observation_plan_without_duplicates(
-        tmp_path, monkeypatch):
-    """When observation-plan.json also needs allocator hooks, PLT CWE-805
-    merges hooks with zero duplicate addresses and preserves site indices."""
+def test_plt_realloc_lifetime_boundaries(tmp_path):
+    executable = tmp_path / "cwe805-lifetimes"
+    command = ["cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
+               "-Wno-unused-function", "-Wno-unused-parameter",
+               "-Wno-missing-field-initializers", "-Wno-implicit-fallthrough",
+               "-DBRPATCH_CWE805", "-DBRPATCH_ALLOC_MALLOC", "-DBRPATCH_CWE805_PLT",
+               "-Iutils/e9patch/examples", "-Itests/fixtures/brobs",
+               "tests/test_cwe805_plt_lifetimes.c", "-o", str(executable)]
+    compiled = subprocess.run(command, cwd=ROOT, capture_output=True, timeout=15)
+    assert compiled.returncode == 0, compiled.stderr
+    result = subprocess.run([str(executable)], capture_output=True, timeout=5)
+    assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
+
+
+def test_parse_e9patch_config_extracts_trap_addrs(tmp_path):
+    """Real E9 trap tables expose exact trapped instruction PCs."""
+    import struct
+    artifact = tmp_path / "trapped.brpatched"
+    header = bytearray(binradar_setup.E9_CONFIG_STRUCT.size)
+    traps = struct.pack("<qqqq", 0x450a8f, 0x7f3045be, 0x451234, 0x7f304600)
+    traps_off = len(header)
+    binradar_setup.E9_CONFIG_STRUCT.pack_into(
+        header, 0,
+        binradar_setup.E9_CONFIG_MAGIC, b"1.0.1\x00" + b"\x00" * 10,
+        0, 0x1000, 0x70000000, 0x401000, 0, 0,
+        0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        2, traps_off, 0,
+    )
+    artifact.write_bytes(bytes(header) + traps)
+    cfg = binradar_setup.parse_e9patch_config(artifact)
+    assert cfg["num_traps"] == 2
+    assert cfg["trap_addrs"] == (0x450a8f, 0x451234)
+
+
+def test_cwe805_b0_pruning_drops_only_optional_indirect_returns(tmp_path, monkeypatch):
+    """Required direct/trace/observation returns are never pruned on B0 retry."""
     import json
     from binradar import observation_plan
 
@@ -1343,35 +1428,82 @@ def test_cwe805_instrumentation_merges_with_observation_plan_without_duplicates(
         "slots": [{
             "id": 0, "kind": "heap_meta", "width": 8, "signed": False,
             "root": {"kind": "reg", "reg": "rdi"}, "meta_op": "obj_size",
-            "allocator_ret_pcs": ["0x401205"],
+            "allocator_ret_pcs": ["0x401405"],
         }],
     }
     (tmp_path / "observation-plan.json").write_text(json.dumps(plan), encoding="utf-8")
 
-    def fake_routes(original, *, required_returns=None):
-        del original
-        allocators = [(0x401010, 0), (0x401020, 3)]
-        calls = [(0x401200, 0x401205, 0)]
-        if required_returns and 0x401305 in required_returns:
-            calls.append((0x401300, 0x401305, -1))
+    def fake_routes(original, *, required_returns=None, max_calls=4096):
+        del original, max_calls
+        allocators = [(0x401010, 0)]
+        calls = [
+            (0x401200, 0x401205, 0),   # direct malloc (required)
+            (0x401300, 0x401305, -1),  # PoC trace indirect return (required)
+            (0x401400, 0x401405, -1),  # observation-plan indirect return (required)
+            (0x401500, 0x401505, -1),  # optional indirect return #1
+            (0x401600, 0x401605, -1),  # optional indirect return #2
+        ]
+        if required_returns is not None:
+            calls = [c for c in calls if c[2] >= 0 or c[1] in required_returns]
         return allocators, calls
 
     monkeypatch.setattr(observation_plan, "_allocator_routes", fake_routes)
     trace = binradar_setup.AllocatorTrace("malloc", [(0, "401300")], ["401305"])
+
+    optional = observation_plan.cwe805_optional_indirect_returns(tmp_path, fake_orig, trace)
+    assert optional == frozenset({0x401505, 0x401605})
+
+    # Even if required returns are passed in exclude_optional_returns, only optional ones drop.
     spec, use_plt = observation_plan.cwe805_instrumentation(
-        tmp_path, fake_orig, trace, "0x402000", "if dest(state)@brpatch goto", "brpatch")
-    assert use_plt is True
-    assert spec.plt is True
-    # Entry hooks appear once per PLT address, obs site 0 stays index 0, extra CWE-805 site gets index 1.
-    assert spec.entries == (
-        ("0x401010", "brobs_alloc_entry(0,rdi,rsi,rsp)@brpatch"),
-        ("0x401020", "brobs_alloc_entry(3,rdi,rsi,rsp)@brpatch"),
-        ("0x401200", "brobs_alloc_arm(0,rsp)@brpatch"),
-        ("0x401205", "brobs_alloc_leave(0,rax,rsp)@brpatch"),
-        ("0x401300", "brobs_alloc_arm(1,rsp)@brpatch"),
-        ("0x401305", "brobs_alloc_leave(1,rax,rsp)@brpatch"),
-        ("0x402000", "if dest(state)@brpatch goto"),
+        tmp_path, fake_orig, trace, "0x402000", "if dest(state)@brpatch goto", "brpatch",
+        exclude_optional_returns={0x401205, 0x401305, 0x401405, 0x401505},
     )
+    assert use_plt is True
+    hooked_rets = {entry[0] for entry in spec.entries if "cwe805_alloc_leave" in entry[1]}
+    assert hooked_rets == {"0x401205", "0x401305", "0x401405", "0x401605"}
+
+    # _build_e9_and_extract_metadata retries when all traps are optional, and fails on required traps.
+    meta_ok = binradar_setup.E9RuntimeMetadata((), ())
+    monkeypatch.setattr(binradar_setup, "_prepare_e9_backend_command", lambda m, o: ["e9patch"])
+    monkeypatch.setattr(binradar_setup.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a[0], 0))
+
+    attempts = []
+
+    def fake_extract(output, metadata, original, patch_addr, *, require_qemu_compatible=False):
+        del output, metadata, original, patch_addr
+        assert require_qemu_compatible is True
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise binradar_setup.QEMUIncompatibleE9ArtifactError(
+                "B0 trap", num_traps=1, trap_addrs=(0x401505,))
+        return meta_ok
+
+    monkeypatch.setattr(binradar_setup, "extract_e9_runtime_metadata", fake_extract)
+    initial_spec, _ = observation_plan.cwe805_instrumentation(
+        tmp_path, fake_orig, trace, "0x402000", "if dest(state)@brpatch goto", "brpatch")
+    got = binradar_setup._build_e9_and_extract_metadata(
+        tmp_path, fake_orig, tmp_path / "p.json", tmp_path / "p.bin",
+        "0x402000", initial_spec, allocator=trace, use_plt=True,
+        patch_action="if dest(state)@brpatch goto", plugin_name="brpatch",
+        raise_on_cmd_fail=True)
+    assert got == meta_ok and len(attempts) == 2
+
+    # Required trap (0x401305 = PoC return) must NOT be pruned and must raise ValueError.
+    def fake_extract_required(*a, **kw):
+        raise binradar_setup.QEMUIncompatibleE9ArtifactError(
+            "B0 required trap", num_traps=1, trap_addrs=(0x401305,))
+
+    monkeypatch.setattr(binradar_setup, "extract_e9_runtime_metadata", fake_extract_required)
+    try:
+        binradar_setup._build_e9_and_extract_metadata(
+            tmp_path, fake_orig, tmp_path / "p.json", tmp_path / "p.bin",
+            "0x402000", initial_spec, allocator=trace, use_plt=True,
+            patch_action="if dest(state)@brpatch goto", plugin_name="brpatch",
+            raise_on_cmd_fail=True)
+    except ValueError as err:
+        assert "B0 required trap" in str(err)
+    else:
+        raise AssertionError("required B0 trap must fail instead of being pruned")
 
 
 def _real_multipoint_workdir():
