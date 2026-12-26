@@ -2004,3 +2004,66 @@ def test_atomic_publication_never_replaces_concurrent_empty_directory(tmp_path):
     with pytest.raises(SelectionError, match="cannot publish fresh output"):
         selector._publish_directory(staging, output)
     assert list(output.iterdir()) == [] and (staging / "owned").read_bytes() == b"selected"
+
+
+def test_single_guard_never_fired_on_target_crash_stops_after_one_trial(
+        tmp_path, monkeypatch, single_subject):
+    """When a Single guard never fires (br=0) on a target crash, changing
+    destination cannot fix it; stop the loop after the first trial."""
+    subject_dir, source, run = single_subject
+    _write(source / "destinations", "".join(f"{0x401a1f + i:x}\n" for i in range(10)))
+    backend = FakeBackend(tmp_path, mode="reject")
+
+    def observe_no_fire(workdir, settings, input_path, **kwargs):
+        res = backend.observe(workdir, settings, input_path, **kwargs)
+        if not kwargs["artifact"].endswith(".orig"):
+            res["branches"] = [0] * res["patch_hits"]
+        return res
+
+    _install(monkeypatch, backend)
+    monkeypatch.setattr(selector, "observe", observe_no_fire)
+    output = tmp_path / "patch"
+    assert selector.select(_select_args(subject_dir, source, run, output)) == 0
+    saved = selector.load_patch_selection(output, strict_verify=True)
+    assert saved["selection"] == "erm"
+    assert len(saved["trials"]) == 1
+    assert len(backend.setups) == 1
+    trial, = saved["trials"]
+    assert (trial["status"], trial["reason"]) == ("rejected", "target_crash")
+    proof = json.loads((output / trial["evaluation"]["path"]).read_text())
+    assert proof["setup"] == {"TOTAL_PATCHES": "1", "site": "repair-not-fired",
+                              "rejection_scope": "site", "skipped_destinations": 9}
+
+
+def test_erm_fallback_prefers_destination_that_repaired_target_over_other_crash(
+        tmp_path, monkeypatch, single_subject):
+    """If destinations[0] caused other_crash on fired target while destinations[1]
+    repaired target and only failed normal_repair_fired, ERM uses destinations[1]."""
+    subject_dir, source, run = single_subject
+    _write(source / "destinations", "401a1f\n401b59\n401c00\n")
+    backend = FakeBackend(tmp_path)
+
+    def observe_dests(workdir, settings, input_path, **kwargs):
+        res = backend.observe(workdir, settings, input_path, **kwargs)
+        if kwargs["artifact"].endswith(".orig"):
+            return res
+        dest = (Path(workdir) / "patch-destination").read_text().strip()
+        content = Path(input_path).read_bytes()
+        if dest == "401a1f" and content == b"malicious":
+            res["outcome"] = {"outcome": "crash", "fault_addr": 0x409999, "fault_valid": True}
+            res["branches"] = [1]
+        elif dest == "401b59" and content == b"normal":
+            res["branches"] = [1]
+        return res
+
+    _install(monkeypatch, backend)
+    monkeypatch.setattr(selector, "observe", observe_dests)
+    output = tmp_path / "patch"
+    assert selector.select(_select_args(subject_dir, source, run, output)) == 0
+    saved = selector.load_patch_selection(output, strict_verify=True)
+    assert saved["selection"] == "erm"
+    assert saved["patch_destination"] == "0x401b59"
+    assert [(t["destination"], t["reason"]) for t in saved["trials"]] == [
+        ("0x401a1f", "other_crash"),
+        ("0x401b59", "normal_repair_fired"),
+    ]

@@ -334,6 +334,9 @@ const void *dest(const struct STATE *state)
 	int invalid = selected_invalid;
 	struct brobs_capture observations;
 	brobs_capture(state, &observations);
+#ifdef BRPATCH_CWE805_PLT
+	cwe805_sync_live_buffers(state);
+#endif
 	const int branch = invalid ? 0
 		: evaluate_predicate(state, &selected_predicate, &observations, &invalid);
 

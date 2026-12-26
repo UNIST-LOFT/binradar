@@ -5,6 +5,7 @@ original/plan/patched artifact hashes, not from a CRC or an environment FD.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import re
@@ -255,21 +256,14 @@ def _elf_regions(original: Path) -> tuple[list[tuple[int, int]], list[tuple[int,
         return executable, writable
 
 
-def _allocator_routes(original: Path, *, required_returns: set[int] | None = None
-                      ) -> tuple[list[tuple[int, int]], list[tuple[int, int, int]]]:
-    """Find allocator entries and the main return boundaries they can reach.
+_REAL_CHECK_OUTPUT = subprocess.check_output
 
-    Observe arguments at the actual allocator entry, not at a wrapper's caller:
-    wrappers may transform sizes or tail-jump without creating a new frame.
-    Reverse intraprocedural control flow proves direct callers of tail routes;
-    indirect CALL boundaries are candidates during discovery, but runtime
-    instrumentation retains only exact required_returns from selected slots.
-    A sparse main CALL arm authenticates the origin of an actual entry using
-    the guest stack pointer; its matching return alone completes that frame.
-    Uniquely proved free routes require only actual-entry retirement, no frame.
-    """
-    output = subprocess.check_output([paths.OBJDUMP_BIN, "-d", "--wide", "--", str(original)],
-                                     text=True, timeout=20)
+
+def _disassemble_allocator_graph_uncached(
+    original_path: str,
+) -> tuple[dict[int, int], dict[int, int], list[tuple[int, int, int | None]]]:
+    output = subprocess.check_output([paths.OBJDUMP_BIN, "-d", "--wide", "--", original_path],
+                                     text=True, timeout=120)
     instructions, entries = {}, {}
     for line in output.splitlines():
         label = re.match(r"^([0-9a-fA-F]+) <([^>]+)>:$", line)
@@ -286,7 +280,7 @@ def _allocator_routes(original: Path, *, required_returns: set[int] | None = Non
                 mnemonic, operand = fields[0], fields[1] if len(fields) > 1 else ""
             instructions[pc] = (pc + len(match[2].split()), mnemonic, operand)
     if not entries:
-        return [], []
+        return {}, {}, []
     predecessors = {}
     calls = []
     for pc, (ret, mnemonic, operand) in instructions.items():
@@ -314,6 +308,43 @@ def _allocator_routes(original: Path, *, required_returns: set[int] | None = Non
             if kinds != reachable.get(pc, 0):
                 reachable[pc] = kinds
                 pending.append(pc)
+    return entries, reachable, calls
+
+
+@functools.lru_cache(maxsize=8)
+def _disassemble_allocator_graph(
+    original_path: str, mtime_ns: int, size: int
+) -> tuple[dict[int, int], dict[int, int], list[tuple[int, int, int | None]]]:
+    del mtime_ns, size
+    return _disassemble_allocator_graph_uncached(original_path)
+
+
+def _allocator_routes(original: Path, *, required_returns: set[int] | None = None
+                      ) -> tuple[list[tuple[int, int]], list[tuple[int, int, int]]]:
+    """Find allocator entries and the main return boundaries they can reach.
+
+    Observe arguments at the actual allocator entry, not at a wrapper's caller:
+    wrappers may transform sizes or tail-jump without creating a new frame.
+    Reverse intraprocedural control flow proves direct callers of tail routes;
+    indirect CALL boundaries are candidates during discovery, but runtime
+    instrumentation retains only exact required_returns from selected slots.
+    A sparse main CALL arm authenticates the origin of an actual entry using
+    the guest stack pointer; its matching return alone completes that frame.
+    Uniquely proved free routes require only actual-entry retirement, no frame.
+    """
+    if subprocess.check_output is _REAL_CHECK_OUTPUT:
+        try:
+            resolved = Path(original).resolve()
+            stat = resolved.stat()
+        except OSError:
+            entries, reachable, calls = _disassemble_allocator_graph_uncached(str(original))
+        else:
+            entries, reachable, calls = _disassemble_allocator_graph(
+                str(resolved), stat.st_mtime_ns, stat.st_size)
+    else:
+        entries, reachable, calls = _disassemble_allocator_graph_uncached(str(original))
+    if not entries:
+        return [], []
     found = []
     for pc, ret, target in calls:
         if target in reachable:
@@ -450,6 +481,79 @@ def observation_instrumentation(workdir: Path, original: Path, spec, plugin_name
         entries.append((hex(pc), f"brobs_alloc_arm({index},rsp)@{plugin_name}"))
         entries.append((hex(ret), f"brobs_alloc_leave({index},rax,rsp)@{plugin_name}"))
     return InstrumentationSpec(tuple([*entries, *spec.entries]), o0=True, plt=True)
+
+
+def cwe805_instrumentation(workdir: Path, original: Path, allocator,
+                           patch_loc: str, patch_action: str, plugin_name: str):
+    """Build CWE-805 instrumentation using PLT live heap tracking when supported.
+
+    Uses actual main-binary allocator PLT entries (so tail-call wrappers report
+    real libc sizes and free/realloc retire objects) plus return-boundary hooks.
+    Falls back to legacy mark/set_size/set_base when the binary lacks a main
+    PLT entry for allocator.kind (e.g. DSO-internal allocations or non-PLT
+    fixtures). Merges cleanly with observation-plan allocator hooks when active.
+    """
+    from .binradar_taosc_predicates import InstrumentationSpec, build_instrumentation_spec
+
+    workdir, original = Path(workdir), Path(original)
+    kind_id = _ALLOCATORS.get(allocator.kind)
+    primary_return = int(allocator.returns[0], 16) if allocator.returns else None
+    required = {int(addr, 16) for addr in allocator.returns}
+
+    plt_routes = None
+    if kind_id is not None and primary_return is not None and original.is_file():
+        try:
+            allocators, calls = _allocator_routes(original, required_returns=required)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            allocators, calls = [], []
+        if (any(k == kind_id for _, k in allocators)
+                and any(ret == primary_return for _, ret, _ in calls)):
+            plt_routes = (allocators, calls)
+
+    if plt_routes is None:
+        spec = build_instrumentation_spec(
+            allocator, patch_loc, patch_action, plugin_name=plugin_name)
+        return observation_instrumentation(workdir, original, spec, plugin_name), False
+
+    cwe_allocators, cwe_calls = plt_routes
+    plan_path = workdir / "observation-plan.json"
+    obs_slots = None
+    if plan_path.exists():
+        plan = _read_json(plan_path)
+        slots = _validate_plan(plan)
+        if any(slot["kind"] in ("deref_chain", "heap_meta") for slot in slots):
+            obs_slots = slots
+
+    if obs_slots is not None:
+        obs_allocators, obs_calls = _runtime_allocator_routes(original, obs_slots)
+        merged_allocators = sorted(set(obs_allocators) | set(cwe_allocators))
+        seen_pairs = {(pc, ret) for pc, ret, _ in obs_calls}
+        merged_calls = list(obs_calls)
+        for call in cwe_calls:
+            if (call[0], call[1]) not in seen_pairs:
+                seen_pairs.add((call[0], call[1]))
+                merged_calls.append(call)
+        entries = [(hex(pc), f"brobs_alloc_entry({kind},rdi,rsi,rsp)@{plugin_name}")
+                   for pc, kind in merged_allocators]
+        for index, (pc, ret, _) in enumerate(merged_calls):
+            entries.append((hex(pc), f"brobs_alloc_arm({index},rsp)@{plugin_name}"))
+            entries.append((hex(ret), f"brobs_alloc_leave({index},rax,rsp)@{plugin_name}"))
+        entries.append((patch_loc, patch_action))
+        return InstrumentationSpec(tuple(entries), o0=True, plt=True), True
+
+    entries = [(hex(pc), f"cwe805_alloc_entry({kind},rdi,rsi,rsp)@{plugin_name}")
+               for pc, kind in cwe_allocators]
+    rets = sorted({ret for _, ret, _ in cwe_calls})
+    if len(rets) > 32:
+        (workdir / "cwe805_rets.csv").write_text(
+            "\n".join(hex(ret) for ret in rets) + "\n", encoding="ascii")
+        entries.append(("defined(cwe805_rets[0])",
+                        f"cwe805_alloc_leave(addr,rax,rsp)@{plugin_name}"))
+    else:
+        for ret in rets:
+            entries.append((hex(ret), f"cwe805_alloc_leave(addr,rax,rsp)@{plugin_name}"))
+    entries.append((patch_loc, patch_action))
+    return InstrumentationSpec(tuple(entries), o0=True, plt=True), True
 
 
 def _probe_pc(artifact: Path) -> int:

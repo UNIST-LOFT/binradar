@@ -429,6 +429,109 @@ struct clamp {
 static struct clamp buffers[256];
 static uint8_t next;
 
+#ifdef BRPATCH_CWE805_PLT
+static uint32_t cwe805_sync_gen;
+
+static struct brobs_object *cwe805_live_containing(uint64_t address)
+{
+	if (address < brobs_live_min || address >= brobs_live_max)
+		return NULL;
+	struct brobs_object *exact = brobs_exact(address);
+	if (exact && exact->state == 1 && exact->size > 0)
+		return exact;
+	for (uint32_t i = 0; i < brobs_object_count; ++i) {
+		struct brobs_object *obj = &brobs_objects[i];
+		if (obj->state == 1 && address >= obj->begin
+		    && address - obj->begin < obj->size)
+			return obj;
+	}
+	return NULL;
+}
+
+/* Deterministically project the live PLT-tracked heap table into buffers[256]
+ * before ERM predicate evaluation and BRCH v4 capture: first any live object
+ * containing a current register pointer, then the most recent live allocations. */
+static void cwe805_sync_live_buffers(const struct STATE *state)
+{
+	brobs_lock();
+	memset(buffers, 0, sizeof(buffers));
+	uint32_t gen = ++cwe805_sync_gen;
+	if (gen == 0) {
+		for (uint32_t i = 0; i < brobs_object_count; ++i)
+			brobs_objects[i].sync_gen = 0;
+		gen = ++cwe805_sync_gen;
+	}
+	unsigned out_n = 0;
+	int64_t regs[16];
+	state_to_env(state, regs);
+	uint64_t seen_ptrs[16];
+	unsigned seen_n = 0;
+	for (unsigned k = 0; k < 16 && out_n < 256; ++k) {
+		const uint64_t ptr = (uint64_t)regs[k];
+		if (ptr < brobs_live_min || ptr >= brobs_live_max)
+			continue;
+		int dup = 0;
+		for (unsigned j = 0; j < seen_n; ++j) {
+			if (seen_ptrs[j] == ptr) {
+				dup = 1;
+				break;
+			}
+		}
+		if (dup)
+			continue;
+		seen_ptrs[seen_n++] = ptr;
+		struct brobs_object *obj = cwe805_live_containing(ptr);
+		if (obj && obj->sync_gen != gen) {
+			obj->sync_gen = gen;
+			buffers[out_n++] = (struct clamp){obj->begin, obj->begin + obj->size};
+		}
+	}
+	const uint32_t head = brobs_recent_head;
+	for (unsigned k = 0; k < 256 && out_n < 256; ++k) {
+		const uint32_t link = brobs_recent[(head - 1u - k) & 255u];
+		if (!link || link > brobs_object_count)
+			continue;
+		struct brobs_object *obj = &brobs_objects[link - 1];
+		if (obj->state == 1 && obj->size > 0 && obj->sync_gen != gen) {
+			obj->sync_gen = gen;
+			buffers[out_n++] = (struct clamp){obj->begin, obj->begin + obj->size};
+		}
+	}
+	for (uint32_t i = brobs_object_count; i > 0 && out_n < 256; --i) {
+		struct brobs_object *obj = &brobs_objects[i - 1];
+		if (obj->state == 1 && obj->size > 0 && obj->sync_gen != gen) {
+			obj->sync_gen = gen;
+			buffers[out_n++] = (struct clamp){obj->begin, obj->begin + obj->size};
+		}
+	}
+	mutex_unlock(&brobs_mutex);
+}
+
+static int cwe805_plt_access_in_bounds(uint64_t address, uint64_t access_size)
+{
+	int ok = 0;
+	brobs_lock();
+	if (address >= brobs_live_min && address < brobs_live_max) {
+		const struct brobs_object *exact = brobs_exact(address);
+		if (exact && exact->state == 1 && access_size <= exact->size) {
+			ok = 1;
+		} else {
+			for (uint32_t i = 0; i < brobs_object_count; ++i) {
+				const struct brobs_object *obj = &brobs_objects[i];
+				if (obj->state == 1 && address >= obj->begin
+				    && address - obj->begin < obj->size
+				    && access_size <= obj->size - (address - obj->begin)) {
+					ok = 1;
+					break;
+				}
+			}
+		}
+	}
+	mutex_unlock(&brobs_mutex);
+	return ok;
+}
+#endif
+
 void mark(uint8_t bit)
 {
 	const uint64_t mask = 1ULL << bit;
@@ -639,6 +742,9 @@ const void *jnz(const void *effective_address, uint64_t access_size,
 	int branch_taken = 0;
 	if (patch_id == 1 && access_size != 0) {
 		const uint64_t address = (uint64_t)(uintptr_t)effective_address;
+#ifdef BRPATCH_CWE805_PLT
+		branch_taken = cwe805_plt_access_in_bounds(address, access_size) ? 0 : 1;
+#else
 		branch_taken = 1;
 		for (int index = 255; index >= 0; --index) {
 			const struct clamp *i = &buffers[index];
@@ -648,6 +754,7 @@ const void *jnz(const void *effective_address, uint64_t access_size,
 				break;
 			}
 		}
+#endif
 	}
 	log_patch(patch_id, branch_taken, v);
 	return repair_action(branch_taken, dest);
@@ -692,6 +799,9 @@ const void *dest(const struct STATE *state)
 	get_patch_pred(patch_id, &predicate);
 	struct brobs_capture observations;
 	brobs_capture(state, &observations);
+#ifdef BRPATCH_CWE805_PLT
+	cwe805_sync_live_buffers(state);
+#endif
 	const int branch_taken = evaluate_predicate(state, &predicate, &observations, &invalid);
 	log_patch(patch_id, branch_taken, v);
 	return repair_action(branch_taken, (const void *)TAOSC_DEST);

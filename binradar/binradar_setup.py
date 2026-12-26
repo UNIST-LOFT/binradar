@@ -21,6 +21,7 @@ from . import paths
 from . import binradar_taosc_predicates
 from . import binradar_utils, qasan_execution
 from .observation_plan import (
+    cwe805_instrumentation,
     load_observation_binding,
     observation_instrumentation,
     prepare_observation_plan,
@@ -237,8 +238,17 @@ def build_cached_binary(
     if family == PredicateFamily.CWE805_ERM:
         if allocator is None:
             raise RuntimeError("CWE-805 cache requires an allocator trace")
+        spec, use_plt = cwe805_instrumentation(
+            workdir, original_binary, allocator, patch_loc,
+            "if dest(state)@brpatch-cached goto", "brpatch-cached")
         compile_defines += ["-DBRPATCH_CWE805",
                             f"-DBRPATCH_ALLOC_{allocator.kind.upper()}"]
+        if use_plt:
+            compile_defines.append("-DBRPATCH_CWE805_PLT")
+    else:
+        spec = InstrumentationSpec(
+            ((patch_loc, "if dest(state)@brpatch-cached goto"),))
+        spec = observation_instrumentation(workdir, original_binary, spec, "brpatch-cached")
     cmd = [paths.e9compile(), "brpatch-cached.c"] + compile_defines
     print(" ".join(cmd))
     result = subprocess.run(cmd, cwd=workdir)
@@ -246,16 +256,6 @@ def build_cached_binary(
         raise RuntimeError(
             f"e9compile failed with exit code {result.returncode}")
 
-    if family == PredicateFamily.CWE805_ERM:
-        assert allocator is not None
-        spec = build_instrumentation_spec(
-            allocator, patch_loc,
-            "if dest(state)@brpatch-cached goto",
-            plugin_name="brpatch-cached")
-    else:
-        spec = InstrumentationSpec(
-            ((patch_loc, "if dest(state)@brpatch-cached goto"),))
-    spec = observation_instrumentation(workdir, original_binary, spec, "brpatch-cached")
     for output, fmt in ((metadata, "json"), (brcached, None)):
         cmd = (e9tool_command(spec, output, original_binary, fmt=fmt)
                if fmt is not None else _prepare_e9_backend_command(metadata, brcached))
@@ -1516,8 +1516,15 @@ def prepare_patch(
         shutil.copy(paths.BRPATCH_SOURCE, brpatch_source)
         brpatches_inc = workdir / "brpatches.inc"
         _emit_brpatches_inc(brpatches_inc, [])
+        patch_addr = binradar_env["PATCH_LOC"]
+        metadata_path = workdir / f"{binradar_env['BINARY']}.brpatched.json"
+        spec, use_plt = cwe805_instrumentation(
+            workdir, original_binary, allocator, patch_addr,
+            f"if jnz({E9_MEM0_ACCESS},{dest})@brpatch goto", "brpatch")
         compile_defines = [f"-DTAOSC_DEST={dest}", "-DBRPATCH_CWE805",
                            f"-DBRPATCH_ALLOC_{allocator.kind.upper()}"]
+        if use_plt:
+            compile_defines.append("-DBRPATCH_CWE805_PLT")
         cmd = [paths.e9compile(), "brpatch.c"] + compile_defines
         print(" ".join(cmd))
         result = subprocess.run(cmd, cwd=workdir)
@@ -1529,11 +1536,6 @@ def prepare_patch(
 
         # E9 supplies the effective address and width at the matched site;
         # allocator hooks and the decision share the exact metadata/build spec.
-        patch_addr = binradar_env["PATCH_LOC"]
-        metadata_path = workdir / f"{binradar_env['BINARY']}.brpatched.json"
-        spec = build_instrumentation_spec(
-            allocator, patch_addr,
-            f"if jnz({E9_MEM0_ACCESS},{dest})@brpatch goto")
         cmd = e9tool_command(spec, metadata_path, original_binary, fmt="json")
         print(" ".join(cmd))
         result = subprocess.run(cmd, cwd=workdir)
@@ -1661,11 +1663,31 @@ def prepare_patch(
     shutil.copy(paths.BRPATCH_SOURCE, brpatch_source)
     brpatches_inc = workdir / "brpatches.inc"
     _emit_brpatches_inc(brpatches_inc, selected_patch_records)
+    patch_addr = binradar_env["PATCH_LOC"]
+    metadata_path = workdir / f"{binradar_env['BINARY']}.brpatched.json"
     compile_defines = [f"-DTAOSC_DEST={dest}"]
     if family == PredicateFamily.CWE805_ERM:
         assert allocator is not None
+        spec, use_plt = cwe805_instrumentation(
+            workdir, original_binary, allocator, patch_addr,
+            "if dest(state)@brpatch goto", "brpatch")
         compile_defines.append("-DBRPATCH_CWE805")
         compile_defines.append(f"-DBRPATCH_ALLOC_{allocator.kind.upper()}")
+        if use_plt:
+            compile_defines.append("-DBRPATCH_CWE805_PLT")
+    elif family == PredicateFamily.CWE805_DIRECT:
+        assert allocator is not None
+        spec, use_plt = cwe805_instrumentation(
+            workdir, original_binary, allocator, patch_addr,
+            f"if jnz({E9_MEM0_ACCESS},{dest})@brpatch goto", "brpatch")
+        compile_defines.append("-DBRPATCH_CWE805")
+        compile_defines.append(f"-DBRPATCH_ALLOC_{allocator.kind.upper()}")
+        if use_plt:
+            compile_defines.append("-DBRPATCH_CWE805_PLT")
+    else:
+        spec = InstrumentationSpec(
+            ((patch_addr, "if dest(state)@brpatch goto"),))
+        spec = observation_instrumentation(workdir, original_binary, spec, "brpatch")
     cmd = [paths.e9compile(), "brpatch.c"] + compile_defines
     print(" ".join(cmd))
     result = subprocess.run(cmd, cwd=workdir)
@@ -1678,22 +1700,7 @@ def prepare_patch(
     # Patch the original binary.  The JSON-metadata and final-binary e9tool
     # commands use one identical ordered instrumentation specification
     # (plan §6.3): generic ERM patches the single PATCH_LOC site; CWE-805
-    # ERM and direct builds add the allocator hooks (mark/set_size/set_base)
-    # before the patch site.
-    patch_addr = binradar_env["PATCH_LOC"]
-    metadata_path = workdir / f"{binradar_env['BINARY']}.brpatched.json"
-    if family == PredicateFamily.CWE805_ERM:
-        assert allocator is not None
-        spec = build_instrumentation_spec(
-            allocator, patch_addr, "if dest(state)@brpatch goto")
-    elif family == PredicateFamily.CWE805_DIRECT:
-        spec = build_instrumentation_spec(
-            allocator, patch_addr,
-            f"if jnz({E9_MEM0_ACCESS},{dest})@brpatch goto")
-    else:
-        spec = InstrumentationSpec(
-            ((patch_addr, "if dest(state)@brpatch goto"),))
-    spec = observation_instrumentation(workdir, original_binary, spec, "brpatch")
+    # ERM and direct builds add allocator hooks before the patch site.
     # dump metadata
     cmd = e9tool_command(spec, metadata_path, original_binary, fmt="json")
     print(" ".join(cmd))

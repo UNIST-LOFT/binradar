@@ -60,6 +60,10 @@ _experiment-taosc-llm-tmp taosc_mode recipe *args:
         cp "$patches/taosc-measure-stack-qasan-fallback-minimal.patch" "$overlay/patches/"
         cp "$patches/taosc-alpha14-cwe823-filter-minimal.patch" "$overlay/patches/"
         cp "$patches/taosc-init-dest-timeout-minimal.patch" "$overlay/patches/"
+        cp "$patches/taosc-trace-call-noreturn-minimal.patch" "$overlay/patches/"
+        cp "$patches/taosc-init-weakness-alloc-minimal.patch" "$overlay/patches/"
+        cp "$patches/taosc-scout-destinations-minimal.patch" "$overlay/patches/"
+        cp "$patches/taosc-init-hit-target-minimal.patch" "$overlay/patches/"
         cat >> "$overlay/loftix/synthesis.scm" <<'SCM'
     (let ((base taosc))
       (set! taosc
@@ -73,7 +77,11 @@ _experiment-taosc-llm-tmp taosc_mode recipe *args:
                         (search-patches "patches/taosc-stack-measure-guard-minimal.patch"
                                         "patches/taosc-measure-stack-qasan-fallback-minimal.patch"
                                         "patches/taosc-alpha14-cwe823-filter-minimal.patch"
-                                        "patches/taosc-init-dest-timeout-minimal.patch"))))))))
+                                        "patches/taosc-init-dest-timeout-minimal.patch"
+                                        "patches/taosc-trace-call-noreturn-minimal.patch"
+                                        "patches/taosc-init-weakness-alloc-minimal.patch"
+                                        "patches/taosc-scout-destinations-minimal.patch"
+                                        "patches/taosc-init-hit-target-minimal.patch"))))))))
     SCM
     fi
     # Both subject recipes start their own `guix shell taosc`.

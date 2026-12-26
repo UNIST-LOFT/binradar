@@ -620,7 +620,8 @@ def e9tool_command(spec: InstrumentationSpec, out_path: Path,
     if spec.plt:
         cmd.append("--plt")
     for address, action in spec.entries:
-        cmd += ["-M", f"addr={address}", "-P", action]
+        match = address if address.startswith(("defined(", "addr=")) else f"addr={address}"
+        cmd += ["-M", match, "-P", action]
     cmd += ["-o", str(out_path), str(original_binary)]
     return cmd
 

@@ -823,6 +823,60 @@ def _candidate_copy(staging: Path, trial: Path, metadata: dict) -> None:
     _copy_tree(staging / "input" / "poc", trial / "input" / "poc")
 
 
+def _single_guard_never_fired(result: dict) -> bool:
+    """True when a Single trial rejected a target case without ever firing.
+
+    Changing the jump destination cannot repair a target input if the
+    site guard evaluated br=0 on every hit (e.g. CWE-823 jsegv on a
+    QASAN redzone inside a mapped page).
+    """
+    if result.get("reason") not in ("target_crash", "repair_not_observed"):
+        return False
+    observations = result.get("observations")
+    if not isinstance(observations, list):
+        return False
+    for case in observations:
+        if (case.get("status") == "rejected"
+                and case.get("scope") == "target"
+                and case.get("reason") in ("target_crash", "repair_not_observed")):
+            candidate = case.get("candidate")
+            branches = candidate.get("branches") if isinstance(candidate, dict) else None
+            if isinstance(branches, list) and 1 not in branches:
+                return True
+    return False
+
+
+def _erm_destination(metadata: dict, trial_records: list[dict]) -> int:
+    """Choose an upstream destination for ERM fallback using Single trial evidence.
+
+    Prefer a destination that already repaired target cases (rejected only for
+    normal_repair_fired, which ERM predicates suppress). Otherwise avoid
+    destinations that caused other_crash when another upstream destination exists.
+    """
+    destinations = metadata["destinations"]
+    if not trial_records or len(destinations) <= 1:
+        return metadata["destination"]
+    by_dest: dict[int, dict] = {}
+    for record in trial_records:
+        dest_text = record.get("destination")
+        if isinstance(dest_text, str):
+            try:
+                by_dest[_parse_hex(dest_text, allow_zero=True)[0]] = record
+            except SelectionError:
+                pass
+    for dest in destinations:
+        rec = by_dest.get(dest)
+        if rec is not None and rec.get("reason") == "normal_repair_fired":
+            return dest
+    first_rec = by_dest.get(destinations[0])
+    if first_rec is not None and first_rec.get("reason") == "other_crash":
+        for dest in destinations[1:]:
+            rec = by_dest.get(dest)
+            if rec is None or rec.get("reason") != "other_crash":
+                return dest
+    return metadata["destination"]
+
+
 def select(args) -> int:
     source = args.workdir.resolve(strict=True)
     run = args.concrete_run.resolve(strict=True)
@@ -924,6 +978,10 @@ def select(args) -> int:
                 site_rejected = True
                 record["setup"].update(rejection_scope="site",
                                        skipped_destinations=len(metadata["destinations"]) - index - 1)
+            elif _single_guard_never_fired(result):
+                site_rejected = True
+                record["setup"].update(site="repair-not-fired", rejection_scope="site",
+                                       skipped_destinations=len(metadata["destinations"]) - index - 1)
             record.update(result)
             _atomic_json(trial / "evaluation.json", record)
             record["evaluation"] = _reference(staging, trial / "evaluation.json")
@@ -937,7 +995,7 @@ def select(args) -> int:
         source_concrete = {key: value for key, value in concrete.items() if key != "rows"}
         if selected is None:
             format_text = _erm_family(metadata)
-            destination = metadata["destination"]
+            destination = _erm_destination(metadata, trial_records)
             marker = _stage(staging, format_text, metadata["location_text"],
                             f"0x{destination:x}", args.timeout, environment)
             if marker.get("status") != "prepared":
