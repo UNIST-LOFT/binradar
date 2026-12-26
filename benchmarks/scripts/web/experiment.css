@@ -89,6 +89,8 @@ tbody th { font-weight: 450; white-space: normal; overflow-wrap: anywhere; min-w
 tbody td { color: var(--muted); }
 tbody tr:hover, tbody tr:hover th, tr:has([aria-pressed=true]) th { background: #1f2a36; }
 .cell { font: 600 12px/1.5 var(--mono); padding: 4px 9px; border-radius: 5px; min-width: 52px; }
+#dashboard th[aria-sort]:not([aria-sort=none]) { color: var(--accent); box-shadow: inset 0 -2px var(--accent); }
+.cell small { display: block; font-size: 11px; color: inherit; opacity: .85; }
 .cell:hover { outline: 1px solid currentColor; }
 .cell[aria-pressed=true] { outline: 2px solid var(--accent); }
 .ok, .completed { color: var(--green); }
@@ -154,7 +156,12 @@ footer { padding: 10px 2px 13px; justify-content: space-between; font-size: 12px
 .patches td { color: var(--text); }
 .patches td.failed a { color: var(--red) !important; }
 .patches small { font-size: 11px; font-weight: 400; }
-.results small { display: block; }
+.results small, .native small { display: block; }
+.native { display: grid; gap: 8px; text-align: center; align-items: center; }
+.results .native { grid-template-columns: minmax(155px, 1.8fr) repeat(6, minmax(112px, 1fr)); }
+.native a { white-space: normal; overflow-wrap: anywhere; }
+.native b { font: 13px/1.5 var(--mono); }
+.cards .native { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); padding: 12px 0; border-block: 1px solid var(--line); }
 .results .predicates td { text-align: left; vertical-align: top; padding: 7px 12px; background: #131923; }
 .predicates span { color: var(--muted); font: 11px system-ui, sans-serif; margin-right: 10px; }
 .predicates code { font: 12px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }

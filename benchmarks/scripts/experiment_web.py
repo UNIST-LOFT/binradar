@@ -71,8 +71,19 @@ def _rows(frame: _Snapshot, params: dict[str, str]) -> list[_Row]:
         mode == "all" or mode == "running" and r.active or mode == "failed" and r.failures
         or mode == "fallback" and r.fallback
     ) and (not cohort or r.subject.startswith(cohort + "/")) and (not query or query in r.subject.casefold())]
-    order = params.get("sort", "active")
-    if order == "subject":
+    stage, _, order = params.get("sort", "active").rpartition(":")
+    if stage in frame.stages and order in ('active', 'longest', 'shortest'):
+        index = frame.stages.index(stage)
+
+        def stage_key(row: _Row):
+            cell = row.cells[index]
+            if order == 'active' and cell.status != 'running':
+                return (True, False, 0)
+            duration = cell.elapsed
+            return (False, duration is None, (duration or 0) * (1 if order == 'shortest' else -1))
+
+        rows.sort(key=stage_key)
+    elif order == "subject":
         rows.sort(key=lambda r: r.subject.casefold())
     elif order in ("longest", "shortest"):
         direction = -1 if order == "longest" else 1
@@ -103,7 +114,11 @@ def _summary(frame: _Snapshot, params: dict[str, str]) -> str:
 
 def _matrix(frame: _Snapshot, params: dict[str, str]) -> str:
     rows = _rows(frame, params)
-    headers = ''.join(f'<th title="{escape(s)}">{escape(_LABELS.get(s, s))}</th>' for s in frame.stages)
+    stage_sort, _, order = params.get('sort', '').rpartition(':')
+    direction = {'longest': 'descending', 'shortest': 'ascending', 'active': 'other'}.get(order)
+    show_times = not params.get('hide_times')
+    headers = ''.join(f'<th title="{escape(s)}" aria-sort="{direction if s == stage_sort and direction else "none"}">'
+                      f'{escape(_LABELS.get(s, s))}</th>' for s in frame.stages)
     parts = [(f'<table><thead><tr><th>Subject <span>{len(rows)} / {len(frame.rows)}</span></th>'
               f'<th>Elapsed</th>{headers}</tr></thead><tbody>')]
     for row in rows:
@@ -113,16 +128,25 @@ def _matrix(frame: _Snapshot, params: dict[str, str]) -> str:
             selected = params.get("subject") == row.subject and params.get("stage") == stage
             stream = "stderr" if cell.status == "failed" else "stdout"
             url = _url('/dashboard', subject=row.subject, stage=stage, stream=stream)
-            label = cell.selection.upper() if cell.selection in ('erm', 'single') else cell.label()
+            label = cell.phase or cell.status.upper()
+            if cell.selection in ('erm', 'single'):
+                label = 'SINGLE (skipped)' if cell.status == 'skipped' else cell.selection.upper()
             title = f'{stage} · {cell.status}'
+            timing = ''
+            if cell.elapsed is not None:
+                elapsed = _elapsed(cell.elapsed)
+                title += f' · {elapsed}'
+                if show_times:
+                    timing = f'<small>{elapsed}</small>'
             tone = cell.status
             if cell.fallback:
+                label += '*'
                 title += f' · K=0 fallback: {cell.fallback}'
                 tone += ' fallback'
             if cell.phase == 'WAIT_LLM':
                 tone += ' waiting'
             parts.append(f'<td><button class="cell {tone}" hx-get="{url}" title="{escape(title)}"'
-                         f' aria-pressed="{str(selected).lower()}">{escape(label)}</button></td>')
+                         f' aria-pressed="{str(selected).lower()}">{escape(label)}{timing}</button></td>')
         parts.append('</tr>')
     if not rows:
         parts.append(f'<tr><td class="empty" colspan="{len(frame.stages) + 2}">No matching subjects.</td></tr>')
@@ -173,6 +197,12 @@ def _page(monitor: Monitor, params: dict[str, str], *, fragment: bool) -> str:
     if manifest.get('cohorts'):
         choices = {"": "All cohorts", **{c: c.title() for c in manifest['cohorts']}}
         cohort = f'<select name="cohort" aria-label="Cohort">{_options(choices, params.get("cohort", ""))}</select>'
+    order = params.get('sort', 'active')
+    sorts = _options(_SORTS, order)
+    for stage in frame.stages:
+        label = _LABELS.get(stage, stage)
+        choices = {f'{stage}:{key}': f'{label} · {_SORTS[key]}' for key in ('active', 'longest', 'shortest')}
+        sorts += f'<optgroup label="{escape(stage)}">{_options(choices, order)}</optgroup>'
     pills = ''.join(f'<label><input type="radio" name="status" value="{key}"'
                     f'{" checked" if key == params.get("status", "all") else ""}><span>{label}</span></label>'
                     for key, label in _FILTERS.items())
@@ -181,7 +211,8 @@ def _page(monitor: Monitor, params: dict[str, str], *, fragment: bool) -> str:
   <form id="filters" hx-get="/dashboard" hx-include="#selection" hx-swap="innerHTML scroll:#dashboard:top"
         hx-trigger="submit, input delay:160ms" hx-sync="#dashboard:queue last">
     <input type="hidden" name="run" value="{run}"><div class="pills">{pills}</div>
-    {cohort}<select name="sort" aria-label="Sort subjects">{_options(_SORTS, params.get('sort', 'active'))}</select>
+    {cohort}<select name="sort" aria-label="Sort subjects">{sorts}</select>
+    <label class="pause"><input type="checkbox" name="hide_times" value="1"{' checked' if params.get('hide_times') else ''}>Hide stage times</label>
     <input id="query" type="search" name="q" placeholder="Find subject…" value="{escape(params.get('q', ''))}" aria-label="Find subject">
     <label class="pause"><input type="checkbox" name="pause" value="1"{' checked' if params.get('pause') else ''}>Pause</label>
     <a href="{_url('/', run=params['run'])}">Reset</a>
@@ -267,6 +298,7 @@ class _Server(ThreadingHTTPServer):
     def runs(self, current: Path, *, patches: bool) -> str:
         path = '/patches' if patches else '/'
         entries = []
+        combined = set()
         for prefix, base in self.bases.items():
             if not base.is_dir():
                 continue
@@ -281,9 +313,14 @@ class _Server(ThreadingHTTPServer):
                 link = _url(path, run=prefix + root.name)
                 item = (f'<a href="{link}" aria-current="{str(root == current).lower()}">'
                         f'{escape(root.name)} · {_scope(root, manifest)}<span>{workdir}</span></a>')
-                entries.append((root.name, item))
-        entries.sort(key=lambda item: item[0], reverse=True)
-        return ''.join(link for _, link in entries)
+                # Sibling views share the reservation and creation time, even if archived separately.
+                identity = (root.name, manifest.get('created'), workdir)
+                if manifest.get('cohorts'):
+                    combined.update((identity, name) for name in manifest['cohorts'])
+                cohort = manifest.get('cohort') or prefix.partition('/')[0]
+                entries.append((identity, cohort, item))
+        entries.sort(key=lambda item: item[0][0], reverse=True)
+        return ''.join(link for identity, cohort, link in entries if (identity, cohort) not in combined)
 
 
 class _Handler(BaseHTTPRequestHandler):

@@ -137,14 +137,14 @@ _PREFIX = {"WAIT_LLM": "W:", "NO_LLM": "N:", "LLM": "L:"}
 class _Cell(NamedTuple):
     status: str
     phase: str | None
-    elapsed: int | None
+    elapsed: float | None
     fallback: str | None
     selection: str | None
 
     def label(self, width: int = 0) -> str:
         if not width:
             value = self.phase or self.status.upper()
-            if self.elapsed is not None:
+            if self.status in ("running", "unknown") and self.elapsed is not None:
                 value += f" ({_elapsed(self.elapsed)})"
             elif self.status == "running":
                 value += " (elapsed unknown)"
@@ -154,7 +154,7 @@ class _Cell(NamedTuple):
             if self.elapsed is not None:
                 elapsed = _elapsed(self.elapsed).removeprefix("0:")
                 if len(prefix + elapsed) > width:
-                    hours, minutes = divmod(self.elapsed // 60, 60)
+                    hours, minutes = divmod(int(self.elapsed) // 60, 60)
                     elapsed = f"{hours}h{minutes:02}" if hours else f"{minutes}m"
                     if len(prefix + elapsed) > width:
                         elapsed = f"{hours}h"
@@ -224,11 +224,14 @@ def _snapshot(campaign: Path, manifest: dict[str, Any], state: dict[str, Any],
             if status == "running":
                 if isinstance(start, (int, float)):
                     first_start = min(first_start, start)
-                    elapsed = max(0, int(now - start))
+                    elapsed = max(0, now - start)
                 if owner_problem:
                     status = "unknown"
                 elif not terminal:
                     phase = _progress(cell, stage)
+            elif (status in {"ok", "failed", "cancelled"} and isinstance(start, (int, float))
+                  and isinstance(finish, (int, float))):
+                elapsed = max(0, finish - start)
             if stage == "post-patch-plan" and status in {"ok", "failed"}:
                 # Completed jobs have closed their stdout in this pinned run.
                 if subject not in fallbacks:
@@ -240,7 +243,17 @@ def _snapshot(campaign: Path, manifest: dict[str, Any], state: dict[str, Any],
                     error = " ".join(str(cell["error"]).split())
                     details.append(error if len(error) <= 240 else error[:237] + "...")
                 failures.append(f"{stage}: {'; '.join(details)}" if details else stage)
-            selection = cell.get("selection") if status == "ok" and stage == "binradar-select-patch" else None
+            selection = None
+            if stage == "binradar-select-patch":
+                if status == "ok":
+                    selection = cell.get("selection")
+                elif status == "skipped" and any(
+                    name.startswith("post-patch-") and job.get("status") == "skipped"
+                    and job.get("reason") == "selected Single; no synthesis or FINAL"
+                    for name, job in cells.items()
+                ):
+                    # Downstream-only reruns record the decision on the skipped arm, not SELECT.
+                    selection = "single"
             rendered.append(_Cell(status, phase, elapsed, fallback, selection))
         statuses = {cell.status for cell in rendered}
         active = "running" in statuses

@@ -16,19 +16,24 @@
   }
 
   function overview(table) {
-    const groups = Array.from(table.tHead.rows[0].cells).slice(1);
-    const rates = Array.from(table.tHead.rows[1].cells).slice(1, groups[0].colSpan).map(text);
+    const groups = table.tHead.rows[1] ? Array.from(table.tHead.rows[0].cells).slice(1) : [];
+    const rates = groups.length ? Array.from(table.tHead.rows[1].cells).slice(1, groups[0].colSpan).map(text) : [];
+    const labels = name => [name, name + ' count', name + ' total'];
     const columns = ['Result', 'Predicate', 'Diagnostic only', 'Checkpoint only',
-      ...rates.flatMap(name => [name, name + ' count', name + ' total']), 'Other crashes', 'Unknown'];
+      ...rates.flatMap(labels), 'Other crashes', 'Unknown'];
+    const native = Array.from(table.querySelector('[data-arm="single"]')?.querySelectorAll('[data-native]') ?? [],
+      el => 'Single ' + el.dataset.native).flatMap(labels);
     const rows = [['Subject', ...groups.flatMap(group => columns.map(name => text(group) + ' ' + name)),
-      'Matched pair', 'Single result', 'Single format']];
+      'Matched pair', 'Single result', 'Single format', 'SELECT run', ...native]];
     for (const row of table.tBodies[0].rows) {
       const subject = row.querySelector('th a');
       if (!subject) continue; // Predicate continuation or empty-state row.
       const values = [text(subject)];
       const single = row.querySelector('[data-arm="single"]');
       if (single) {
-        values.push(...Array(groups.length * columns.length).fill(''), '', ...Array.from(single.querySelectorAll('span'), text));
+        values.push(...Array(groups.length * columns.length).fill(''), '', text(single.querySelector('a span')),
+          text(single.querySelector('a small')), single.dataset.source,
+          ...Array.from(single.querySelectorAll('[data-native]')).flatMap(measure));
       } else {
         const extra = row.nextElementSibling;
         for (const [i, result] of row.querySelectorAll('[data-arm]').entries()) {
@@ -43,7 +48,7 @@
           }
           values.push(result.dataset.other, result.dataset.unknown);
         }
-        values.push(text(row.querySelector('th small')), '', '');
+        values.push(text(row.querySelector('th small')), '', '', '', ...Array(native.length).fill(''));
       }
       rows.push(values);
     }
@@ -60,6 +65,9 @@
     for (const label of fields) {
       const cells = cards.map(card => text(card.querySelector(`[data-field="${label}"]`)));
       rows.push([label, ...cells.flatMap(s => [s, '', '']), '']);
+    }
+    for (const metric of results.querySelectorAll('[data-native]')) {
+      rows.push([metric.dataset.native, ...measure(metric), '']);
     }
     if (table) {
       for (const {cells} of table.tBodies[0].rows) {
@@ -82,6 +90,9 @@
     const labels = ['Run', 'Workdir', 'Domain'];
     if (subject) { labels.push('Subject'); context.push(subject); }
     if (mode) { labels.push('Mode'); context.push(mode); }
+    if (mode === 'single') {
+      labels.push('SELECT run'); context.push(results.querySelector('.page-links [data-source]')?.dataset.source);
+    }
     return rows.map((row, i) => row.concat(i ? context : labels).map(field).join('\t'));
   }
 

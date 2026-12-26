@@ -6,7 +6,7 @@ from typing import NamedTuple
 
 from experiment_monitor import Monitor, _Row, _Snapshot
 from experiment_patch_cache import PatchCache
-from experiment_patch_data import MODES, PAIRED, SELECT
+from experiment_patch_data import MODES, PAIRED, REUSED_SINGLE, SELECT
 from experiment_web import _header, _options, _url
 
 _DOMAINS = {'all': 'All cases', 'system': 'System', 'function': 'Function'}
@@ -27,10 +27,21 @@ _COUNTS = {'target_remaining': 'Remaining target crashes', 'target_unobserved': 
            'branch_regressions': 'Branch regressions', 'branch_comparison_unavailable': 'Branch comparison unavailable',
            'predicate_traps': 'Predicate traps'}
 _METRICS = {**{key: value[0] for key, value in _RATES.items()}, **_COUNTS}
+_SINGLE_RATES = {'crash_normal': ('Crash → normal', 'crashes'),
+                 'target_normal': ('Target → normal', 'targets'),
+                 'normal_normal': ('Normal → normal', 'normals'),
+                 'branch_zero': ('Branch 0 only', 'branch_observed'),
+                 'zero_same_hits': ('All 0 + same hits', 'hits_comparable'),
+                 'branch_match': ('Branch match', 'branch_comparable')}
 _SORTS = {'subject': 'Subject A–Z', **{f'{mode}:{key}': f'{mode.upper()} · {label}'
-          for mode in MODES for key, label in _METRICS.items()}}
+          for mode in MODES for key, label in _METRICS.items()},
+          **{f'single:{key}': f'Single · {label}' for key, (label, _) in _SINGLE_RATES.items()}}
 _CASE_FILTERS = {'all': 'All observations', 'target_crash': 'Target crash', 'other_crash': 'Other crash',
                  'unknown': 'Unknown', 'different': 'Branch regression', 'trapped': 'Trap'}
+_SINGLE_CASE_FILTERS = {'all': 'All observations', 'target': 'Target cases', 'normal': 'Normal controls',
+                        'other-crash': 'Other crash cases', 'unavailable': 'Unavailable outcomes',
+                        'fired': 'Repair fired', 'not fired': 'Repair not fired', 'zero hits': 'Zero hits',
+                        'equal': 'Branch match', 'different': 'Branch difference'}
 _PAGE_SIZE = 50
 
 
@@ -64,10 +75,12 @@ def _result(frame: _Snapshot, row: _Row, cache: PatchCache, detail: str | None =
         if detail and detail not in modes:
             continue
         status = cells[stage].status if stage in cells else 'missing'
-        if status not in ('ok', 'failed', 'cancelled'):
+        reused = stage == SELECT and status == 'skipped'
+        if not reused and status not in ('ok', 'failed', 'cancelled'):
             arms.update({m: {'stage': status} for m in modes})
             continue
-        data = cache.lookup((frame.campaign, row.subject, stage, detail or ''), priority=detail is not None)
+        key = (frame.campaign, row.subject, REUSED_SINGLE if reused else stage, detail or '')
+        data = cache.lookup(key, priority=detail is not None)
         if data is None:
             loading = True
             arms.update({m: {'stage': status, 'loading': True} for m in modes})
@@ -87,7 +100,20 @@ def _text(value) -> str:
     return escape(str(value)) if value is not None else 'N/A'
 
 
+def _native(arm: dict, prefix: str) -> dict:
+    return {} if prefix == 'function_' or arm.get('collection_error') else arm.get('native_counts', {})
+
+
+def _rate(count: int, total: int) -> tuple[float, str]:
+    rate = 100 * count / total
+    return rate, f'{rate:.1f}% <small>{count}/{total}</small>'
+
+
 def _measure(arm: dict, prefix: str, key: str) -> tuple[float | int | None, str]:
+    if arm.get('mode') == 'single':
+        counts = _native(arm, prefix)
+        total = counts.get(_SINGLE_RATES[key][1])
+        return _rate(counts[key], total) if total else (None, 'N/A')
     count = arm.get(prefix + ('branch_regressions' if key == 'branch_match' else key))
     if count is None or arm.get('collection_error'):
         return None, 'N/A'
@@ -100,8 +126,12 @@ def _measure(arm: dict, prefix: str, key: str) -> tuple[float | int | None, str]
         return None, 'N/A'
     if key == 'branch_match':
         count = total - count
-    rate = 100 * count / total
-    return rate, f'{rate:.1f}% <small>{count}/{total}</small>'
+    return _rate(count, total)
+
+
+def _single_metrics(arm: dict, prefix: str) -> str:
+    return ''.join(f'<div><small>{label}</small><b data-native="{label}">{_measure(arm, prefix, key)[1]}</b></div>'
+                   for key, (label, _) in _SINGLE_RATES.items())
 
 
 def _status(arm: dict) -> str:
@@ -124,6 +154,12 @@ def _matches(result: _Result, kind: str, prefix: str) -> bool:
         return result.matched
     if kind == 'active':
         return any(a['stage'] == 'running' for a in arms)
+    if 'single' in result.arms:
+        counts = _native(result.arms['single'], prefix)
+        if kind == 'evaluated':
+            return bool(counts.get('crashes') or counts.get('normals'))
+        if kind == 'branch_regressions':
+            return bool(counts and counts['branch_comparable'] > counts['branch_match'])
     if kind == 'evaluated':
         return any(_candidate(a) and a.get(prefix + 'candidate_total') for a in arms)
     if kind == 'none':
@@ -165,9 +201,13 @@ def _overview(results: list[_Result], params: dict, prefix: str) -> str:
             return value is None, direction * (value or 0)
 
         rows.sort(key=metric)
-    headers = '<th>Result</th>' + ''.join(f'<th>{name}</th>' for name, _ in _RATES.values())
-    parts = [f'''<table class="results"><thead><tr><th rowspan="2">Subject · {len(rows)}</th>
-        <th colspan="5">NO-LLM</th><th colspan="5">LLM</th></tr><tr>{headers * 2}</tr></thead><tbody>''']
+    if params.get('selection') == 'single':
+        headings = f'<th>Subject · {len(rows)}</th><th colspan="10">Single · Concrete observations</th>'
+    else:
+        headers = '<th>Result</th>' + ''.join(f'<th>{name}</th>' for name, _ in _RATES.values())
+        headings = (f'<th rowspan="2">Subject · {len(rows)}</th><th colspan="5">NO-LLM</th>'
+                    f'<th colspan="5">LLM</th></tr><tr>{headers * 2}')
+    parts = [f'<table class="results"><thead><tr>{headings}</tr></thead><tbody>']
     for result in rows:
         url = _link(params, subject=result.subject)
         badge = 'Matched pair' if result.matched else 'Single' if 'single' in result.arms else ''
@@ -177,9 +217,12 @@ def _overview(results: list[_Result], params: dict, prefix: str) -> str:
         for mode, arm in result.arms.items():
             tone = 'failed' if arm.get('collection_error') or arm['stage'] == 'failed' else ''
             if mode == 'single':
-                parts.append(f'<td colspan="10" class="{tone}" data-arm="single"><a href="{url}">'
-                             f'<span>{_text(_status(arm))}</span> · <span>{_text(arm.get("patch_format"))}</span>'
-                             ' · Native selector, not synthesis</a></td>')
+                source = arm.get('selector_run')
+                prior = f'<small>Prior SELECT · {_text(source)}</small>' if source and arm['stage'] == 'skipped' else ''
+                parts.append(f'<td colspan="10" class="{tone}" data-arm="single" data-source="{_text(source)}">'
+                             f'<div class="native"><a href="{url}"><span>{_text(_status(arm))}</span>'
+                             f'<small>{_text(arm.get("patch_format"))}</small>{prior}</a>'
+                             f'{_single_metrics(arm, prefix)}</div></td>')
             else:
                 other = arm.get(prefix + 'candidate_other_crashes')
                 unknown = arm.get(prefix + 'candidate_unknown')
@@ -209,20 +252,29 @@ def _card(mode: str, arm: dict, params: dict) -> str:
                       f'{_text(arm.get("patch_destination"))}</p>')
         if mode == 'single':
             pieces.append(f'<pre data-field="Artifact">{_text(arm.get("artifact_path"))}</pre>')
-            counts = arm.get('native') or {}
-            pieces.append('<p data-field="Selector observations">Selector observations: ' + ' · '.join(
-                f'{k} {_text(counts.get(k))}' for k in ('repaired', 'preserved', 'rejected', 'unavailable')) + '</p>')
+            if params.get('domain') == 'function':
+                pieces.append('<p>Single has system cases only.</p>')
+            else:
+                pieces.append(f'<div class="native">{_single_metrics(arm, "")}</div>')
+                counts = arm['native_counts']
+                missing = counts['normal_normal'] - counts['branch_comparable']
+                pieces.append(f'<p>Outcome gaps: <b data-field="Outcome gaps">{counts["gaps"]}</b> · '
+                              f'Normal → normal without comparable vectors: <b data-field="Branch unavailable">{missing}</b></p>')
+                if arm['native']:
+                    pieces.append('<p data-field="Selector observations">Selector observations: ' + ' · '.join(
+                        f'{k} {_text(arm["native"].get(k))}' for k in ('repaired', 'preserved', 'rejected', 'unavailable')) + '</p>')
         elif arm.get('predicate'):
             label = 'Predicate' if _candidate(arm) else 'Diagnostic only'
             pieces.append(f'<pre data-field="{label}">{_text(arm["predicate"])}</pre>')
         if arm.get('checkpoint_predicate'):
             pieces.append(f'<p>Checkpoint only · {_text(arm.get("checkpoint_status"))}</p>'
                           f'<pre data-field="Checkpoint only">{_text(arm["checkpoint_predicate"])}</pre>')
-        facts = {'Run': arm.get('run'), 'Stage': arm['stage'], 'Runner': arm.get('lifecycle'),
+        facts = {'Run': arm.get('run'), 'Stage': arm['stage'], 'SELECT run': arm.get('selector_run'),
+                 'Runner': arm.get('lifecycle'),
                  'Round': arm.get('selected_round'),
                  'Synthesis': arm.get('synthesis_status'), 'Stop': arm.get('termination'),
                  'Publication': arm.get('publication_status'), 'Admission': arm.get('final_admission'),
-                 'Target': arm.get('target_status'), 'Verified': arm.get('verified'),
+                 'Target': arm.get('target_status') if mode != 'single' else None, 'Verified': arm.get('verified'),
                  'BinRadar': arm.get('binradar_verification'), 'FINAL observed': arm.get('final_observed')}
         pieces.append('<div class="facts">' + ''.join(f'<span>{k}: <b data-field="{k}">{_text(v)}</b></span>'
                                                       for k, v in facts.items() if v is not None) + '</div>')
@@ -234,7 +286,11 @@ def _card(mode: str, arm: dict, params: dict) -> str:
 def _comparison(result: _Result, params: dict, prefix: str, paired: bool) -> str:
     parts = ['<div class="cards">', *(_card(m, a, params) for m, a in result.arms.items()), '</div>']
     if 'single' in result.arms:
-        return ''.join(parts) + '<p>Single uses native selector observations. No ERM predicate or branch score.</p>'
+        return ''.join(parts) + ('<p>Single · Native selector, not synthesis. Crash includes non-target crashes. '
+                                 'Transitions exclude unavailable observations. On normal → normal cases, Branch 0 only '
+                                 'means the repair never fired on a complete, nonempty candidate trace. All 0 + same hits '
+                                 'also requires the same number of site visits as the original. Branch match requires '
+                                 'two complete traces; originals normally record hits but no branch vector.</p>')
     if result.matched:
         note = 'Matched evidence · Δ = LLM − NO-LLM. Rates use each arm’s displayed denominator.'
     elif paired:
@@ -258,22 +314,37 @@ def _cases(result: _Result, params: dict, page: int) -> str:
         return f'<p class="failed">{_text(arm["collection_error"])}</p>'
     domain = params.get('domain', 'all')
     kind = params.get('outcome', 'all')
-    rows = [c for c in arm.get('case_rows', ()) if (domain == 'all' or c['domain'] == domain)
-            and (kind == 'all' or kind in (c['outcome'], c['branch'], c['activation']))]
-    start = page * _PAGE_SIZE
     single = mode == 'single'
+
+    def matches(case: dict) -> bool:
+        if single:
+            if kind == 'unavailable':
+                return case['activation'] == 'unavailable'
+            return kind in (case['baseline'], case['branch'], case['repair'])
+        return kind in (case['outcome'], case['branch'], case['activation'])
+
+    rows = [c for c in arm.get('case_rows', ()) if (domain == 'all' or c['domain'] == domain)
+            and (kind == 'all' or matches(c))]
+    start = page * _PAGE_SIZE
     parts = [f'<div class="page-links">{mode.upper()} · {len(rows)} observations']
+    if single and arm.get('selector_run'):
+        parts.append(f'<span data-source="{_text(arm["selector_run"])}">SELECT · {_text(arm["selector_run"])}</span>')
     if page:
         parts.append(f'<a href="{_link(params, page=str(page - 1))}">← Previous</a>')
     if start + _PAGE_SIZE < len(rows):
         parts.append(f'<a href="{_link(params, page=str(page + 1))}">Next →</a>')
-    parts.append(f'</div><table><thead><tr><th>Case</th><th>{"Scope" if single else "Baseline"}</th>'
-                 f'<th>Outcome</th><th>Branch</th><th>{"Status" if single else "Activation"}</th><th>Reason</th></tr></thead><tbody>')
+    columns = ({'baseline': 'Scope', 'original': 'Original', 'outcome': 'Candidate',
+                'original_hits': 'Original hits', 'candidate_hits': 'Candidate hits', 'repair': 'Repair',
+                'branch': 'Branch match', 'activation': 'Status', 'reason': 'Reason'} if single else
+               {'baseline': 'Baseline', 'outcome': 'Outcome', 'branch': 'Branch',
+                'activation': 'Activation', 'reason': 'Reason'})
+    parts.append('</div><table><thead><tr><th>Case</th>' + ''.join(
+        f'<th>{label}</th>' for label in columns.values()) + '</tr></thead><tbody>')
     for case in rows[start:start + _PAGE_SIZE]:
         parts.append(f'<tr><th>{_text(case["case_id"])}</th>' + ''.join(
-            f'<td>{_text(case[k])}</td>' for k in ('baseline', 'outcome', 'branch', 'activation', 'reason')) + '</tr>')
+            f'<td>{_text(case[k])}</td>' for k in columns) + '</tr>')
     if not rows:
-        parts.append('<tr><td colspan="6" class="empty">No matching observations.</td></tr>')
+        parts.append(f'<tr><td colspan="{len(columns) + 1}" class="empty">No matching observations.</td></tr>')
     return ''.join(parts) + '</tbody></table>'
 
 
@@ -286,7 +357,7 @@ def _controls(monitor: Monitor, params: dict) -> str:
         options.update(selection=_SELECTIONS, filter=_FILTERS, sort=_SORTS,
                        direction={'desc': 'High first', 'asc': 'Low first'})
     if 'cases' in params:
-        options['outcome'] = _CASE_FILTERS
+        options['outcome'] = _SINGLE_CASE_FILTERS if params['cases'] == 'single' else _CASE_FILTERS
     controls = ''.join(f'<select name="{key}" aria-label="{key.title()}">{_options(choices, params.get(key, ""))}</select>'
                        for key, choices in options.items())
     if not subject:
@@ -308,9 +379,10 @@ def patch_page(monitor: Monitor, cache: PatchCache, params: dict[str, str], *, f
     domain = params.get('domain', 'all')
     selection = params.setdefault('selection', 'hide')
     page = int(params.get('page', '0'))
+    outcomes = _SINGLE_CASE_FILTERS if detail == 'single' else _CASE_FILTERS
     if (domain not in _DOMAINS or params.get('filter', 'all') not in _FILTERS or page < 0
             or selection not in _SELECTIONS
-            or params.get('sort', 'subject') not in _SORTS or params.get('outcome', 'all') not in _CASE_FILTERS
+            or params.get('sort', 'subject') not in _SORTS or params.get('outcome', 'all') not in outcomes
             or (detail and (not subject or detail not in (*MODES, 'single')))):
         raise ValueError('Invalid patch view or filter.')
     prefix = '' if domain == 'all' else domain + '_'
@@ -351,5 +423,6 @@ def patch_page(monitor: Monitor, cache: PatchCache, params: dict[str, str], *, f
         <textarea aria-label="TSV results" readonly></textarea><form method="dialog"><button>Close</button></form>
       </dialog>
       <footer><div><b>Known outcomes</b> = (normal + target crashes + other crashes) / all cases, including unknowns.
-        This is not a pass rate.<br>Target removed (includes other crashes) and Target → normal exclude unobserved/unknown outcomes from the denominator. Branch match uses comparable normal-control vectors only.</div>
+        This is not a pass rate.<br>Target removed (includes other crashes) and Target → normal exclude unobserved/unknown outcomes from the denominator. Branch match requires comparable normal-control vectors.<br>
+        Single: Branch 0 only = no repair fired on a nonempty normal → normal trace, not a match against the original.</div>
         <span>Observed cases · not FINAL verification</span></footer></main></body></html>'''

@@ -10,6 +10,7 @@ from experiment_monitor import _log_paths
 
 MODES = ('no-llm', 'llm')
 SELECT = 'binradar-select-patch'
+REUSED_SINGLE = 'reused-single'
 PAIRED = 'post-patch-paired'
 
 
@@ -48,6 +49,108 @@ def _report(subject: str, root: Path, files: set[Path], cases: bool) -> dict:
     return row
 
 
+def _prior_single(campaign: Path, subject: str, files: set[Path]) -> tuple[str, dict]:
+    """A skipped SELECT has no stdout. Only show a uniquely identified earlier selection."""
+    current = _read(campaign / 'manifest.json', files)
+    logs = campaign.parent.parent
+    if logs.name == 'old':
+        logs = logs.parent
+    if (logs.name != 'logs' or campaign.parent.name != 'experiment-taosc-llm'
+            or not current.get('patchdir') or not current.get('workdir') or not current.get('created')):
+        raise ValueError('SELECT skipped; no campaign provenance for the prior selection')
+    expected = logs.parent / subject / current['patchdir']
+    matches = []
+    for directory in (logs, logs / 'old'):
+        base = directory / campaign.parent.name
+        files.add(base)
+        if not base.is_dir():
+            continue
+        for prior in base.iterdir():
+            if prior == campaign or prior.is_symlink() or prior.name == 'latest':
+                continue
+            stdout, _ = _log_paths(prior, subject, SELECT)
+            if not stdout.is_file():
+                continue
+            try:
+                manifest = _collector()._read_json(prior / 'manifest.json')
+                if (manifest['created'] >= current['created'] or subject not in manifest['subjects']
+                        or manifest['workdir'] != current['workdir'] or manifest['patchdir'] != current['patchdir']):
+                    continue
+                state = _read(prior / 'state.json', files)
+                job = state['subjects'][subject][SELECT]
+                if (job['status'] != 'ok' or job.get('selection') != 'single'
+                        or job['finished'] > current['created']):
+                    continue
+                saved = _read(stdout, files)
+                if _directory(saved, 'output') == expected:
+                    files.add(prior / 'manifest.json')
+                    matches.append((prior.name, saved))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue  # An incomplete sibling is not an evidence source.
+    if len(matches) != 1:
+        raise ValueError('SELECT skipped; no unique prior Single log for this subject and patch directory')
+    return matches[0]
+
+
+def _branches(observation: dict) -> list[int] | None:
+    vector = observation.get('branches')
+    hits = observation.get('patch_hits')
+    if (isinstance(vector, list) and type(hits) is int and len(vector) == hits
+            and all(type(bit) is int and bit in (0, 1) for bit in vector)):
+        return vector
+    return None
+
+
+def _native_observations(observations: list, cases: bool) -> tuple[dict, list]:
+    # Keep native system observations separate from the collector's ERM metrics.
+    counts = dict.fromkeys(('crashes', 'crash_normal', 'targets', 'target_normal', 'normals', 'normal_normal',
+                            'branch_observed', 'branch_zero', 'hits_comparable', 'zero_same_hits',
+                            'branch_comparable', 'branch_match', 'gaps'), 0)
+    rows = []
+    for case in observations:
+        original, candidate = case.get('original') or {}, case.get('candidate') or {}
+        before, after = original.get('outcome'), candidate.get('outcome')
+        scope, status = case.get('scope'), case.get('status')
+        branch = repair = 'unavailable'
+        observed = (status in ('repaired', 'preserved', 'rejected', 'diagnostic')
+                    and before in ('normal', 'crash') and after in ('normal', 'crash'))
+        if not observed:
+            counts['gaps'] += 1
+        elif before == 'crash':
+            counts['crashes'] += 1
+            counts['crash_normal'] += after == 'normal'
+            if scope == 'target':
+                counts['targets'] += 1
+                counts['target_normal'] += after == 'normal'
+        elif scope == 'normal':
+            counts['normals'] += 1
+            counts['normal_normal'] += after == 'normal'
+        normal_pair = observed and scope == 'normal' and before == after == 'normal'
+        if normal_pair or (cases and observed):
+            vector = _branches(candidate)
+            if vector is not None:
+                repair = 'zero hits' if not vector else 'fired' if 1 in vector else 'not fired'
+            if normal_pair and vector:
+                counts['branch_observed'] += 1
+                counts['branch_zero'] += repair == 'not fired'
+                hits = original.get('patch_hits')
+                if type(hits) is int and hits > 0:
+                    counts['hits_comparable'] += 1
+                    counts['zero_same_hits'] += repair == 'not fired' and hits == len(vector)
+                # Originals normally lack a branch channel. No activation is not vector equality.
+                baseline = _branches(original)
+                if baseline:
+                    branch = 'equal' if baseline == vector else 'different'
+                    counts['branch_comparable'] += 1
+                    counts['branch_match'] += branch == 'equal'
+        if cases:
+            rows.append({'case_id': str(case['id']), 'domain': 'system', 'baseline': scope, 'original': before,
+                         'outcome': after or 'unknown', 'branch': branch, 'repair': repair,
+                         'original_hits': original.get('patch_hits'), 'candidate_hits': candidate.get('patch_hits'),
+                         'activation': status, 'reason': case.get('reason')})
+    return counts, rows
+
+
 def _single(subject: str, saved: dict, files: set[Path], cases: bool) -> dict:
     root = _directory(saved, 'output')
     marker = _read(root / 'patch-selection.json', files)
@@ -65,12 +168,7 @@ def _single(subject: str, saved: dict, files: set[Path], cases: bool) -> dict:
     row['native'] = evaluation.get('summary') or {}
     if not isinstance(row['native'], dict):
         raise TypeError('Invalid native selection summary')
-    if cases:
-        row['case_rows'] = [
-            {'case_id': str(o['id']), 'domain': 'system', 'baseline': o.get('scope'),
-             'outcome': (o.get('candidate') or {}).get('outcome'), 'branch': 'unavailable',
-             'activation': o.get('status'), 'reason': o.get('reason')} for o in observations
-        ]
+    row['native_counts'], row['case_rows'] = _native_observations(observations, cases)
     return row
 
 
@@ -124,14 +222,21 @@ def _synthesis(subject: str, stage: str, saved: dict, files: set[Path], detail: 
 
 
 def read_stage(campaign: Path, subject: str, stage: str, detail_mode: str) -> tuple[dict, tuple[Path, ...]]:
-    """Only use paths published by this run. Retain missing paths for invalidation."""
-    stdout, _ = _log_paths(campaign, subject, stage)
-    files = {stdout}
+    """Read a pinned stage or explicitly attributed prior SELECT, tracking cache inputs."""
+    files: set[Path] = set()
     try:
-        if stage == SELECT:
-            row = _single(subject, _read(stdout, files), files, bool(detail_mode))
+        if stage in (SELECT, REUSED_SINGLE):
+            if stage == REUSED_SINGLE:
+                source_run, saved = _prior_single(campaign, subject, files)
+            else:
+                source_run = campaign.name
+                saved = _read(_log_paths(campaign, subject, SELECT)[0], files)
+            row = _single(subject, saved, files, bool(detail_mode))
+            row['selector_run'] = source_run
             result = {'arms': {'single': row}}
         else:
+            stdout, _ = _log_paths(campaign, subject, stage)
+            files.add(stdout)
             # A killed runner may never print its final record. The campaign's
             # pinned sidecar identifies the directory but cannot certify success.
             source = stdout if stdout.is_file() and stdout.stat().st_size else (

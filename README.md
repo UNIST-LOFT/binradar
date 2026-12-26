@@ -113,9 +113,11 @@ against `--jobs`, not `--llm-jobs`, and share `--llm-slots` for the LLM arm.
 From the launch directory, run `just experiment-web [RUN] [--bind ADDRESS] [--port PORT]` and
 open `http://127.0.0.1:8080/` (default). The read-only dashboard pins `latest`
 on startup unless you specify a run ID or campaign directory. **History** shows
-run IDs and workdir names. Launch from `benchmarks/` to browse combined, Loftix
-and ARVO campaigns together, or from one cohort to limit access to that cohort.
-Filter or sort subjects and click a stage to inspect stdout/stderr. The viewer
+run IDs and workdir names. From `benchmarks/`, each combined run appears once
+alongside standalone Loftix and ARVO runs. Cohort links still work; launch from
+one cohort to limit access to that cohort. In **Progress**, sort by whole subject
+or by any stage (running first, longest or shortest). **Hide stage times** hides
+the cell durations without changing the sort. Click a stage to inspect stdout/stderr. The viewer
 uses Python's standard library and bundled HTMX, with no CDN or frontend build. Ctrl-C stops the dashboard, not the campaign. For remote
 access, prefer SSH port forwarding. On a trusted network, `just experiment-web
 --bind 0.0.0.0` listens on all IPv4 interfaces. Anyone who can connect can read
@@ -124,7 +126,15 @@ campaign histories and logs without authentication.
 The **Patches** tab uses the local `utils/taosc-llm` collector sources (no
 installation) to compare saved NO-LLM and LLM candidates. Keep their run directories
 available. **Hide Single** is the default, including after Reset. Choose **All
-patch types** or **Single only** to see native selections. **Copy TSV** copies the
+patch types** or **Single only** to see native selections, including explicit
+Single skips on downstream reruns. **Prior SELECT** identifies saved evidence
+from a unique matching earlier selection, not a new evaluation. Single reports
+observed crash → normal (all crashes and targets separately) and normal → normal
+counts. On normal → normal cases **Branch 0 only** means no repair fired on a
+complete, nonempty candidate trace. **All 0 + same hits** also requires the
+original and candidate hit counts to agree. **Branch match** needs both vectors; native
+originals normally store hit counts only, so equality is then N/A.
+**Copy TSV** copies the
 filtered, sorted table for pasting into Google Sheets, one subject per row with
 both arms, predicates, percentages and separate counts. **Copy page TSV** copies
 only the current case page. If automatic copy is blocked, copy the selected text
