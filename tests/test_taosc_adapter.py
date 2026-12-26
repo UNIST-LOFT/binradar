@@ -309,12 +309,13 @@ def test_generic_erm_only_calls_installed_stack_measurement(installed, stack):
     assert not (work / 'fixture.patched').exists()
 
 
-def test_cwe805_refreshes_private_qasan_before_real_allocator_and_stack_helpers(installed):
+def test_cwe805_measures_init_stack_then_refreshes_private_qasan_for_allocator(installed):
     work, _, _ = installed
     result = invoke(installed, 'ERM CWE-805')
     events = (work / 'events').read_text().splitlines()
-    assert events == [f'qasan:{work}/input/poc/sample:{work}/fixture.orig',
-                      f'allocator:{work}/fixture.orig', f'measure:{work}/fixture.orig:0x10']
+    assert events == [f'measure:{work}/fixture.orig:0x10',
+                      f'qasan:{work}/input/poc/sample:{work}/fixture.orig',
+                      f'allocator:{work}/fixture.orig']
     assert '/external/fixture' not in (work / 'trace/qasan.log').read_text()
     assert set(result['artifacts']) == {'stack-size', 'trace/qasan.log',
                                         'trace/malloc.calls', 'trace/malloc.returns'}
@@ -462,10 +463,15 @@ def test_erm_missing_partial_and_helper_errors_are_operational(installed, mode, 
         invoke(installed, 'ERM CWE-805', MODE=mode)
 
 
+@pytest.mark.parametrize('format_text', ['ERM generic', 'ERM CWE-805'])
 @pytest.mark.parametrize('stack', ['-1', '+1', '0x20', '1.0', '1048577', 'not known'])
-def test_stack_measurement_never_invents_zero(installed, stack):
+def test_stack_measurement_never_invents_zero(installed, format_text, stack):
+    work, _, _ = installed
+    initial_qasan = (work / 'trace/qasan.log').read_bytes()
     with pytest.raises(TaoscError, match='stack-size must be decimal'):
-        invoke(installed, 'ERM generic', STACK_SIZE=stack)
+        invoke(installed, format_text, STACK_SIZE=stack)
+    assert (work / 'trace/qasan.log').read_bytes() == initial_qasan
+    assert not (work / 'trace/malloc.calls').exists()
 
 
 @pytest.mark.parametrize('format_text', ['Single CWE-805', 'ERM CWE-805'])

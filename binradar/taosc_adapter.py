@@ -357,6 +357,17 @@ def stage(workdir: Path, format_text: str, location: str, destination: str,
                         raise TaoscError("indirect CWE-805 stage requires recorded caller/site evidence")
                 if _text(workdir / "weakness") != "CWE-805":
                     raise TaoscError("CWE-805 stage requires upstream CWE-805 crash evidence")
+
+            if format_text in _ERM:
+                # Stack frame indices belong to init's crash/QASAN log pair,
+                # not the allocator replay that replaces qasan.log below.
+                shell(_STACK)
+                stack = _text(workdir / "stack-size")
+                if not re.fullmatch(r"[0-9]{1,7}", stack) or int(stack) > 1048576:
+                    raise TaoscError("upstream stack-size must be decimal 0..1048576")
+                artifacts["stack-size"] = _record(workdir / "stack-size", limit=_METADATA_LIMIT)
+
+            if cwe805:
                 # Init's QASAN log names the external source. The upstream
                 # allocator helper greps $binary, now the frozen private .orig.
                 # Replay through upstream QASAN rather than relabeling that log.
@@ -379,14 +390,8 @@ def stage(workdir: Path, format_text: str, location: str, destination: str,
                     _validate_e9_metadata(workdir / f"{binary}.brpatched.json")
                 except (OSError, ValueError, TypeError, RecursionError) as error:
                     raise TaoscError(f"upstream Taosc emitted invalid E9 JSON stream: {error}") from error
-            else:
-                if cwe805:
-                    shell(_ALLOCATOR, str(allocator_helpers))
-                shell(_STACK)
-                stack = _text(workdir / "stack-size")
-                if not re.fullmatch(r"[0-9]{1,7}", stack) or int(stack) > 1048576:
-                    raise TaoscError("upstream stack-size must be decimal 0..1048576")
-                artifacts["stack-size"] = _record(workdir / "stack-size", limit=_METADATA_LIMIT)
+            elif cwe805:
+                shell(_ALLOCATOR, str(allocator_helpers))
 
             if cwe805:
                 allocator_records = {}
