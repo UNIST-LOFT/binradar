@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import sys
+from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 
@@ -92,6 +93,25 @@ def sha256(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b''):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def file_version(state: os.stat_result) -> tuple[int, ...]:
+    return (state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns)
+
+
+@lru_cache(maxsize=4096)
+def _digest_at_stat(path: Path, version: tuple[int, ...], scope: object) -> str:
+    return sha256(path)
+
+
+def cached_sha256(path: Path, *, scope: object = None) -> str:
+    """Reuse a trusted local input within one scope while its stat is unchanged.
+
+    Selection shares owned sources. Independent verifier admissions supply
+    distinct tokens: same-size writes can share one filesystem timestamp.
+    Explicit audits and publication still use fresh hashes.
+    """
+    return _digest_at_stat(path.absolute(), file_version(path.stat()), scope)
 
 
 class ExecutionUnavailable(RuntimeError):

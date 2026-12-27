@@ -206,6 +206,47 @@ def test_setup_filter_probes_original_and_uses_cached_representatives(
     ) == {2: 1}
 
 
+@pytest.mark.parametrize('bad_mirror', [False, True])
+def test_setup_groups_only_equal_vectors_across_prefix_changes(tmp_path, monkeypatch, bad_mirror):
+    # The first three runs diverge late. The fourth has a shorter trace and a
+    # changed first register, but the same first branch as the preceding run.
+    source = [f'rax == {value}' for value in (0, 5, 4, 3, 1, 2)]
+    source += ['1 / (rax - 2) == 0', 'rax == 2', 'rax == 5', 'rax == 0']
+    work, env = _prepare_workdir(tmp_path, '\n'.join(source), {'POC_INPUT': 'input', 'TEST_CMD': '@@'})
+    (work / 'input').write_bytes(b'poc')
+    monkeypatch.setattr(binradar_setup.subprocess, 'run', _fake_run([]))
+    _patch_extract(monkeypatch)
+    loaded = binradar_setup.load_setup_predicates(work)
+    binradar_setup.prepare_patch(tmp_path, work, env, loaded)
+    verifier = binradar_setup.binradar_verifier
+    runs = []
+    probe = SimpleNamespace(fault_addr=42, patch_hit=lambda: True, is_crash=lambda: True,
+                            patch_func_hit=lambda: True, multi_patch_func=lambda: False)
+
+    def execute(self, patch, predicate, path):
+        runs.append(patch)
+        values = (1, 2, 3, 4, 5) if patch <= 3 else (2, 2, 4) if patch == 4 else (2,)
+        states = []
+        for value in values:
+            registers = (value,) + (0,) * 15
+            state = verifier.CachedSnapshot(0, 0, registers)
+            branch = binradar_taosc_predicates.evaluate_cached_branch(predicate, state)
+            if bad_mirror and patch == 6:
+                branch = 1 - branch
+            states.append(verifier.CachedSnapshot(0, branch, registers))
+        outcome = SimpleNamespace(fault_addr=42, is_crash=lambda: patch in (1, 3, 6))
+        return outcome, verifier.BinRadarCachedRun(patch, states)
+
+    monkeypatch.setattr(verifier.BinRadarQemuRunner, 'test_with_original', lambda *_: probe)
+    monkeypatch.setattr(verifier.BinRadarQemuRunner, 'test_with_cached', execute)
+    monkeypatch.setattr(verifier.BinRadarQemuRunner, 'test_with_patched', lambda *_: (probe, None))
+    survivors = binradar_setup.run_setup_filter(tmp_path, work, env, loaded)
+    # 9 agrees with 2 only at the final fork, 5 joins 4 after the layout
+    # change, and 7 traps rather than taking either ordinary branch at rax=2.
+    assert runs == [1, 2, 3, 4, 6, 7] + ([8] if bad_mirror else [])
+    assert survivors == ([2, 4, 5, 8, 9] if bad_mirror else [2, 4, 5, 9])
+
+
 def test_brpatches_sbsv_exports_all_filter_survivors(tmp_path, monkeypatch):
     """brpatches.sbsv keeps every filter survivor past the top-30 cap."""
     predicates = "\n".join("max1 - rax == ~max1" for _ in range(34)) + "\n"
@@ -260,6 +301,73 @@ def test_specialized_env_counters(tmp_path, monkeypatch):
     assert env["TAOSC_TOTAL_PATCHES"] == "0"
     assert env["FILTER_TOTAL_PATCHES"] == "0"
     assert env["TOTAL_PATCHES"] == "0"
+
+
+@pytest.mark.parametrize('count,rejected,changed', [
+    (1, set(), None), (2, {1, 2}, None), (3, {1, 3}, None), (4, {2}, None),
+    (32, {31}, None), (32, set(), None), (3, set(), 'imginfo.brcached.brobs.json'),
+    (3, {1}, 'imginfo.orig'), (3, {2}, 'patch-destination'),
+])
+def test_setup_final_tables_match_filter_without_replacing_unchanged_artifacts(
+        tmp_path, monkeypatch, count, rejected, changed):
+    records = [f'rax == {int(i not in rejected)}' for i in range(1, count + 1)]
+    work, _ = _prepare_workdir(tmp_path, '\n\n'.join(records))
+    (tmp_path / 'config.env').write_text('POC_INPUT=poc/input\nPOC_DIR=poc\nBINARY=imginfo\nTEST_CMD=@@\n')
+    (tmp_path / 'poc').mkdir()
+    (tmp_path / 'poc/input').write_bytes(b'poc')
+    monkeypatch.setattr(binradar_setup.subprocess, 'run', _fake_run([]))
+    boot = {}
+
+    def extract(artifact, metadata_path, original, patch_addr, **kwargs):
+        # Give each build a distinct identity, as a nonreproducible linker can.
+        artifact.write_bytes(artifact.read_bytes() + bytes([1 + len(boot)]))
+        binradar_setup._persist_instruction_map(artifact, original, [])
+        return binradar_setup.E9RuntimeMetadata((), ())
+
+    def original(self, path):
+        for suffix in ('brpatched', 'brcached'):
+            artifact = work / f'imginfo.{suffix}'
+            if artifact.exists():
+                boot[suffix] = artifact.read_bytes()
+        return SimpleNamespace(fault_addr=0x1234, patch_hit=lambda: True, is_crash=lambda: True,
+                               patch_func_hit=lambda: True, multi_patch_func=lambda: False)
+
+    def cached(self, patch, predicate, path):
+        if changed:
+            (work / changed).write_bytes(b'changed while probing')
+        branch = int(patch not in rejected)
+        state = binradar_taosc_predicates.CachedSnapshot(0, branch, (0,) * 16)
+        return (SimpleNamespace(fault_addr=0x1234, is_crash=lambda: not branch),
+                binradar_setup.binradar_verifier.BinRadarCachedRun(patch, [state]))
+
+    runner = binradar_setup.binradar_verifier.BinRadarQemuRunner
+    monkeypatch.setattr(binradar_setup, 'extract_e9_runtime_metadata', extract)
+    monkeypatch.setattr(runner, 'test_with_original', original)
+    monkeypatch.setattr(runner, 'test_with_cached', cached)
+    monkeypatch.setattr(runner, 'test_with_patched', lambda *args: (
+        SimpleNamespace(fault_addr=0, is_crash=lambda: False), None))
+    if changed:
+        with pytest.raises(RuntimeError, match='artifacts changed'):
+            binradar_setup.cmd_setup(tmp_path, work)
+        assert not (work / 'binradar.env').exists()
+        return
+    binradar_setup.cmd_setup(tmp_path, work)
+    saved = binradar_setup.load_env(work / 'binradar.env')
+    survivors = [i for i in range(1, count + 1) if i not in rejected]
+    assert int(saved['TOTAL_PATCHES']) == min(len(survivors), 30)
+    assert int(saved['FILTER_TOTAL_PATCHES']) == len(survivors)
+    assert int(saved['TAOSC_TOTAL_PATCHES']) == count
+    assert ((work / 'imginfo.brpatched').read_bytes() == boot['brpatched']) == (
+        survivors[:30] == list(range(1, min(count, 30) + 1)))
+    manifest = work / 'brpatches.sbsv'
+    if len(survivors) > 1:
+        assert (work / 'imginfo.brcached').read_bytes() == boot['brcached']
+        table = binradar_taosc_predicates.load_runtime_manifest(manifest)
+        assert table.source_lines == {i: 2 * old - 1 for i, old in enumerate(survivors, 1)}
+        assert saved['BRCACHE_STACK_SIZE'] == '0'
+    else:
+        assert not manifest.exists() and not list(work.glob('imginfo.brcached*'))
+        assert 'BRCACHE_STACK_SIZE' not in saved
 
 
 def test_setup_persists_new_env_keys(tmp_path, monkeypatch):

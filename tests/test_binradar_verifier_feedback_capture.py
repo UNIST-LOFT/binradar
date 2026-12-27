@@ -90,6 +90,25 @@ def test_ordered_whole_vector_groups_yield_resume_and_global_skips(tmp_path, mon
     assert verifier.total_evidences == {1: 1, 2: 0, 3: 1, 4: 0}
 
 
+def test_first_hit_reuse_requires_same_state_even_when_representative_bit_agrees(tmp_path, monkeypatch):
+    verifier = make_verifier(tmp_path, monkeypatch)
+    verifier.cache_family = verifier_module.PredicateFamily.GENERIC_ERM
+    verifier.cached_predicates = {1: 'p0', 2: 'p1', 3: '=v0p0'}
+    case = verifier_module.Testcase(7, 'input', 'ok', 0, [0])
+    monkeypatch.setattr(verifier_module.time, 'monotonic', lambda: 0.0)
+
+    def execute(patch, case):
+        # Patch 3 predicted 1 on the first capture. The next representative
+        # still fires, but with a changed register patch 3 would no longer fire.
+        state = verifier_module.CachedSnapshot(0, int(patch == 2), (int(patch != 1),) + (0,) * 15)
+        return probe(hits=1), verifier_module.BinRadarCachedRun(patch, [state])
+
+    monkeypatch.setattr(verifier, 'run_testcase_cached', execute)
+    verifier._test_testcase_quantum((1, 2, 3), case, verifier_module.ConcreteInputSweep(3), {1, 2, 3})
+    assert verifier.accept_evidences == {1: 1, 2: 0, 3: 1}
+    assert [record['members'] for record in verifier.capture_journal.records] == [[1], [2], [3]]
+
+
 def test_interrupted_skip_batch_commits_consumed_prefix(tmp_path, monkeypatch):
     verifier = make_verifier(tmp_path, monkeypatch, patches=(1, 2, 3, 4))
     sweep = verifier_module.ConcreteInputSweep(4)
@@ -163,6 +182,36 @@ def test_feedback_security_rejection_is_not_learning_rejection(
     restored = verifier_module.BinRadarConcreteVerifierResult.from_file(verifier.result_file)
     assert restored.patch_verified == {1: False}
     assert restored.feedback[1]["security-res"] == "rejected"
+
+
+@pytest.mark.parametrize('baseline,outcome,descriptor,branch,name,hard', [
+    ('crash', 'crash', 'p0', 0, 'crash-fail', False),
+    ('ok', 'crash', 'p0', 0, 'no-crash-fail', True),
+    ('ok', 'ok', '/p1p0', 2, 'patch-crashed', True),
+    ('ok', 'ok', 'p1', 1, 'no-crash-confidence-diff-br', False),
+])
+def test_matched_members_keep_independent_evidence_and_rejection(
+        tmp_path, monkeypatch, baseline, outcome, descriptor, branch, name, hard):
+    verifier = make_verifier(tmp_path, monkeypatch, patches=(1, 2))
+    verifier.cache_family = verifier_module.PredicateFamily.GENERIC_ERM
+    verifier.cached_predicates = {1: descriptor, 2: descriptor}
+    prior = verifier_module.Testcase(0, 'prior', 'ok', 0, [0])
+    verifier._test_result(2, prior, probe(hits=1), verifier_module.BinRadarPatchResult(2, [0]))
+    case = verifier_module.Testcase(1, 'case', baseline, 0x2000, [0])
+    snapshots = [verifier_module.CachedSnapshot(0, branch, (0,) * 16)]
+    monkeypatch.setattr(verifier, 'run_testcase_cached', lambda patch, case: (
+        probe(outcome, hits=1), verifier_module.BinRadarCachedRun(patch, snapshots)))
+    rejected = []
+    verifier._test_testcase_quantum((1, 2), case, verifier_module.ConcreteInputSweep(2),
+                                    {1, 2}, on_rejected=rejected.append)
+    assert rejected == ([1, 2] if hard else [])
+    assert verifier.feedback_hard_rejected == set(rejected)
+    assert verifier.security_rejected == ({1, 2} if hard or name == 'crash-fail' else set())
+    assert verifier.total_evidences == {1: 1, 2: 2}
+    assert verifier.accept_evidences == {1: 0, 2: 1}
+    assert verifier.observation_counts == {1: {name: 1}, 2: {'no-crash-pass-same-br': 1, name: 1}}
+    record, = verifier.capture_journal.records
+    assert record['members'] == [1, 2] and record['observation'] == name
 
 
 def test_invalid_capture_fallback_records_only_actual_members(tmp_path, monkeypatch):

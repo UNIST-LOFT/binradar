@@ -8,7 +8,6 @@ outcome and available branch capture, not target output or external effects.
 from __future__ import annotations
 
 from collections import OrderedDict
-from functools import lru_cache
 from threading import Lock
 from time import monotonic
 import json
@@ -29,24 +28,13 @@ from binradar.branch_runs import COMPACT_BRANCH_THRESHOLD
 from binradar import qasan_execution
 
 from .native_exec import (
-    ExecutionUnavailable, PrivateQemuRunner, native_environment, run_native, safe_input_suffix, sha256,
+    ExecutionUnavailable, PrivateQemuRunner, cached_sha256, native_environment, run_native, safe_input_suffix,
 )
-
-
-@lru_cache(maxsize=4096)
-def _digest_at_stat(path: Path, signature: tuple) -> str:
-    return sha256(path)
-
-
-def _file_digest(path: Path) -> str:
-    state = path.stat()
-    return _digest_at_stat(path.resolve(), (state.st_dev, state.st_ino, state.st_size,
-                                          state.st_mtime_ns, state.st_ctime_ns))
 
 
 def _copy(source: Path, destination: Path) -> str:
     """Keep target-writable files private; reuse the owned source's digest."""
-    identity = _file_digest(source)
+    identity = cached_sha256(source)
     shutil.copyfile(source, destination)
     shutil.copymode(source, destination)
     return identity
@@ -317,8 +305,8 @@ def observe(workdir: Path, environment: dict, input_path: Path, *, artifact: str
             runner.observed_artifact = artifact if artifact != original else None
             runner.observed_metadata = ('', [])
             if artifact != original:
-                identities = tuple(_file_digest(workdir / name)
-                                   for name in (original, artifact, artifact + '.json'))
+                identities = (originals[original], originals[artifact],
+                              cached_sha256(workdir / (artifact + '.json')))
                 metadata, mapping, ranges, entry = _prepared_metadata(
                     workdir, artifact, original, tuple(sorted(settings.items())), identities, deadline)
                 runner.observed_metadata = metadata

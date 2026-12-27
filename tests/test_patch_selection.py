@@ -960,6 +960,37 @@ def test_selector_tries_all_native_destinations_in_order(tmp_path, monkeypatch, 
     assert not (output / "concrete").exists()
 
 
+@pytest.mark.parametrize('branches,hits,stop', [
+    ([1], 1, True), ([0, 1], 2, True), ({'rle': [[0, 8192], [1, 1]]}, 8193, True),
+    ([0], 1, False), (None, 1, False), ([1], 2, False), ([True], 1, False),
+    ({'rle': [[1, 1]]}, 8193, False),
+])
+@pytest.mark.parametrize('fault,reason', [(0x401c30, 'target_crash'), (0x402bad, 'other_crash')])
+def test_normal_activation_before_crash_has_independent_site_scope(
+        tmp_path, monkeypatch, single_subject, branches, hits, stop, fault, reason):
+    subject_dir, source, run = single_subject
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+
+    def observe(workdir, settings, input_path, **kwargs):
+        result = backend.observe(workdir, settings, input_path, **kwargs)
+        if kwargs['artifact'].endswith('.brpatched') and input_path.name == '1_second':
+            result.update(outcome={'outcome': 'crash', 'fault_addr': fault, 'fault_valid': True},
+                          branches=branches, patch_hits=hits)
+        return result
+
+    monkeypatch.setattr(selector, 'observe', observe)
+    output = tmp_path / 'patch'
+    selector.select(_select_args(subject_dir, source, run, output))
+    saved = selector.load_patch_selection(output, strict_verify=True)
+    assert saved['selection'] == 'erm'
+    assert [row['reason'] for row in saved['trials']] == [reason] * (1 if stop else 2)
+    proof = json.loads((output / saved['trials'][0]['evaluation']['path']).read_text())
+    assert (proof['setup'].get('rejection_scope') == 'site') is stop
+    if stop and reason == 'other_crash':
+        assert saved['patch_destination'] == '0x401b59'
+
+
 def test_normal_input_new_known_crash_rejects_single(tmp_path, monkeypatch, single_subject):
     subject_dir, source, run = single_subject
     output = tmp_path / "patch"
@@ -982,6 +1013,40 @@ def _append_case(run, case_id, filename, content, **changes):
 def other_subject(single_subject):
     _append_case(single_subject[2], 2, "2_other", b"unrelated", fault="402bad")
     return single_subject
+
+
+@pytest.mark.parametrize('recover', [False, True])
+def test_target_reproduction_gates_controls_without_reordering_proof(
+        tmp_path, monkeypatch, other_subject, recover):
+    subject_dir, source, run = other_subject
+    _append_case(run, 7, '7_later', b'malicious')
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    started = []
+
+    def observe(workdir, settings, input_path, **kwargs):
+        if kwargs['artifact'].endswith('.orig'):
+            started.append(input_path.name)
+            if input_path.name == '0_first' or (input_path.name == '7_later' and not recover):
+                raise selector.ExecutionUnavailable('timeout')
+        return backend.observe(workdir, settings, input_path, **kwargs)
+
+    monkeypatch.setattr(selector, 'observe', observe)
+    output = tmp_path / 'patch'
+    args = _select_args(subject_dir, source, run, output)
+    args.workers = 1
+    if not recover:
+        with pytest.raises(SelectionError, match='no reproduced target crash'):
+            selector.select(args)
+        assert started == ['0_first', '7_later']
+        assert not output.exists() and not backend.stages
+        return
+    selector.select(args)
+    assert started == ['0_first', '7_later', '1_second', '2_other']
+    assert selector.load_patch_selection(output, strict_verify=True)['selection'] == 'single'
+    proof = json.loads((output / 'original-evidence.json').read_text())
+    assert [(row['id'], row['status']) for row in proof['observations']] == [
+        (0, 'unavailable'), (1, 'observed'), (2, 'observed'), (7, 'observed')]
 
 
 @pytest.mark.parametrize("mode", ["accept", "erase-other", "change-other"])

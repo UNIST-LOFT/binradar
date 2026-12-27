@@ -97,10 +97,10 @@ _MUTATION_SCHEMA = (
 
 
 def _validate_mutation_pair(reference, pair, iteration, group, parser, binding, *,
-                            poc_finding_stopped):
+                            poc_finding_stopped, sidecar_version, write_hash=None):
     snapshot_path, sidecar_path = pair
-    with open(sidecar_path, "r", encoding="utf-8") as sidecar:
-        line = sidecar.readline()
+    with open(sidecar_path, "rb") as sidecar:
+        line = sidecar.readline().decode("utf-8")
         header = parser.parse_line_detached(line)
         if not line.endswith("\n") or header is None or header.get_name() != "binradar-feedback":
             raise ValueError(f"Invalid mutation feedback header: {sidecar_path}")
@@ -123,6 +123,8 @@ def _validate_mutation_pair(reference, pair, iteration, group, parser, binding, 
                 or (poc.source if poc is not None else None)
                 != (expected_poc.source if expected_key is not None else None)):
             raise ValueError(f"Mutation feedback POC reference mismatch: {sidecar_path}")
+        if header["version"] != sidecar_version:
+            raise ValueError(f"Mutation feedback requires sidecar version {sidecar_version}: {sidecar_path}")
         if header["version"] == 4 and (
                 header["finding-stopped"] != group.finding_stopped
                 or header["poc-finding-stopped"] != poc_finding_stopped):
@@ -136,7 +138,10 @@ def _validate_mutation_pair(reference, pair, iteration, group, parser, binding, 
                 or (observed.image_offset if observed is not None else None) != group.image_offset):
             raise ValueError(f"Mutation feedback disagrees with committed outcome: {sidecar_path}")
         writes = 0
-        for line in sidecar:
+        for raw_line in sidecar:
+            if write_hash is not None:
+                write_hash.update(raw_line)
+            line = raw_line.decode("utf-8")
             row = parser.parse_line_detached(line)
             if (not line.endswith("\n") or row is None or row.get_name() != "binradar-mutation"
                     or row["index"] != writes or row["size"] <= 0
@@ -157,21 +162,41 @@ def _validate_mutation_pair(reference, pair, iteration, group, parser, binding, 
     # that distinction, so compare the three sources with `none` ≡ empty.
     branches = [] if header["branches"] == "none" else [
         int(value) for value in header["branches"].split(",")]
-    committed = [] if group.branches is None else list(group.branches)
-    pair_branches = [snapshot.branch for snapshot in snapshots]
+    committed = [] if group.branches is None else group.branches
     if (error is not None or header["snapshot-count"] != len(snapshots)
-            or branches != pair_branches or branches != committed
-            or any(snapshot.patch_id != group.representative for snapshot in snapshots)):
+            or branches != committed or len(branches) != len(snapshots)
+            or any(snapshot.patch_id != group.representative or snapshot.branch != branch
+                   for snapshot, branch in zip(snapshots, branches))):
         raise ValueError(f"Invalid or inconsistent BRCH pair {snapshot_path}: {error or 'vector/count/id mismatch'}")
     return dict(header.data), capture, snapshots
 
 
-def _committed_mutation_pairs(request: FeedbackExportRequest, reference) -> list[tuple[str, str]]:
-    return [item[0] for item in _validated_mutations(request, reference)]
+@dataclass(frozen=True, slots=True)
+class _MutationPair:
+    paths: tuple[str, str]
+    parser: sbsv.parser
+    binding: dict
+    poc_finding_stopped: bool
+    sidecar_version: int
+
+    def read(self, reference, iteration, group, *, write_hash=None):
+        return _validate_mutation_pair(reference, self.paths, iteration, group,
+                                       self.parser, self.binding,
+                                       poc_finding_stopped=self.poc_finding_stopped,
+                                       sidecar_version=self.sidecar_version, write_hash=write_hash)
 
 
 def _validated_mutations(request: FeedbackExportRequest, reference, *, evidence_path=None, frames=None):
-    """Preflight without changing source or the previous export.
+    """Dataset import consumes the authenticated source pair and its states together."""
+    for pair, frame, group in _matched_mutations(request, reference, evidence_path=evidence_path, frames=frames):
+        yield (pair.paths, frame, group, *pair.read(reference, frame.iteration, group))
+
+
+def _matched_mutations(request: FeedbackExportRequest, reference, *, evidence_path=None, frames=None,
+                       destination: Path | None = None):
+    """Match filenames to committed representatives; the consumer must validate the pair.
+
+    Export stages private copies first so the bytes checked are the bytes published.
 
     A split rename or truncated final evidence frame is an interruption remnant,
     not a published pair. Never recover it by recursively reading staging.
@@ -256,11 +281,11 @@ def _validated_mutations(request: FeedbackExportRequest, reference, *, evidence_
         for group in frame.groups:
             pair = candidates.pop((frame.iteration, group.representative), None)
             if pair is not None and not (strict_audit and frame.external_unsupported):
-                data, raw, snapshots = _validate_mutation_pair(
-                    reference, pair, frame.iteration, group, parser, binding,
-                    poc_finding_stopped=poc_finding_stopped)
-                yield pair, frame, group, data, raw, snapshots
-                del raw, snapshots
+                if destination is not None:
+                    snapshot, sidecar = pair
+                    pair = (shutil.copyfile(snapshot, str(destination / os.path.basename(snapshot))),
+                            shutil.copyfile(sidecar, str(destination / os.path.basename(sidecar))))
+                yield _MutationPair(pair, parser, binding, poc_finding_stopped, required_sidecar_version), frame, group
     for pair in candidates.values():
         logger.warning(f"[FEEDBACK] Skipping pair without a committed representative: {pair[1]}")
 
@@ -274,7 +299,6 @@ def export_feedback(request: FeedbackExportRequest) -> None:
 
     reference = binradar_baseline.read_mutation_reference(
         os.path.join(request.run_dir, "binradar.br"))
-    mutation_pairs = _committed_mutation_pairs(request, reference)
 
     request.save_progress(
         f"[feedback] [start] [prefix {request.run_prefix}] "
@@ -285,7 +309,7 @@ def export_feedback(request: FeedbackExportRequest) -> None:
     # leave a hidden staging directory, never a split pair under feedback/.
     with tempfile.TemporaryDirectory(prefix=".feedback-", dir=request.run_dir) as staging:
         staged_bundle = os.path.join(staging, "bundle")
-        _write_feedback_bundle(request, staged_bundle, mutation_pairs, reference)
+        _write_feedback_bundle(request, staged_bundle, reference)
         if os.path.exists(feedback_dir):
             shutil.rmtree(feedback_dir)
         os.replace(staged_bundle, feedback_dir)
@@ -295,9 +319,15 @@ def export_feedback(request: FeedbackExportRequest) -> None:
 
 
 def _write_feedback_bundle(request: FeedbackExportRequest, feedback_dir: str,
-                           mutation_pairs: list[tuple[str, str]],
                            reference: binradar_verifier.TracerFaultReference | None) -> None:
     os.makedirs(feedback_dir)
+    destination = Path(feedback_dir) / "binradar"
+    if os.path.isdir(os.path.join(request.run_dir, "binradar-feedback")):
+        destination.mkdir()
+    mutation_pairs = {
+        (frame.iteration, group.representative): pair
+        for pair, frame, group in _matched_mutations(request, reference, destination=destination)
+    }
     shutil.copyfile(
         os.path.join(request.workdir, "binradar.env"),
         os.path.join(feedback_dir, "binradar.env"))
@@ -317,13 +347,6 @@ def _write_feedback_bundle(request: FeedbackExportRequest, feedback_dir: str,
     manifest = os.path.join(request.workdir, RUNTIME_MANIFEST_NAME)
     if os.path.exists(manifest):
         shutil.copyfile(manifest, os.path.join(feedback_dir, RUNTIME_MANIFEST_NAME))
-    if os.path.isdir(os.path.join(request.run_dir, "binradar-feedback")):
-        mutation_destination = os.path.join(feedback_dir, "binradar")
-        os.makedirs(mutation_destination)
-        for pair in mutation_pairs:
-            for source in pair:
-                shutil.copyfile(source, os.path.join(
-                    mutation_destination, os.path.basename(source)))
 
     concrete_dir = os.path.join(feedback_dir, "concrete")
     benign_dir = os.path.join(concrete_dir, "benign")

@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 
+from . import binradar_baseline
 from .binradar_capture import read_capture_bytes
 from . import binradar_evidence as evidence
 from . import binradar_verifier as verifier
@@ -119,7 +120,7 @@ class _Writer:
         if plural is not None:
             self.totals[plural] += 1
 
-    def payload(self, trace, source, *, existing=None):
+    def payload(self, trace, source):
         digest = trace["state_sha256"]
         if digest == "none":
             if trace["state_reason"] == "none":
@@ -138,20 +139,17 @@ class _Writer:
                 or [state.branch for state in snapshots] != branches
                 or any(state.patch_id != trace["capture_id"] for state in snapshots)):
             raise ValueError("feedback state/vector/raw-id mismatch")
-        if existing is not None:
-            return existing
         relative = f"states/{digest}.brch"
         if digest not in self.states:
             (self.root / "states").mkdir(exist_ok=True)
-            shutil.copyfile(source, self.root / relative)
+            (self.root / relative).write_bytes(raw)
             self.states.add(digest)
         return relative
 
-    def trace(self, key, trace, *, source=None, sidecar="none"):
-        state = (self.payload(trace, source,
-                              existing=f"binradar/{Path(source).name}" if sidecar != "none" else None)
-                 if source is not None else "none")
-        if source is None and trace["state_reason"] == "none":
+    def trace(self, key, trace, *, source=None, sidecar="none", state="none"):
+        if source is not None:
+            state = self.payload(trace, source)
+        if state == "none" and trace["state_reason"] == "none":
             raise ValueError("complete feedback state has no payload")
         self.emit("trace", **{
             "key": trace["key"], "input": key, "representative": trace["representative"],
@@ -272,20 +270,19 @@ class _Writer:
     def mutation(self, pairs, context, reference):
         path = Path(self.request.run_dir) / "binradar.br"
         if not path.exists():
+            if pairs:
+                raise ValueError("mutation evidence disappeared during export")
             return
         expected_version = 5 if self.request.poc_memcheck_policy == verifier.MEMCHECK_POLICY else 4
         if evidence.evidence_version(path, evidence.EvidenceKind.BINRADAR) != expected_version:
             if self.request.poc_memcheck_policy in (verifier.MEMCHECK_POLICY, "coverage-v5", "coverage-v6", "coverage-v7"):
                 raise ValueError(f"Mutation feedback requires canonical BINRADAR v{expected_version} evidence")
             return  # Historical evidence is not upgraded into typed observations.
-        pair_index = {}
-        for pair in pairs:
-            match = re.fullmatch(r"iteration-([0-9]+)-patch-([0-9]+)\.brch(?:\.zlib)?", Path(pair[0]).name)
-            if match is None:
-                raise ValueError("invalid committed mutation pair filename")
-            pair_index[int(match[1]), int(match[2])] = pair
+        universe = self.selected | {0}
         for frame in evidence.read_binradar(path):
             if frame.iteration == 1:
+                if binradar_baseline.reference_from_baseline(frame) != reference:
+                    raise ValueError("mutation baseline changed during export")
                 continue  # Initial POC execution is not a mutation experiment.
             key = f"m{frame.iteration}"
             traces = []
@@ -294,9 +291,9 @@ class _Writer:
             observed, usable = set(), set()
             for group in frame.groups:
                 members = set(group.members)
-                if not members or not members <= self.selected | {0} or group.representative not in members:
+                if not members or not members <= universe or group.representative not in members:
                     raise ValueError("invalid mutation feedback group membership")
-                if members & observed:
+                if not members.isdisjoint(observed):
                     raise ValueError("duplicate mutation feedback candidate observation")
                 observed.update(members)
                 hits, branches = pack_branches(group.branches)
@@ -311,25 +308,28 @@ class _Writer:
                          "fault_source": group.source or "unavailable", "fault_image": group.image_id or "none",
                          "fault_offset": group.image_offset or 0, "hits": hits, "branches": branches,
                          "state_sha256": "none", "state_reason": "not-published", "capture_id": -1}
-                pair = pair_index.get((frame.iteration, group.representative))
+                pair = pairs.pop((frame.iteration, group.representative), None)
                 if pair is not None:
+                    if pair.binding != self.observation:
+                        raise ValueError("mutation feedback observation plan binding mismatch")
+                    # Validate the staged payload against this committed group, then
+                    # keep only its logical digest, never an entire frame of states.
                     digest = hashlib.sha256()
-                    with open(pair[1], "rb") as sidecar:
-                        sidecar.readline()  # Representative header is intentionally distinct.
-                        for line in sidecar:
-                            digest.update(line)
+                    _, raw, snapshots = pair.read(reference, frame.iteration, group, write_hash=digest)
+                    if group.branches is not None:
+                        trace.update(state_sha256=hashlib.sha256(raw).hexdigest(), state_reason="none",
+                                     capture_id=group.representative if group.branches else -1)
+                    del raw, snapshots
                     current = digest.hexdigest()
                     if write_digest is not None and current != write_digest:
                         raise ValueError("mutation representatives disagree on write set")
                     write_digest = current
-                if pair is not None and group.branches is not None:
-                    trace.update(state_sha256=hashlib.sha256(read_capture_bytes(Path(pair[0]))).hexdigest(), state_reason="none",
-                                 capture_id=group.representative if group.branches else -1)
                 if 0 in members:
                     if group.representative != 0:
                         raise ValueError("mutation baseline must be executed representative zero")
                     baseline = trace
-                traces.append((trace, members - {0}, pair))
+                members.discard(0)
+                traces.append((trace, members, pair.paths if pair else None))
             sidecars = [f"binradar/{Path(pair[1]).name}" for _, _, pair in traces if pair]
             self.emit("input", key=key, domain="mutation", file="none", sha256="none",
                       baseline=baseline["key"] if baseline else "none",
@@ -337,7 +337,7 @@ class _Writer:
                       mutation=sidecars[0] if sidecars else "none")
             for trace, members, pair in traces:
                 self.trace(key, trace,
-                           source=pair[0] if pair and trace["state_reason"] == "none" else None,
+                           state=f"binradar/{Path(pair[0]).name}" if pair and trace["state_reason"] == "none" else "none",
                            sidecar=f"binradar/{Path(pair[1]).name}" if pair else "none")
                 if members:
                     observation = (_observation(baseline, trace, reference, mutation=True)
@@ -345,7 +345,10 @@ class _Writer:
                     self.observe(key, "mutation", trace, members, observation)
                     if observation in BINS:
                         usable.update(members)
-            self.coverage(key, observed - {0}, usable, set())
+            observed.discard(0)
+            self.coverage(key, observed, usable, set())
+        if pairs:
+            raise ValueError("committed mutation representatives changed during export")
 
 
 def write_classification(request, root, pairs, reference):

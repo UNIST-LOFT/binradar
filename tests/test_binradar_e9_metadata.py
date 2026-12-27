@@ -773,7 +773,6 @@ def test_verifier_cache_runs_one_representative_per_branch_vector(tmp_path):
     # rejecting the patch.
     testcase = binradar.binradar_verifier.Testcase(
         0, "input", "ok", 0, [0])
-    verifier.testcases.append(testcase)
 
     sweep = binradar.binradar_verifier.ConcreteInputSweep(3)
     while sweep.remaining:

@@ -1200,6 +1200,9 @@ class BinRadarQemuRunner:
         self._instruction_maps: Dict[str, Dict[int, int]] = {}
         self._instruction_native_ranges: Dict[str, List[Tuple[int, int]]] = {}
         self._instruction_entrypoints: Dict[str, int] = {}
+        self._digest_scope = object()  # Never retain the runner itself in the digest LRU.
+        self._instruction_hashes: Dict[str, Tuple[str, str]] = {}
+        self._observation_cache: Dict[str, Tuple[tuple, Dict[str, str]]] = {}
     
     @staticmethod
     def from_workdir(dir: str) -> "BinRadarQemuRunner":
@@ -1250,6 +1253,40 @@ class BinRadarQemuRunner:
                 return self.e9_metadata.get(artifact, ("", []))
         return "", []
     
+    def _observation_environment(self, binary: str, expected_binding: Optional[dict]) -> Dict[str, str]:
+        from .native_exec import cached_sha256, file_version
+        from .observation_plan import artifact_observation_environment, cleared_observation_environment
+
+        artifact = Path(binary)
+        if artifact.suffix == '.orig':
+            return cleared_observation_environment()
+        original = Path(self.original_binary())
+        key = os.path.abspath(binary)
+        hashes = (cached_sha256(artifact, scope=self._digest_scope),
+                  cached_sha256(original, scope=self._digest_scope))
+        if key in self._instruction_hashes and self._instruction_hashes[key] != hashes:
+            raise ValueError(f"E9 instruction identity changed for {binary}; rerun binradar-setup")
+
+        def metadata_version(path: Path):
+            try:
+                return file_version(path.lstat())
+            except FileNotFoundError:
+                return None
+
+        # Keep the fresh manifest binding in this key. A changed header must
+        # be checked against the plan even when both ELF files are unchanged.
+        version = (hashes, metadata_version(Path(binary + '.brobs.json')),
+                   metadata_version(artifact.parent / 'observation-plan.json'),
+                   tuple(sorted(expected_binding.items())) if expected_binding is not None else None)
+        cached = self._observation_cache.get(key)
+        if cached is not None and cached[0] == version:
+            return cached[1]
+        environment = artifact_observation_environment(
+            artifact, original=original, expected_binding=expected_binding,
+            known_digests={artifact.name: hashes[0], original.name: hashes[1]})
+        self._observation_cache[key] = version, environment
+        return environment
+
     def get_env_for_exec(self, patch_id: str, patch_fd: Optional[int] = None,
                          binary: Optional[str] = None, *,
                          expected_binding: Optional[dict] = None) -> Dict[str, str]:
@@ -1264,10 +1301,7 @@ class BinRadarQemuRunner:
         if library.is_file():
             env["AFL_PATH"] = str(library.parent)
         selected_binary = binary if binary is not None else self.patched_binary()
-        from .observation_plan import artifact_observation_environment
-        env.update(artifact_observation_environment(
-            Path(selected_binary), original=Path(self.original_binary()),
-            expected_binding=expected_binding))
+        env.update(self._observation_environment(selected_binary, expected_binding))
         if selected_binary == self.original_binary():
             # Original probes must not borrow instrumentation scope or capture
             # channels from a parent executing an E9-patched/cached artifact.
@@ -1343,6 +1377,7 @@ class BinRadarQemuRunner:
         key = os.path.abspath(binary)
         if key in self._instruction_maps:
             return self._instruction_maps[key]
+        from .native_exec import cached_sha256
         try:
             def unique_object(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
                 result = {}
@@ -1362,12 +1397,7 @@ class BinRadarQemuRunner:
                 if (not isinstance(digest, str) or len(digest) != 64
                         or any(c not in "0123456789abcdef" for c in digest)):
                     raise ValueError(f"invalid {field}")
-                with open(path, "rb") as stream:
-                    hasher = hashlib.sha256()
-                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                        hasher.update(chunk)
-                    actual = hasher.hexdigest()
-                if actual != digest:
+                if cached_sha256(Path(path), scope=self._digest_scope) != digest:
                     raise ValueError(f"{field} mismatch")
             native_ranges, original_entrypoint = self._original_executable_metadata()
             entries = data.get("instructions")
@@ -1400,6 +1430,7 @@ class BinRadarQemuRunner:
                 "rerun binradar-setup to regenerate the artifact and its .e9map.json") from exc
         self._instruction_native_ranges[key] = native_ranges
         self._instruction_entrypoints[key] = original_entrypoint
+        self._instruction_hashes[key] = data["artifact-sha256"], data["original-sha256"]
         self._instruction_maps[key] = mapping
         return mapping
 
@@ -1684,20 +1715,13 @@ class BinRadarQemuRunner:
         return probe, BinRadarCachedRun(patch_id, snapshots)
 
 
+@dataclass(slots=True, eq=False)
 class Testcase:
     id: int
     filename: str
     exit: str
     fault_addr: int
     br: Sequence[int]
-    def __init__(self, id: int, filename: str, exit: str, fault_addr: int,
-                 br: Sequence[int], score: Optional[InputScore] = None):
-        self.id = id
-        self.filename = filename
-        self.exit = exit
-        self.fault_addr = fault_addr
-        self.br = br
-        self.score = score
 
 
 class BinRadarConcreteVerifierResult:
@@ -1879,7 +1903,7 @@ class BinRadarConcreteVerifier:
     probe_result: BinRadarProbeResult
     runner: BinRadarQemuRunner
     patched_binary: str
-    testcases: List[Testcase]
+    dispatched_count: int
     patches: List[int]
     feedback_mode: bool
     start_time: float
@@ -1908,7 +1932,7 @@ class BinRadarConcreteVerifier:
         self.patched_binary = patched_binary
         self.patches = patches
         self.feedback_mode = feedback_mode
-        self.testcases = list()
+        self.dispatched_count = 0
         self.accept_evidences = {patch: 0 for patch in patches}
         self.total_evidences = {patch: 0 for patch in patches}
         self.observation_counts = {patch: {} for patch in patches}
@@ -1981,13 +2005,29 @@ class BinRadarConcreteVerifier:
             exit=exit,
             fault_addr=fault_addr,
             br=row["br"],
-            score=(InputScore.from_row(row) if "schedule-version" in row else None),
         )
 
-    def _record_observation(self, patch: int, name: str) -> None:
-        self._last_observation = name
-        counts = self.observation_counts.setdefault(patch, {})
+    def _record_observation(self, patch: int, name: str) -> bool:
+        """Apply one group decision, preserving each member's own history."""
+        if name == "unobserved":
+            return False
+        counts = self.observation_counts.get(patch)
+        if counts is None:
+            counts = self.observation_counts[patch] = {}
         counts[name] = counts.get(name, 0) + 1
+        if name in ("patch-crashed", "no-crash-fail", "crash-fail"):
+            self._record_evidence(patch, False)
+            self.security_rejected.add(patch)
+            # A persistent target failure may still provide learning evidence.
+            if name == "crash-fail":
+                return not self.feedback_mode
+            self.feedback_hard_rejected.add(patch)
+            return True
+        if name in ("crash-pass", "no-crash-pass-same-br"):
+            self._record_evidence(patch, True)
+        elif name == "no-crash-confidence-diff-br":
+            self._record_evidence(patch, False)
+        return False
 
     def _record_evidence(self, patch: int, accepted: bool) -> None:
         self.total_evidences[patch] = self.total_evidences.get(patch, 0) + 1
@@ -2069,118 +2109,43 @@ class BinRadarConcreteVerifier:
     def _test_result(
         self, patch: int, testcase: Testcase, result: BinRadarProbeResult,
         patch_result: Optional[BinRadarPatchResult],
-        log_detail: bool = True,
     ) -> bool:
-        """Return whether one observed execution rejects the candidate.
-
-        Cached equivalence members update the same counters without emitting
-        one diagnostic line each; the representative line plus the compact
-        terminal summaries preserve the observable evidence.
-        """
-        self._last_observation = "unobserved"
-
-        def detail(message: str) -> None:
-            if log_detail:
-                self.logger.info(message)
-
+        """Classify and log the actual execution, never an inferred member."""
+        name = "unobserved"
+        detail = ""
+        baseline_crash = testcase.exit == "crash"
         if patch_result is not None and patch_result.crashed():
-            self._record_observation(patch, "patch-crashed")
-            self._record_evidence(patch, False)
-            detail(f"[verifier] [patch-crashed] [patch {patch}] "
-                   f"[id {testcase.id}] [file {testcase.filename}]")
-            self.security_rejected.add(patch)
-            self.feedback_hard_rejected.add(patch)
-            return True
-        if testcase.exit == "crash":
-            if result.is_crash():
-                if (result.concrete_fault_addr is None
-                        or self.probe_result.concrete_fault_addr is None
-                        or result.concrete_fault_addr != self.probe_result.concrete_fault_addr):
-                    self._record_observation(patch, "crash-skip-diff-addr")
-                    detail(
-                        f"[verifier] [crash-skip-diff-addr] [patch {patch}] "
-                        f"[id {testcase.id}] [file {testcase.filename}] "
-                        f"[fault-addr {result.fault_addr:x}] "
-                        f"[original-fault-addr "
-                        f"{self.probe_result.fault_addr:x}]")
-                    return False
-                self.security_rejected.add(patch)
-                self._record_observation(patch, "crash-fail")
-                self._record_evidence(patch, False)
-                detail(f"[verifier] [crash-fail] [patch {patch}] "
-                       f"[id {testcase.id}] [file {testcase.filename}] "
-                       f"[fault-addr {result.fault_addr:x}]")
-                return not self.feedback_mode
-            if result.is_normal_exit():
-                self._record_observation(patch, "crash-pass")
-                self._record_evidence(patch, True)
-                detail(f"[verifier] [crash-pass] [patch {patch}] "
-                       f"[id {testcase.id}] [file {testcase.filename}]")
-                return False
-            if result.is_timeout():
-                self._record_observation(patch, "crash-timeout")
-                detail(f"[verifier] [crash-timeout] [patch {patch}] "
-                       f"[id {testcase.id}] [file {testcase.filename}]")
-                return False
-        else:
-            if result.is_crash():
-                if (result.concrete_fault_addr is None
-                        or self.probe_result.concrete_fault_addr is None
-                        or result.concrete_fault_addr != self.probe_result.concrete_fault_addr):
-                    self._record_observation(
-                        patch, "no-crash-skip-diff-addr")
-                    detail(
-                        f"[verifier] [no-crash-skip-diff-addr] "
-                        f"[patch {patch}] [id {testcase.id}] "
-                        f"[file {testcase.filename}] "
-                        f"[fault-addr {result.fault_addr:x}] "
-                        f"[original-fault-addr "
-                        f"{self.probe_result.fault_addr:x}]")
-                    return False
-                self.security_rejected.add(patch)
-                self.feedback_hard_rejected.add(patch)
-                self._record_observation(patch, "no-crash-fail")
-                self._record_evidence(patch, False)
-                detail(f"[verifier] [no-crash-fail] [patch {patch}] "
-                       f"[id {testcase.id}] [file {testcase.filename}] "
-                       f"[fault-addr {result.fault_addr:x}]")
-                return True
-            if result.is_normal_exit():
-                if patch_result is None:
-                    if log_detail:
-                        self.logger.error(
-                            f"Failed to get patch result for "
-                            f"{testcase.filename} with patch {patch}.")
-                    return False
-                if testcase.br == patch_result.br_selection:
-                    self._record_observation(
-                        patch, "no-crash-pass-same-br")
-                    self._record_evidence(patch, True)
-                    detail(
-                        f"[verifier] [no-crash-pass-same-br] "
-                        f"[patch {patch}] [id {testcase.id}] "
-                        f"[file {testcase.filename}]")
-                    return False
-                self._record_observation(
-                    patch, "no-crash-confidence-diff-br")
-                self._record_evidence(patch, False)
-                detail(
-                    f"[verifier] [no-crash-confidence-diff-br] "
-                    f"[patch {patch}] [id {testcase.id}] "
-                    f"[file {testcase.filename}]")
-                return False
-            if result.is_timeout():
-                self._record_observation(patch, "no-crash-timeout")
-                detail(f"[verifier] [no-crash-timeout] [patch {patch}] "
-                       f"[id {testcase.id}] [file {testcase.filename}]")
-                return False
-        return False
+            name = "patch-crashed"
+        elif result.is_crash():
+            detail = f" [fault-addr {result.fault_addr:x}]"
+            fault = result.concrete_fault_addr
+            if fault is None or fault != self.probe_result.concrete_fault_addr:
+                name = "crash-skip-diff-addr" if baseline_crash else "no-crash-skip-diff-addr"
+                detail += f" [original-fault-addr {self.probe_result.fault_addr:x}]"
+            else:
+                name = "crash-fail" if baseline_crash else "no-crash-fail"
+        elif result.is_normal_exit():
+            if baseline_crash:
+                name = "crash-pass"
+            elif patch_result is None:
+                self.logger.error(f"Failed to get patch result for {testcase.filename} with patch {patch}.")
+            elif testcase.br == patch_result.br_selection:
+                name = "no-crash-pass-same-br"
+            else:
+                name = "no-crash-confidence-diff-br"
+        elif result.is_timeout():
+            name = "crash-timeout" if baseline_crash else "no-crash-timeout"
+        if name != "unobserved":
+            self.logger.info(f"[verifier] [{name}] [patch {patch}] "
+                             f"[id {testcase.id}] [file {testcase.filename}]{detail}")
+        self._last_observation = name
+        return self._record_observation(patch, name)
 
     def _test_testcase(self, patch: int, testcase: Testcase,
                        deadline: Optional[float] = None) -> bool:
         """Run one candidate normally and return whether it is rejected."""
         self._raise_if_timed_out(deadline)
-        self.logger.info(f"[testcase] [try] [patch {patch}] [id {testcase.id}] / {len(self.testcases)}: [file {testcase.filename}]")
+        self.logger.info(f"[testcase] [try] [patch {patch}] [id {testcase.id}] / {self.dispatched_count}: [file {testcase.filename}]")
         if not self._patched_executable(patch):
             if self.capture_journal is not None:
                 self.capture_journal.skip(
@@ -2304,6 +2269,7 @@ class BinRadarConcreteVerifier:
                              "not-run-global-reject")
 
         first_branches: Optional[Dict[int, int]] = {}
+        first_state = None
         worked = False
         while sweep.remaining:
             self._raise_if_timed_out(deadline)
@@ -2362,13 +2328,16 @@ class BinRadarConcreteVerifier:
 
             if observed and first_branches is not None:
                 known_first = first_branches.get(representative)
-                if known_first is not None and known_first != observed[0]:
+                if ((known_first is not None and known_first != observed[0])
+                        or (first_state is not None and not first_state.same_inputs(cached.snapshots[0]))):
                     self.logger.warning(
                         "[verifier-cache] [first-hit-changed] "
                         f"[patch {representative}] [id {testcase.id}] "
                         "disabling branch-signature cache")
                     first_branches = None
+                    first_state = None
                 else:
+                    first_state = cached.snapshots[0]
                     first_branches[representative] = observed[0]
 
             representative_result = BinRadarPatchResult(
@@ -2416,10 +2385,7 @@ class BinRadarConcreteVerifier:
                     equivalent += 1
                     if members is not None:
                         members.append(patch)
-                    if self._test_result(
-                            patch, testcase, result,
-                            BinRadarPatchResult(patch, observed),
-                            log_detail=False):
+                    if self._record_observation(patch, observation):
                         record_rejection(patch)
             if journal is not None:
                 journal.record(
@@ -2577,7 +2543,7 @@ class BinRadarConcreteVerifier:
         stop_reason: Optional[str] = None
         scheduled = False
         last_sequence = -1
-        rows_seen = admitted = dispatched = completed = 0
+        rows_seen = admitted = completed = 0
         inflight = False
         timed_out = False
         terminal_reason = "exhausted"
@@ -2700,8 +2666,7 @@ class BinRadarConcreteVerifier:
                         service_round, key, testcase, sweep = heapq.heappop(pending)
                         if sweep is None:
                             sweep = ConcreteInputSweep(len(patches))
-                            self.testcases.append(testcase)
-                            dispatched += 1
+                            self.dispatched_count += 1
                             never_started -= 1
                             action = "dispatch"
                         else:
@@ -2759,7 +2724,7 @@ class BinRadarConcreteVerifier:
             self.mark_wall_time_reached()
         self.logger.info(
             f"[scheduler] [stop] [reason {terminal_reason}] [admitted {admitted}] "
-            f"[dispatched {dispatched}] [completed {completed}] "
+            f"[dispatched {self.dispatched_count}] [completed {completed}] "
             f"[pending {never_started}] [resumable {resumable}] "
             f"[inflight {int(inflight)}]")
         for patch in patches:

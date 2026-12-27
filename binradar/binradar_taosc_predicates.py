@@ -1123,6 +1123,14 @@ class CachedSnapshot:
     def is_CWE805(self) -> bool:
         return bool(self.clamps)
 
+    def same_inputs(self, other: "CachedSnapshot") -> bool:
+        """Branch and selector are outputs, not inputs to the offline evaluator."""
+        return (self.registers == other.registers and self.clamps == other.clamps
+                and self.stack == other.stack
+                and self.observation_values == other.observation_values
+                and self.observation_status == other.observation_status
+                and self.observation_plan_crc32 == other.observation_plan_crc32)
+
 
 def parse_cached_snapshots(
     data: bytes, *,
@@ -1384,8 +1392,12 @@ def evaluate_cached_predicate(
             raise ValueError("generic environment count does not match snapshots")
         evaluator = _compile_patch_str(predicate)
         branches = []
+        validated_count = None
         for snapshot, environment in zip(snapshots, environments):
-            validate_predicate_observations(predicate, len(snapshot.observation_values))
+            count = len(snapshot.observation_values)
+            if count != validated_count:
+                validate_predicate_observations(predicate, count)
+                validated_count = count
             try:
                 branches.append(int(evaluator(environment, snapshot.observation_values, snapshot.observation_status) != 0))
             except PredicateTrap:
@@ -1458,8 +1470,17 @@ def cached_predicate_matches(
     start_index: int = 0,
 ) -> bool:
     """Test a branch-vector suffix, stopping at the first difference."""
+    length, _ = _cached_match_prefix(predicate, snapshots, expected, generic_environments, start_index)
+    return length == len(expected)
+
+
+def _cached_match_prefix(
+    predicate: ParsedPredicate, snapshots: List[CachedSnapshot], expected: List[int],
+    generic_environments: Optional[GenericEnvironments], start_index: int,
+) -> Tuple[int, Optional[int]]:
+    """Length of the equal prefix and the candidate's first different branch."""
     if len(snapshots) != len(expected):
-        return False
+        return -1, None
     if not 0 <= start_index <= len(snapshots):
         raise ValueError("cached predicate start index is out of range")
     if isinstance(predicate, str):
@@ -1471,21 +1492,25 @@ def cached_predicate_matches(
         if len(environments) != len(snapshots):
             raise ValueError("generic environment count does not match snapshots")
         evaluator = _compile_patch_str(predicate)
-        for snapshot, environment, branch in zip(
-                snapshots[start_index:], environments[start_index:], expected[start_index:]):
-            validate_predicate_observations(predicate, len(snapshot.observation_values))
+        validated_count = None
+        for index in range(start_index, len(snapshots)):
+            snapshot = snapshots[index]
+            count = len(snapshot.observation_values)
+            if count != validated_count:
+                validate_predicate_observations(predicate, count)
+                validated_count = count
             try:
-                actual = int(evaluator(environment, snapshot.observation_values, snapshot.observation_status) != 0)
+                actual = int(evaluator(environments[index], snapshot.observation_values, snapshot.observation_status) != 0)
             except PredicateTrap:
                 actual = 2
-            if actual != branch:
-                return False
-        return True
-    return all(
-        _evaluate_CWE805_snapshot(predicate, snapshot) == branch
-        for snapshot, branch in zip(
-            snapshots[start_index:], expected[start_index:])
-    )
+            if actual != expected[index]:
+                return index, actual
+    else:
+        for index in range(start_index, len(snapshots)):
+            actual = _evaluate_CWE805_snapshot(predicate, snapshots[index])
+            if actual != expected[index]:
+                return index, actual
+    return len(expected), None
 
 
 _WORKER_PREDICATES: Dict[int, ParsedPredicate] = {}
@@ -1510,19 +1535,19 @@ def initialize_predicate_match_worker(
 def match_cached_predicate_ids(
     task: Tuple[List[int], List[CachedSnapshot], List[int],
                 Optional[GenericEnvironments], int],
-) -> List[int]:
-    """Return ids whose full cached branch-vector suffix matches."""
+    predicates: Optional[Dict[int, ParsedPredicate]] = None,
+) -> List[Tuple[int, Optional[int]]]:
+    """Return prefix proofs in input order; -1 has no reusable evidence."""
     patch_ids, snapshots, expected, environments, start_index = task
+    if predicates is None:
+        predicates = _WORKER_PREDICATES
     matches = []
     for patch_id in patch_ids:
-        predicate = _WORKER_PREDICATES[patch_id]
         try:
-            if cached_predicate_matches(
-                    predicate, snapshots, expected, environments,
-                    start_index):
-                matches.append(patch_id)
+            proof = _cached_match_prefix(predicates[patch_id], snapshots, expected, environments, start_index)
         except (IndexError, ValueError):
-            pass
+            proof = (-1, None)
+        matches.append(proof)
     return matches
 
 

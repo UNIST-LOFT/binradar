@@ -330,6 +330,32 @@ def test_pair_copy_failure_never_publishes_split_export(tmp_path, monkeypatch):
     assert list(run_dir.glob(".feedback-*")) == []
 
 
+@pytest.mark.parametrize('corrupt', ['capture', 'sidecar'])
+def test_export_validates_staged_pair_before_replacing_previous_bundle(tmp_path, monkeypatch, corrupt):
+    executor, run_dir, _ = _feedback_executor(tmp_path)
+    (run_dir / 'minimizer.sbsv').write_text('')
+    brch, sidecar = _pair(run_dir)
+    _commits(run_dir, [(2, [_group(1, 1, 0, [1], [1])])])
+    previous = run_dir / 'feedback'
+    previous.mkdir()
+    (previous / 'keep').write_bytes(b'complete')
+    copy = binradar.binradar_feedback.shutil.copyfile
+
+    def copy_damaged(source, destination, **kwargs):
+        copied = copy(source, destination, **kwargs)
+        if Path(source) == brch and corrupt == 'capture':
+            Path(copied).write_bytes(brch.read_bytes()[:-1])
+        if Path(source) == sidecar and corrupt == 'sidecar':
+            Path(copied).write_text(sidecar.read_text().replace('[version 4]', '[version 3]'))
+        return copied
+
+    monkeypatch.setattr(binradar.binradar_feedback.shutil, 'copyfile', copy_damaged)
+    with pytest.raises(ValueError):
+        executor.run_feedback()
+    assert (previous / 'keep').read_bytes() == b'complete'
+    assert not (previous / 'feedback.sbsv').exists()
+
+
 @pytest.mark.parametrize("branches,group_branches,accepted", [
     (None, None, True), (None, [0], False), ([], [0], False), ([], [], True)])
 def test_committed_null_branch_vector_must_match(tmp_path, branches, group_branches, accepted):

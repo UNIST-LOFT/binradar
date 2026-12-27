@@ -279,6 +279,7 @@ def write_final_result(request: FinalResultRequest) -> None:
     poc_fault_loc = None
 
     expected_candidates = set(candidates)
+    expected_mutation = expected_candidates | {0} if compact_binradar else None
     processed_iterations = raw_committed = patch0_no_observation = 0
     original_normal = original_poc_crash = original_other_crash = 0
     original_unclassified_crash = normal_branch_differences = 0
@@ -299,7 +300,7 @@ def write_final_result(request: FinalResultRequest) -> None:
                 poc_fault_loc = (fault_reference.identity_key
                                  if fault_reference_valid else None)
             actual = {member for group in frame.groups for member in group.members}
-            expected = {0} if iteration == 1 else expected_candidates | {0}
+            expected = {0} if iteration == 1 else expected_mutation
             if actual != expected:
                 raise ValueError(
                     f"BINRADAR iteration {iteration} coverage mismatch: "

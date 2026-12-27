@@ -22,6 +22,7 @@ acceptance here is corpus observation, never BinRadar FINAL.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 import hashlib
@@ -38,8 +39,8 @@ from threading import Lock
 from time import monotonic
 
 from .binradar_taosc_predicates import RUNTIME_MANIFEST_NAME
-from .native_exec import ExecutionUnavailable
-from .patch_execution import _file_digest, observe
+from .native_exec import ExecutionUnavailable, cached_sha256
+from .patch_execution import observe
 from .process_supervisor import RunnerInterrupted, RunnerTimeout, Supervisor
 from .qasan_execution import MEMORY_KEY
 
@@ -568,7 +569,7 @@ def _compact(observation: dict) -> dict | None:
 
 def _checked_observation(observation: dict, workdir: Path, artifact: str, row: dict) -> str:
     """Reject unusable observations even when a backend forgets to raise."""
-    if (observation.get("artifact_sha256") != _file_digest(workdir / artifact)
+    if (observation.get("artifact_sha256") != cached_sha256(workdir / artifact)
             or observation.get("input_sha256") != row["sha256"]):
         raise SelectionError(f"observation identity changed for case {row['id']}")
     outcome = observation.get("outcome", {})
@@ -632,6 +633,37 @@ def _observe_original(workdir: Path, metadata: dict, row: dict, directory: Path)
     observation.update(status="observed", scope=scope, target_crash=scope == "target",
                        diagnostics=diagnostics)
     return observation
+
+
+def _reobserve_originals(workdir: Path, metadata: dict, rows: list[dict],
+                         directory: Path, workers: int) -> list[dict]:
+    """Admit controls only once at least one target has actually reproduced."""
+    targets, controls = deque(), deque()
+    for index, row in enumerate(rows):
+        if _case_scope(row, metadata["target_fault"]) == "target":
+            targets.append(index)
+        else:
+            controls.append(index)
+    reproduced = False
+    by_index = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = {}
+        while True:
+            while len(pending) < workers and (targets or (reproduced and controls)):
+                index = (targets or controls).popleft()
+                pending[pool.submit(_observe_original, workdir, metadata, rows[index], directory)] = index
+            if not pending:
+                break
+            completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in completed:
+                observation = future.result()
+                by_index[pending.pop(future)] = observation
+                reproduced |= observation["target_crash"]
+    if not reproduced:
+        raise SelectionError("concrete run has no reproduced target crash; "
+                             "selection requires target evidence")
+    # Scheduling must not change case identities, evidence order or trial order.
+    return [by_index[index] for index in range(len(rows))]
 
 
 def _check_branch_evidence(branches: object, hits: int) -> tuple[bool, bool]:
@@ -752,12 +784,10 @@ def _evaluate(workdir: Path, metadata: dict, rows: list[dict], originals: list[d
     target_fault = metadata["target_fault"]
     # Evaluate required target/normal obligations before diagnostic other-crash
     # cases so diagnostics cannot consume shared budget or delay rejection.
-    groups = (
-        [index for index, row in enumerate(rows)
-         if _case_scope(row, target_fault) != "other-crash"],
-        [index for index, row in enumerate(rows)
-         if _case_scope(row, target_fault) == "other-crash"],
-    )
+    required, diagnostic = [], []
+    for index, row in enumerate(rows):
+        group = diagnostic if _case_scope(row, target_fault) == "other-crash" else required
+        group.append(index)
     by_index: dict[int, dict] = {}
     admission = Lock()
     stopped = False
@@ -784,7 +814,7 @@ def _evaluate(workdir: Path, metadata: dict, rows: list[dict], originals: list[d
     with ThreadPoolExecutor(max_workers=workers) as pool:
         pending = {}
         try:
-            for group in groups:
+            for group in (required, diagnostic):
                 position = 0
                 while True:
                     with admission:
@@ -886,6 +916,22 @@ def _candidate_copy(staging: Path, trial: Path, metadata: dict) -> None:
     _copy_tree(staging / "input" / "poc", trial / "input" / "poc")
 
 
+def _single_guard_fired_on_normal(result: dict) -> bool:
+    # A subsequent crash remains the trial's rejection reason and may affect
+    # ERM destination ranking. It cannot undo a proved normal guard activation.
+    for case in result.get("observations", ()):
+        if case.get("scope") != "normal" or case.get("status") != "rejected":
+            continue
+        if case.get("reason") == "normal_repair_fired":
+            return True  # Already checked by _candidate_verdict.
+        candidate = case.get("candidate")
+        if isinstance(candidate, dict) and candidate.get("outcome") == "crash":
+            valid, fired = _check_branch_evidence(candidate.get("branches"), candidate.get("patch_hits"))
+            if valid and fired:
+                return True
+    return False
+
+
 def _single_guard_never_fired(result: dict) -> bool:
     """True when a Single trial rejected a target case without ever firing.
 
@@ -979,15 +1025,10 @@ def select(args) -> int:
         trial_records = []
         rows = concrete["rows"]
         original_started = monotonic()
-        with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            originals = list(pool.map(
-                lambda row: _observe_original(staging, execution_metadata, row, scratch / "original"), rows))
+        originals = _reobserve_originals(staging, execution_metadata, rows, scratch / "original", args.workers)
         original_elapsed = max(0.0, monotonic() - original_started)
         evaluation_timeout = (args.evaluation_timeout if args.evaluation_timeout is not None
                               else _evaluation_budget(original_elapsed, observation_timeout))
-        if not any(original["target_crash"] for original in originals):
-            raise SelectionError("concrete run has no reproduced target crash; "
-                                 "selection requires target evidence")
         original_proof = _original_proof(rows, originals)
         evidence = {"schema_version": 2, "acceptance_policy": _ACCEPTANCE_POLICY,
                     "location": metadata["location_text"], "target": target,
@@ -1041,9 +1082,7 @@ def select(args) -> int:
                 except (RuntimeError, OSError, ValueError) as error:
                     result = {"status": "rejected", "reason": "trial-observation-invalid",
                               "detail": str(error)}
-            if any(case.get("scope") == "normal" and case.get("status") == "rejected"
-                   and case.get("reason") == "normal_repair_fired"
-                   for case in result.get("observations", ())):
+            if _single_guard_fired_on_normal(result):
                 site_rejected = True
                 record["setup"].update(rejection_scope="site",
                                        skipped_destinations=len(metadata["destinations"]) - index - 1)

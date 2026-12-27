@@ -89,6 +89,28 @@ def test_cached_execution_rechecks_replaced_manifest_before_launch(runner):
         runner.test_with_cached(1, admitted.predicates[1], "input")
 
 
+@pytest.mark.parametrize('changed', ['original', 'artifact', 'sidecar', 'plan', 'manifest'])
+def test_warm_launch_rejects_replaced_identity(runner, monkeypatch, changed):
+    _child(runner, monkeypatch)
+    assert runner.test_with_cached(1, 'p0', 'input')[1].br_selection == [0]
+    work = Path(runner.dir)
+    if changed == 'manifest':
+        _write_manifest(work, observation={
+            'schema_version': 1, 'count': 1, 'plan_sha256': 'a' * 64, 'plan_crc32': 19})
+    elif changed == 'plan':
+        (work / 'observation-plan.json').write_text('{}')
+    else:
+        path = {'original': Path(runner.original_binary()), 'artifact': Path(runner.cached_binary()),
+                'sidecar': Path(runner.cached_binary() + '.brobs.json')}[changed]
+        other = work / 'replacement'
+        other.write_bytes(b'x' * path.stat().st_size)
+        os.utime(other, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns))
+        other.replace(path)
+    with pytest.raises(ValueError):
+        runner.test_with_cached(1, 'p0', 'input')
+    assert (work / 'executions').read_text() == 'one\n'
+
+
 def test_cached_admission_rejects_artifact_binding_mismatch(runner):
     sidecar = Path(runner.cached_binary() + ".brobs.json")
     data = json.loads(sidecar.read_text())

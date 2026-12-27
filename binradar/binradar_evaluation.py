@@ -348,7 +348,7 @@ def main():
             workdir, minimizer_dir, probe_result, testcase_dirs, env,
             patches=survived)
         minimizer.load_testcases()
-        logger.info(f"[MINIMIZER] Loaded {len(minimizer.testcases)} unique testcases")
+        logger.info(f"[MINIMIZER] Loaded {len(minimizer.seen_hashes)} unique testcases")
 
         # 3. Concrete verifier (on the filtered patches only) runs concurrently
         runner = binradar_verifier.BinRadarQemuRunner.from_env(workdir, env)
@@ -368,7 +368,7 @@ def main():
         binradar_minimizer.run_minimizer_and_verifier(
             minimizer, verifier, minimizer_result_file)
         logger.info(f"[MINIMIZER] Minimized {len(os.listdir(minimizer.minimized_dir))} testcases")
-        verifier_testcases = len(verifier.testcases)
+        verifier_testcases = verifier.dispatched_count
         logger.info(f"[VERIFIER] Verified with {verifier_testcases} testcases")
         if verifier_testcases == 0:
             logger.warning(

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 import argparse
 from bisect import bisect_right
+from contextlib import ExitStack
 import enum
 import hashlib
+from itertools import chain
 import json
 import multiprocessing
 import os
@@ -68,8 +70,8 @@ from .binradar_taosc_predicates import (
 `.brcached` with every Taosc predicate.  It probes the original binary to
 establish the POC fault, runs the behavioral filter through `.brcached`
 (with `.brpatched` fallback when no cache exists or a cached observation is
-unusable), writes `filter.sbsv`, then rebuilds the artifacts from the
-compact survivor set.  The verification pipeline therefore starts with only
+unusable), writes `filter.sbsv`, then compacts the manifest and rebuilds
+only a changed static table. The verification pipeline therefore starts with only
 POC-surviving candidates and has no separate FILTER phase.
 
 Usage:
@@ -334,7 +336,7 @@ def build_cached_artifact(
     binradar_env["BRCACHE_STACK_SIZE"] = str(stack_size)
     try:
         metadata = build_cached_binary(
-            workdir, configdir, binradar_env, family, allocator)
+            workdir, configdir, binradar_env, family, allocator, persist_metadata=False)
     except RuntimeError as e:
         print(f"Error building cached binary: {e}")
         exit(1)
@@ -1652,8 +1654,7 @@ def prepare_patch(
             binradar_env["BRPATCHED_CWE805_SITE"] = "direct-jump"
         print(f"Using CWE-805 direct call-site patch at "
               f"{binradar_env['PATCH_LOC']} (candidate id 1)")
-        build_cached_artifact(
-            workdir, configdir, binradar_env, family, allocator, [])
+        _remove_cached_artifact(workdir, binradar_env)
         return
 
     if family == PredicateFamily.TAOSC_SPECIALIZED:
@@ -1678,8 +1679,7 @@ def prepare_patch(
             publish_artifact_observations(brpatched_binary, original_binary)
             binradar_env["TOTAL_PATCHES"] = "1"
             print(f"Using existing brpatched binary at {brpatched_binary} to extract trampoline info.")
-            build_cached_artifact(
-                workdir, configdir, binradar_env, family, allocator, [])
+            _remove_cached_artifact(workdir, binradar_env)
             return
         # No prebuilt binary and no predicates: build the artifacts with
         # zero candidates (TOTAL_PATCHES=0); binradar.py handles the
@@ -1690,6 +1690,14 @@ def prepare_patch(
               f"brpatched binary in {workdir}; building with zero "
               f"candidate patches")
 
+    shutil.copy(paths.BRPATCH_SOURCE, workdir / "brpatch.c")
+    _prepare_table(configdir, workdir, binradar_env, predicates, survivors, reuse_bootstrap=False)
+
+
+def _prepare_table(configdir: Path, workdir: Path, binradar_env: Dict[str, str],
+                   predicates: binradar_taosc_predicates.SetupPredicates,
+                   survivors: Optional[List[int]], *, reuse_bootstrap: bool) -> None:
+    family, allocator = predicates.family, predicates.allocator
     predicate_records = predicates.records
     if not predicate_records:
         print(f"Warning: no ERM predicates in {workdir}; "
@@ -1702,7 +1710,7 @@ def prepare_patch(
         patch_records = []
         for new_id, patch_id in enumerate(survivors, start=1):
             record = predicate_records[patch_id - 1]
-            patch_records.append(PredicateRecord(
+            patch_records.append(record if new_id == patch_id else PredicateRecord(
                 new_id, record.source_line, record.source_text, record.parsed))
         print(f"[filter] selected {len(patch_records)} of "
               f"{len(predicate_records)} predicates")
@@ -1710,7 +1718,24 @@ def prepare_patch(
     binradar_env["TAOSC_TOTAL_PATCHES"] = str(len(predicate_records))
     binradar_env["FILTER_TOTAL_PATCHES"] = str(len(patch_records))
 
-    # Get patch destination
+    # The static table embeds only the first 30 ids. The cached runtime
+    # selects its descriptor at launch and contains no predicate table.
+    selected = patch_records[:30]
+    binradar_env["TOTAL_PATCHES"] = str(len(selected))
+    if not reuse_bootstrap or selected != predicate_records[:30]:
+        _build_static_table(workdir, binradar_env, family, allocator, selected)
+    if reuse_bootstrap and len(selected) > 1:
+        write_runtime_predicates(workdir / RUNTIME_MANIFEST_NAME, family, patch_records,
+                                 observation=load_observation_binding(workdir))
+    else:
+        build_cached_artifact(workdir, configdir, binradar_env, family, allocator,
+                              selected, survived=patch_records)
+
+
+def _build_static_table(workdir: Path, binradar_env: Dict[str, str], family: PredicateFamily,
+                        allocator: Optional[AllocatorTrace], selected: List[PredicateRecord]) -> None:
+    original_binary = workdir / f"{binradar_env['BINARY']}.orig"
+    brpatched_binary = workdir / f"{binradar_env['BINARY']}.brpatched"
     destinations_file = workdir / "patch-destination"
     if not destinations_file.exists():
         destinations_file_original = workdir / "destinations"
@@ -1730,21 +1755,8 @@ def prepare_patch(
     if dest is None:
         print(f"Error: no destination found in {destinations_file}")
         exit(1)
-    # Generate brpatches.inc
-    # Runtime patch IDs are compact and start at 1.  Each selected record
-    # retains the original predicate source line for traceability.
-    # The compiled candidates are capped at the top 30 filter survivors
-    # (keeps the binaries small); brpatches.sbsv still exports every
-    # survivor past the cap.
-    selected_patch_records = patch_records[:30]
-    print(f"Targeting top {len(selected_patch_records)} of "
-          f"{len(patch_records)} filter survivor(s)")
-    patch_cnt = len(selected_patch_records)
-    binradar_env["TOTAL_PATCHES"] = str(patch_cnt)
-    brpatch_source = workdir / "brpatch.c"
-    shutil.copy(paths.BRPATCH_SOURCE, brpatch_source)
-    brpatches_inc = workdir / "brpatches.inc"
-    _emit_brpatches_inc(brpatches_inc, selected_patch_records)
+    print(f"Targeting top {len(selected)} of {binradar_env['FILTER_TOTAL_PATCHES']} filter survivor(s)")
+    _emit_brpatches_inc(workdir / "brpatches.inc", selected)
     patch_addr = binradar_env["PATCH_LOC"]
     metadata_path = workdir / f"{binradar_env['BINARY']}.brpatched.json"
     compile_defines = [f"-DTAOSC_DEST={dest}"]
@@ -1752,16 +1764,6 @@ def prepare_patch(
     patch_action = "if dest(state)@brpatch goto"
     if family == PredicateFamily.CWE805_ERM:
         assert allocator is not None
-        spec, use_plt = cwe805_instrumentation(
-            workdir, original_binary, allocator, patch_addr,
-            patch_action, "brpatch")
-        compile_defines.append("-DBRPATCH_CWE805")
-        compile_defines.append(f"-DBRPATCH_ALLOC_{allocator.kind.upper()}")
-        if use_plt:
-            compile_defines.append("-DBRPATCH_CWE805_PLT")
-    elif family == PredicateFamily.CWE805_DIRECT:
-        assert allocator is not None
-        patch_action = f"if jnz({E9_MEM0_ACCESS},{dest})@brpatch goto"
         spec, use_plt = cwe805_instrumentation(
             workdir, original_binary, allocator, patch_addr,
             patch_action, "brpatch")
@@ -1782,23 +1784,33 @@ def prepare_patch(
     else:
         print(f"Patch compiled successfully")
 
-    # Patch the original binary.  The JSON-metadata and final-binary e9tool
-    # commands use one identical ordered instrumentation specification
-    # (plan §6.3): generic ERM patches the single PATCH_LOC site; CWE-805
-    # ERM and direct builds add allocator hooks before the patch site.
     metadata = _build_e9_and_extract_metadata(
         workdir, original_binary, metadata_path, brpatched_binary,
-        patch_addr, spec,
-        allocator=allocator if family in (PredicateFamily.CWE805_ERM, PredicateFamily.CWE805_DIRECT) else None,
+        patch_addr, spec, allocator=allocator,
         use_plt=use_plt, patch_action=patch_action, plugin_name="brpatch",
     )
     binradar_utils.set_e9_metadata(
         binradar_env, "brpatched",
         metadata.exclude_ranges_str(), metadata.relocated_calls_str())
     publish_artifact_observations(brpatched_binary, original_binary)
-    build_cached_artifact(
-        workdir, configdir, binradar_env, family, allocator,
-        selected_patch_records, survived=patch_records)
+
+
+def _bootstrap_versions(workdir: Path, binary: str, cached: bool) -> dict:
+    """Detect changes across the PoC run, never import artifacts from another setup."""
+    from .native_exec import file_version
+
+    names = [f"{binary}.orig", "patch-destination", "brpatch.c", "brpatches.inc",
+             "brobs_plan.inc", "br-observation.h"]
+    if cached:
+        names.extend(("brpatch-cached.c", RUNTIME_MANIFEST_NAME))
+    for suffix in ("brpatched", "brcached") if cached else ("brpatched",):
+        names.extend(f"{binary}.{suffix}{ext}" for ext in ("", ".json", ".e9map.json", ".brobs.json"))
+    versions = {name: file_version((workdir / name).stat()) for name in names}
+    for name in ("observation-plan.json", "stack-size"):
+        path = workdir / name
+        if path.exists():
+            versions[name] = file_version(path.stat())
+    return versions
 
 
 def _validate_setup_timeouts(env: Dict[str, str]) -> None:
@@ -2039,6 +2051,40 @@ def _setup_filter_decision(
     return True, ""
 
 
+def _setup_match_suffix(remaining, previous, current):
+    """Transfer first differences only through identical pre-branch states.
+
+    Each pending candidate disagreed with the last valid representative at a
+    known index. Before that index it necessarily chose the old branch. At
+    that index we know its actual branch (including traps), but nothing later.
+    """
+    common = 0
+    fork = None
+    for old, new in zip(previous, current):
+        if not old.same_inputs(new):
+            break
+        if old.branch != new.branch:
+            fork = old.branch, new.branch
+            break
+        common += 1
+    if not common and fork is None:
+        return list(reversed(remaining)), 0
+
+    eligible = []
+    for patch_id in reversed(remaining):
+        index, actual = remaining[patch_id]
+        if index < common:
+            continue  # Same mismatch, so this candidate needs its own run later.
+        if fork is not None:
+            if index > common:
+                remaining[patch_id] = common, fork[0]
+                continue
+            if actual != fork[1]:
+                continue
+        eligible.append(patch_id)
+    return eligible, common + int(fork is not None)
+
+
 def run_setup_filter(
     configdir: Path,
     workdir: Path,
@@ -2125,112 +2171,77 @@ def run_setup_filter(
         for patch_id in all_ids:
             decisions[patch_id] = run_individual(patch_id)
     else:
-        remaining = all_ids.copy()
-        first_branches: Optional[Dict[int, int]] = {}
+        # Reverse insertion makes popitem() take the first pending source id
+        # without shifting a list on every unusable execution.
+        remaining = dict.fromkeys(reversed(all_ids))
+        previous = ()
         match_pool = None
-        match_workers = 0
-        if (family == PredicateFamily.GENERIC_ERM
-                and len(all_ids) >= 10_000):
-            binradar_taosc_predicates.precompile_generic_predicates(
-                cached_predicates)
-            match_workers = min(8, os.cpu_count() or 1)
-            match_pool = multiprocessing.get_context("fork").Pool(
-                match_workers,
-                initializer=(binradar_taosc_predicates
-                             .initialize_predicate_match_worker),
-                initargs=(cached_predicates,))
-            print(f"[filter] [parallel-match] [workers {match_workers}]")
-        while remaining:
-            representative = remaining.pop(0)
-            print(f"[filter] [cache-run] [patch {representative}]")
-            result, cached = runner.test_with_cached(
-                representative, cached_predicates[representative], str(poc))
-            if result is None or cached is None:
-                decisions[representative] = run_individual(representative)
-                continue
-            observed = cached.br_selection
-            environments = binradar_verifier.prepare_generic_environments(
-                cached.snapshots)
-            try:
-                evaluated = binradar_verifier.evaluate_cached_predicate(
-                    cached_predicates[representative], cached.snapshots,
-                    environments)
-            except (IndexError, ValueError):
-                evaluated = None
-            if evaluated is None or evaluated != observed:
-                print(f"Warning: setup cached branch mismatch for patch "
-                      f"{representative}; using individual execution")
-                decisions[representative] = run_individual(representative)
-                continue
+        match_workers = (min(8, os.cpu_count() or 1) if family == PredicateFamily.GENERIC_ERM
+                         and len(all_ids) >= 10_000 else 0)
+        with ExitStack() as resources:
+            while remaining:
+                representative, _ = remaining.popitem()
+                print(f"[filter] [cache-run] [patch {representative}]")
+                result, cached = runner.test_with_cached(
+                    representative, cached_predicates[representative], str(poc))
+                if result is None or cached is None:
+                    decisions[representative] = run_individual(representative)
+                    continue
+                observed = cached.br_selection
+                environments = binradar_verifier.prepare_generic_environments(cached.snapshots)
+                try:
+                    evaluated = binradar_verifier.evaluate_cached_predicate(
+                        cached_predicates[representative], cached.snapshots, environments)
+                except (IndexError, ValueError):
+                    evaluated = None
+                if evaluated != observed:
+                    print(f"Warning: setup cached branch mismatch for patch "
+                          f"{representative}; using individual execution")
+                    decisions[representative] = run_individual(representative)
+                    continue
 
-            if observed and first_branches is not None:
-                known_first = first_branches.get(representative)
-                if known_first is not None and known_first != observed[0]:
-                    print("Warning: setup first-hit state changed; disabling "
-                          "branch-signature cache")
-                    first_branches = None
+                decision = _setup_filter_decision(
+                    representative, result, binradar_verifier.BinRadarPatchResult(representative, observed),
+                    probe.fault_addr)
+                decisions[representative] = decision
+                if not remaining:
+                    break
+                eligible, start_index = _setup_match_suffix(remaining, previous, cached.snapshots)
+                previous = cached.snapshots
+                if start_index == len(observed):
+                    for patch_id in eligible:
+                        decisions[patch_id] = decision
+                        del remaining[patch_id]
+                    continue
+                if not eligible:
+                    continue
+
+                match = binradar_taosc_predicates.match_cached_predicate_ids
+                if match_workers > 1 and len(eligible) >= match_workers * 32:
+                    if match_pool is None:
+                        binradar_taosc_predicates.precompile_generic_predicates(cached_predicates)
+                        match_pool = resources.enter_context(multiprocessing.get_context("fork").Pool(
+                            match_workers, initializer=binradar_taosc_predicates.initialize_predicate_match_worker,
+                            initargs=(cached_predicates,)))
+                        print(f"[filter] [parallel-match] [workers {match_workers}]")
+                    chunk = (len(eligible) + match_workers - 1) // match_workers
+                    tasks = [(eligible[offset:offset + chunk], cached.snapshots, observed, environments, start_index)
+                             for offset in range(0, len(eligible), chunk)]
+                    proofs = chain.from_iterable(match_pool.map(match, tasks))
+                    del tasks  # Do not pin this capture through later serial rounds.
                 else:
-                    first_branches[representative] = observed[0]
-
-            equivalent = [representative]
-            matched = set()
-            eligible = []
-            start_index = 0
-            if observed and first_branches is not None:
-                start_index = 1
-                for patch_id in remaining:
-                    try:
-                        first_branch = first_branches.get(patch_id)
-                        if first_branch is None:
-                            environment = (environments[0]
-                                           if environments else None)
-                            first_branch = binradar_verifier.evaluate_cached_branch(
-                                cached_predicates[patch_id],
-                                cached.snapshots[0], environment)
-                            first_branches[patch_id] = first_branch
-                    except (IndexError, ValueError):
-                        continue
-                    if first_branch == observed[0]:
-                        eligible.append(patch_id)
-            else:
-                eligible = remaining
-
-            if match_pool is not None and len(eligible) >= match_workers * 32:
-                chunk_size = (len(eligible) + match_workers - 1) // match_workers
-                tasks = [
-                    (eligible[offset:offset + chunk_size], cached.snapshots,
-                     observed, environments, start_index)
-                    for offset in range(0, len(eligible), chunk_size)
-                ]
-                for worker_matches in match_pool.map(
-                        binradar_taosc_predicates.match_cached_predicate_ids,
-                        tasks):
-                    matched.update(worker_matches)
-            else:
-                for patch_id in eligible:
-                    try:
-                        matches = binradar_verifier.cached_predicate_matches(
-                            cached_predicates[patch_id], cached.snapshots,
-                            observed, environments, start_index)
-                    except (IndexError, ValueError):
-                        matches = False
-                    if matches:
-                        matched.add(patch_id)
-            equivalent.extend(
-                patch_id for patch_id in remaining if patch_id in matched)
-            remaining = [
-                patch_id for patch_id in remaining if patch_id not in matched
-            ]
-            decision = _setup_filter_decision(
-                representative, result,
-                binradar_verifier.BinRadarPatchResult(
-                    representative, observed),
-                probe.fault_addr)
-            for patch_id in equivalent:
-                decisions[patch_id] = decision
-        if match_pool is not None:
-            match_pool.close()
-            match_pool.join()
+                    proofs = match((eligible, cached.snapshots, observed, environments, start_index),
+                                   cached_predicates)
+                for patch_id, proof in zip(eligible, proofs, strict=True):
+                    if proof[0] == len(observed):
+                        decisions[patch_id] = decision
+                        del remaining[patch_id]
+                    elif proof[0] < 0:
+                        # A gap is not a mismatch witness. Retry the next group
+                        # from its first hit, never infer from a partial proof.
+                        previous = ()
+                    else:
+                        remaining[patch_id] = proof
 
     results = [
         (record.source_line, decisions[record.runtime_id][0],
@@ -2276,10 +2287,19 @@ def cmd_setup(configdir: Path, workdir: Path):
     # remains persisted evidence, not an intermediate input to this invocation.
     (workdir / "filter.sbsv").unlink(missing_ok=True)
     prepare_patch(configdir, workdir, binradar_env, predicates)
+    erm = predicates.family in (PredicateFamily.GENERIC_ERM, PredicateFamily.CWE805_ERM)
+    if erm:
+        binary = binradar_env["BINARY"]
+        cached = len(predicates.records) > 1
+        bootstrap = _bootstrap_versions(workdir, binary, cached)
     survivors = run_setup_filter(configdir, workdir, binradar_env, predicates)
 
-    if predicates.family in (PredicateFamily.GENERIC_ERM, PredicateFamily.CWE805_ERM):
-        prepare_patch(configdir, workdir, binradar_env, predicates, survivors)
+    if erm:
+        if bootstrap != _bootstrap_versions(workdir, binary, cached):
+            raise RuntimeError("setup artifacts changed during filtering; rerun setup")
+        # Filtering is a stable subsequence: equal length implies identical ids.
+        if len(survivors) != len(predicates.records):
+            _prepare_table(configdir, workdir, binradar_env, predicates, survivors, reuse_bootstrap=True)
     else:
         # Direct and specialized singleton artifacts have no predicate table
         # to rebuild; the persisted count alone hides a rejected candidate.

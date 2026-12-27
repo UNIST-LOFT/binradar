@@ -551,7 +551,7 @@ def test_verifier_fails_closed_on_original_only_stream(tmp_path, patches, with_h
         verifier.run_verification_streaming(str(path))
     assert not (tmp_path / "run" / "verifier.br").exists()
     assert verifier.verdicts == {}
-    assert verifier.testcases == []
+    assert verifier.dispatched_count == 0
 
 
 @pytest.mark.parametrize("artifact", ["original", "patched", "cached"])
@@ -726,7 +726,7 @@ def test_slow_input_yields_and_ingests_new_input_between_turns(
                      + [(case, patch) for case in middle for patch in (1, 2, 3)]
                      + [("0_input", 2), ("0_input", 3)])
     assert verifier.total_evidences == {1: 3, 2: 3, 3: 3}
-    assert len(verifier.testcases) == 3
+    assert verifier.dispatched_count == 3
     assert any("[yield]" in line for line in logs)
     assert any("[resume]" in line for line in logs)
     assert any("[admitted 3] [dispatched 3] [completed 3] [pending 0] "
@@ -935,12 +935,12 @@ def test_scan_defers_recent_files_while_producers_alive(tmp_path):
 
     # While producers run, a file younger than min_file_age is deferred.
     minimizer.scan_testcases(producers_alive=True)
-    assert len(minimizer.testcases) == 0
+    assert len(minimizer.seen_hashes) == 0
     assert len(minimizer.pending) == 0
 
     # The final scan (producers done) skips the age guard.
     minimizer.scan_testcases(producers_alive=False)
-    assert len(minimizer.testcases) == 1
+    assert len(minimizer.seen_hashes) == 1
     assert len(minimizer.pending) == 1
 
     # Already-seen files are not queued twice.
@@ -990,10 +990,10 @@ def test_vanished_file_is_retried_while_producers_alive(tmp_path):
             __import__("glob").glob = real_glob
 
     remove_between_glob_and_open()
-    assert len(minimizer.testcases) == 0
+    assert len(minimizer.seen_hashes) == 0
     # The file is gone; a later scan finds nothing and does not crash.
     minimizer.scan_testcases(producers_alive=False)
-    assert len(minimizer.testcases) == 0
+    assert len(minimizer.seen_hashes) == 0
 
 
 def test_standalone_processes_all_without_age_guard(tmp_path, stub_runner_env):
@@ -1004,7 +1004,7 @@ def test_standalone_processes_all_without_age_guard(tmp_path, stub_runner_env):
     minimizer = _make_minimizer(tmp_path, [str(testcases)], min_file_age=60.0)
 
     minimizer.load_testcases()
-    assert len(minimizer.testcases) == 2
+    assert len(minimizer.seen_hashes) == 2
     minimizer.run_testcases()
 
     assert len(stub_runner_env.calls) == 2
@@ -1232,6 +1232,12 @@ def test_dedup_across_dirs(tmp_path, stub_runner_env):
     minimizer.load_testcases()
     minimizer.run_testcases()
     assert len(stub_runner_env.calls) == 1
+    # A later publication must not replay already processed bytes, even
+    # after the snapshot itself is no longer in the pending queue.
+    _publish(d2 / "later.dat", b"same")
+    _publish(d2 / "x.dat", b"new")
+    minimizer.scan_testcases()
+    assert [case.data for case in minimizer.pending] == [b"new"]
 
 
 def test_partial_publication_names_are_ignored(tmp_path):
@@ -1338,7 +1344,7 @@ def test_streaming_minimizer_and_verifier(tmp_path, stub_runner_env):
     assert len(os.listdir(minimizer.minimized_dir)) == 5
     assert "[minimizer] [done]" in (run_dir / "minimizer.sbsv").read_text()
     # The verifier consumed the streamed rows and verified patch 1.
-    assert len(verifier.testcases) == 5
+    assert verifier.dispatched_count == 5
     assert _verifier_result(run_dir).patches[1].verified
 
 

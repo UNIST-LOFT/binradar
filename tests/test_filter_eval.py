@@ -330,6 +330,27 @@ def test_observation_source_and_guarded_trap_vectors():
         predicate_to_patch_str("valid(o64)")
 
 
+def test_cached_matching_skips_only_the_proven_prefix_and_stops_at_divergence():
+    import pytest
+    api = binradar_taosc_predicates
+    for descriptor, clamps in [('>o0p5', ()), ('c5o0Gp0', ((0, 0),))]:
+        predicate = api.parse_predicate_descriptor(descriptor)
+        states = [api.CachedSnapshot(0, 0, tuple(ZERO_ENV), clamps,
+                                     observation_values=(9,), observation_status=(code,))
+                  for code in (0, 1, 0)]
+        expected = api.evaluate_cached_predicate(predicate, states)
+        assert expected[1] == 2
+        expected[0] ^= 1
+        assert not api.cached_predicate_matches(predicate, states, expected)
+        assert api.cached_predicate_matches(predicate, states, expected, start_index=1)
+        assert api.cached_predicate_matches(predicate, states, expected, start_index=3)
+        states[-1] = api.CachedSnapshot(0, 0, tuple(ZERO_ENV), clamps)
+        expected[1] = 0
+        assert not api.cached_predicate_matches(predicate, states, expected, start_index=1)
+        with pytest.raises(ValueError, match='bound plan'):
+            api.cached_predicate_matches(predicate, states, expected, start_index=2)
+
+
 def test_observation_cwe_same_clamp_and_guarded_trap():
     api = binradar_taosc_predicates
     parse = api.parse_predicate_descriptor

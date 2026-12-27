@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 
 import os
-import sys
 import glob
-import subprocess
 import tempfile
 import shutil
 import hashlib
@@ -17,7 +15,7 @@ import threading
 import queue
 import fcntl
 
-from typing import List, Dict, Set, Tuple, Any, Optional, Sequence
+from typing import List, Dict, Set, Tuple, Optional, Sequence
 
 from . import binradar_utils
 from . import binradar_verifier
@@ -27,35 +25,18 @@ from .binradar_input_features import BaselineFeatureCollector
 from .binradar_input_schedule import InputScore, NoveltyScorer
 from .native_exec import safe_input_suffix
 
+
 class TestcaseInfo:
-    hash: str
-    data: bytes
-    filename: str
-    is_crash: bool
-    patch_hit_cnt: int
-    patch_func_hit_cnt: int
-    stacktrace: List[Tuple[int, str]]
-    fault_addr: Optional[Tuple[int, str]]
-    def __init__(self, data: bytes, filename: str, *,
-                 representative: bool = False):
+    """One immutable input snapshot, owned by the queue until processing."""
+
+    __slots__ = ("data", "filename", "representative", "discovery_sequence", "hash")
+
+    def __init__(self, data: bytes, filename: str, *, representative: bool = False):
         self.data = data
         self.filename = filename
         self.representative = representative
         self.discovery_sequence = 0
-        self.hash = self.compute_hash(data)
-        self.is_crash = False
-        self.patch_hit_cnt = 0
-        self.patch_func_hit_cnt = 0
-        self.stacktrace = []
-        self.fault_addr = None
-    
-    def __hash__(self):
-        return hash(self.hash)
-    
-    def __eq__(self, other):
-        if not isinstance(other, TestcaseInfo):
-            return False
-        return self.hash == other.hash
+        self.hash = hashlib.sha256(data).hexdigest()
 
     def __lt__(self, other):
         # The identity-bound representative is observed before producer
@@ -63,24 +44,6 @@ class TestcaseInfo:
         return ((not self.representative, self.filename, self.discovery_sequence)
                 < (not other.representative, other.filename, other.discovery_sequence))
     
-    def compute_hash(self, data: bytes) -> str:
-        hasher = hashlib.sha256()
-        hasher.update(data)
-        return hasher.hexdigest()
-
-"""
-Minimize testcases
-Filter out same testcases based on hash, 
-and run them to get more info (patch hit count, stacktrace, etc).
-Currently, we just run them one by one, which is not very efficient.
-Plus, we only check if they hit the patch or not, without doing any actual minimization.
-
-In streaming mode (producer_threads given to run_testcases), testcase files are
-discovered incrementally while the producer phases (fuzzolic/directed/fuzzer)
-still run. Producers publish final filenames atomically; temporary
-``*.binradar-part`` files are ignored. The age guard remains a conservative
-delay for unknown/external writers, not the publication protocol.
-"""
 
 
 class _MinimizerCancelled(Exception):
@@ -98,7 +61,7 @@ class BinRadarMinimizer:
     minimized_dir: str
     testcases_dirs: List[str]
     files: Dict[str, Tuple[int, int, int, int]]
-    testcases: Set[TestcaseInfo]
+    seen_hashes: Set[str]
     pending: List[TestcaseInfo]
     min_file_age: float
     config: Dict[str, str]
@@ -132,12 +95,11 @@ class BinRadarMinimizer:
         os.makedirs(self.minimized_dir, exist_ok=True)
         self.testcases_dirs = testcases_dirs
         self.files = {}
-        self.testcases = set()
+        self.seen_hashes = set()
         self.pending = list()
         self.min_file_age = min_file_age
         self.config = config
         self.probe_result = probe_result
-        self.representative: Optional[TestcaseInfo] = None
         if self.baseline is binradar_config.ConcreteBaseline.ORIGINAL:
             # Selection requires the representative's exact bytes, but producer
             # queues are mutable (AFL trims in place). Snapshot it now and
@@ -146,9 +108,9 @@ class BinRadarMinimizer:
             if poc.is_symlink() or not poc.is_file():
                 raise RuntimeError(
                     f"original-only identity requires a regular file: {poc}")
-            self.representative = TestcaseInfo(
-                poc.read_bytes(), str(poc), representative=True)
-            self._enqueue(self.representative)
+            representative = TestcaseInfo(poc.read_bytes(), str(poc), representative=True)
+            self.representative_hash = representative.hash
+            self._enqueue(representative)
         self.start_time = time.time()
         self.log_file = os.path.join(run_dir, "minimizer.sbsv")
         with open(self.log_file, "a+", encoding="utf-8") as f:
@@ -191,12 +153,11 @@ class BinRadarMinimizer:
                 if (testcase_file.endswith(".binradar-part")
                         or os.path.basename(testcase_file) == "README.txt"):
                     continue
-                if producers_alive and self._recently_modified(testcase_file):
-                    continue
                 try:
                     path_stat = os.stat(testcase_file)
-                    path_version = self._file_version(path_stat)
-                    if self.files.get(testcase_file) == path_version:
+                    if self.files.get(testcase_file) == self._file_version(path_stat):
+                        continue
+                    if producers_alive and time.time() - path_stat.st_mtime < self.min_file_age:
                         continue
                     with open(testcase_file, "rb") as f:
                         data = f.read()
@@ -212,27 +173,15 @@ class BinRadarMinimizer:
                 self._enqueue(TestcaseInfo(data, testcase_file))
 
     def _enqueue(self, testcase: TestcaseInfo) -> None:
-        if testcase not in self.testcases:
-            testcase.discovery_sequence = len(self.testcases)
-            self.testcases.add(testcase)
+        if testcase.hash not in self.seen_hashes:
+            testcase.discovery_sequence = len(self.seen_hashes)
+            self.seen_hashes.add(testcase.hash)
             heapq.heappush(self.pending, testcase)
 
     @staticmethod
     def _file_version(stat: os.stat_result) -> Tuple[int, int, int, int]:
         return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
 
-    def _recently_modified(self, path: str) -> bool:
-        """Conservatively defer a recently changed external final file.
-
-        BinRadar's own producers use atomic publication; this guard covers
-        unknown writers while producer phases are still active.
-        """
-        try:
-            stat = os.stat(path)
-        except OSError:
-            return True
-        return (time.time() - stat.st_mtime) < self.min_file_age
-    
     def run_testcases(self,
                       producer_threads: Optional[List[threading.Thread]] = None,
                       producer_exc_queue: Optional["queue.Queue[BaseException]"] = None,
@@ -259,9 +208,7 @@ class BinRadarMinimizer:
         runner = binradar_verifier.BinRadarQemuRunner.from_env(self.work_dir, self.config)
         if self.baseline is binradar_config.ConcreteBaseline.ORIGINAL:
             self._record_original_identity(runner)
-            if (self.representative is not None
-                    and self.representative.hash
-                    != self._original_execution_identity["poc"]["sha256"]):
+            if self.representative_hash != self._original_execution_identity["poc"]["sha256"]:
                 raise RuntimeError(
                     "original-only representative bytes changed before observation")
         deadline = (time.monotonic() + timeout
@@ -385,7 +332,7 @@ class BinRadarMinimizer:
 
         check()
         testcase = heapq.heappop(self.pending)
-        self.log(f"[testcase] [try] [id {id}] / {len(self.testcases)}: [file {testcase.filename}]")
+        self.log(f"[testcase] [try] [id {id}] / {len(self.seen_hashes)}: [file {testcase.filename}]")
         with open(current_testcase, "wb") as stream:
             stream.write(testcase.data)
         if self.baseline is binradar_config.ConcreteBaseline.ORIGINAL:
