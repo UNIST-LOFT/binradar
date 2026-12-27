@@ -684,13 +684,17 @@ def _run_c_runtime_test(tmp_path):
     return result.stdout
 
 
-def test_c_runtime_parity():
+@pytest.mark.parametrize("with_observations", [False, True], ids=["empty-plan", "observations"])
+def test_c_runtime_parity(with_observations):
     """C dest()/jnz() and the Python mirror agree on every CWE-119 vector."""
     import tempfile
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         _build_brpatches_inc(tmp_path)
+        if with_observations:
+            (tmp_path / "brobs_plan.inc").write_bytes(
+                (ROOT / "tests/fixtures/brobs/brobs_plan.inc").read_bytes())
         output = _run_c_runtime_test(tmp_path)
 
     results = {}
@@ -1377,13 +1381,19 @@ int main(int argc, char **argv) {
     assert guest_branches == py_branches == [0, 0, 1]
 
 
-def test_plt_realloc_lifetime_boundaries(tmp_path):
+@pytest.mark.parametrize("with_observations", [False, True], ids=["empty-plan", "observations"])
+def test_plt_realloc_lifetime_boundaries(tmp_path, with_observations):
     executable = tmp_path / "cwe805-lifetimes"
+    if with_observations:
+        plan_include = "-Itests/fixtures/brobs"
+    else:
+        _write_empty_observation_plan(tmp_path)
+        plan_include = f"-I{tmp_path}"
     command = ["cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
                "-Wno-unused-function", "-Wno-unused-parameter",
                "-Wno-missing-field-initializers", "-Wno-implicit-fallthrough",
                "-DBRPATCH_CWE805", "-DBRPATCH_ALLOC_MALLOC", "-DBRPATCH_CWE805_PLT",
-               "-Iutils/e9patch/examples", "-Itests/fixtures/brobs",
+               "-Iutils/e9patch/examples", plan_include,
                "tests/test_cwe805_plt_lifetimes.c", "-o", str(executable)]
     compiled = subprocess.run(command, cwd=ROOT, capture_output=True, timeout=15)
     assert compiled.returncode == 0, compiled.stderr

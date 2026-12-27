@@ -40,6 +40,13 @@ struct brobs_call {
 	uint32_t site, kind;
 	uint8_t invalid;
 };
+/* Protected by brobs_mutex, like the table. Every recorded lifetime change
+ * invalidates lookup windows and the ERM projection. */
+static uint64_t brobs_heap_generation = 1;
+struct brobs_live_cache {
+	uint64_t generation, begin, end;
+	struct brobs_object *object;
+};
 static struct brobs_object brobs_objects[BROBS_OBJECT_CAPACITY];
 static uint32_t brobs_buckets[BROBS_OBJECT_CAPACITY];
 static uint32_t brobs_object_count, brobs_retired_head, brobs_retired_tail;
@@ -71,6 +78,42 @@ static struct brobs_object *brobs_exact(uint64_t begin)
 		if (object->begin == begin) return object;
 	}
 	return NULL;
+}
+
+/* Caller holds brobs_mutex. Exact bases always take priority, even inside a
+ * cached interval. A scanned hit is reusable only up to the nearest earlier
+ * live interval: crossing that boundary can change the first containing
+ * object without changing the heap. Misses cache the corresponding gap. */
+static struct brobs_object *brobs_live_containing(uint64_t address,
+                                                struct brobs_live_cache *cache)
+{
+	if (address < brobs_live_min || address >= brobs_live_max)
+		return NULL;
+	struct brobs_object *exact = brobs_exact(address);
+	if (exact && exact->state == 1 && exact->size > 0)
+		return exact;
+	if (cache->generation == brobs_heap_generation
+	    && address >= cache->begin && address < cache->end)
+		return cache->object;
+	uint64_t begin = brobs_live_min, end = brobs_live_max;
+	struct brobs_object *found = NULL;
+	for (uint32_t i = 0; i < brobs_object_count; ++i) {
+		struct brobs_object *object = &brobs_objects[i];
+		if (object->state != 1 || !object->size) continue;
+		const uint64_t limit = object->begin + object->size;
+		if (address < object->begin) {
+			if (object->begin < end) end = object->begin;
+		} else if (address >= limit) {
+			if (limit > begin) begin = limit;
+		} else {
+			if (object->begin > begin) begin = object->begin;
+			if (limit < end) end = limit;
+			found = object;
+			break;
+		}
+	}
+	*cache = (struct brobs_live_cache){brobs_heap_generation, begin, end, found};
+	return found;
 }
 
 static void brobs_unretire(struct brobs_object *object)
@@ -126,10 +169,12 @@ static void brobs_retire(uint64_t begin)
 	struct brobs_object *object = brobs_exact(begin);
 	if (!object) return;
 	if (object->state == 3) {
+		++brobs_heap_generation;
 		object->state = 2; /* Already queued, now genuinely proved freed. */
 		return;
 	}
 	if (object->state != 1) return;
+	++brobs_heap_generation;
 	object->state = 2;
 	uint32_t link = (uint32_t)(object - brobs_objects) + 1;
 	object->retired_prev = brobs_retired_tail;
@@ -151,6 +196,7 @@ static void brobs_forget_realloc(uint64_t begin)
 
 static void brobs_note_live_object(struct brobs_object *object)
 {
+	++brobs_heap_generation;
 	const uint32_t link = (uint32_t)(object - brobs_objects) + 1;
 	brobs_recent[brobs_recent_head++ & 255u] = link;
 	if (object->begin < brobs_live_min)
@@ -537,17 +583,46 @@ static int brobs_add(uint64_t base, int64_t offset, uint64_t *out)
 
 static struct brobs_object *brobs_containing(uint64_t address)
 {
+	static struct brobs_live_cache cache;
+	/* Lifetime extents include the one-past address for OOB evidence.
+	 * Keep an inclusive last address so UINT64_MAX is representable. */
+	static struct {
+		uint64_t generation, begin, last;
+		struct brobs_object *object;
+	} retired_cache;
 	struct brobs_object *exact = brobs_exact(address);
 	if (exact && (exact->state == 1 || exact->state == 3)) return exact;
-	struct brobs_object *retired = exact && exact->state ? exact : NULL;
+	/* A live split/reused allocation always supersedes cached tombstones. */
+	struct brobs_object *live = brobs_live_containing(address, &cache);
+	if (live) return live;
+	if (retired_cache.generation == brobs_heap_generation
+	    && address >= retired_cache.begin && address <= retired_cache.last)
+		return retired_cache.object;
+
+	uint64_t begin = 0, last = UINT64_MAX;
+	struct brobs_object *retired = NULL;
 	for (unsigned i = 0; i < brobs_object_count; ++i) {
 		struct brobs_object *object = &brobs_objects[i];
-		if (!object->state || address < object->begin || address - object->begin > object->extent)
-			continue;
-		/* Live reused/split allocations supersede old overlapping tombstones. */
-		if (object->state == 1 && address - object->begin < object->size) return object;
-		retired = object;
+		if (!object->state) continue;
+		if (address < object->begin) {
+			if (object->begin - 1 < last) last = object->begin - 1;
+		} else if (address - object->begin > object->extent) {
+			/* This end is below address, so adding one cannot wrap. */
+			uint64_t after = object->begin + object->extent + 1;
+			if (after > begin) begin = after;
+		} else {
+			if (object->begin > begin) begin = object->begin;
+			uint64_t end = object->begin + object->extent;
+			if (end < last) last = end;
+			retired = object;
+		}
 	}
+	/* No extent changes membership inside this window. Preserve the last
+	 * matching lifetime, or a genuine miss, without another table scan. */
+	retired_cache.generation = brobs_heap_generation;
+	retired_cache.begin = begin;
+	retired_cache.last = last;
+	retired_cache.object = retired;
 	return retired;
 }
 

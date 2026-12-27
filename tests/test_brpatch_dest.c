@@ -195,8 +195,38 @@ static int check_direct_zero_action(void)
 	return 0;
 }
 
+static int check_neutral_observation_skip(void)
+{
+#if BROBS_COUNT > 0
+	brobs_init();
+	if (!brobs_channel_live) return 1;
+	uint8_t globals[128] = {7};
+	struct STATE state = {.rip = (uintptr_t)globals + BROBS_PATCH_LOCATION};
+	const uint64_t pending = 0x123456789abcdef0ULL;
+	uint64_t observed = 0;
+	int logs[2];
+	if (pipe(logs) < 0) return 2;
+	patch_fd = logs[1];
+	env_patch_id = 0;
+	if (write(brobs_pipe[1], &pending, sizeof(pending)) != sizeof(pending)) return 3;
+	if (dest(&state) != NULL) return 4;
+	if (read(brobs_pipe[0], &observed, sizeof(observed)) != sizeof(observed)
+	    || observed != pending) return 5;
+	close(logs[1]);
+	char row[128] = {0};
+	const char *expected = "[patch] [id 0] [br 0] [v 0]\n";
+	if (read(logs[0], row, sizeof(row) - 1) != (ssize_t)strlen(expected)
+	    || strcmp(row, expected)) return 6;
+	close(logs[0]);
+	patch_fd = -1;
+#endif
+	return 0;
+}
+
 int main(void)
 {
+	if (check_neutral_observation_skip())
+		return 92;
 	if (check_composite_predicates())
 		return 90;
 	if (check_direct_zero_action())

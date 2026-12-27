@@ -431,22 +431,9 @@ static uint8_t next;
 
 #ifdef BRPATCH_CWE805_PLT
 static uint32_t cwe805_sync_gen;
-
-static struct brobs_object *cwe805_live_containing(uint64_t address)
-{
-	if (address < brobs_live_min || address >= brobs_live_max)
-		return NULL;
-	struct brobs_object *exact = brobs_exact(address);
-	if (exact && exact->state == 1 && exact->size > 0)
-		return exact;
-	for (uint32_t i = 0; i < brobs_object_count; ++i) {
-		struct brobs_object *obj = &brobs_objects[i];
-		if (obj->state == 1 && address >= obj->begin
-		    && address - obj->begin < obj->size)
-			return obj;
-	}
-	return NULL;
-}
+static uint64_t cwe805_projection_generation;
+static uint32_t cwe805_projection_objects[16];
+static struct brobs_live_cache cwe805_register_cache[16];
 
 /* Deterministically project the live PLT-tracked heap table into buffers[256]
  * before ERM predicate evaluation and BRCH v4 capture: first any live object
@@ -454,6 +441,22 @@ static struct brobs_object *cwe805_live_containing(uint64_t address)
 static void cwe805_sync_live_buffers(const struct STATE *state)
 {
 	brobs_lock();
+	int64_t regs[16];
+	uint32_t objects[16];
+	state_to_env(state, regs);
+	int unchanged = cwe805_projection_generation == brobs_heap_generation;
+	for (unsigned k = 0; k < 16; ++k) {
+		struct brobs_object *object = brobs_live_containing((uint64_t)regs[k],
+		                                                   &cwe805_register_cache[k]);
+		objects[k] = object ? (uint32_t)(object - brobs_objects) + 1 : 0;
+		if (objects[k] != cwe805_projection_objects[k]) unchanged = 0;
+	}
+	if (unchanged) {
+		mutex_unlock(&brobs_mutex);
+		return;
+	}
+	memcpy(cwe805_projection_objects, objects, sizeof(objects));
+	cwe805_projection_generation = brobs_heap_generation;
 	memset(buffers, 0, sizeof(buffers));
 	uint32_t gen = ++cwe805_sync_gen;
 	if (gen == 0) {
@@ -462,26 +465,10 @@ static void cwe805_sync_live_buffers(const struct STATE *state)
 		gen = ++cwe805_sync_gen;
 	}
 	unsigned out_n = 0;
-	int64_t regs[16];
-	state_to_env(state, regs);
-	uint64_t seen_ptrs[16];
-	unsigned seen_n = 0;
-	for (unsigned k = 0; k < 16 && out_n < 256; ++k) {
-		const uint64_t ptr = (uint64_t)regs[k];
-		if (ptr < brobs_live_min || ptr >= brobs_live_max)
-			continue;
-		int dup = 0;
-		for (unsigned j = 0; j < seen_n; ++j) {
-			if (seen_ptrs[j] == ptr) {
-				dup = 1;
-				break;
-			}
-		}
-		if (dup)
-			continue;
-		seen_ptrs[seen_n++] = ptr;
-		struct brobs_object *obj = cwe805_live_containing(ptr);
-		if (obj && obj->sync_gen != gen) {
+	for (unsigned k = 0; k < 16; ++k) {
+		if (!objects[k]) continue;
+		struct brobs_object *obj = &brobs_objects[objects[k] - 1];
+		if (obj->sync_gen != gen) {
 			obj->sync_gen = gen;
 			buffers[out_n++] = (struct clamp){obj->begin, obj->begin + obj->size};
 		}
@@ -509,13 +496,16 @@ static void cwe805_sync_live_buffers(const struct STATE *state)
 
 static int cwe805_plt_access_in_bounds(uint64_t address, uint64_t access_size)
 {
+	static struct brobs_live_cache cache;
 	int ok = 0;
 	brobs_lock();
 	if (address >= brobs_live_min && address < brobs_live_max) {
-		const struct brobs_object *exact = brobs_exact(address);
-		if (exact && exact->state == 1 && access_size <= exact->size) {
+		const struct brobs_object *object = brobs_live_containing(address, &cache);
+		if (object && access_size <= object->size - (address - object->begin)) {
 			ok = 1;
-		} else {
+		} else if (object) {
+			/* First-containing bounds may be too small while a later
+			 * overlapping object still fits the complete access. */
 			for (uint32_t i = 0; i < brobs_object_count; ++i) {
 				const struct brobs_object *obj = &brobs_objects[i];
 				if (obj->state == 1 && address >= obj->begin
@@ -525,6 +515,10 @@ static int cwe805_plt_access_in_bounds(uint64_t address, uint64_t access_size)
 					break;
 				}
 			}
+		} else if (!access_size) {
+			/* Preserve exact zero-size queries; jnz skips empty accesses. */
+			const struct brobs_object *exact = brobs_exact(address);
+			ok = exact && exact->state == 1;
 		}
 	}
 	mutex_unlock(&brobs_mutex);
@@ -797,12 +791,17 @@ const void *dest(const struct STATE *state)
 	int invalid = 0;
 	struct br_predicate predicate;
 	get_patch_pred(patch_id, &predicate);
-	struct brobs_capture observations;
-	brobs_capture(state, &observations);
+	struct brobs_capture captured;
+	const struct brobs_capture *observations = NULL;
+	/* The static runtime has no snapshot channel. Neutral hits only log. */
+	if (predicate.kind != BR_PRED_FALSE) {
+		brobs_capture(state, &captured);
+		observations = &captured;
 #ifdef BRPATCH_CWE805_PLT
-	cwe805_sync_live_buffers(state);
+		cwe805_sync_live_buffers(state);
 #endif
-	const int branch_taken = evaluate_predicate(state, &predicate, &observations, &invalid);
+	}
+	const int branch_taken = evaluate_predicate(state, &predicate, observations, &invalid);
 	log_patch(patch_id, branch_taken, v);
 	return repair_action(branch_taken, (const void *)TAOSC_DEST);
 }

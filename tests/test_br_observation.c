@@ -531,6 +531,54 @@ static int check_churn(void)
 	return 0;
 }
 
+/* Unused p0 state must not even drain the observation channel. A queued
+ * partial predecessor is otherwise drained by every real memory probe. */
+static int check_neutral_observation_skip(const struct STATE *state)
+{
+	int logs[2];
+	CHECK(pipe(logs) == 0);
+	const int saved_patch_fd = patch_fd;
+	patch_fd = logs[1];
+	selected_invalid = 0;
+	compile_selected_descriptor("p0");
+	for (unsigned truncated = 0; truncated < 2; ++truncated) {
+		int capture[2];
+		cache_fd = -1;
+		cache_truncated = truncated;
+		if (truncated) {
+			CHECK(pipe(capture) == 0);
+			cache_fd = capture[1];
+		}
+		const uint64_t pending = 0x123456789abcdef0ULL;
+		uint64_t observed = 0;
+		CHECK(write(brobs_pipe[1], &pending, sizeof(pending)) == sizeof(pending));
+		CHECK(dest(state) == NULL);
+		CHECK(read(brobs_pipe[0], &observed, sizeof(observed)) == sizeof(observed));
+		CHECK(observed == pending);
+		if (truncated) {
+			close(capture[1]);
+			uint8_t extra;
+			CHECK(read(capture[0], &extra, 1) == 0);
+			close(capture[0]);
+		}
+	}
+	cache_fd = -1;
+	cache_truncated = 0;
+	/* Re-enabled capture must obtain real state rather than stale/no data. */
+	CHECK(check_descriptor(state, "p0", 0, BR_OBS_OK) == 0);
+	close(logs[1]);
+	char rows[256] = {0};
+	const char *expected =
+		"[patch] [id 1] [br 0] [v 0]\n"
+		"[patch] [id 1] [br 0] [v 0]\n"
+		"[patch] [id 1] [br 0] [v 0]\n";
+	CHECK(read(logs[0], rows, sizeof(rows) - 1) == (ssize_t)strlen(expected));
+	CHECK(strcmp(rows, expected) == 0);
+	close(logs[0]);
+	patch_fd = saved_patch_fd;
+	return 0;
+}
+
 int main(void)
 {
 	init(0, NULL, fixture_env);
@@ -563,6 +611,7 @@ int main(void)
 		CHECK(capture.status[i] == BR_OBS_OK);
 		CHECK(capture.values[i] == expected[i]);
 	}
+	CHECK(check_neutral_observation_skip(&state) == 0);
 	CHECK(check_stack_reads((uintptr_t)root) == 0);
 	CHECK(check_channel_faults((uintptr_t)globals) == 0);
 	uint64_t value;

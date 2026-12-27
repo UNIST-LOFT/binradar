@@ -332,15 +332,23 @@ const void *dest(const struct STATE *state)
 		compile_selected_descriptor(encoded);
 	}
 	int invalid = selected_invalid;
-	struct brobs_capture observations;
-	brobs_capture(state, &observations);
+	struct brobs_capture captured;
+	const struct brobs_capture *observations = NULL;
+	/* A valid neutral predicate needs state only for active capture.
+	 * The supported single guest thread owns cache_truncated;
+	 * capture_snapshot still owns exhaustion and invalid markers. */
+	if (invalid || selected_predicate.kind != BR_PRED_FALSE
+	    || (cache_fd >= 0 && !cache_truncated)) {
+		brobs_capture(state, &captured);
+		observations = &captured;
 #ifdef BRPATCH_CWE805_PLT
-	cwe805_sync_live_buffers(state);
+		cwe805_sync_live_buffers(state);
 #endif
+	}
 	const int branch = invalid ? 0
-		: evaluate_predicate(state, &selected_predicate, &observations, &invalid);
+		: evaluate_predicate(state, &selected_predicate, observations, &invalid);
 
 	log_patch(selected_patch_id, branch, selected_iteration);
-	capture_snapshot(state, selected_patch_id, branch, invalid, &observations);
+	capture_snapshot(state, selected_patch_id, branch, invalid, observations);
 	return repair_action(branch, (const void *)TAOSC_DEST);
 }
