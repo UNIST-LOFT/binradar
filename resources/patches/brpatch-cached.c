@@ -153,6 +153,65 @@ static int write_all(int fd, const void *buf, size_t count)
 	return 0;
 }
 
+/* Gather one concrete record, never buffer across hits. The forkserver
+ * traces individual write payloads (not writev) for snapshot provenance.
+ * A short writev resumes at its exact byte offset using the same scalar path. */
+static int write_record_parts(const struct iovec *parts, unsigned count, size_t size)
+{
+	size_t skip = 0;
+	if (env_patch_id != MAGIC_VALUE_PATCH) {
+		ssize_t n = syscall(SYS_writev, cache_fd, parts, count);
+		if (n <= 0) return -1;
+		if ((size_t)n == size) return 0;
+		skip = n;
+	}
+	for (unsigned i = 0; i < count; ++i) {
+		size_t bytes = parts[i].iov_len;
+		if (skip >= bytes) {
+			skip -= bytes;
+			continue;
+		}
+		const uint8_t *base = parts[i].iov_base;
+		if (write_all(cache_fd, base + skip, bytes - skip) < 0) return -1;
+		skip = 0;
+	}
+	return 0;
+}
+
+#ifdef BRPATCH_CWE805
+struct brcache_entry {
+	uint32_t index;
+	uint64_t begin, end;
+} __attribute__((packed));
+_Static_assert(sizeof(struct brcache_entry) == 20, "unexpected sparse clamp layout");
+
+/* Serialized by cache_mutex. Only the clamp bytes can repeat; every record
+ * still contains a fresh header, registers, stack and complete observations. */
+static struct iovec sparse_clamps(void)
+{
+	static uint64_t generation;
+	static struct {
+		uint32_t count;
+		struct brcache_entry entries[256];
+	} sparse;
+	if (generation != cwe805_layout_generation) {
+		sparse.count = 0;
+#ifdef BRPATCH_CWE805_PLT
+		const unsigned limit = cwe805_projection_count;
+#else
+		const unsigned limit = 256;
+#endif
+		for (unsigned i = 0; i < limit; ++i) {
+			if (!buffers[i].begin && !buffers[i].end) continue;
+			sparse.entries[sparse.count++] = (struct brcache_entry){
+				i, buffers[i].begin, buffers[i].end};
+		}
+		generation = cwe805_layout_generation;
+	}
+	return (struct iovec){&sparse, sizeof(sparse.count) + sparse.count * sizeof(*sparse.entries)};
+}
+#endif
+
 static void write_marker(uint32_t patch_id, int branch, uint64_t flags)
 {
 	const struct brcache_snapshot_header header = {
@@ -190,35 +249,16 @@ static void capture_snapshot(const struct STATE *state, uint32_t patch_id,
 		return;
 	}
 
+	if (cache_hit_count >= cache_max_hits) goto truncated;
 	uint64_t record_size = sizeof(struct brcache_snapshot_header)
 		+ 16 * sizeof(uint64_t) + cache_stack_size
 		+ BROBS_STATUS_BYTES + BROBS_COUNT * sizeof(uint64_t);
 #ifdef BRPATCH_CWE805
-	/* Packed little-endian count + (index, begin, end), with no ABI padding. */
-	uint8_t sparse[sizeof(uint32_t) + 256 * 20];
-	uint32_t count = 0;
-	for (uint32_t i = 0; i < 256; i++) {
-		if (buffers[i].begin == 0 && buffers[i].end == 0)
-			continue;
-		uint8_t *entry = sparse + sizeof(uint32_t) + count * 20;
-		memcpy(entry, &i, sizeof(i));
-		memcpy(entry + 4, &buffers[i].begin, sizeof(uint64_t));
-		memcpy(entry + 12, &buffers[i].end, sizeof(uint64_t));
-		count++;
-	}
-	memcpy(sparse, &count, sizeof(count));
-	const size_t sparse_size = sizeof(count) + count * 20;
-	record_size += sparse_size;
+	struct iovec sparse = sparse_clamps();
+	record_size += sparse.iov_len;
 #endif
-	if (cache_hit_count >= cache_max_hits
-			|| record_size > cache_max_bytes -
-				(cache_captured_bytes <= cache_max_bytes
-				 ? cache_captured_bytes : cache_max_bytes)) {
-		cache_truncated = 1;
-		write_marker(patch_id, branch, flags | BRCACHE_FLAG_TRUNCATED);
-		mutex_unlock(&cache_mutex);
-		return;
-	}
+	if (cache_captured_bytes > cache_max_bytes || record_size > cache_max_bytes - cache_captured_bytes)
+		goto truncated;
 
 	const struct brcache_snapshot_header header = {
 		.magic = BRCACHE_SNAPSHOT_MAGIC,
@@ -230,35 +270,32 @@ static void capture_snapshot(const struct STATE *state, uint32_t patch_id,
 		.obs_count = BROBS_COUNT,
 		.obs_plan_crc32 = BROBS_PLAN_CRC32,
 	};
-	int64_t signed_regs[16];
-	uint64_t regs[16];
-	state_to_env(state, signed_regs);
-	memcpy(regs, signed_regs, sizeof(regs));
-
-	int failed = write_all(cache_fd, &header, sizeof(header));
+	int64_t regs[16];
+	state_to_env(state, regs);
+	const struct iovec parts[] = {
+		{(void *)&header, sizeof(header)},
 #ifdef BRPATCH_CWE805
-	if (!failed)
-		failed = write_all(cache_fd, sparse, sparse_size);
+		sparse,
 #endif
-	if (!failed)
-		failed = write_all(cache_fd, regs, sizeof(regs));
-	if (!failed)
-		failed = write_all(cache_fd, (const void *)state->rsp,
-		                   cache_stack_size);
+		{regs, sizeof(regs)},
+		{(void *)state->rsp, cache_stack_size},
 #if BROBS_COUNT > 0
-	if (!failed)
-		failed = write_all(cache_fd, observations->status, sizeof(observations->status));
-	if (!failed)
-		failed = write_all(cache_fd, observations->values, sizeof(observations->values));
-#else
-	(void)observations;
+		{(void *)observations->status, sizeof(observations->status)},
+		{(void *)observations->values, sizeof(observations->values)},
 #endif
-	if (failed) {
+	};
+	if (write_record_parts(parts, sizeof(parts) / sizeof(*parts), record_size) < 0) {
 		cache_truncated = 1;
 	} else {
 		cache_captured_bytes += record_size;
 		cache_hit_count++;
 	}
+	mutex_unlock(&cache_mutex);
+	return;
+
+truncated:
+	cache_truncated = 1;
+	write_marker(patch_id, branch, flags | BRCACHE_FLAG_TRUNCATED);
 	mutex_unlock(&cache_mutex);
 }
 
@@ -315,6 +352,7 @@ static void compile_selected_descriptor(const char *encoded)
 	if (!selected_invalid && selected_predicate.kind == BR_PRED_GENERIC)
 		selected_invalid = 1;
 #endif
+	if (!selected_invalid) br_prepare_inputs(&selected_predicate);
 	selected_initialized = 1;
 }
 
@@ -333,22 +371,13 @@ const void *dest(const struct STATE *state)
 	}
 	int invalid = selected_invalid;
 	struct brobs_capture captured;
-	const struct brobs_capture *observations = NULL;
-	/* A valid neutral predicate needs state only for active capture.
-	 * The supported single guest thread owns cache_truncated;
-	 * capture_snapshot still owns exhaustion and invalid markers. */
-	if (invalid || selected_predicate.kind != BR_PRED_FALSE
-	    || (cache_fd >= 0 && !cache_truncated)) {
-		brobs_capture(state, &captured);
-		observations = &captured;
-#ifdef BRPATCH_CWE805_PLT
-		cwe805_sync_live_buffers(state);
-#endif
-	}
+	/* The single guest thread owns capture state. The writer still emits
+	 * the first limit/invalid marker before any repair action. */
+	const int recording = cache_fd >= 0 && !cache_truncated;
 	const int branch = invalid ? 0
-		: evaluate_predicate(state, &selected_predicate, observations, &invalid);
-
+		: br_decide(state, &selected_predicate, &captured, recording, &invalid);
 	log_patch(selected_patch_id, branch, selected_iteration);
-	capture_snapshot(state, selected_patch_id, branch, invalid, observations);
+	if (recording)
+		capture_snapshot(state, selected_patch_id, branch, invalid, &captured);
 	return repair_action(branch, (const void *)TAOSC_DEST);
 }

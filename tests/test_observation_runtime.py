@@ -126,6 +126,51 @@ def test_shared_guest_capture_contract(tmp_path, cwe):
     assert result.returncode == 0, (result.stdout, result.stderr)
 
 
+def test_static_selector_switches_observation_dependencies_at_slot_63(tmp_path):
+    (tmp_path / 'brobs_plan.inc').write_text('''
+#define BROBS_COUNT 64
+#define BROBS_PATCH_LOCATION 0ull
+#define BROBS_GLOBAL_BEGIN 0ull
+#define BROBS_GLOBAL_END 128ull
+#define BROBS_STACK_SIZE 4096ull
+#define BROBS_ALLOC_SITE_COUNT 0
+static const struct brobs_slot brobs_slots[64] = {
+    [0 ... 62] = {.kind=BROBS_REG, .width=8, .root_index=0},
+    [63] = {.kind=BROBS_REG, .width=8, .root_index=15},
+};
+''')
+    expressions = ['o0 == 42', 'valid(o63) && o63 > o0', 'o0 < o63']
+    predicates._emit_brpatches_inc(tmp_path / 'brpatches.inc', [
+        predicates.PredicateRecord(i, i, text, predicates.parse_CWE805_predicate(text))
+        for i, text in enumerate(expressions, 1)])
+    source = tmp_path / 'selector.c'
+    source.write_text('''
+#define TAOSC_DEST 0x1234
+#include "brpatch.c"
+int main(void) {
+    struct STATE state = {.rax=42, .r15=43};
+    uint32_t selector[] = {0, 0};
+    patch_shm = selector;
+    env_patch_id = MAGIC_VALUE_PATCH;
+    const uint32_t ids[] = {1, 2, 2, 0, 3, 1};
+    for (unsigned i = 0; i < sizeof(ids) / sizeof(*ids); ++i) {
+        selector[0] = ids[i]; selector[1] = i + 1;
+        if (i == 2) state.r15 = 41;
+        dest(&state);
+    }
+    return 0;
+}
+''')
+    exe = tmp_path / 'selector'
+    subprocess.run(['cc', '-std=gnu11', '-O2', '-DBRPATCH_CWE805', '-DBRPATCH_ALLOC_MALLOC',
+                    '-Iutils/e9patch/examples', '-Iresources/patches', f'-I{tmp_path}', source, '-o', exe],
+                   cwd=ROOT, check=True, timeout=15)
+    result = subprocess.run([exe], check=True, capture_output=True, text=True, timeout=5)
+    assert result.stderr.splitlines() == [
+        f'[patch] [id {pid}] [br {branch}] [v {i}]'
+        for i, (pid, branch) in enumerate([(1, 0), (2, 0), (2, 1), (0, 0), (3, 1), (1, 0)], 1)]
+
+
 @pytest.fixture(scope="module", params=[False, True], ids=["fixed-image", "pie-image"])
 def runtime_artifact(tmp_path_factory, request):
     work = tmp_path_factory.mktemp("real-observation-runtime")

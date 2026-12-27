@@ -247,6 +247,65 @@ static int check_capture(int fd, const struct STATE *state)
     return 0;
 }
 
+static int check_erm_fast_paths(void)
+{
+    const uint64_t hot = 0x7600000000ULL;
+    const void *repair = (const void *)TAOSC_DEST;
+    uint64_t pointer = hot + 127;
+    struct STATE state = {.rax = hot, .rbx = 128, .rsp = (uintptr_t)&pointer,
+                          .rip = BROBS_PATCH_LOCATION};
+    patch_fd = cache_fd = -1;
+    selected_invalid = 0;
+    entry(0, 128, 0); leave(hot);
+    compile_selected_descriptor("c1p0");
+    CHECK(dest(&state) == NULL);
+    /* A warmed register walk must not reacquire the heap/observation mutex. */
+    brobs_lock();
+    for (unsigned i = 1; i < 128; ++i) {
+        state.rax = hot + i;
+        CHECK(dest(&state) == NULL);
+    }
+    mutex_unlock(&brobs_mutex);
+    state.rax = hot + 128;
+    CHECK(dest(&state) == repair);
+    state.rax = hot + 100;
+    entry(2, hot, 32);
+    CHECK(dest(&state) == repair); /* pending realloc is not live */
+    leave(0);
+    CHECK(dest(&state) == NULL);   /* failed realloc restored the old bounds */
+    entry(2, hot, 32); leave(hot);
+    CHECK(dest(&state) == repair);
+    entry(3, hot, 0);
+    entry(0, 128, 0); leave(hot);
+    CHECK(dest(&state) == NULL);
+
+    /* The hot object falls out of the bounded tail. Only a matching register
+     * brings it back; a pointer read from the stack is not a PLT witness. */
+    for (unsigned i = 0; i < 270; ++i) {
+        entry(0, 16, 0); leave(hot + 4096 + 32 * i);
+    }
+    state.rax = 0;
+    cache_stack_size = sizeof(pointer);
+    compile_selected_descriptor("c1s64i0");
+    CHECK(dest(&state) == repair);
+    state.r15 = hot;
+    CHECK(dest(&state) == NULL);
+    state.r15 = 0;
+    CHECK(dest(&state) == repair);
+    compile_selected_descriptor("c4p1q1");
+    CHECK(dest(&state) == repair);
+    state.r15 = hot;
+    CHECK(dest(&state) == NULL); /* exact fit */
+    compile_selected_descriptor("c2p1q1");
+    CHECK(dest(&state) == repair);
+    state.rbx--;
+    CHECK(dest(&state) == NULL);
+    state.r15 = 0;
+    CHECK(dest(&state) == repair);
+    cache_stack_size = 0;
+    return 0;
+}
+
 static int check_cached_destination(void)
 {
     const uint64_t object = (uintptr_t)arena;
@@ -261,6 +320,8 @@ static int check_cached_destination(void)
     cache_fd = -1;
     CHECK(dest(&state) == NULL); /* No fd: still emit the neutral branch row. */
 
+    const uint64_t other = 0x7800000000ULL;
+    entry(0, 16, 0); leave(other);
     entry(0, 32, 0); leave(object);
     CHECK(pipe(capture) == 0);
     cache_fd = capture[1];
@@ -268,6 +329,16 @@ static int check_cached_destination(void)
     CHECK(dest(&state) == NULL); /* Active p0 must capture current live bounds. */
     CHECK(check_capture(capture[0], &state) == 0);
 
+    /* Active nonneutral hits must carry the full current projection even
+     * when only the register selection, not the heap generation, changes. */
+    compile_selected_descriptor("c1p0");
+    const uint64_t positions[] = {object + 31, other + 1, other + 2, object + 2};
+    for (unsigned i = 0; i < sizeof(positions) / sizeof(*positions); ++i) {
+        state.rax = positions[i];
+        CHECK(dest(&state) == NULL);
+        CHECK(check_capture(capture[0], &state) == 0);
+    }
+    compile_selected_descriptor("p0");
     cache_max_hits = cache_hit_count;
     entry(3, object, 0);
     CHECK(dest(&state) == NULL); /* First exhaustion still emits its marker. */
@@ -308,6 +379,10 @@ static int check_cached_destination(void)
     ssize_t length = read(logs[0], actual, sizeof(actual) - 1);
     close(logs[0]);
     const char *expected =
+        "[patch] [id 7] [br 0] [v 3]\n"
+        "[patch] [id 7] [br 0] [v 3]\n"
+        "[patch] [id 7] [br 0] [v 3]\n"
+        "[patch] [id 7] [br 0] [v 3]\n"
         "[patch] [id 7] [br 0] [v 3]\n"
         "[patch] [id 7] [br 0] [v 3]\n"
         "[patch] [id 7] [br 0] [v 3]\n"
@@ -447,6 +522,7 @@ int main(void)
 #if BROBS_COUNT > 0
     if (!result) result = check_observation_lookup_cache();
 #endif
+    if (!result) result = check_erm_fast_paths();
     if (!result) result = check_cached_destination();
     if (!result) result = check_retired_slot_reuse();
     return result;

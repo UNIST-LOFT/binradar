@@ -1380,6 +1380,27 @@ int main(int argc, char **argv) {
         r"\[patch\] \[id (\d+)\] \[br (\d+)\] \[v (\d+)\]", res_p.stderr)]
     assert guest_branches == py_branches == [0, 0, 1]
 
+    # The selected pointer guard must make the same decisions while capturing,
+    # on the first truncation marker, and after free with the sink disabled.
+    from binradar import binradar_verifier as verifier
+    with brch_file.open('wb') as stream, (erm_dir / 'branches.rle').open('w+b') as rle:
+        os.ftruncate(rle.fileno(), verifier.PATCH_RLE_MAP_BYTES)
+        selected = subprocess.run([str(cached_bin), 'e'], env={
+            **env_clean, 'PATCH_ID': '1', 'TAOSC_PRED': 'c1p5', 'PATCH_RLE_FD': str(rle.fileno()),
+            'PATCH_CACHED_FD': str(stream.fileno()), 'BRCACHE_STACK_SIZE': '64',
+            'BRCACHE_MAX_HITS': '1'}, pass_fds=(stream.fileno(), rle.fileno()), capture_output=True, timeout=5)
+        assert selected.returncode == 128
+        assert verifier.read_patch_rle_file(rle) == [(1, 0, 0, 2), (1, 1, 0, 1)]
+    raw = brch_file.read_bytes()
+    header = binradar_taosc_predicates.CACHED_SNAPSHOT_HEADER
+    assert header.unpack(raw[-header.size:])[2:6] == (1, 0, 0, 3 | (8 if with_observations else 0))
+    before_limit, error = binradar_taosc_predicates.parse_cached_snapshots(
+        raw[:-header.size], expected_observation_count=len(snaps[0].observation_status),
+        expected_observation_plan_crc32=snaps[0].observation_plan_crc32)
+    assert error is None and len(before_limit) == 1
+    assert before_limit[0].branch == binradar_taosc_predicates.evaluate_cached_branch(pred_parsed, before_limit[0]) == 0
+    assert before_limit[0].observation_values == snaps[0].observation_values
+
 
 @pytest.mark.parametrize("with_observations", [False, True], ids=["empty-plan", "observations"])
 def test_plt_direct_cached_traversal(tmp_path, with_observations):

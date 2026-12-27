@@ -579,6 +579,48 @@ static int check_neutral_observation_skip(const struct STATE *state)
 	return 0;
 }
 
+static int check_decision_observations(struct STATE *state, struct fixture_node *root)
+{
+	const int saved_patch_fd = patch_fd;
+	patch_fd = cache_fd = -1;
+	const uint64_t pending = 0x123456789abcdef0ULL;
+	uint64_t received = 0;
+	/* Only register-backed slots 0 and 13 are needed. An unrelated kernel
+	 * probe would drain the queued word, even if the decision looked right. */
+	CHECK(write(brobs_pipe[1], &pending, sizeof(pending)) == sizeof(pending));
+#ifdef BRPATCH_CWE805
+	compile_selected_descriptor("c3AV13c5o0Go13");
+	CHECK(dest(state) == NULL);
+	state->rax = 0;
+	CHECK(dest(state) == (const void *)TAOSC_DEST);
+#else
+	compile_selected_descriptor("AV13>o13o0");
+	CHECK(dest(state) == (const void *)TAOSC_DEST);
+	state->rax = 1;
+	CHECK(dest(state) == (const void *)TAOSC_DEST);
+	state->rbx = 0;
+	CHECK(dest(state) == NULL);
+	state->rbx = -1;
+#endif
+	state->rax = -1;
+	CHECK(read(brobs_pipe[0], &received, sizeof(received)) == sizeof(received));
+	CHECK(received == pending);
+	/* Even after truncation, requested payloads come from this hit. */
+	cache_truncated = 1;
+#ifdef BRPATCH_CWE805
+	compile_selected_descriptor("c3AV2c5o2!u42");
+#else
+	compile_selected_descriptor("AV2=o2p42");
+#endif
+	CHECK(dest(state) == (const void *)TAOSC_DEST);
+	root->value = 43;
+	CHECK(dest(state) == NULL);
+	root->value = 42;
+	cache_truncated = 0;
+	patch_fd = saved_patch_fd;
+	return 0;
+}
+
 int main(void)
 {
 	init(0, NULL, fixture_env);
@@ -612,6 +654,7 @@ int main(void)
 		CHECK(capture.values[i] == expected[i]);
 	}
 	CHECK(check_neutral_observation_skip(&state) == 0);
+	CHECK(check_decision_observations(&state, root) == 0);
 	CHECK(check_stack_reads((uintptr_t)root) == 0);
 	CHECK(check_channel_faults((uintptr_t)globals) == 0);
 	uint64_t value;
@@ -631,6 +674,7 @@ int main(void)
 	CHECK(check_descriptor(&state, "c3Oc4o0q2c5o0Gu724", 2, BR_OBS_OK) == 0);
 	CHECK(check_descriptor(&state, "c3Oc5o0Gu724c4o0q2", 0, BR_OBS_OK) == 0);
 	buffers[255] = (struct clamp){10, 34};
+	cwe805_buffers_changed();
 	CHECK(check_descriptor(&state, "c4o8q2", 0, BR_OBS_OK) == 0);
 	CHECK(check_descriptor(&state, "c2o8q2", 1, BR_OBS_OK) == 0);
 	struct br_predicate emitted;
@@ -640,10 +684,13 @@ int main(void)
 	CHECK(CWE805_branch_taken(&state, &emitted, &capture) == 1);
 	state.rdx = 0;
 	buffers[255] = (struct clamp){10, 20};
+	cwe805_buffers_changed();
 	CHECK(CWE805_branch_taken(&state, &emitted, &capture) == 1);
 	buffers[254] = (struct clamp){100, 200};
+	cwe805_buffers_changed();
 	CHECK(check_descriptor(&state, "c3Ac1o7c2o8q1", 1, BR_OBS_OK) == 0);
 	buffers[255].end = 100;
+	cwe805_buffers_changed();
 	CHECK(check_descriptor(&state, "c3Ac1o7c2o8q1", 0, BR_OBS_OK) == 0);
 	/* !valid(o2) || (o2 >= s->rdx): a valid value must reach the comparison. */
 	get_patch_pred(2, &emitted);

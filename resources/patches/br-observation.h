@@ -806,18 +806,30 @@ static int brobs_slot_value(const struct STATE *state, uint64_t bias,
 	return BR_OBS_OK;
 }
 
-static void brobs_capture(const struct STATE *state, struct brobs_capture *capture)
+#define BROBS_ALL (UINT64_MAX >> (64 - BROBS_COUNT))
+
+/* A partial view is private to one decision, never a BRCH payload. Keep
+ * ascending plan order and the same checked reads for every requested slot. */
+static void brobs_capture_mask(const struct STATE *state, struct brobs_capture *capture,
+                               uint64_t mask)
 {
 	brobs_lock();
-	memset(capture, 0, sizeof(*capture));
+	memset(capture->status, mask == BROBS_ALL ? 0 : BR_OBS_UNMAPPED, sizeof(capture->status));
 	uint64_t bias = (uint64_t)state->rip - BROBS_PATCH_LOCATION;
-	for (unsigned i = 0; i < BROBS_COUNT; ++i) {
+	while (mask) {
+		unsigned i = __builtin_ctzll(mask);
+		mask &= mask - 1;
 		uint64_t value = 0;
 		int status = brobs_slot_value(state, bias, &brobs_slots[i], &value);
 		capture->status[i] = status;
-		if (!status) capture->values[i] = value;
+		capture->values[i] = status ? 0 : value;
 	}
 	mutex_unlock(&brobs_mutex);
+}
+
+static void brobs_capture(const struct STATE *state, struct brobs_capture *capture)
+{
+	brobs_capture_mask(state, capture, BROBS_ALL);
 }
 #else
 /* Empty plans compile out even the calls, not just their implementation. */

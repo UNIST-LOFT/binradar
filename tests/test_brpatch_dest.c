@@ -43,6 +43,7 @@ static void set_clamps(const uint64_t clamps[][2], int count)
 		buffers[i].end = clamps[i][1];
 	}
 	next = (uint8_t)count;
+	cwe805_buffers_changed();
 }
 
 /* Run one dest() scenario and print the result. */
@@ -130,12 +131,14 @@ static int check_composite_predicates(void)
 	memset(buffers, 0, sizeof(buffers));
 	buffers[0] = (struct clamp){100, 110};
 	buffers[1] = (struct clamp){300, 400};
+	cwe805_buffers_changed();
 	if (parse_predicate("c3Ac1p0c2p1q1", &pred, nodes, BR_MAX_NODES) < 0
 	    || CWE805_branch_taken(&state, &pred, NULL) != 1)
 		return 1; /* Different clamps must not satisfy separate operands. */
 	state.rax = 150;
 	state.rbx = 0x2000000000000000ULL;
 	buffers[255] = (struct clamp){100, 200};
+	cwe805_buffers_changed();
 	if (parse_predicate("c3Oc1p0c2p1q8", &pred, nodes, BR_MAX_NODES) < 0
 	    || CWE805_branch_taken(&state, &pred, NULL) != 0)
 		return 2; /* First true stops before overflow, including lower clamps. */
@@ -154,6 +157,32 @@ static int check_composite_predicates(void)
 	if (parse_predicate("p0", &pred, nodes, BR_MAX_NODES) < 0
 	    || pred.kind != BR_PRED_FALSE)
 		return 6;
+	return 0;
+}
+
+static int check_size_layout(void)
+{
+	struct br_node nodes[4];
+	struct br_predicate pred;
+	struct STATE state = {.rax = 0};
+	const uint64_t wrapped[][2] = {{UINT64_MAX - 3, 4}};
+	set_clamps(wrapped, 1);
+	if (parse_predicate("c4p0q1", &pred, nodes, 4) || CWE805_branch_taken(&state, &pred, NULL) != 1)
+		return 1; /* Nonempty required even at size zero. */
+	state.rax = 7;
+	if (parse_predicate("c2p0q1", &pred, nodes, 4) || CWE805_branch_taken(&state, &pred, NULL) != 0)
+		return 2; /* Strict size uses unsigned subtraction. */
+	state.rax = 8;
+	if (CWE805_branch_taken(&state, &pred, NULL) != 1) return 3;
+	trace = 1;
+	set_size(32, 0);
+	set_base(0x4000);
+	if (CWE805_branch_taken(&state, &pred, NULL) != 0) return 4;
+	for (unsigned i = 0; i < 256; ++i) {
+		set_size(4, 0);
+		set_base(0x5000);
+	}
+	if (CWE805_branch_taken(&state, &pred, NULL) != 1) return 5;
 	return 0;
 }
 
@@ -231,6 +260,8 @@ int main(void)
 		return 90;
 	if (check_direct_zero_action())
 		return 91;
+	if (check_size_layout())
+		return 93;
 	/* Shared scenario vectors (keep in sync with the Python test). */
 	static const int64_t regs0[16] = {0};
 	static const int64_t regs_ptr_inside[16] = {0x1000};

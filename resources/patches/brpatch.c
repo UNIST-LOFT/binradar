@@ -186,13 +186,14 @@ static int64_t shift_right(int64_t value, int64_t amount)
 
 static void state_to_env(const struct STATE *state, int64_t env[16])
 {
-	const int64_t values[] = {
-		state->rax, state->rbx, state->rcx, state->rdx,
-		state->rsi, state->rdi, state->rsp, state->rbp,
-		state->r8, state->r9, state->r10, state->r11,
-		state->r12, state->r13, state->r14, state->r15,
-	};
-	memcpy(env, values, sizeof(values));
+	env[0] = state->rax;  env[1] = state->rbx;
+	env[2] = state->rcx;  env[3] = state->rdx;
+	env[4] = state->rsi;  env[5] = state->rdi;
+	env[6] = state->rsp;  env[7] = state->rbp;
+	env[8] = state->r8;   env[9] = state->r9;
+	env[10] = state->r10; env[11] = state->r11;
+	env[12] = state->r12; env[13] = state->r13;
+	env[14] = state->r14; env[15] = state->r15;
 }
 
 /* Shared immutable execution ABI, also emitted by binradar_setup.py. */
@@ -217,7 +218,35 @@ struct br_predicate {
 	const struct br_node *nodes;
 	uint16_t count, root;
 	uint32_t stack_bytes;
+	/* Derived locally on selection, not part of the descriptor or BRCH. */
+	uint64_t observation_mask;
+	uint8_t clamp_independent, pointer_register; /* register index + 1, or zero */
 };
+
+static void br_prepare_inputs(struct br_predicate *pred)
+{
+	if (!pred->nodes || !pred->count || pred->count > BR_MAX_NODES || pred->root >= pred->count)
+		return;
+#ifdef BRPATCH_CWE805_PLT
+	const struct br_node *root = &pred->nodes[pred->root];
+	if (pred->kind == BR_PRED_CWE805 && root->op == 'P'
+	    && root->cell_kind == BR_CELL_REGISTER && root->cell_index < 16)
+		pred->pointer_register = root->cell_index + 1;
+#endif
+#if BROBS_COUNT > 0
+	pred->clamp_independent = 1;
+	for (unsigned i = 0; i < pred->count; ++i) {
+		const struct br_node *node = &pred->nodes[i];
+		if (node->op == 'P' || node->op == 'S') pred->clamp_independent = 0;
+		if (node->op == 'C' && node->observation < BROBS_COUNT)
+			pred->observation_mask |= UINT64_C(1) << node->observation;
+		if ((node->op == 'V' || node->op == 'I' || node->op == 'o'
+		     || node->cell_kind == BR_CELL_OBSERVATION) && node->cell_index < BROBS_COUNT)
+			pred->observation_mask |= UINT64_C(1) << node->cell_index;
+	}
+#endif
+}
+
 struct br_parser {
 	const char *cursor;
 	struct br_node *nodes;
@@ -574,11 +603,20 @@ struct clamp {
 
 static struct clamp buffers[256];
 static uint8_t next;
+/* The projected table can change when registers move even if the heap did
+ * not. Both derived views (predicate summaries and sparse BRCH) key on it. */
+static uint64_t cwe805_layout_generation = 1;
+
+static void cwe805_buffers_changed(void)
+{
+	++cwe805_layout_generation;
+}
 
 #ifdef BRPATCH_CWE805_PLT
 static uint32_t cwe805_sync_gen;
 static uint64_t cwe805_projection_generation;
 static uint32_t cwe805_projection_objects[16];
+static unsigned cwe805_projection_count;
 static struct brobs_live_cache cwe805_register_cache[16];
 /* Only positive full-access evidence is reusable here: unlike observation
  * lookup, the direct guard accepts any containing live object. Publish copied
@@ -610,7 +648,6 @@ static void cwe805_sync_live_buffers(const struct STATE *state)
 	}
 	memcpy(cwe805_projection_objects, objects, sizeof(objects));
 	cwe805_projection_generation = brobs_heap_generation;
-	memset(buffers, 0, sizeof(buffers));
 	uint32_t gen = ++cwe805_sync_gen;
 	if (gen == 0) {
 		for (uint32_t i = 0; i < brobs_object_count; ++i)
@@ -644,6 +681,10 @@ static void cwe805_sync_live_buffers(const struct STATE *state)
 			buffers[out_n++] = (struct clamp){obj->begin, obj->begin + obj->size};
 		}
 	}
+	if (out_n < cwe805_projection_count)
+		memset(buffers + out_n, 0, (cwe805_projection_count - out_n) * sizeof(*buffers));
+	cwe805_projection_count = out_n;
+	cwe805_buffers_changed();
 	mutex_unlock(&brobs_mutex);
 }
 
@@ -717,30 +758,24 @@ void set_base(uint64_t rax)
 	if (trace == 1) {
 		buffers[next].begin = rax;
 		buffers[next++].end += rax;
+		cwe805_buffers_changed();
 	}
 }
 
+void set_size(uint64_t rdi, uint64_t rsi)
+{
+	if (trace != 1) return;
 #ifdef BRPATCH_ALLOC_MALLOC
-void set_size(uint64_t rdi, uint64_t rsi)
-{
 	(void)rsi;
-	if (trace == 1)
-		buffers[next].end = rdi;
-}
+	buffers[next].end = rdi;
 #elif defined(BRPATCH_ALLOC_CALLOC)
-void set_size(uint64_t rdi, uint64_t rsi)
-{
-	if (trace == 1)
-		buffers[next].end = rdi * rsi;
-}
+	buffers[next].end = rdi * rsi;
 #elif defined(BRPATCH_ALLOC_REALLOC)
-void set_size(uint64_t rdi, uint64_t rsi)
-{
 	(void)rdi;
-	if (trace == 1)
-		buffers[next].end = rsi;
-}
+	buffers[next].end = rsi;
 #endif
+	cwe805_buffers_changed();
+}
 
 static uint64_t read_cell(const struct STATE *state,
                           enum br_cell_kind kind, uint16_t index)
@@ -809,6 +844,37 @@ trap:
 	return 0;
 }
 
+/* Only called for a visited pointer or size leaf. A trap precedes even
+ * the first empty clamp, so no range summary can suppress it. */
+static int br_cwe_value(const struct STATE *state, const struct br_node *node,
+                        const struct brobs_capture *observations, uint64_t *value)
+{
+	if (node->cell_kind > BR_CELL_OBSERVATION
+	    || (node->cell_kind == BR_CELL_REGISTER && node->cell_index > 15)
+	    || (node->op == 'P' && node->cell_kind != BR_CELL_REGISTER
+	        && node->cell_kind != BR_CELL_STACK64 && node->cell_kind != BR_CELL_OBSERVATION)
+	    || (node->op == 'S' && (node->cell_kind == BR_CELL_STACK64
+	        || (node->scale != 1 && node->scale != 2
+	            && node->scale != 4 && node->scale != 8))))
+		return -1;
+	if (node->cell_kind == BR_CELL_OBSERVATION) {
+		if (brobs_cell(observations, node->cell_index, 0, value)) return -1;
+	} else {
+		*value = read_cell(state, node->cell_kind, node->cell_index);
+	}
+	return node->op == 'S' && __builtin_mul_overflow(*value, node->scale, value);
+}
+
+static inline int br_cwe_matches(const struct br_node *node, uint64_t value,
+                                 const struct clamp *clamp)
+{
+	if (node->op == 'P')
+		return value >= clamp->begin && value < clamp->end;
+	if (node->inclusive)
+		return clamp->begin < clamp->end && value <= clamp->end - clamp->begin;
+	return value < clamp->end - clamp->begin;
+}
+
 /* Values are cached only after first visit, and only for this hit. */
 static int br_cwe_node(const struct STATE *state, const struct br_predicate *pred,
                        uint16_t index, const struct clamp *clamp,
@@ -848,40 +914,41 @@ static int br_cwe_node(const struct STATE *state, const struct br_predicate *pre
 		return 0;
 	}
 	if (!visited[index]) {
-		if (node->cell_kind > BR_CELL_OBSERVATION
-		    || (node->cell_kind == BR_CELL_REGISTER && node->cell_index > 15)
-		    || (node->op == 'P' && node->cell_kind != BR_CELL_REGISTER
-		        && node->cell_kind != BR_CELL_STACK64
-		        && node->cell_kind != BR_CELL_OBSERVATION)
-		    || (node->op == 'S' && (node->cell_kind == BR_CELL_STACK64
-		        || (node->scale != 1 && node->scale != 2
-		            && node->scale != 4 && node->scale != 8)))) {
+		if (br_cwe_value(state, node, observations, &values[index])) {
 			*crashed = 1;
 			return 0;
 		}
-		uint64_t value;
-		if (node->cell_kind == BR_CELL_OBSERVATION) {
-			if (brobs_cell(observations, node->cell_index, 0, &value)) {
-				*crashed = 1;
-				return 0;
-			}
-		} else {
-			value = read_cell(state, node->cell_kind, node->cell_index);
-		}
-		if (node->op == 'S' && __builtin_mul_overflow(value,
-		                                            node->scale, &value)) {
-			*crashed = 1;
-			return 0;
-		}
-		values[index] = value;
 		visited[index] = 1;
 	}
-	uint64_t value = values[index];
-	if (node->op == 'P')
-		return value >= clamp->begin && value < clamp->end;
-	if (node->inclusive)
-		return clamp->begin < clamp->end && value <= clamp->end - clamp->begin;
-	return value < clamp->end - clamp->begin;
+	return br_cwe_matches(node, values[index], clamp);
+}
+
+struct br_clamp_layout {
+	uint64_t generation, max_span, max_nonempty;
+	unsigned count;
+	uint8_t order[256];
+};
+
+static const struct br_clamp_layout *cwe805_layout(void)
+{
+	static struct br_clamp_layout layout;
+	if (layout.generation == cwe805_layout_generation) return &layout;
+	layout.count = 0;
+	layout.max_span = layout.max_nonempty = 0;
+	for (int i = 255; i >= 0; --i) {
+		const struct clamp *c = &buffers[i];
+		/* Visit the first of each run, including (0,0). A later copy
+		 * cannot change short-circuiting or trap after the first failed. */
+		if (i < 255 && c->begin == c[1].begin && c->end == c[1].end) continue;
+		layout.order[layout.count++] = i;
+		/* c2 uses unsigned subtraction even for a wrapped legacy clamp;
+		 * c4 requires a genuinely nonempty interval. */
+		uint64_t span = c->end - c->begin;
+		if (span > layout.max_span) layout.max_span = span;
+		if (c->begin < c->end && span > layout.max_nonempty) layout.max_nonempty = span;
+	}
+	layout.generation = cwe805_layout_generation;
+	return &layout;
 }
 
 static int CWE805_branch_taken(const struct STATE *state,
@@ -890,14 +957,58 @@ static int CWE805_branch_taken(const struct STATE *state,
 {
 	if (!pred->count || pred->count > BR_MAX_NODES || pred->root >= pred->count)
 		return 2;
-	/* Actual-node scratch only; never a maximum generic arena per hit. */
+	const struct br_node *root = &pred->nodes[pred->root];
+	if (root->op == 'P' || root->op == 'S') {
+		uint64_t value;
+		if (br_cwe_value(state, root, observations, &value)) return 2;
+		if (root->op == 'S') {
+			const struct br_clamp_layout *layout = cwe805_layout();
+			if (root->inclusive)
+				return !layout->max_nonempty || value > layout->max_nonempty;
+			return value >= layout->max_span;
+		}
+		/* Standalone containment has no further traps. Try the current
+		 * bounds at the last matching index first, never saved bounds. */
+		static uint8_t hint;
+		if (value >= buffers[hint].begin && value < buffers[hint].end) return 0;
+		const struct br_clamp_layout *layout = cwe805_layout();
+		for (unsigned i = 0; i < layout->count; ++i) {
+			uint8_t index = layout->order[i];
+			if (value >= buffers[index].begin && value < buffers[index].end) {
+				hint = index;
+				return 0;
+			}
+		}
+		return 1;
+	}
+	/* The leading leaf is always visited on the first clamp. Load it once
+	 * and filter clamps directly, preserving order and lazy RHS traps. */
+	const struct br_node *guard = NULL;
+	uint64_t guard_value = 0;
+	uint16_t subtree = pred->root;
+	if ((root->op == 'A' || root->op == 'O') && root->left < pred->count) {
+		const struct br_node *left = &pred->nodes[root->left];
+		if (left->op == 'P' || left->op == 'S') {
+			guard = left;
+			if (br_cwe_value(state, guard, observations, &guard_value)) return 2;
+			subtree = root->right;
+		}
+	}
+	/* A comparison/validity-only tree has the same result on every slot. */
+	const struct br_clamp_layout *layout = pred->clamp_independent ? NULL : cwe805_layout();
 	uint64_t values[pred->count];
 	uint8_t visited[pred->count];
 	memset(visited, 0, sizeof(visited));
 	int crashed = 0;
-	for (int i = 255; i >= 0; --i) {
-		int safe = br_cwe_node(state, pred, pred->root, &buffers[i],
-		                       values, visited, observations, &crashed);
+	unsigned count = layout ? layout->count : 1;
+	for (unsigned i = 0; i < count; ++i) {
+		const struct clamp *c = layout ? &buffers[layout->order[i]] : NULL;
+		if (guard) {
+			int match = br_cwe_matches(guard, guard_value, c);
+			if (root->op == 'A' && !match) continue;
+			if (root->op == 'O' && match) return 0;
+		}
+		int safe = br_cwe_node(state, pred, subtree, c, values, visited, observations, &crashed);
 		if (crashed) return 2;
 		if (safe) return 0;
 	}
@@ -960,6 +1071,49 @@ static int evaluate_predicate(const struct STATE *state,
 	return 2;
 }
 
+/* Both plugin entry points decide on the same pre-branch state. Only a
+ * live BRCH sink needs every slot and the exact ordered clamp projection. */
+static int br_decide(const struct STATE *state, const struct br_predicate *pred,
+                     struct brobs_capture *capture, int recording, int *invalid)
+{
+	if (!recording && pred->kind == BR_PRED_FALSE) return 0;
+#ifdef BRPATCH_CWE805_PLT
+	if (!recording && pred->pointer_register) {
+		/* Every register's containing object is projected before the
+		 * bounded tail. One byte tests membership, NOT instruction width.
+		 * This equivalence does not hold for stack/observation pointers. */
+		uint64_t address = read_cell(state, BR_CELL_REGISTER, pred->pointer_register - 1);
+		return !cwe805_plt_access_in_bounds(address, 1);
+	}
+#endif
+	const struct brobs_capture *observations = NULL;
+	if (recording) {
+		brobs_capture(state, capture);
+		observations = capture;
+	}
+#if BROBS_COUNT > 0
+	else if (pred->observation_mask) {
+		brobs_capture_mask(state, capture, pred->observation_mask);
+		observations = capture;
+	}
+#endif
+#ifdef BRPATCH_CWE805_PLT
+	if (recording) {
+		cwe805_sync_live_buffers(state);
+		if (pred->pointer_register)
+			return !cwe805_projection_objects[pred->pointer_register - 1];
+	} else if (pred->kind == BR_PRED_CWE805 && !pred->clamp_independent) {
+		/* Below capacity the projection contains every live extent. A
+		 * standalone size or containment test is insensitive to reordering,
+		 * but an ordered tree or a clipped projection must resynchronize. */
+		if (pred->count != 1 || cwe805_projection_count == 256
+		    || cwe805_projection_generation != __atomic_load_n(&brobs_heap_generation, __ATOMIC_SEQ_CST))
+			cwe805_sync_live_buffers(state);
+	}
+#endif
+	return evaluate_predicate(state, pred, observations, invalid);
+}
+
 #ifndef BINRADAR_EVAL_ONLY
 #include "brpatches.inc"
 
@@ -968,19 +1122,17 @@ const void *dest(const struct STATE *state)
 	uint32_t v = 0;
 	const uint32_t patch_id = select_patch_id(&v);
 	int invalid = 0;
-	struct br_predicate predicate;
-	get_patch_pred(patch_id, &predicate);
-	struct brobs_capture captured;
-	const struct brobs_capture *observations = NULL;
-	/* The static runtime has no snapshot channel. Neutral hits only log. */
-	if (predicate.kind != BR_PRED_FALSE) {
-		brobs_capture(state, &captured);
-		observations = &captured;
-#ifdef BRPATCH_CWE805_PLT
-		cwe805_sync_live_buffers(state);
-#endif
+	/* Static ASTs are immutable; only the selected id can change their
+	 * dependencies. Always sample the SHM id and iteration above. */
+	static uint32_t selected_id;
+	static struct br_predicate predicate; /* id zero is BR_PRED_FALSE */
+	if (patch_id != selected_id) {
+		get_patch_pred(patch_id, &predicate);
+		br_prepare_inputs(&predicate);
+		selected_id = patch_id;
 	}
-	const int branch_taken = evaluate_predicate(state, &predicate, observations, &invalid);
+	struct brobs_capture captured;
+	const int branch_taken = br_decide(state, &predicate, &captured, 0, &invalid);
 	log_patch(patch_id, branch_taken, v);
 	return repair_action(branch_taken, (const void *)TAOSC_DEST);
 }

@@ -113,6 +113,33 @@ static int check_cached_admission(void)
 	return 0;
 }
 
+static int check_short_capture(void)
+{
+	/* One Linux pipe page fits a prefix of this record. A short writev
+	 * followed by EAGAIN must stop the stream, not commit a complete hit. */
+	int fds[2];
+	const int set_pipe_size = 1031; /* Linux F_SETPIPE_SZ */
+	if (pipe2(fds, O_NONBLOCK) || fcntl(fds[1], set_pipe_size, 4096) != 4096)
+		return 1;
+	uint8_t stack[8192] = {0};
+	struct STATE state = {.rsp = (uintptr_t)stack};
+	cache_stack_size = sizeof(stack);
+	cache_fd = fds[1];
+	compile_selected_descriptor("p0");
+	if (dest(&state) || !cache_truncated || cache_hit_count || cache_captured_bytes)
+		return 2;
+	uint8_t prefix[4096];
+	if (read(fds[0], prefix, sizeof(prefix)) != (ssize_t)sizeof(prefix)) return 3;
+	struct brcache_snapshot_header header;
+	memcpy(&header, prefix, sizeof(header));
+	if (header.magic != BRCACHE_SNAPSHOT_MAGIC || header.stack_size != sizeof(stack)) return 4;
+	if (dest(&state) || read(fds[0], prefix, sizeof(prefix)) >= 0 || errno != EAGAIN) return 5;
+	close(fds[0]); close(fds[1]);
+	cache_fd = -1;
+	cache_truncated = 0;
+	return 0;
+}
+
 static int check_frozen_environment(const char *mutation)
 {
 	char *descriptor = getenv("TAOSC_PRED");
@@ -216,6 +243,8 @@ int main(int argc, char **argv)
 			? check_shm_reuse() : check_frozen_environment(argv[1]);
 	if (check_cached_admission())
 		return 90;
+	int partial = check_short_capture();
+	if (partial) return 90 + partial;
 	uint8_t stack[8] = {0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17};
 	struct STATE state = {0};
 	state.rsp = (int64_t)(uintptr_t)stack;
@@ -233,6 +262,7 @@ int main(int argc, char **argv)
 	memset(buffers, 0, sizeof(buffers));
 	buffers[0].begin = 0x1000;
 	buffers[0].end = 0x2000;
+	cwe805_buffers_changed();
 
 	state.rax = 0x1500;
 	if (dest(&state) != NULL)
