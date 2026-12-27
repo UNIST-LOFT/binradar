@@ -126,7 +126,8 @@ _run-synthesis mode workdir observation_plan prepared_run="":
         1) args+=(--mount-namespace) ;;
         *) echo 'TAOSC_LLM_MOUNT_NAMESPACE must be 0 or 1' >&2; exit 2 ;;
     esac
-    unset TAOSC_LLM_MOUNT_NAMESPACE
+    if [[ -n "${TAOSC_LLM_WARM_TIMEOUT:-}" ]]; then args+=(--warm-timeout "$TAOSC_LLM_WARM_TIMEOUT"); fi
+    unset TAOSC_LLM_MOUNT_NAMESPACE TAOSC_LLM_WARM_TIMEOUT
     if [[ -n "${BINRADAR_EXPERIMENT_PROGRESS:-}" ]]; then args+=(--progress-file "$BINRADAR_EXPERIMENT_PROGRESS"); fi
     if [[ {{mode}} == llm || {{mode}} == paired ]]; then
         if [[ -n "${BINRADAR_EXPERIMENT_LLM_SLOTS:-}" ]]; then args+=(--llm-slots "$BINRADAR_EXPERIMENT_LLM_SLOTS"); fi
