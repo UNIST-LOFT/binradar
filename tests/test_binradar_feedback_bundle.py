@@ -147,6 +147,33 @@ def test_normalized_round_trip_preserves_order_repetition_and_executed_trace_len
     assert bundle.metadata["state"]["offline_evaluation"] == "guard-values-only-not-execution-outcomes"
 
 
+def test_uncaptured_large_branches_survive_minimizer_journal_and_export(tmp_path):
+    run = _CaptureRun(tmp_path, candidates=(1, 2, 3))
+    hits = 56_417_565
+    filename = "case-0"
+    (run.run_dir / "minimized" / filename).write_bytes(b"input")
+    prefix = f"[patch-rle] [id 0] [br 0] [v 0] [n {hits - 1}]\n"
+    results = [verifier.BinRadarPatchResult.from_log(prefix + f"[patch] [id 0] [br {last}]\n")
+               for last in (0, 1, 2)]
+    run.rows.append(_full_row(0, filename, "ok", 0, patch_hit=hits).replace(
+        "[pid 0] [br [0]]", results[0].serialize()))
+    run.baseline.record(0, filename, representative=0, members=[], probe=_probe(),
+                        branches=results[0].br_selection, artifact=str(run.workdir / "target.orig"),
+                        state_reason="cached-snapshot-capture-truncated")
+    observations = ("no-crash-pass-same-br", "no-crash-confidence-diff-br", "patch-crashed")
+    for patch, (result, observation) in enumerate(zip(results, observations), 1):
+        run.trace(0, patch, branches=result.br_selection, values=(), captured=False,
+                  observation=observation)
+    bundle = run.export()
+    assert [row["bin"] for row in bundle.observations] == list(observations)
+    for key, original in zip(("c0-b1", "c0-v1", "c0-v2", "c0-v3"), [results[0], *results]):
+        trace = bundle.traces[key]
+        assert trace["hits"] == hits and len(trace["branches"]) < 64
+        assert unpack_branches(hits, trace["branches"]) == original.br_selection
+        with pytest.raises(ValueError, match="no complete state"):
+            bundle.states(key)
+
+
 def test_observed_four_classes_insufficient_and_both_hard_reject_bins(tmp_path):
     run = _CaptureRun(tmp_path, range(1, 8))
     run.case(0, outcome="crash")

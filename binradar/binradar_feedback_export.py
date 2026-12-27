@@ -64,14 +64,14 @@ def _observation(baseline, trace, reference, *, mutation=False):
             else "no-crash-confidence-diff-br")
 
 
-def _baseline(row):
+def _baseline(row, *, captured: bool):
     current = (row.data.get("version") == 4
                and row.data.get("concrete-oracle") == verifier.CONCRETE_ORACLE)
     fault = verifier.concrete_fault_addr_from_row(row) if current else None
     branches = row.data.get("br") if current else None
     if branches is not None and len(branches) != row.data.get("patch-hit"):
         branches = None
-    hits, packed = pack_branches(branches)
+    hits, packed = pack_branches(branches, captured=captured)
     return {"key": f"c{row['id']}-b1", "representative": 0,
             "artifact": "unavailable", "outcome":
                 {"ok": "normal", "crash": "crash", "timeout": "timeout"}.get(row["exit"], "unusable") if current else "unusable",
@@ -201,10 +201,10 @@ class _Writer:
                 else:
                     digest = file_sha256(source)
                     relative = self.input_files.get(digest)
-                baseline = _baseline(row)
                 identity = {"kind": "input", "case": case, "file": filename, "sha256": digest}
                 baseline_records = _case_records(self.request.run_dir, "baseline", identity)
                 recorded = next(baseline_records, None)
+                baseline = _baseline(row, captured=recorded is not None and recorded.get("state_reason") == "none")
                 if recorded is not None:
                     if (recorded["kind"] != "trace" or recorded["representative"] != 0
                             or recorded["members"] != "none" or next(baseline_records, None) is not None):

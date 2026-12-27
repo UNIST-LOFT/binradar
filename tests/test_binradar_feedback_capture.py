@@ -52,6 +52,30 @@ def test_committed_groups_round_trip_including_escaped_names_and_torn_tail(captu
     assert traces[-1]["raw_fault_addr"] == (1 << 64) - 1
 
 
+def test_complete_snapshot_vector_keeps_packed_encoding(capture, tmp_path):
+    from binradar.binradar_taosc_predicates import CachedSnapshot
+    from binradar.branch_runs import BranchRuns
+
+    journal, name, artifact = capture
+    vector = BranchRuns(((0, 4096), (1, 1)))
+    states = [CachedSnapshot(1, 0, (0,) * 16)] * 4096 + [CachedSnapshot(1, 1, (0,) * 16)]
+    journal.record(7, name, representative=1, members=[1], branches=vector, probe=None,
+                   artifact=artifact, snapshots=states)
+    _, trace = read_case(tmp_path, "verifier", 7)
+    assert trace["branches"] == "00" * 1024 + "01"
+    assert unpack_branches(trace["hits"], trace["branches"]) == vector
+    path = journal.directory / "7.sbsv"
+    path.write_text(path.read_text().replace(trace["branches"], "rle:0:4096,1:1"))
+    with pytest.raises(ValueError, match="branch runs"):
+        list(read_case(tmp_path, "verifier", 7))
+
+
+@pytest.mark.parametrize("encoded", ["rle:0:4098", "rle:2:4097,1:0", "rle:0:4096,0:1", "rle:3:4097"])
+def test_feedback_rejects_invalid_branch_runs(encoded):
+    with pytest.raises(ValueError):
+        unpack_branches(4097, encoded)
+
+
 def test_legacy_jsonl_only_when_sbsv_absent(capture, tmp_path):
     journal, name, artifact = capture
     journal.record(7, name, representative=1, members=[1], branches=[1], probe=None,

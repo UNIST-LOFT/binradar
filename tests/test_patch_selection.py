@@ -1,9 +1,11 @@
 """Single-first selector contracts; no native build or target execution."""
+from concurrent.futures import CancelledError
 import hashlib
 import json
 import os
 import sys
 from pathlib import Path
+from threading import Barrier, Event, Lock
 import pytest
 
 from binradar import patch_selection as selector
@@ -1040,14 +1042,13 @@ def test_unrelated_original_drift_does_not_reclassify_obligation(
 @pytest.mark.parametrize("original_timeout", [False, True])
 @pytest.mark.parametrize("scope,case_id,filename", [
     ("target", 0, "0_first"), ("normal", 1, "1_second"), ("other-crash", 2, "2_other")])
-def test_case_timeout_preserves_gap_and_continues_across_chunks(
+def test_case_timeout_preserves_gap_and_continues_later_cases(
         tmp_path, monkeypatch, other_subject, original_timeout, scope, case_id, filename):
     subject_dir, source, run = other_subject
     if scope == "target":
         _append_case(run, 3, "3_target", b"malicious")
     backend = FakeBackend(tmp_path)
     _install(monkeypatch, backend)
-    monkeypatch.setattr(selector, "_CHUNK", 1)
     seen = []
     def observe(*args, **kwargs):
         original = kwargs["artifact"].endswith(".orig")
@@ -1132,14 +1133,15 @@ def test_known_rejection_after_gap_is_not_unknown_or_acceptance(
     subject_dir, source, run = single_subject
     backend = FakeBackend(tmp_path, mode="new-crash")
     _install(monkeypatch, backend)
-    monkeypatch.setattr(selector, "_CHUNK", 1)
     def observe(*args, **kwargs):
         if kwargs["artifact"].endswith(".brpatched") and Path(args[2]).name == "0_first":
             raise selector.ExecutionUnavailable(reason)
         return backend.observe(*args, **kwargs)
     monkeypatch.setattr(selector, "observe", observe)
     output = tmp_path / "patch"
-    selector.select(_select_args(subject_dir, source, run, output))
+    args = _select_args(subject_dir, source, run, output)
+    args.workers = 1
+    selector.select(args)
     saved = selector.load_patch_selection(output, strict_verify=True)
     assert saved["selection"] == "erm"
     assert all(trial["status"] == "rejected" and trial["reason"] == "other_crash" for trial in saved["trials"])
@@ -1720,18 +1722,138 @@ def test_guard_nonzero_requires_independent_rejection(tmp_path, monkeypatch, sin
             "rejected" if mode == "reject" else "unavailable"}
 
 
-@pytest.mark.parametrize("chunk", [1, 64])
+def test_evaluation_refills_while_slow_required_case_runs(tmp_path, monkeypatch):
+    # The diagnostic leads corpus order but must wait for every required case.
+    rows = [{"id": index, "original": {
+        "exit": "crash" if index < 2 else "ok",
+        "fault-addr": 2 if index == 0 else 1}} for index in range(100)]
+    last_required_started, slow_required_finished = Event(), Event()
+    active_lock = Lock()
+    active = peak_active = 0
+
+    def observe(workdir, metadata, row, original, directory, deadline):
+        nonlocal active, peak_active
+        with active_lock:
+            active += 1
+            peak_active = max(peak_active, active)
+        try:
+            if row["id"] == 1:
+                assert last_required_started.wait(timeout=2), "required queue stalled behind slow case"
+                slow_required_finished.set()
+            elif row["id"] == rows[-1]["id"]:
+                last_required_started.set()
+            elif row["id"] == 0:
+                assert slow_required_finished.is_set(), "diagnostic overtook required evidence"
+            scope = selector._case_scope(row, metadata["target_fault"])
+            case = {"id": row["id"], "scope": scope,
+                    "status": {"target": "repaired", "normal": "preserved",
+                               "other-crash": "diagnostic"}[scope]}
+            if row["id"] == 2:
+                case.update(status="unavailable", reason="timeout")
+            return case
+        finally:
+            with active_lock:
+                active -= 1
+
+    monkeypatch.setattr(selector, "_observe_candidate", observe)
+    result = selector._evaluate(tmp_path, {"target_fault": 1}, rows,
+                                [{} for _ in rows], 2, tmp_path, 30)
+    assert result["status"] == "accepted" and peak_active == 2
+    assert [case["id"] for case in result["observations"]] == list(range(len(rows)))
+    assert result["summary"] == {"repaired": 1, "preserved": 97, "diagnostic": 1,
+                                 "unavailable": 1, "rejected": 0, "required_unavailable": 1}
+
+
+def test_evaluation_drains_running_rejections_without_starting_more(tmp_path, monkeypatch):
+    rows = [{"id": index, "original": {
+        "exit": "crash" if index in (0, 3) else "ok",
+        "fault-addr": 2 if index == 3 else 1}} for index in range(4)]
+    slow_started, rejection_delivered = Event(), Event()
+    started = []
+    real_wait = selector.wait
+
+    def wait(*args, **kwargs):
+        result = real_wait(*args, **kwargs)
+        rejection_delivered.set()
+        return result
+
+    def observe(workdir, metadata, row, original, directory, deadline):
+        started.append(row["id"])
+        if row["id"] == 0:
+            slow_started.set()
+            assert rejection_delivered.wait(timeout=2)
+            return {"id": 0, "scope": "target", "status": "rejected",
+                    "reason": "target_crash", "candidate": {"patch_hits": 1, "branches": [0]}}
+        assert row["id"] == 1, "new case started after rejection"
+        assert slow_started.wait(timeout=2)
+        return {"id": 1, "scope": "normal", "status": "rejected", "reason": "normal_repair_fired"}
+
+    monkeypatch.setattr(selector, "wait", wait)
+    monkeypatch.setattr(selector, "_observe_candidate", observe)
+    result = selector._evaluate(tmp_path, {"target_fault": 1}, rows,
+                                [{} for _ in rows], 2, tmp_path, 30)
+    assert sorted(started) == [0, 1]
+    assert [case["id"] for case in result["observations"]] == [0, 1]
+    assert result["reason"] == "target_crash" and result["rejected_id"] == 0
+    assert selector._single_guard_never_fired(result)
+    assert result["observations"][1]["reason"] == "normal_repair_fired"
+    assert result["evaluation_timed_out"] is False
+
+
+@pytest.mark.parametrize("error", [selector.RunnerInterrupted(), KeyboardInterrupt(), CancelledError()])
+def test_evaluation_propagates_interrupt_and_cancellation_without_more_starts(
+        tmp_path, monkeypatch, error):
+    rows = [{"id": index, "original": {"exit": "ok"}} for index in range(3)]
+    started = []
+
+    def observe(workdir, metadata, row, original, directory, deadline):
+        started.append(row["id"])
+        raise error
+
+    monkeypatch.setattr(selector, "_observe_candidate", observe)
+    with pytest.raises(type(error)) as raised:
+        selector._evaluate(tmp_path, {"target_fault": 1}, rows,
+                           [{} for _ in rows], 1, tmp_path, 30)
+    assert raised.value is error and started == [0]
+
+
+def test_expired_evaluation_keeps_unstarted_obligations_and_original_gaps(tmp_path, monkeypatch):
+    rows = [{"id": 0, "sha256": "target", "original": {"exit": "crash", "fault-addr": 1}},
+            {"id": 1, "sha256": "normal", "original": {"exit": "ok"}},
+            {"id": 2, "sha256": "other", "original": {"exit": "crash", "fault-addr": 2}}]
+    originals = [{"status": "unavailable", "reason": "original-timeout"},
+                 {"status": "observed", "outcome": {"outcome": "normal", "fault_addr": 0,
+                                                     "fault_valid": False}},
+                 {"status": "observed", "outcome": {"outcome": "crash", "fault_addr": 2,
+                                                     "fault_valid": True}}]
+    clock = iter([100.0, 101.0])
+    monkeypatch.setattr(selector, "monotonic", lambda: next(clock, 101.0))
+
+    def observe(*args, **kwargs):
+        raise AssertionError("expired evaluation started a guest")
+
+    monkeypatch.setattr(selector, "observe", observe)
+    result = selector._evaluate(tmp_path, {"target_fault": 1, "binary": "fixture"},
+                                rows, originals, 2, tmp_path, 1)
+    assert result["status"] == "unavailable" and result["reason"] == "evaluation-timeout"
+    assert result["evaluation_timed_out"] is True
+    assert [case["id"] for case in result["observations"]] == [0, 1, 2]
+    assert [case["reason"] for case in result["observations"]] == [
+        "original-timeout", "evaluation-timeout", "evaluation-timeout"]
+    assert all(case["status"] == "unavailable" and case["candidate"] is None
+               for case in result["observations"])
+
+
 @pytest.mark.parametrize("partial_repair", [False, True])
 @pytest.mark.parametrize("recover", [False, True])
 def test_evaluation_budget_preserves_gaps_and_allows_later_trials(
-        tmp_path, monkeypatch, single_subject, chunk, partial_repair, recover):
+        tmp_path, monkeypatch, single_subject, partial_repair, recover):
     subject_dir, source, run = single_subject
     _append_case(run, 2, "2_normal", b"another-normal", exit_info="ok")
     backend = FakeBackend(tmp_path)
     _install(monkeypatch, backend)
     clock = [100.0]
     monkeypatch.setattr(selector, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(selector, "_CHUNK", chunk)
     attempts = []
 
     def observe(workdir, settings, input_path, **kwargs):
@@ -2042,11 +2164,13 @@ def test_erm_fallback_prefers_destination_that_repaired_target_over_other_crash(
     subject_dir, source, run = single_subject
     _write(source / "destinations", "401a1f\n401b59\n401c00\n")
     backend = FakeBackend(tmp_path)
+    candidate_started = Barrier(2)
 
     def observe_dests(workdir, settings, input_path, **kwargs):
         res = backend.observe(workdir, settings, input_path, **kwargs)
         if kwargs["artifact"].endswith(".orig"):
             return res
+        candidate_started.wait(timeout=2)
         dest = (Path(workdir) / "patch-destination").read_text().strip()
         content = Path(input_path).read_bytes()
         if dest == "401a1f" and content == b"malicious":
@@ -2059,7 +2183,9 @@ def test_erm_fallback_prefers_destination_that_repaired_target_over_other_crash(
     _install(monkeypatch, backend)
     monkeypatch.setattr(selector, "observe", observe_dests)
     output = tmp_path / "patch"
-    assert selector.select(_select_args(subject_dir, source, run, output)) == 0
+    args = _select_args(subject_dir, source, run, output)
+    args.workers = 2
+    assert selector.select(args) == 0
     saved = selector.load_patch_selection(output, strict_verify=True)
     assert saved["selection"] == "erm"
     assert saved["patch_destination"] == "0x401b59"
@@ -2080,11 +2206,13 @@ def test_site_stop_inspects_each_rejection_and_preserves_first_reason(
         _write(run / "minimizer.sbsv", "\n".join(lines) + "\n")
     backend = FakeBackend(tmp_path)
     _install(monkeypatch, backend)
+    candidate_started = Barrier(2)
 
     def observe(workdir, settings, input_path, **kwargs):
         result = backend.observe(workdir, settings, input_path, **kwargs)
         if kwargs["artifact"].endswith(".orig"):
             return result
+        candidate_started.wait(timeout=2)
         if Path(input_path).read_bytes() == b"malicious":
             if stop != "repair_not_observed":
                 result["outcome"] = {"outcome": "crash", "fault_valid": True,
@@ -2099,7 +2227,9 @@ def test_site_stop_inspects_each_rejection_and_preserves_first_reason(
 
     monkeypatch.setattr(selector, "observe", observe)
     output = tmp_path / "patch"
-    selector.select(_select_args(subject_dir, source, run, output))
+    args = _select_args(subject_dir, source, run, output)
+    args.workers = 2
+    selector.select(args)
     saved = selector.load_patch_selection(output, strict_verify=True)
     assert saved["selection"] == "erm" and len(backend.setups) == 1
     assert saved["patch_destination"] == "0x401b59"
@@ -2131,7 +2261,7 @@ def test_guard_never_fired_requires_observed_complete_zero_branches(branches, hi
 
 
 @pytest.mark.parametrize("target_gap", [False, True])
-def test_erm_fallback_does_not_count_normal_only_chunk_as_repair(
+def test_erm_fallback_does_not_count_normal_only_partial_trial_as_repair(
         tmp_path, monkeypatch, single_subject, target_gap):
     subject_dir, source, run = single_subject
     lines = (run / "minimizer.sbsv").read_text().splitlines()
@@ -2139,7 +2269,6 @@ def test_erm_fallback_does_not_count_normal_only_chunk_as_repair(
     _write(run / "minimizer.sbsv", "\n".join(lines) + "\n")
     backend = FakeBackend(tmp_path, mode="reject")
     _install(monkeypatch, backend)
-    monkeypatch.setattr(selector, "_CHUNK", 1)
 
     def observe(workdir, settings, input_path, **kwargs):
         if (target_gap and kwargs["artifact"].endswith(".brpatched")
@@ -2154,7 +2283,9 @@ def test_erm_fallback_does_not_count_normal_only_chunk_as_repair(
 
     monkeypatch.setattr(selector, "observe", observe)
     output = tmp_path / "patch"
-    selector.select(_select_args(subject_dir, source, run, output))
+    args = _select_args(subject_dir, source, run, output)
+    args.workers = 1
+    selector.select(args)
     saved = selector.load_patch_selection(output, strict_verify=True)
     assert saved["selection"] == "erm" and saved["patch_destination"] == "0x401a1f"
     assert [trial["reason"] for trial in saved["trials"]] == [

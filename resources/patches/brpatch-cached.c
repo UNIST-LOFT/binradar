@@ -172,7 +172,7 @@ static void capture_snapshot(const struct STATE *state, uint32_t patch_id,
                              int branch, int invalid,
                              const struct brobs_capture *observations)
 {
-	if (cache_fd < 0)
+	if (cache_fd < 0 || cache_truncated)
 		return;
 	while (mutex_lock(&cache_mutex) < 0);
 	if (cache_truncated) {

@@ -190,7 +190,8 @@ class BaselineFeatureCollector:
             return None, _reason(error)
         if len(snapshots) != probe.patch_hit_cnt:
             return None, "brch-hit-mismatch"
-        if patch is None or patch.br_selection != [snapshot.branch for snapshot in snapshots]:
+        if (patch is None or len(patch.br_selection) != len(snapshots)
+                or any(branch != state.branch for branch, state in zip(patch.br_selection, snapshots))):
             return None, "brch-text-mismatch"
         expected_cwe = self.family == PredicateFamily.CWE805_ERM
         for snapshot in snapshots:
@@ -231,14 +232,14 @@ class BaselineFeatureCollector:
         if failure is not None:
             return BaselineFeatures(None, None, None, None, failure, failure)
         assert probe is not None
-        patch = verifier.BinRadarPatchResult.from_log(text.decode(errors="ignore")) if text is not None else None
-        if probe.patch_hit_cnt == 0 and not text:
+        patch = verifier.BinRadarPatchResult.from_log(text.decode(errors="replace")) if text is not None else None
+        if probe.patch_hit_cnt == 0 and text == b"":
             patch = verifier.BinRadarPatchResult(0, [])
         # Non-original text branches invalidate the baseline itself, whereas
         # invalid optional binary capture must preserve a valid observation.
         if (patch is None or patch.patch_id != 0
                 or len(patch.br_selection) != probe.patch_hit_cnt
-                or any(branch != 0 for branch in patch.br_selection)):
+                or patch.br_selection.count(0) != probe.patch_hit_cnt):
             return BaselineFeatures(None, None, None, None,
                                     "invalid-baseline-branches", "unusable-baseline")
         coverage = self._map.read() if self._map is not None else None

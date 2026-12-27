@@ -1063,6 +1063,34 @@ def test_malformed_testcase_cannot_finalize_verified_candidates(
     assert verifier.verdicts == {}
 
 
+def test_high_hit_minimizer_stream_preserves_actual_branch_verdicts(tmp_path, stub_runner_env):
+    inputs = tmp_path / "queue"
+    inputs.mkdir()
+    (inputs / "one").write_bytes(b"one")
+    hits = 56_417_565
+    probe = _probe()
+    probe.patch_hit_cnt = hits
+
+    def observation(patch, *args, **kwargs):
+        text = f"[patch-rle] [id {patch}] [br 0] [v 0] [n {hits - 1}]\n"
+        text += f"[patch] [id {patch}] [br {max(0, int(patch) - 1)}] [v 0]\n"
+        return probe, binradar_verifier.BinRadarPatchResult.from_log(text)
+
+    stub_runner_env.test_with_patched = observation
+    minimizer = _make_minimizer(tmp_path, [str(inputs)], min_file_age=0.0)
+    minimizer.load_testcases()
+    minimizer.run_testcases()
+    stream = tmp_path / "run" / "minimizer.sbsv"
+    assert stream.stat().st_size < 4096
+    verifier = _make_verifier(tmp_path, patches=(1, 2, 3))
+    verifier.runner.test_with_patched = observation
+    verifier.run_verification_streaming(str(stream))
+    assert verifier.observation_counts == {
+        1: {"no-crash-pass-same-br": 1}, 2: {"no-crash-confidence-diff-br": 1},
+        3: {"patch-crashed": 1}}
+    assert verifier.security_rejected == {3}
+
+
 def test_standalone_verifier_timeout_finalizes_partial_evidence(tmp_path):
     run_dir = tmp_path / "run"
     run_dir.mkdir()

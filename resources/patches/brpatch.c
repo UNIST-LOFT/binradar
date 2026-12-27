@@ -27,6 +27,40 @@ static const uint32_t *patch_shm = NULL;
 static uint32_t env_patch_id = 0;
 static int patch_fd = 2;
 
+/* Optional crash-safe shared-memory RLE log for single-execution runs
+ * (PATCH_RLE_FD).  Each entry lives in MAP_SHARED memory so sudden guest
+ * crashes (SIGSEGV / QASAN abort) preserve exact hit counts without a
+ * syscall per hit.  Unset PATCH_RLE_FD or forkserver SHM mode preserves
+ * legacy per-hit [patch] text logging on PATCH_FD. */
+#define BR_RLE_MAGIC 0x4c525242u /* little-endian "BRRL" */
+#define BR_RLE_VERSION 1u
+#define BR_RLE_MAX_MAP_BYTES (16u * 1024u * 1024u)
+
+struct br_rle_entry {
+	uint32_t patch_id;
+	uint32_t v;
+	uint32_t branch;
+	uint32_t reserved;
+	uint64_t count;
+};
+_Static_assert(sizeof(struct br_rle_entry) == 24,
+	"unexpected br_rle_entry layout");
+
+struct br_rle_header {
+	uint32_t magic;
+	uint32_t version;
+	uint32_t entry_count;
+	uint32_t capacity;
+	uint32_t overflow;
+	uint32_t reserved;
+	struct br_rle_entry entries[];
+};
+_Static_assert(sizeof(struct br_rle_header) == 24,
+	"unexpected br_rle_header layout");
+
+static struct br_rle_header *patch_rle = NULL;
+static uint32_t patch_rle_cap = 0;
+
 /*
  * Get an environment variable and parse as a number.
  * Return 0 on error.
@@ -55,6 +89,39 @@ static uint32_t getenvul(const char *name)
 	return ull;
 }
 
+static void attach_patch_rle(void)
+{
+	if (env_patch_id == MAGIC_VALUE_PATCH)
+		return;
+	const uint32_t fd = getenvul("PATCH_RLE_FD");
+	if (fd <= 2)
+		return;
+	struct stat st;
+	if (fstat((int)fd, &st) < 0)
+		return;
+	if (st.st_size < (off_t)(sizeof(struct br_rle_header) + sizeof(struct br_rle_entry)))
+		return;
+	size_t map_size = (size_t)st.st_size;
+	if (map_size > BR_RLE_MAX_MAP_BYTES)
+		map_size = BR_RLE_MAX_MAP_BYTES;
+	const uint32_t cap = (uint32_t)((map_size - sizeof(struct br_rle_header))
+	                                / sizeof(struct br_rle_entry));
+	if (!cap)
+		return;
+	void *p = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, (int)fd, 0);
+	if (p == MAP_FAILED || (uintptr_t)p > (uintptr_t)-4096)
+		return;
+	struct br_rle_header *hdr = (struct br_rle_header *)p;
+	hdr->version = BR_RLE_VERSION;
+	hdr->entry_count = 0;
+	hdr->capacity = cap;
+	hdr->overflow = 0;
+	hdr->reserved = 0;
+	__atomic_store_n(&hdr->magic, BR_RLE_MAGIC, __ATOMIC_RELEASE);
+	patch_rle = hdr;
+	patch_rle_cap = cap;
+}
+
 void init(int argc, const char *const *argv, char **envp)
 {
 	environ = envp;
@@ -65,6 +132,7 @@ void init(int argc, const char *const *argv, char **envp)
 		patch_fd = (int)s;
 	}
 	if (env_patch_id != MAGIC_VALUE_PATCH) {
+		attach_patch_rle();
 		return;
 	}
 	const key_t patch_shm_key = getenvul("BINRADAR_PATCH_SHM_KEY");
@@ -389,8 +457,86 @@ static uint32_t select_patch_id(uint32_t *v_out)
 	return patch_id;
 }
 
+static int write_patch_all(int fd, const char *buf, size_t count)
+{
+	while (count > 0) {
+		const ssize_t n = write(fd, buf, count);
+		if (n <= 0)
+			return -1;
+		buf += n;
+		count -= (size_t)n;
+	}
+	return 0;
+}
+
+static int flush_patch_rle(void)
+{
+	if (patch_rle == NULL)
+		return -1;
+	const uint32_t count = patch_rle->entry_count;
+	if (!count)
+		return 0;
+	if (patch_fd < 0)
+		return -1;
+	char out[4096];
+	size_t used = 0;
+	for (uint32_t i = 0; i < count; ++i) {
+		const struct br_rle_entry *e = &patch_rle->entries[i];
+		char line[96];
+		int n = snprintf(line, sizeof(line),
+			"[patch-rle] [id %u] [br %u] [v %u] [n %llu]\n",
+			e->patch_id, e->branch, e->v,
+			(unsigned long long)e->count);
+		if (n <= 0 || (size_t)n >= sizeof(line))
+			return -1;
+		if (used + (size_t)n > sizeof(out)) {
+			if (write_patch_all(patch_fd, out, used) < 0)
+				return -1;
+			used = 0;
+		}
+		memcpy(out + used, line, (size_t)n);
+		used += (size_t)n;
+	}
+	if (used > 0 && write_patch_all(patch_fd, out, used) < 0)
+		return -1;
+	__atomic_store_n(&patch_rle->entry_count, 0, __ATOMIC_RELEASE);
+	return 0;
+}
+
 static void log_patch(uint32_t patch_id, int branch_taken, uint32_t v)
 {
+	if (patch_rle != NULL) {
+		if (patch_rle->overflow)
+			return;
+		uint32_t n = patch_rle->entry_count;
+		if (n > 0) {
+			struct br_rle_entry *last = &patch_rle->entries[n - 1];
+			if (last->patch_id == patch_id
+			    && last->branch == (uint32_t)branch_taken
+			    && last->v == v
+			    && last->count < UINT64_MAX) {
+				last->count++;
+				return;
+			}
+		}
+		if (n >= patch_rle_cap) {
+			if (flush_patch_rle() < 0) {
+				__atomic_store_n(&patch_rle->overflow, 1, __ATOMIC_RELEASE);
+				return;
+			}
+			n = 0;
+		}
+		struct br_rle_entry *e = &patch_rle->entries[n];
+		e->patch_id = patch_id;
+		e->v = v;
+		e->branch = (uint32_t)branch_taken;
+		e->reserved = 0;
+		e->count = 1;
+		__atomic_store_n(&patch_rle->entry_count, n + 1, __ATOMIC_RELEASE);
+		return;
+	}
+	if (patch_fd < 0)
+		return;
 	char buf[64];
 	int n = snprintf(buf, sizeof(buf),
 		"[patch] [id %u] [br %d] [v %u]\n",
@@ -434,6 +580,13 @@ static uint32_t cwe805_sync_gen;
 static uint64_t cwe805_projection_generation;
 static uint32_t cwe805_projection_objects[16];
 static struct brobs_live_cache cwe805_register_cache[16];
+/* Only positive full-access evidence is reusable here: unlike observation
+ * lookup, the direct guard accepts any containing live object. Publish copied
+ * bounds under brobs_mutex; atomic fields and a sequence protect readers from
+ * concurrent publication without touching the mutable object table. */
+static struct {
+	uint64_t sequence, generation, begin, end;
+} cwe805_access_cache;
 
 /* Deterministically project the live PLT-tracked heap table into buffers[256]
  * before ERM predicate evaluation and BRCH v4 capture: first any live object
@@ -497,10 +650,26 @@ static void cwe805_sync_live_buffers(const struct STATE *state)
 static int cwe805_plt_access_in_bounds(uint64_t address, uint64_t access_size)
 {
 	static struct brobs_live_cache cache;
+	const uint64_t sequence = __atomic_load_n(&cwe805_access_cache.sequence,
+	                                          __ATOMIC_SEQ_CST);
+	if (access_size && !(sequence & 1)) {
+		const uint64_t begin = __atomic_load_n(&cwe805_access_cache.begin,
+		                                       __ATOMIC_SEQ_CST);
+		const uint64_t end = __atomic_load_n(&cwe805_access_cache.end,
+		                                     __ATOMIC_SEQ_CST);
+		const uint64_t generation = __atomic_load_n(&cwe805_access_cache.generation,
+		                                            __ATOMIC_SEQ_CST);
+		if (address >= begin && address < end && access_size <= end - address
+		    && generation == __atomic_load_n(&brobs_heap_generation, __ATOMIC_SEQ_CST)
+		    && sequence == __atomic_load_n(&cwe805_access_cache.sequence,
+		                                    __ATOMIC_SEQ_CST))
+			return 1;
+	}
 	int ok = 0;
+	const struct brobs_object *object = NULL;
 	brobs_lock();
 	if (address >= brobs_live_min && address < brobs_live_max) {
-		const struct brobs_object *object = brobs_live_containing(address, &cache);
+		object = brobs_live_containing(address, &cache);
 		if (object && access_size <= object->size - (address - object->begin)) {
 			ok = 1;
 		} else if (object) {
@@ -511,6 +680,7 @@ static int cwe805_plt_access_in_bounds(uint64_t address, uint64_t access_size)
 				if (obj->state == 1 && address >= obj->begin
 				    && address - obj->begin < obj->size
 				    && access_size <= obj->size - (address - obj->begin)) {
+					object = obj;
 					ok = 1;
 					break;
 				}
@@ -520,6 +690,15 @@ static int cwe805_plt_access_in_bounds(uint64_t address, uint64_t access_size)
 			const struct brobs_object *exact = brobs_exact(address);
 			ok = exact && exact->state == 1;
 		}
+	}
+	if (ok && access_size) {
+		__atomic_add_fetch(&cwe805_access_cache.sequence, 1, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&cwe805_access_cache.begin, object->begin, __ATOMIC_SEQ_CST);
+		__atomic_store_n(&cwe805_access_cache.end, object->begin + object->size,
+		                   __ATOMIC_SEQ_CST);
+		__atomic_store_n(&cwe805_access_cache.generation, brobs_heap_generation,
+		                   __ATOMIC_SEQ_CST);
+		__atomic_add_fetch(&cwe805_access_cache.sequence, 1, __ATOMIC_SEQ_CST);
 	}
 	mutex_unlock(&brobs_mutex);
 	return ok;

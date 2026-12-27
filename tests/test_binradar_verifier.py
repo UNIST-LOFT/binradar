@@ -252,6 +252,51 @@ def test_verifier_requires_proved_same_fault(tmp_path, raw, outcome, rejected):
     assert (verifier._testcase_from_result_row({"id": 0, "file": "poc", "exit": "crash", "fault-addr": 0x1000, "br": [0]}) is None)
 
 
+@pytest.mark.parametrize("patch,hits,branch", [(1, 4097, 2), (0, 4097, 0), (1, 4098, 0), (1, 4097, 3)])
+def test_individual_patch_requires_exact_run_identity_and_hits(tmp_path, monkeypatch, patch, hits, branch):
+    runner = binradar_verifier.BinRadarQemuRunner(str(tmp_path), "demo", "@@", "0x1000")
+    probe = _concrete_probe(None, "ok")
+    probe.patch_hit_cnt = 4097
+    text = f"[patch-rle] [id {patch}] [br {branch}] [v 0] [n {hits}]\n".encode()
+    monkeypatch.setattr(runner, "_test_with_capture", lambda *args: (probe, text, None))
+    actual, result = runner.test_with_patched("1", "input")
+    if branch == 2:
+        assert actual is probe and result.crashed()
+    else:
+        assert actual is result is None
+
+
+def test_large_patch_vectors_compare_by_order_length_and_trap():
+    result = binradar_verifier.BinRadarPatchResult
+    run = "[patch-rle] [id 7] [br 0] [v 0] [n 4096]\n"
+    small = result.from_log(run)
+    assert isinstance(small.br_selection, list) and small.br_selection == [0] * 4096
+    tail = "[patch] [id 7] [br 1] [v 0]\n"
+    mixed = result.from_log(run + tail)
+    assert mixed.br_selection == [0] * 4096 + [1]
+    assert [0] * 4096 + [1] == mixed.br_selection
+    assert mixed.br_selection != result.from_log(tail + run).br_selection
+    assert mixed.br_selection != small.br_selection
+    assert mixed.br_selection[-2:] == [0, 1] and not mixed.crashed()
+    merged = result.from_log(run + "[patch] [id 7] [br 0]\n")
+    assert merged.br_selection == result.from_log(run.replace("4096", "4097")).br_selection
+    trap = result.from_log(run + "[patch] [id 7] [br 2]\n")
+    assert trap.crashed() and trap.br_selection != mixed.br_selection
+    for obs in (small, mixed, merged, trap):
+        restored = result.deserialize("[patch-res] " + obs.serialize())
+        assert restored.patch_id == 7 and restored.br_selection == obs.br_selection
+
+
+@pytest.mark.parametrize("suffix", ["0:0", "0:4096,0:1", "0:4097,", "3:4097", "0:04097",
+                                     "0:9223372036854775808", "0:4098", "0:4097] [br [0]"])
+def test_minimizer_rejects_invalid_compact_evidence(suffix):
+    probe = _concrete_probe(None, "ok")
+    probe.patch_hit_cnt = 4097
+    line = f"[testcase] [result] [id 0] [file case] {probe.serialize()} [pid 0] [br-rle {suffix}]"
+    with pytest.raises(ValueError):
+        binradar_verifier.parse_concrete_result_row(line, binradar_verifier.concrete_result_parsers())
+
+
 @pytest.mark.parametrize("version", [2, 3])
 def test_historical_probe_cannot_claim_current_concrete_oracle(version):
     probe = _concrete_probe(0)

@@ -687,3 +687,72 @@ def test_real_qasan_original_selectable_and_fixed_outcomes(tmp_path, fixture, fa
     assert (work / 'fixture.orig').read_bytes() == original_bytes
     assert malicious.read_bytes() == b'0' and normal.read_bytes() == b'1'
     assert list(scratch.iterdir()) == []
+
+
+def test_patch_rle_codec_and_compact_branches(tmp_path):
+    from binradar import binradar_verifier as bv
+    from binradar import patch_selection
+
+    # Uninitialized buffer (all zeros) signals legacy binary without RLE.
+    zero_buf = bytes(bv.PATCH_RLE_HEADER.size + bv.PATCH_RLE_ENTRY.size)
+    assert bv.read_patch_rle(zero_buf) is None
+
+    # Valid multi-run payload round-trips cleanly via file helper.
+    raw = (
+        bv.PATCH_RLE_HEADER.pack(bv.PATCH_RLE_MAGIC, bv.PATCH_RLE_VERSION, 2, 4, 0, 0)
+        + bv.PATCH_RLE_ENTRY.pack(1, 0, 0, 0, 56417564)
+        + bv.PATCH_RLE_ENTRY.pack(1, 0, 1, 0, 1)
+    )
+    rle_path = tmp_path / 'rle.bin'
+    rle_path.write_bytes(raw + b'\x00' * 128)
+    with rle_path.open('rb') as stream:
+        entries = bv.read_patch_rle_file(stream)
+    assert entries == [(1, 0, 0, 56417564), (1, 1, 0, 1)]
+    text = bv.format_patch_rle_rows(entries)
+    assert text == b'[patch-rle] [id 1] [br 0] [v 0] [n 56417564]\n[patch-rle] [id 1] [br 1] [v 0] [n 1]\n'
+
+    # Fail closed on overflow, bad magic/version, nonzero reserved, zero count, or truncation.
+    for bad in (
+        bv.PATCH_RLE_HEADER.pack(bv.PATCH_RLE_MAGIC, bv.PATCH_RLE_VERSION, 1, 4, 1, 0) + bv.PATCH_RLE_ENTRY.pack(1, 0, 0, 0, 1),
+        bv.PATCH_RLE_HEADER.pack(0x12345678, bv.PATCH_RLE_VERSION, 0, 4, 0, 0),
+        bv.PATCH_RLE_HEADER.pack(bv.PATCH_RLE_MAGIC, 2, 0, 4, 0, 0),
+        bv.PATCH_RLE_HEADER.pack(bv.PATCH_RLE_MAGIC, bv.PATCH_RLE_VERSION, 5, 4, 0, 0),
+        bv.PATCH_RLE_HEADER.pack(bv.PATCH_RLE_MAGIC, bv.PATCH_RLE_VERSION, 1, 4, 0, 0) + bv.PATCH_RLE_ENTRY.pack(1, 0, 0, 1, 1),
+        bv.PATCH_RLE_HEADER.pack(bv.PATCH_RLE_MAGIC, bv.PATCH_RLE_VERSION, 1, 4, 0, 0) + bv.PATCH_RLE_ENTRY.pack(1, 0, 0, 0, 0),
+        bv.PATCH_RLE_HEADER.pack(bv.PATCH_RLE_MAGIC, bv.PATCH_RLE_VERSION, 1, 4, 0, 0),
+    ):
+        with pytest.raises(ValueError):
+            bv.read_patch_rle(bad)
+
+    # Small counts expand to list[int]; large counts stay compact canonical RLE.
+    small = observation._branches(b'[patch-rle] [id 1] [br 0] [v 0] [n 2]\n[patch] [id 1] [br 1] [v 0]\n', 1, 3)
+    assert small == [0, 0, 1]
+    large = observation._branches(text, 1, 56417565)
+    assert large == {'rle': [[0, 56417564], [1, 1]]}
+
+    # Patch selection accepts valid RLE and rejects malformed RLE identically to lists.
+    assert patch_selection._check_branch_evidence(large, 56417565) == (True, True)
+    assert patch_selection._check_branch_evidence({'rle': [[0, 56417565]]}, 56417565) == (True, False)
+    assert patch_selection._candidate_verdict(
+        'target', True, {'outcome': 'normal', 'fault_addr': 0, 'patch_hits': 56417565, 'branches': large},
+        0x405c13, None) == ('repaired', None)
+    assert patch_selection._candidate_verdict(
+        'normal', True, {'outcome': 'normal', 'fault_addr': 0, 'patch_hits': 56417565,
+                         'branches': {'rle': [[0, 56417565]]}},
+        0x405c13, None) == ('preserved', None)
+    assert patch_selection._candidate_verdict(
+        'normal', True, {'outcome': 'normal', 'fault_addr': 0, 'patch_hits': 56417565, 'branches': large},
+        0x405c13, None) == ('rejected', 'normal_repair_fired')
+    assert patch_selection._single_guard_never_fired({
+        'observations': [{'status': 'rejected', 'scope': 'target', 'reason': 'target_crash',
+                          'candidate': {'patch_hits': 56417565, 'branches': {'rle': [[0, 56417565]]}}}]
+    }) is True
+    for bad_rle in (
+        {'rle': [[0, 0]]},
+        {'rle': [[2, 5]]},
+        {'rle': [[0, 4]]},
+        {'rle': [[0, 5]], 'extra': 1},
+        {'rle': [[True, 5]]},
+    ):
+        assert patch_selection._check_branch_evidence(bad_rle, 5)[0] is False
+

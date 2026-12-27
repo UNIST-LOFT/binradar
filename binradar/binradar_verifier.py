@@ -27,6 +27,7 @@ from . import paths
 from . import binradar_evidence
 from . import binradar_utils, qasan_execution
 from .binradar_feedback_capture import CaptureJournal
+from .branch_runs import BranchRuns, COMPACT_BRANCH_THRESHOLD
 from .binradar_input_schedule import InputScore, split_score
 from .binradar_taosc_predicates import (
     CACHED_SNAPSHOT_MAX_STACK_SIZE,
@@ -219,9 +220,37 @@ def concrete_result_parsers() -> Tuple[sbsv.parser, ...]:
     return tuple(parsers)
 
 
+_RUN_ROWS = sbsv.parser()
+_RUN_ROWS.add_schema("[testcase] [result] [id: int] [file: str] "
+                     + PROBE_RESULT_SCHEMA_V4.removeprefix("[probe-info] ")
+                     + " [pid: int] [br-rle: str]")
+_RUN_ROWS.add_schema("[patch-res] [pid: int] [br-rle: str]")
+
+
+def _parse_run_row(line: str):
+    # SBSV tolerates extra fields; never let two vectors or a malformed
+    # compact row fall through to a less specific historical schema.
+    if len(re.findall(r"\[\s*br(?:-rle)?(?=\s|\])", line)) != 1:
+        raise ValueError("ambiguous branch vector")
+    row = _RUN_ROWS.parse_line_detached(line)
+    if row is not None:
+        branches = BranchRuns.decode(row.data.pop("br-rle"))
+        if row.schema_name == "testcase$result" and len(branches) != row["patch-hit"]:
+            raise ValueError("branch run/probe hit mismatch")
+        row.data["br"] = branches
+    return row
+
+
 def parse_concrete_result_row(line: str, parsers: Sequence[sbsv.parser]) -> Any:
     """Decode optional scheduling separately from the concrete oracle schema."""
     line, score = split_score(line)
+    if "[br-rle" in line:
+        row = _parse_run_row(line)
+        if row is None or row.schema_name != "testcase$result":
+            return None
+        if score is not None:
+            row.data.update(score.as_dict())
+        return row
     parse_error = None
     for parser in parsers:
         try:
@@ -956,50 +985,168 @@ if version in (3, 4) else False),
         return self.exit_info == "ok"
 
 
+PATCH_RLE_MAGIC = 0x4C525242  # little-endian "BRRL"
+PATCH_RLE_VERSION = 1
+PATCH_RLE_HEADER = struct.Struct("<IIIIII")
+PATCH_RLE_ENTRY = struct.Struct("<IIIIQ")
+PATCH_RLE_MAP_BYTES = 1024 * 1024
+
+
+def read_patch_rle(raw: bytes) -> Optional[List[Tuple[int, int, int, int]]]:
+    """Decode a guest PATCH_RLE_FD shared-memory buffer.
+
+    Returns None when the guest did not initialize the buffer (magic == 0, e.g.
+    an unpatched original or legacy binary). Raises ValueError on malformed
+    headers, invalid entries, or overflow.
+    """
+    if len(raw) < PATCH_RLE_HEADER.size:
+        return None
+    magic, version, entry_count, capacity, overflow, reserved = PATCH_RLE_HEADER.unpack_from(raw, 0)
+    if magic == 0:
+        return None
+    if (magic != PATCH_RLE_MAGIC or version != PATCH_RLE_VERSION
+            or overflow != 0 or reserved != 0
+            or capacity == 0 or entry_count > capacity):
+        raise ValueError("malformed-patch-rle-header")
+    expected_bytes = PATCH_RLE_HEADER.size + entry_count * PATCH_RLE_ENTRY.size
+    if len(raw) < expected_bytes:
+        raise ValueError("truncated-patch-rle-payload")
+    entries: List[Tuple[int, int, int, int]] = []
+    offset = PATCH_RLE_HEADER.size
+    for _ in range(entry_count):
+        pid, v, branch, entry_reserved, count = PATCH_RLE_ENTRY.unpack_from(raw, offset)
+        offset += PATCH_RLE_ENTRY.size
+        if entry_reserved != 0 or count == 0:
+            raise ValueError("malformed-patch-rle-entry")
+        entries.append((pid, branch, v, count))
+    return entries
+
+
+def read_patch_rle_file(stream) -> Optional[List[Tuple[int, int, int, int]]]:
+    """Read only the populated prefix of an open PATCH_RLE_FD file."""
+    stream.seek(0)
+    header = stream.read(PATCH_RLE_HEADER.size)
+    if len(header) < PATCH_RLE_HEADER.size:
+        return None
+    magic, version, entry_count, capacity, overflow, reserved = PATCH_RLE_HEADER.unpack(header)
+    if magic == 0:
+        return None
+    if (magic != PATCH_RLE_MAGIC or version != PATCH_RLE_VERSION
+            or overflow != 0 or reserved != 0
+            or capacity == 0 or entry_count > capacity):
+        raise ValueError("malformed-patch-rle-header")
+    payload = stream.read(entry_count * PATCH_RLE_ENTRY.size)
+    if len(payload) != entry_count * PATCH_RLE_ENTRY.size:
+        raise ValueError("truncated-patch-rle-payload")
+    return read_patch_rle(header + payload)
+
+
+def format_patch_rle_rows(entries: Sequence[Tuple[int, int, int, int]]) -> bytes:
+    """Serialize decoded RLE entries as compact [patch-rle] SBSV lines."""
+    if not entries:
+        return b""
+    return "".join(
+        f"[patch-rle] [id {pid}] [br {branch}] [v {v}] [n {count}]\n"
+        for pid, branch, v, count in entries
+    ).encode("ascii")
+
+
 class BinRadarPatchResult:
     line_parser: sbsv.parser = sbsv.parser()
     line_parser.add_schema("[patch] [id: int] [br: int]")
+    line_parser.add_schema("[patch-rle] [id: int] [br: int] [v: int] [n: int]")
     line_parser.add_schema("[patch-res] [pid: int] [br: list[int]]")
     
-    def __init__(self, patch_id: int, br_selection: List[int]):
+    def __init__(self, patch_id: int, br_selection: Sequence[int]):
         self.patch_id = patch_id
         self.br_selection = br_selection
-    
+
     @classmethod
-    def from_log(cls, log: str) -> Optional["BinRadarPatchResult"]:
-        result: List[sbsv.SbsvData] = list()
+    def runs_from_log(
+        cls,
+        log: str,
+        *,
+        strict: bool = False,
+        expected_patch_id: Optional[int] = None,
+        allowed_branches: Tuple[int, ...] = (0, 1, 2),
+    ) -> Optional[Tuple[int, List[Tuple[int, int]], int]]:
+        """Parse [patch] and [patch-rle] rows into merged (branch, count) runs.
+
+        Returns (patch_id, runs, total_hits) or None when no patch rows exist.
+        When ``strict`` is True, rejects unparsed lines, mixed patch IDs,
+        out-of-range branches, or non-positive run lengths with ValueError.
+        """
+        patch_id: Optional[int] = None
+        runs: List[Tuple[int, int]] = []
+        total_hits = 0
         for line in log.splitlines():
             res = cls.line_parser.parse_line_detached(line)
-            if res is not None:
-                result.append(res)
-
-        if len(result) == 0:
-            return None
-        
-        patch_id = -1
-        for entry in result:
-            if entry.get_name() == "patch":
-                patch_id = entry["id"]
-                br_selection = entry["br"]
-                break
-        if patch_id == -1:
-            return None
-        br_selection: List[int] = list()
-        for entry in result:
-            if entry.get_name() == "patch" and entry["id"] == patch_id:
-                br = entry["br"]
-                br_selection.append(br)
-            elif entry.get_name() == "patch" and entry["id"] != patch_id:
+            if res is None:
+                if strict:
+                    raise ValueError("malformed-patch-row")
+                continue
+            name = res.get_name()
+            if name == "patch":
+                row_id = res["id"]
+                br = res["br"]
+                count = 1
+            elif name == "patch-rle":
+                row_id = res["id"]
+                br = res["br"]
+                count = res["n"]
+            else:
+                if strict:
+                    raise ValueError("unexpected-patch-row")
+                continue
+            if (type(row_id) is not int or type(br) is not int
+                    or type(count) is not int or count <= 0):
+                if strict:
+                    raise ValueError("malformed-patch-row")
+                continue
+            if strict and br not in allowed_branches:
+                raise ValueError("invalid-patch-branch")
+            if expected_patch_id is not None and row_id != expected_patch_id:
+                if strict:
+                    raise ValueError("patch-id-mismatch")
+            if patch_id is None:
+                patch_id = row_id
+            elif row_id != patch_id:
+                if strict:
+                    raise ValueError("multiple-patch-ids")
                 logger.warning(f"Multiple patch results found in the log. Using the first one with id {patch_id}.")
-        return BinRadarPatchResult(patch_id=patch_id, br_selection=br_selection)
+                continue
+            if runs and runs[-1][0] == br:
+                runs[-1] = (br, runs[-1][1] + count)
+            else:
+                runs.append((br, count))
+            total_hits += count
+        if patch_id is None:
+            return None
+        return patch_id, runs, total_hits
+
+    @classmethod
+    def from_log(cls, log: str) -> Optional["BinRadarPatchResult"]:
+        try:
+            parsed = cls.runs_from_log(log, strict=True)
+            if parsed is None:
+                return None
+            patch_id, runs, total = parsed
+            if total > COMPACT_BRANCH_THRESHOLD:
+                return cls(patch_id, BranchRuns(runs))
+        except ValueError:
+            return None
+        return cls(patch_id, [br for br, count in runs for _ in range(count)])
 
     def serialize(self) -> str:
-        return f"[pid {self.patch_id}] [br [{'] ['.join([str(br) for br in self.br_selection])}]]"
-    
+        if isinstance(self.br_selection, BranchRuns):
+            return f"[pid {self.patch_id}] [br-rle {self.br_selection.encode()}]"
+        return f"[pid {self.patch_id}] [br [{'] ['.join(map(str, self.br_selection))}]]"
+
     @classmethod
     def deserialize(cls, data: str) -> Optional["BinRadarPatchResult"]:
         for line in data.splitlines():
-            res = cls.line_parser.parse_line_detached(line)
+            res = (_parse_run_row(line) if "[br-rle" in line
+                   else cls.line_parser.parse_line_detached(line))
             if res is not None and res.get_name() == "patch-res":
                 return cls(patch_id=res["pid"], br_selection=res["br"])
         return None
@@ -1128,7 +1275,7 @@ class BinRadarQemuRunner:
                         "AFL_QEMU_INST_START", "AFL_QEMU_INST_END",
                         "E9_EXCLUDE_RANGES", "E9_RELOCATED_CALL_JUMPS",
                         "E9_RELOCATED_INSTRUCTIONS", "E9_ORIGINAL_ENTRYPOINT", "PATCH_FD",
-                        "PATCH_CACHED_FD", "TAOSC_PRED", "BRCACHE_STACK_SIZE",
+                        "PATCH_RLE_FD", "PATCH_CACHED_FD", "TAOSC_PRED", "BRCACHE_STACK_SIZE",
                         "__AFL_SHM_ID"):
                 env.pop(key, None)
         env["PATCH_ID"] = patch_id
@@ -1386,9 +1533,9 @@ class BinRadarQemuRunner:
                Optional[bytes]]:
         """Run one probe and drain the patch text and cached binary channels.
 
-        PATCH_FD always carries ordinary ``[patch]`` rows.  Cached artifacts
-        additionally write binary BRCH records to PATCH_CACHED_FD; keeping the
-        channels separate makes partial reads unambiguous.
+        PATCH_FD carries legacy rows or flushed runs, followed by the shared
+        RLE tail after exit. Cached artifacts write BRCH separately. Invalid
+        branch evidence returns None, distinct from an empty branch channel.
         """
         if binary.endswith((".brpatched", ".brcached")):
             self.load_instruction_map(binary)
@@ -1400,45 +1547,57 @@ class BinRadarQemuRunner:
         readers: List[threading.Thread] = []
         cache_chunks: List[bytes] = []
         try:
-            patch_rfd, patch_wfd = os.pipe()
-            owned_fds.update((patch_rfd, patch_wfd))
-            env = (self.get_env_for_exec(patch_id=patch_id, binary=binary,
-                                         expected_binding=expected_binding)
-                   if base_env is None else dict(base_env))
-            env["PATCH_ID"] = patch_id
-            env["PATCH_FD"] = str(patch_wfd)
-            env.pop("PATCH_CACHED_FD", None)
-            pass_fds = [patch_wfd]
-            cache_rfd = None
-            if capture_cached:
-                cache_rfd, cache_wfd = os.pipe()
-                owned_fds.update((cache_rfd, cache_wfd))
-                env["PATCH_CACHED_FD"] = str(cache_wfd)
-                pass_fds.append(cache_wfd)
-            if extra_env is not None:
-                env.update(extra_env)
-            env.pop("BRCACHE_MAX_CAPTURE_BYTES", None)
-            env.pop("BRCACHE_MAX_BYTES", None)
-            if capture_cached and self.brcache_max_bytes is not None:
-                env["BRCACHE_MAX_BYTES"] = self.brcache_max_bytes
-            with qasan_execution.spawn(
-                    command, limits=self.limits, env=env, cwd=self.dir,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    pass_fds=tuple(pass_fds)) as run:
-                for fd in pass_fds:
-                    os.close(fd)
-                    owned_fds.remove(fd)
-                patch_thread, patch_chunks = binradar_utils.create_pipe_reader_thread(
-                    patch_rfd, verbose=verbose)
-                readers.append(patch_thread)
-                owned_fds.remove(patch_rfd)
-                if cache_rfd is not None:
-                    cache_thread, cache_chunks = binradar_utils.create_pipe_reader_thread(cache_rfd)
-                    readers.append(cache_thread)
-                    owned_fds.remove(cache_rfd)
-                result = binradar_utils.execute_await(
-                    run.process, timeout=self.exec_timeout, verbose=verbose)
-            self.run_results = run.classify(result)
+            with tempfile.TemporaryFile() as rle_file:
+                os.ftruncate(rle_file.fileno(), PATCH_RLE_MAP_BYTES)
+                patch_rfd, patch_wfd = os.pipe()
+                owned_fds.update((patch_rfd, patch_wfd))
+                env = (self.get_env_for_exec(patch_id=patch_id, binary=binary,
+                                             expected_binding=expected_binding)
+                       if base_env is None else dict(base_env))
+                env["PATCH_ID"] = patch_id
+                env["PATCH_FD"] = str(patch_wfd)
+                env["PATCH_RLE_FD"] = str(rle_file.fileno())
+                env.pop("PATCH_CACHED_FD", None)
+                pipe_write_fds = [patch_wfd]
+                pass_fds = [patch_wfd, rle_file.fileno()]
+                cache_rfd = None
+                if capture_cached:
+                    cache_rfd, cache_wfd = os.pipe()
+                    owned_fds.update((cache_rfd, cache_wfd))
+                    env["PATCH_CACHED_FD"] = str(cache_wfd)
+                    pipe_write_fds.append(cache_wfd)
+                    pass_fds.append(cache_wfd)
+                if extra_env is not None:
+                    env.update(extra_env)
+                env.pop("BRCACHE_MAX_CAPTURE_BYTES", None)
+                env.pop("BRCACHE_MAX_BYTES", None)
+                if capture_cached and self.brcache_max_bytes is not None:
+                    env["BRCACHE_MAX_BYTES"] = self.brcache_max_bytes
+                with qasan_execution.spawn(
+                        command, limits=self.limits, env=env, cwd=self.dir,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        pass_fds=tuple(pass_fds)) as run:
+                    for fd in pipe_write_fds:
+                        os.close(fd)
+                        owned_fds.remove(fd)
+                    patch_thread, patch_chunks = binradar_utils.create_pipe_reader_thread(
+                        patch_rfd, verbose=verbose)
+                    readers.append(patch_thread)
+                    owned_fds.remove(patch_rfd)
+                    if cache_rfd is not None:
+                        cache_thread, cache_chunks = binradar_utils.create_pipe_reader_thread(cache_rfd)
+                        readers.append(cache_thread)
+                        owned_fds.remove(cache_rfd)
+                    result = binradar_utils.execute_await(
+                        run.process, timeout=self.exec_timeout, verbose=verbose)
+                self.run_results = run.classify(result)
+                rle_entries = None
+                rle_error = None
+                if result.success:
+                    try:
+                        rle_entries = read_patch_rle_file(rle_file)
+                    except ValueError as exc:
+                        rle_error = str(exc)
         finally:
             for fd in owned_fds:
                 os.close(fd)
@@ -1454,7 +1613,13 @@ class BinRadarQemuRunner:
         if probe is not None:
             self._normalize_probe(probe, binary)
         cached_data = b"".join(cache_chunks) if capture_cached else None
-        return probe, b"".join(patch_chunks), cached_data
+        if rle_error is not None:
+            logger.warning(f"Patch RLE channel rejected on {binary}: {rle_error}")
+            return probe, None, cached_data
+        patch_data = b"".join(patch_chunks)
+        if rle_entries is not None:
+            patch_data += format_patch_rle_rows(rle_entries)
+        return probe, patch_data, cached_data
 
     def test_with_patched(
         self, patch_id: str, testcase: str, verbose: bool = False,
@@ -1464,8 +1629,9 @@ class BinRadarQemuRunner:
         if probe is None or data is None:
             return None, None
         patch_result = BinRadarPatchResult.from_log(
-            data.decode(errors="ignore"))
-        if patch_result is None:
+            data.decode(errors="replace"))
+        if (patch_result is None or patch_result.patch_id != int(patch_id)
+                or len(patch_result.br_selection) != probe.patch_hit_cnt):
             return None, None
         return probe, patch_result
 
@@ -1505,13 +1671,12 @@ class BinRadarQemuRunner:
                 f"Cached capture hit mismatch: probe={probe.patch_hit_cnt} "
                 f"snapshots={len(snapshots)}")
             return probe, None
-        patch_result = BinRadarPatchResult.from_log(
-            patch_data.decode(errors="ignore"))
-        snapshot_branches = [snapshot.branch for snapshot in snapshots]
-        text_branches = (patch_result.br_selection
-                         if patch_result is not None else [])
-        if (patch_result is not None and patch_result.patch_id != 0) \
-                or text_branches != snapshot_branches:
+        patch_result = (BinRadarPatchResult.from_log(patch_data.decode(errors="replace"))
+                        if patch_data else BinRadarPatchResult(0, []))
+        if (patch_result is None or patch_result.patch_id != 0
+                or len(patch_result.br_selection) != len(snapshots)
+                or any(branch != state.branch for branch, state in
+                       zip(patch_result.br_selection, snapshots))):
             logger.warning(
                 "Cached capture branch mismatch between PATCH_FD and "
                 "PATCH_CACHED_FD")
@@ -1524,9 +1689,9 @@ class Testcase:
     filename: str
     exit: str
     fault_addr: int
-    br: List[int]
+    br: Sequence[int]
     def __init__(self, id: int, filename: str, exit: str, fault_addr: int,
-                 br: List[int], score: Optional[InputScore] = None):
+                 br: Sequence[int], score: Optional[InputScore] = None):
         self.id = id
         self.filename = filename
         self.exit = exit

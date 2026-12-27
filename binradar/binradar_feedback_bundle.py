@@ -17,7 +17,7 @@ from pathlib import Path
 import sbsv
 from .binradar_capture import read_capture_bytes
 from .binradar_feedback_capture import (
-    BINS, decode_ids, file_sha256, parse_id_ranges, unpack_branches,
+    BINS, decode_ids, file_sha256, parse_id_ranges, unpack_branches, validate_branches,
 )
 from .binradar_taosc_predicates import (
     RUNTIME_MANIFEST_NAME,
@@ -348,7 +348,7 @@ def load_bundle(path: str | Path) -> FeedbackBundle:
         elif name == "trace":
             if row["key"] in bundle.traces or row["input"] not in bundle.inputs:
                 raise ValueError("invalid/duplicate feedback trace")
-            unpack_branches(row["hits"], row["branches"])
+            validate_branches(row["hits"], row["branches"], captured=row["state"] != "none")
             if row["outcome"] not in ("normal", "crash", "timeout", "unusable"):
                 raise ValueError("invalid feedback outcome")
             if row["outcome"] != "crash" and row["fault-valid"]:

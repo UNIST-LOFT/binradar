@@ -179,6 +179,35 @@ def test_optional_invalid_brch_preserves_valid_baseline(runner, monkeypatch, cap
     assert (Path(runner.dir) / "executions").read_text() == "one\n"
 
 
+@pytest.mark.parametrize("last,valid", [(0, True), (1, False), (2, False)])
+def test_high_hit_neutral_evidence_after_truncation(runner, monkeypatch, last, valid):
+    hits = 56_417_565
+    data = (verifier.PATCH_RLE_HEADER.pack(verifier.PATCH_RLE_MAGIC, 1, 2, 43689, 0, 0)
+            + verifier.PATCH_RLE_ENTRY.pack(0, 0, 0, 0, hits - 1)
+            + verifier.PATCH_RLE_ENTRY.pack(0, 0, last, 0, 1))
+    script = f'''
+import os, sys
+os.pwrite(int(os.environ['PATCH_RLE_FD']), {data!r}, 0)
+os.write(int(os.environ['PATCH_CACHED_FD']), {_record(flags=1)!r})
+print('[patch-info] [set true] [location 1000]', file=sys.stderr)
+print('[patch-cov] [location 1000] [covered true] [hits {hits}]', file=sys.stderr)
+print('[exit] [result ok]', file=sys.stderr)
+print('[qemu-exit] [kind end] [detail test]', file=sys.stderr)
+'''
+    monkeypatch.setattr(runner, "get_qemu_stacktrace_command_for_binary",
+                        lambda *args: [sys.executable, "-c", script])
+    with features.BaselineFeatureCollector(runner, [1], coverage_enabled=False) as collector:
+        result = collector.run("input")
+    assert result.snapshots is None
+    if valid:
+        assert result.patch_reason == "cached-snapshot-capture-truncated"
+        assert len(result.patch.br_selection) == result.probe.patch_hit_cnt == hits
+        assert result.patch.br_selection.count(0) == hits
+    else:
+        assert result.probe is result.patch is None
+        assert result.patch_reason == "invalid-baseline-branches"
+
+
 def test_fallback_uses_patched_once_and_records_effective_settings(runner, monkeypatch):
     runner.patch_kind = "CWE805-direct"
     monkeypatch.setenv("AFL_INST_RATIO", "30")

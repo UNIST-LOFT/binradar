@@ -40,8 +40,9 @@ struct brobs_call {
 	uint32_t site, kind;
 	uint8_t invalid;
 };
-/* Protected by brobs_mutex, like the table. Every recorded lifetime change
- * invalidates lookup windows and the ERM projection. */
+/* Writers hold brobs_mutex and increment atomically before changing a lifetime.
+ * Locked lookup/projection readers and the direct guard's atomic bounds snapshot
+ * share this generation; no lock-free reader may access the mutable table. */
 static uint64_t brobs_heap_generation = 1;
 struct brobs_live_cache {
 	uint64_t generation, begin, end;
@@ -132,6 +133,10 @@ static void brobs_unretire(struct brobs_object *object)
  * Its old FREED evidence is then forgotten, not claimed as a live lifetime. */
 static struct brobs_object *brobs_object_slot(uint64_t begin)
 {
+	/* Invalidate copied bounds before exact-base replacement or slot reuse,
+	 * not after the caller has already written the new lifetime. A failed
+	 * capacity request may conservatively invalidate caches as well. */
+	__atomic_add_fetch(&brobs_heap_generation, 1, __ATOMIC_SEQ_CST);
 	struct brobs_object *object = brobs_exact(begin);
 	if (object) {
 		if (object->state >= 2) brobs_unretire(object);
@@ -169,12 +174,12 @@ static void brobs_retire(uint64_t begin)
 	struct brobs_object *object = brobs_exact(begin);
 	if (!object) return;
 	if (object->state == 3) {
-		++brobs_heap_generation;
+		__atomic_add_fetch(&brobs_heap_generation, 1, __ATOMIC_SEQ_CST);
 		object->state = 2; /* Already queued, now genuinely proved freed. */
 		return;
 	}
 	if (object->state != 1) return;
-	++brobs_heap_generation;
+	__atomic_add_fetch(&brobs_heap_generation, 1, __ATOMIC_SEQ_CST);
 	object->state = 2;
 	uint32_t link = (uint32_t)(object - brobs_objects) + 1;
 	object->retired_prev = brobs_retired_tail;
@@ -196,7 +201,7 @@ static void brobs_forget_realloc(uint64_t begin)
 
 static void brobs_note_live_object(struct brobs_object *object)
 {
-	++brobs_heap_generation;
+	/* brobs_object_slot invalidated the preceding lifetime before writes. */
 	const uint32_t link = (uint32_t)(object - brobs_objects) + 1;
 	brobs_recent[brobs_recent_head++ & 255u] = link;
 	if (object->begin < brobs_live_min)

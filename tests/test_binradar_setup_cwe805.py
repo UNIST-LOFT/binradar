@@ -1382,6 +1382,94 @@ int main(int argc, char **argv) {
 
 
 @pytest.mark.parametrize("with_observations", [False, True], ids=["empty-plan", "observations"])
+def test_plt_direct_cached_traversal(tmp_path, with_observations):
+    """Positive traversal needs no mutex; lifetime/width changes still reject."""
+    if with_observations:
+        plan_include = "-Itests/fixtures/brobs"
+    else:
+        _write_empty_observation_plan(tmp_path)
+        plan_include = f"-I{tmp_path}"
+    source = tmp_path / "direct-cache.c"
+    source.write_text(r'''
+#define main lifetime_fixture_main
+#include "test_cwe805_plt_lifetimes.c"
+#undef main
+
+int main(int argc, char **argv)
+{
+    const uint64_t base = 0x7000000000ULL;
+    const void *destination = (const void *)0x1234;
+    brobs_init();
+    patch_fd = -1;
+    env_patch_id = 1;
+    if (argc > 1) {
+        /* Optional bounded comparison: startup/population plus 8192 hits.
+         * No subject, E9, QEMU, log sink or increased worker count. */
+        for (unsigned i = 0; i < 4096; ++i) {
+            entry(0, 16, 0); leave(base + 128 * i);
+        }
+        const uint64_t hot = base + 0x1000000;
+        entry(0, 65536, 0); leave(hot);
+        unsigned safe = 0;
+        for (unsigned i = 0; i < 8192; ++i)
+            safe += jnz((const void *)(hot + i + 1), 8, destination) == NULL;
+        printf("SAFE %u\n", safe);
+        return safe == 8192 ? 0 : 1;
+    }
+
+    entry(0, 64, 0); leave(base);
+    entry(0, 8, 0); leave(base + 16); /* Too-small exact base inside it. */
+    CHECK(jnz((const void *)(base + 1), 1, destination) == NULL);
+    brobs_lock();
+    /* A regression that reacquires the nonrecursive mutex times out. Every
+     * address, including the small exact base, fits the cached live object. */
+    for (unsigned i = 0; i < 64; ++i)
+        CHECK(jnz((const void *)(base + i), 64 - i, destination) == NULL);
+    mutex_unlock(&brobs_mutex);
+    CHECK(jnz((const void *)(base + 63), 2, destination) == destination);
+    CHECK(jnz((const void *)(base + 64), 1, destination) == destination);
+    CHECK(jnz((const void *)(base - 1), UINT64_MAX, destination) == destination);
+    CHECK(jnz((const void *)(base + 64), 0, NULL) == NULL);
+
+    uint32_t selector[2] = {1, 7};
+    patch_shm = selector;
+    env_patch_id = MAGIC_VALUE_PATCH;
+    CHECK(jnz((const void *)(base + 64), 1, destination) == destination);
+    selector[0] = 0;
+    CHECK(jnz((const void *)(base + 64), 1, destination) == NULL);
+    selector[0] = 2;
+    CHECK(jnz((const void *)(base + 64), 1, destination) == NULL);
+    selector[0] = 1;
+    CHECK(jnz((const void *)(base + 60), 4, destination) == NULL);
+    entry(3, base, 0);
+    CHECK(jnz((const void *)(base + 60), 1, destination) == destination);
+    CHECK(jnz((const void *)(base + 16), 8, destination) == NULL);
+
+    entry(0, 64, 0); leave(base);
+    CHECK(jnz((const void *)(base + 60), 4, destination) == NULL);
+    entry(0, 2, 0); leave(base); /* Exact-base lifetime replacement, no free. */
+    CHECK(jnz((const void *)(base + 60), 1, destination) == destination);
+    CHECK(jnz((const void *)(base + 1), 1, destination) == NULL);
+    entry(0, 0, 0); leave(base);
+    CHECK(jnz((const void *)base, 1, destination) == destination);
+    CHECK(jnz((const void *)base, 0, NULL) == NULL);
+    return 0;
+}
+''')
+    executable = tmp_path / "cwe805-direct-cache"
+    command = ["cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
+               "-Wno-unused-function", "-Wno-unused-parameter",
+               "-Wno-missing-field-initializers", "-Wno-implicit-fallthrough",
+               "-DBRPATCH_CWE805", "-DBRPATCH_ALLOC_MALLOC", "-DBRPATCH_CWE805_PLT",
+               "-Iutils/e9patch/examples", "-Itests", plan_include,
+               str(source), "-o", str(executable)]
+    compiled = subprocess.run(command, cwd=ROOT, capture_output=True, timeout=15)
+    assert compiled.returncode == 0, compiled.stderr
+    result = subprocess.run([str(executable)], capture_output=True, timeout=5)
+    assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
+
+
+@pytest.mark.parametrize("with_observations", [False, True], ids=["empty-plan", "observations"])
 def test_plt_realloc_lifetime_boundaries(tmp_path, with_observations):
     executable = tmp_path / "cwe805-lifetimes"
     if with_observations:

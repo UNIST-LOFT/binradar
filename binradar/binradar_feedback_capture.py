@@ -19,6 +19,7 @@ from collections.abc import Mapping, Sequence
 
 import sbsv
 
+from .branch_runs import BranchRuns
 from .binradar_taosc_predicates import (
     CachedSnapshot, CACHED_SNAPSHOT_HEADER, CACHED_SNAPSHOT_MAGIC,
     CACHED_SNAPSHOT_VERSION, CACHED_SNAPSHOT_FLAG_CWE805, CACHED_SNAPSHOT_FLAG_HAS_OBS,
@@ -118,9 +119,13 @@ def decode_ids(text: str, *, universe: set[int] | None = None) -> list[int]:
     return result
 
 
-def pack_branches(branches: Sequence[int] | None) -> tuple[int, str]:
+def pack_branches(branches: Sequence[int] | None, *, captured: bool = False) -> tuple[int, str]:
     if branches is None:
         return -1, "none"
+    # Complete BRCH still carries one state per hit. Keep its dense two-bit
+    # format for offline evaluators; uncaptured runs can be arbitrarily long.
+    if not captured and isinstance(branches, BranchRuns):
+        return len(branches), "rle:" + branches.encode()
     packed = bytearray((len(branches) + 3) // 4)
     for index, branch in enumerate(branches):
         if type(branch) is not int or branch not in (0, 1, 2):
@@ -129,9 +134,15 @@ def pack_branches(branches: Sequence[int] | None) -> tuple[int, str]:
     return len(branches), packed.hex() or "none"
 
 
-def _validate_branches(hits: int, packed: str) -> None:
+def validate_branches(hits: int, packed: str, *, captured: bool = False) -> BranchRuns | None:
+    """Validate either encoding without expanding hits; retain decoded runs if present."""
     if type(hits) is not int or hits < -1:
         raise ValueError("invalid feedback hit count")
+    if packed.startswith("rle:"):
+        runs = BranchRuns.decode(packed[4:])
+        if captured or len(runs) != hits:
+            raise ValueError("invalid feedback branch runs for capture or hit count")
+        return runs
     if hits <= 0:
         if packed != "none":
             raise ValueError("empty feedback vector has bytes")
@@ -144,8 +155,10 @@ def _validate_branches(hits: int, packed: str) -> None:
         raise ValueError("nonzero feedback vector padding")
 
 
-def unpack_branches(hits: int, packed: str) -> list[int] | None:
-    _validate_branches(hits, packed)
+def unpack_branches(hits: int, packed: str) -> Sequence[int] | None:
+    runs = validate_branches(hits, packed)
+    if runs is not None:
+        return runs
     if hits <= 0:
         return None if hits == -1 else []
     raw = bytes.fromhex(packed)
@@ -309,8 +322,8 @@ class CaptureJournal:
                 def emit(data):
                     stream.write(data)
                     digest.update(data)
-                for index, state in enumerate(snapshots):
-                    if state.branch != branches[index] or state.branch not in (0, 1, 2):
+                for state, branch in zip(snapshots, branches, strict=True):
+                    if state.branch != branch or state.branch not in (0, 1, 2):
                         raise ValueError("feedback capture/vector branch mismatch")
                     if capture_id == -1:
                         capture_id = state.patch_id
@@ -373,7 +386,7 @@ class CaptureJournal:
             raise ValueError("invalid feedback observation/reason token")
         if (snapshots is not None) != (state_reason == "none"):
             raise ValueError("inconsistent feedback capture availability")
-        hits, vector = pack_branches(branches)
+        hits, vector = pack_branches(branches, captured=snapshots is not None)
         state_hash, capture_id = (self._states(snapshots, branches)
                                  if snapshots is not None else ("none", -1))
         artifact = os.path.realpath(artifact)
@@ -466,7 +479,7 @@ def _check_trace(row: Mapping, expected_key: str) -> None:
             raise ValueError("invalid feedback capture id")
     elif row["capture_id"] != -1:
         raise ValueError("unexpected feedback capture id")
-    _validate_branches(row["hits"], row["branches"])
+    validate_branches(row["hits"], row["branches"], captured=captured)
 
 
 def read_case(run_dir: str | Path, channel: str, case: int):

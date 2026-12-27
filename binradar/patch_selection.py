@@ -22,7 +22,7 @@ acceptance here is corpus observation, never BinRadar FINAL.
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 import hashlib
 import json
@@ -34,6 +34,7 @@ import shlex
 import shutil
 import sys
 import tempfile
+from threading import Lock
 from time import monotonic
 
 from .binradar_taosc_predicates import RUNTIME_MANIFEST_NAME
@@ -54,7 +55,6 @@ _ENVIRONMENT_FILES = ("generate-concrete.env",)
 _SELECTION = "patch-selection.json"
 _ACCEPTANCE_POLICY = "target-normal-v2"
 _DIAGNOSTIC_LIMIT = 1024 * 1024
-_CHUNK = 64
 _PUBLISHED_SINGLE = ("patched", "brpatched", "brpatched.json")
 
 
@@ -634,6 +634,36 @@ def _observe_original(workdir: Path, metadata: dict, row: dict, directory: Path)
     return observation
 
 
+def _check_branch_evidence(branches: object, hits: int) -> tuple[bool, bool]:
+    """Validate complete branch evidence in list or canonical RLE form.
+
+    Returns ``(valid, fired)`` where ``fired`` is True iff branch 1 occurred.
+    """
+    if type(hits) is not int or hits < 0:
+        return False, False
+    if isinstance(branches, list):
+        if (len(branches) != hits
+                or any(type(branch) is not int or branch not in (0, 1) for branch in branches)):
+            return False, False
+        return True, 1 in branches
+    if isinstance(branches, dict) and set(branches) == {"rle"}:
+        runs = branches["rle"]
+        if not isinstance(runs, list):
+            return False, False
+        total = 0
+        fired = False
+        for item in runs:
+            if (not isinstance(item, list) or len(item) != 2
+                    or type(item[0]) is not int or item[0] not in (0, 1)
+                    or type(item[1]) is not int or item[1] <= 0):
+                return False, False
+            total += item[1]
+            if item[0] == 1:
+                fired = True
+        return total == hits, fired
+    return False, False
+
+
 def _candidate_verdict(scope: str, original_available: bool, candidate: dict | None,
                        target_fault: int, gap_reason: str | None) -> tuple[str, str | None]:
     """Shared live/saved admission; missing required observations cannot pass."""
@@ -650,10 +680,9 @@ def _candidate_verdict(scope: str, original_available: bool, candidate: dict | N
     branches = candidate["branches"]
     if branches is None:
         return "unavailable", "branch-evidence-unavailable"
-    if (not isinstance(branches, list) or len(branches) != candidate["patch_hits"]
-            or any(type(branch) is not int or branch not in (0, 1) for branch in branches)):
+    valid, fired = _check_branch_evidence(branches, candidate["patch_hits"])
+    if not valid:
         raise SelectionError("selected-site candidate branch evidence is malformed")
-    fired = 1 in branches
     if scope == "target":
         if not fired:
             return "rejected", "repair_not_observed"
@@ -730,29 +759,63 @@ def _evaluate(workdir: Path, metadata: dict, rows: list[dict], originals: list[d
          if _case_scope(row, target_fault) == "other-crash"],
     )
     by_index: dict[int, dict] = {}
-    rejected = False
+    admission = Lock()
+    stopped = False
+
+    def run(index: int) -> dict | None:
+        nonlocal stopped
+        # A submitted task can still be waiting for its thread when another
+        # case rejects. Serialize admission with rejection, not execution.
+        with admission:
+            if stopped or monotonic() >= deadline:
+                return None
+        try:
+            result = _observe_candidate(
+                workdir, metadata, rows[index], originals[index], directory, deadline)
+        except BaseException:
+            with admission:
+                stopped = True
+            raise
+        if result["status"] == "rejected":
+            with admission:
+                stopped = True
+        return result
+
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for group in groups:
-            for start in range(0, len(group), _CHUNK):
-                if monotonic() >= deadline:
-                    # Preserve unstarted obligations without enqueueing more workers.
-                    for index in group[start:]:
-                        by_index[index] = _observe_candidate(
-                            workdir, metadata, rows[index], originals[index], directory, deadline)
-                    break
-                chunk_indices = group[start:start + _CHUNK]
-                results = list(pool.map(
-                    lambda index: _observe_candidate(
-                        workdir, metadata, rows[index], originals[index], directory, deadline),
-                    chunk_indices))
-                for index, result in zip(chunk_indices, results):
-                    by_index[index] = result
-                # A case-local gap does not stop a trial before its shared deadline.
-                if any(result["status"] == "rejected" for result in results):
-                    rejected = True
-                    break
-            if rejected:
-                break
+        pending = {}
+        try:
+            for group in groups:
+                position = 0
+                while True:
+                    with admission:
+                        while (not stopped and monotonic() < deadline
+                               and position < len(group) and len(pending) < workers):
+                            index = group[position]
+                            pending[pool.submit(run, index)] = index
+                            position += 1
+                    if not pending:
+                        break
+                    completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in completed:
+                        index = pending.pop(future)
+                        result = future.result()
+                        if result is not None:
+                            by_index[index] = result
+                    # Drain admitted cases even after rejection: another case
+                    # may prove the guard fails at every destination.
+        except BaseException:
+            with admission:
+                stopped = True
+            for future in pending:
+                future.cancel()
+            raise
+    if monotonic() >= deadline:
+        # Timeout must retain every obligation, even if rejection also occurred.
+        # Expired observations cannot launch a guest; original gaps stay gaps.
+        for index in range(len(rows)):
+            if index not in by_index:
+                by_index[index] = _observe_candidate(
+                    workdir, metadata, rows[index], originals[index], directory, deadline)
     observations = [by_index[index] for index in range(len(rows)) if index in by_index]
     result = _evaluation_result(observations)
     exhausted = any(case.get("reason") == "evaluation-timeout" for case in observations)
@@ -838,10 +901,10 @@ def _single_guard_never_fired(result: dict) -> bool:
             if not isinstance(candidate, dict):
                 continue
             branches, hits = candidate.get("branches"), candidate.get("patch_hits")
-            if (type(hits) is int and hits > 0 and isinstance(branches, list)
-                    and len(branches) == hits
-                    and all(type(branch) is int and branch == 0 for branch in branches)):
-                return True
+            if type(hits) is int and hits > 0:
+                valid, fired = _check_branch_evidence(branches, hits)
+                if valid and not fired:
+                    return True
     return False
 
 
@@ -1250,9 +1313,7 @@ def _authenticate_reobservation(value: dict, evaluation: dict, rows: list[dict],
                     or type(hits) is not int or hits < 0
                     or (kind == "crash" and (patched.get("fault_valid") is not True or fault <= 0))
                     or (kind == "normal" and (patched.get("fault_valid") is not False or fault != 0))
-                    or (branches is not None and (not isinstance(branches, list)
-                        or len(branches) != hits
-                        or any(type(branch) is not int or branch not in (0, 1) for branch in branches)))):
+                    or (branches is not None and not _check_branch_evidence(branches, hits)[0])):
                 raise SelectionError("selected-site candidate proof has an unknown identity")
         status, reason = _candidate_verdict(
             scope, available, patched, value["target"]["fault_addr"], case.get("reason"))

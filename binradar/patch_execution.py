@@ -25,6 +25,7 @@ import sbsv
 from binradar import binradar_setup, paths
 from binradar import binradar_verifier as verifier
 from binradar.binradar_feedback_capture import concrete_result
+from binradar.branch_runs import COMPACT_BRANCH_THRESHOLD
 from binradar import qasan_execution
 
 from .native_exec import (
@@ -159,13 +160,17 @@ def _capture(runner, artifact: str, input_name: str, environment: dict,
              work: Path, deadline: float | None = None) -> tuple[object, bytes]:
     """Own the process session and diagnostics; require a guest acknowledgment."""
     command = runner.get_qemu_stacktrace_command_for_binary(artifact, input_name)
-    with tempfile.TemporaryFile(dir=work) as errors, tempfile.TemporaryFile(dir=work) as patch:
-        settings = dict(environment, PATCH_FD=str(patch.fileno()))
+    with (tempfile.TemporaryFile(dir=work) as errors,
+          tempfile.TemporaryFile(dir=work) as patch,
+          tempfile.TemporaryFile(dir=work) as rle):
+        os.ftruncate(rle.fileno(), verifier.PATCH_RLE_MAP_BYTES)
+        settings = dict(environment, PATCH_FD=str(patch.fileno()),
+                        PATCH_RLE_FD=str(rle.fileno()))
         if deadline is not None:
             _remaining(deadline)
         with qasan_execution.spawn(command, limits=runner.limits, cwd=work, env=settings,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                   stderr=errors, pass_fds=(patch.fileno(),)) as run:
+                                   stderr=errors, pass_fds=(patch.fileno(), rle.fileno())) as run:
             try:
                 timeout = runner.exec_timeout
                 budget_limited = False
@@ -196,6 +201,12 @@ def _capture(runner, artifact: str, input_name: str, environment: dict,
                     controls[key] = line
         patch.seek(0)
         text = patch.read()
+        try:
+            rle_entries = verifier.read_patch_rle_file(rle)
+        except ValueError as exc:
+            raise ExecutionUnavailable('branch-capture-mismatch') from exc
+        if rle_entries is not None:
+            text += verifier.format_patch_rle_rows(rle_entries)
         diagnostics = b''.join(controls.values()).decode('utf-8', errors='replace')
         # A host signal is not an acknowledged guest outcome. QEMU emits
         # guest crashes as control rows then exits normally; every guest exit
@@ -214,21 +225,26 @@ def _capture(runner, artifact: str, input_name: str, environment: dict,
         return probe, text
 
 
-def _branches(text: bytes, patch_id: int, hits: int) -> list[int] | None:
+def _branches(text: bytes, patch_id: int, hits: int) -> list[int] | dict | None:
     if not text:
         return [] if hits == 0 else None
-    # Do not let the ordinary parser silently discard a second patch ID.
-    parser = verifier.BinRadarPatchResult.line_parser
-    branches = []
-    for line in text.decode('utf-8', errors='strict').splitlines():
-        row = parser.parse_line_detached(line)
-        if (row is None or row.get_name() != 'patch' or row['id'] != patch_id
-                or type(row['br']) is not int or row['br'] not in (0, 1)):
-            raise ExecutionUnavailable('branch-capture-mismatch')
-        branches.append(row['br'])
-    if len(branches) != hits:
+    try:
+        parsed = verifier.BinRadarPatchResult.runs_from_log(
+            text.decode('utf-8', errors='strict'),
+            strict=True,
+            expected_patch_id=patch_id,
+            allowed_branches=(0, 1),
+        )
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ExecutionUnavailable('branch-capture-mismatch') from exc
+    if parsed is None:
+        return [] if hits == 0 else None
+    found_id, runs, total_hits = parsed
+    if found_id != patch_id or total_hits != hits:
         raise ExecutionUnavailable('branch-capture-mismatch')
-    return branches
+    if hits <= COMPACT_BRANCH_THRESHOLD:
+        return [br for br, count in runs for _ in range(count)]
+    return {'rle': [[br, count] for br, count in runs]}
 
 
 def observe(workdir: Path, environment: dict, input_path: Path, *, artifact: str,
