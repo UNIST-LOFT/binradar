@@ -4,10 +4,10 @@ from __future__ import annotations
 from html import escape
 from typing import NamedTuple
 
-from experiment_monitor import Monitor, _Row, _Snapshot
+from experiment_monitor import _Row
 from experiment_patch_cache import PatchCache
 from experiment_patch_data import MODES, PAIRED, REUSED_SINGLE, SELECT, SINGLE
-from experiment_web import _header, _options, _url
+from experiment_web import _header, _options, _url, _View
 
 _DOMAINS = {'all': 'All cases', 'system': 'System', 'function': 'Function'}
 _SELECTIONS = {'all': 'All patch types', 'hide': 'Hide Single', 'single': 'Single only'}
@@ -61,8 +61,9 @@ def _single(row: _Row) -> bool:
     return any(cell.selection == 'single' for cell in row.cells)
 
 
-def _result(frame: _Snapshot, row: _Row, cache: PatchCache, detail: str | None = None) -> _Result:
-    cells = dict(zip(frame.stages, row.cells))
+def _result(view: _View, row: _Row, cache: PatchCache, detail: str | None = None) -> _Result:
+    source = view.sources[row.subject]
+    cells = {s: c for s, c in zip(view.stages, row.cells) if c.status != 'absent'}
     if _single(row):
         stage = SINGLE if SINGLE in cells and cells[SINGLE].status not in ('blocked', 'skipped') else SELECT
         groups = {stage: ('single',)}
@@ -80,7 +81,7 @@ def _result(frame: _Snapshot, row: _Row, cache: PatchCache, detail: str | None =
         if not reused and status not in ('ok', 'failed', 'cancelled'):
             arms.update({m: {'stage': status} for m in modes})
             continue
-        key = (frame.campaign, row.subject, REUSED_SINGLE if reused else stage, detail or '')
+        key = (source.monitor.campaign, source.subject, REUSED_SINGLE if reused else stage, detail or '')
         data = cache.lookup(key, priority=detail is not None)
         if data is None:
             loading = True
@@ -219,7 +220,7 @@ def _predicate(arm: dict) -> str:
     return f'<span>{label}</span><code>{_text(expression)}</code>'
 
 
-def _overview(results: list[_Result], params: dict, prefix: str) -> str:
+def _overview(view: _View, results: list[_Result], params: dict, prefix: str) -> str:
     kind = params.get('filter', 'all')
     rows = [r for r in results if _matches(r, kind, prefix)]
     rows.sort(key=lambda r: r.subject.casefold())
@@ -245,7 +246,9 @@ def _overview(results: list[_Result], params: dict, prefix: str) -> str:
         badge = 'Matched pair' if result.matched else 'Single' if 'single' in result.arms else ''
         expressions = [_predicate(arm) for arm in result.arms.values()]
         span = ' rowspan="2"' if any(expressions) else ''
-        parts.append(f'<tr><th{span}><a href="{url}">{escape(result.subject)}</a><small>{badge}</small></th>')
+        source = view.sources[result.subject]
+        parts.append(f'<tr {source.attributes()}><th{span}><a href="{url}">{escape(result.subject)}</a>'
+                     f'<small>{badge}</small>{view.badge(result.subject)}</th>')
         for mode, arm in result.arms.items():
             tone = 'failed' if arm.get('collection_error') or arm['stage'] == 'failed' else ''
             if mode == 'single':
@@ -381,12 +384,12 @@ def _cases(result: _Result, params: dict, page: int) -> str:
     return ''.join(parts) + '</tbody></table>'
 
 
-def _controls(monitor: Monitor, params: dict) -> str:
+def _controls(view: _View, params: dict) -> str:
     options = {'domain': _DOMAINS}
     subject = params.get('subject')
     if not subject:
-        if monitor.manifest.get('cohorts'):
-            options['cohort'] = {'': 'All cohorts', **{c: c.title() for c in monitor.manifest['cohorts']}}
+        if view.cohorts:
+            options['cohort'] = {'': 'All cohorts', **{c: c.title() for c in view.cohorts}}
         options.update(selection=_SELECTIONS, filter=_FILTERS, sort=_SORTS,
                        direction={'desc': 'High first', 'asc': 'Low first'})
     if 'cases' in params:
@@ -395,18 +398,19 @@ def _controls(monitor: Monitor, params: dict) -> str:
                        for key, choices in options.items())
     if not subject:
         controls += (f'<input type="search" name="q" aria-label="Find subject" placeholder="Find subject…" '
-                     f'value="{escape(params.get("q", ""))}"><a href="{_url("/patches", run=params["run"])}">Reset</a>')
-    hidden = ''.join(f'<input type="hidden" name="{escape(k)}" value="{escape(v)}">' for k, v in params.items()
-                     if k not in options and k != 'page' and (subject or k != 'q'))
+                     f'value="{escape(params.get("q", ""))}"><a href="{_url("/patches", run=view.ids)}">Reset</a>')
+    hidden = view.inputs() + ''.join(
+        f'<input type="hidden" name="{escape(k)}" value="{escape(v)}">' for k, v in params.items()
+        if k not in options and k != 'page' and (subject or k != 'q'))
     return f'''<form id="filters" hx-get="/patches" hx-target="#patch-results" hx-sync="#patch-results:queue last"
         hx-trigger="submit, input delay:180ms" hx-swap="innerHTML scroll:#patch-results:top">{hidden}{controls}</form>'''
 
 
-def patch_page(monitor: Monitor, cache: PatchCache, params: dict[str, str], *, fragment: bool) -> str:
-    allowed = {'run', 'subject', 'cases', 'page', 'domain', 'selection', 'filter', 'cohort', 'q', 'sort', 'direction', 'outcome'}
+def patch_page(view: _View, cache: PatchCache, params: dict[str, str], *, fragment: bool) -> str:
+    allowed = {'subject', 'cases', 'page', 'domain', 'selection', 'filter', 'cohort', 'q', 'sort', 'direction', 'outcome'}
     if params.keys() - allowed:
         raise ValueError('Unknown patch view parameter.')
-    frame = monitor.snapshot()
+    frame = view.snapshot()
     subject = params.get('subject')
     detail = params.get('cases', '')
     domain = params.get('domain', 'all')
@@ -419,37 +423,42 @@ def patch_page(monitor: Monitor, cache: PatchCache, params: dict[str, str], *, f
             or (detail and (not subject or detail not in (*MODES, 'single')))):
         raise ValueError('Invalid patch view or filter.')
     prefix = '' if domain == 'all' else domain + '_'
+    links = {'run': view.ids, **params}
+    origin = ''
     if subject:
         row = next((r for r in frame.rows if r.subject == subject), None)
         if not row:
             raise ValueError('Subject is not in this campaign.')
-        result = _result(frame, row, cache, detail)
+        source = view.sources[subject]
+        origin = source.attributes()
+        result = _result(view, row, cache, detail)
         loading = result.loading
         active = not frame.terminal and any(a['stage'] in ('running', 'blocked', 'queued') for a in result.arms.values())
-        body = _cases(result, params, page) if detail else _comparison(result, params, prefix, PAIRED in frame.stages)
-        back = _link(params, subject=subject if detail else '', cases='', page='', outcome='')
-        title = f'<a href="{back}">← {"Comparison" if detail else "Subjects"}</a> {_text(subject)}'
+        paired = PAIRED in source.monitor.stages
+        body = _cases(result, links, page) if detail else _comparison(result, links, prefix, paired)
+        back = _link(links, subject=subject if detail else '', cases='', page='', outcome='')
+        title = f'<a href="{back}">← {"Comparison" if detail else "Subjects"}</a> {_text(subject)}{view.badge(subject)}'
     else:
         query, cohort = params.get('q', '').casefold(), params.get('cohort', '')
-        results = [_result(frame, r, cache) for r in frame.rows if query in r.subject.casefold()
+        results = [_result(view, r, cache) for r in frame.rows if query in r.subject.casefold()
                    and (not cohort or r.subject.startswith(cohort + '/'))
                    and (selection == 'all' or _single(r) == (selection == 'single'))]
         loading = sum(r.loading for r in results)
         active = not frame.terminal
         title = f'Patch results · {len(results) - loading}/{len(results)} rows loaded'
-        body = _overview(results, params, prefix)
+        body = _overview(view, results, links, prefix)
     poll = ''
     if loading or active:
-        refresh = _link(params)
+        refresh = _link(links)
         poll = f' hx-get="{refresh}" hx-trigger="every 2s" hx-target="#patch-results" hx-sync="#patch-results:drop"'
     badge = 'Reading saved results…' if loading else 'Saved observations'
     copy = 'Copy page TSV' if detail else 'Copy TSV'
     output = f'''<div id="summary" class="patch-title"{poll}><h2>{title}</h2><span>{badge}</span>
       <button type="button" id="copy-tsv" data-domain="{domain}" data-subject="{escape(subject or '')}"
-        data-mode="{detail}"{' disabled' if loading else ''}>{copy}</button></div>{body}'''
+        {origin} data-mode="{detail}"{' disabled' if loading else ''}>{copy}</button></div>{body}'''
     if fragment:
         return output
-    return _header(monitor, params['run'], patches=True) + f'''<main class="patches">{_controls(monitor, params)}
+    return _header(view, patches=True) + f'''<main class="patches">{_controls(view, params)}
       <div id="patch-results">{output}</div>
       <output id="copy-status" aria-live="polite"></output>
       <dialog id="copy-manual"><p>Automatic copy unavailable. Press Ctrl+C or ⌘C, then paste into Sheets.</p>

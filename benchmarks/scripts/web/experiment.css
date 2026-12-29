@@ -51,8 +51,15 @@ summary::marker { color: var(--accent); }
   background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
   box-shadow: 0 12px 32px #0006; max-height: 60vh; min-width: 100%; width: min(405px, 92vw);
 }
-#runs a { display: block; overflow-wrap: anywhere; padding: 9px 14px; border-bottom: 1px solid var(--line); }
-#runs a:hover, #runs a[aria-current=true] { background: #243341; color: var(--accent); }
+#runs form { display: block; margin: 0; }
+#runs form > div { display: flex; align-items: center; gap: 8px; padding-left: 10px; border-bottom: 1px solid var(--line); }
+#runs .merge { position: sticky; top: 0; background: #202734; justify-content: space-between; padding: 10px; }
+#runs .merge span { color: var(--muted); font: 12px/1.5 system-ui, sans-serif; }
+#runs form:not(:has(:checked)) button { visibility: hidden; }
+#runs input { accent-color: var(--accent); width: 16px; height: 16px; flex: none; }
+#runs a { flex: 1; overflow-wrap: anywhere; padding: 9px 6px; }
+#runs a:hover, #runs div:has(:checked) a { background: #243341; color: var(--accent); }
+.source { display: block; font: 11px/1.5 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 #summary, #dashboard, aside { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
 .overview { justify-content: space-between; padding: 11px 20px; border-bottom: 1px solid var(--line); font-size: 13px; }
 .overview b { margin-left: 6px; font: 14px var(--mono); color: var(--text); }
@@ -125,7 +132,7 @@ footer { padding: 10px 2px 13px; justify-content: space-between; font-size: 12px
 #patch-results #summary { border: none; border-radius: 0; }
 .patch-title, .page-links { justify-content: space-between; padding: 14px 18px; flex-wrap: wrap; }
 .patch-title h2 { font-size: 16px; margin: 0 auto 0 0; overflow-wrap: anywhere; }
-#copy-tsv, #copy-manual button {
+#copy-tsv, #copy-manual button, #runs button {
   color: var(--accent); background: #20373a; border: 1px solid #36585c; border-radius: 6px;
   padding: 6px 12px; font-size: 13px; font-weight: 600;
 }

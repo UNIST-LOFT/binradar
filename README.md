@@ -130,8 +130,16 @@ open `http://127.0.0.1:8080/` (default). The read-only dashboard pins `latest`
 on startup unless you specify a run ID or campaign directory. **History** shows
 run IDs and workdir names. From `benchmarks/`, each combined run appears once
 alongside standalone Loftix and ARVO runs. Cohort links still work; launch from
-one cohort to limit access to that cohort. In **Progress**, sort by whole subject
-or by any stage (running first, longest or shortest). **Hide stage times** hides
+one cohort to limit access to that cohort.
+
+In **History**, check multiple runs and click **Merge selected** to view their
+subjects together. For each subject in each cohort, the most recently started
+campaign supplies the entire row, including failed, running or skipped stages.
+Selection order does not matter. **Progress**, **Patches**, logs and **Copy TSV**
+use that row’s source run and workdir. Bookmark the merged URL to reopen the
+same selection, or click a run name in History to return to one campaign.
+
+In **Progress**, sort by whole subject or by any stage (running first, longest or shortest). **Hide stage times** hides
 the cell durations without changing the sort. Click a stage to inspect stdout/stderr. The viewer
 uses Python's standard library and bundled HTMX, with no CDN or frontend build. Ctrl-C stops the dashboard, not the campaign. For remote
 access, prefer SSH port forwarding. On a trusted network, `just experiment-web

@@ -26,7 +26,7 @@
     const mutation = [...new Set(Array.from(table.querySelectorAll('.mutation [data-field]'), el => el.dataset.field))];
     const rows = [['Subject', ...groups.flatMap(group => columns.map(name => text(group) + ' ' + name)),
       'Matched pair', 'Single result', 'Single format', 'SELECT run', ...native,
-      ...mutation.map(name => 'post-patch-single ' + name.replace(/^Mutation /, ''))]];
+      ...mutation.map(name => 'post-patch-single ' + name.replace(/^Mutation /, '')), 'Run', 'Workdir']];
     for (const row of table.tBodies[0].rows) {
       const subject = row.querySelector('th a');
       if (!subject) continue; // Predicate continuation or empty-state row.
@@ -53,6 +53,7 @@
         }
         values.push(text(row.querySelector('th small')), '', '', '', ...Array(native.length + mutation.length).fill(''));
       }
+      values.push(row.dataset.run, row.dataset.workdir);
       rows.push(values);
     }
     return rows;
@@ -80,7 +81,7 @@
     return rows;
   }
 
-  function snapshot({subject, mode, domain}) {
+  function snapshot({subject, mode, domain, run, workdir}) {
     const table = results.querySelector('table');
     let rows;
     if (mode) {
@@ -89,9 +90,8 @@
     } else {
       rows = subject ? comparison(table) : overview(table);
     }
-    const context = [document.querySelector('#filters [name=run]').value, text(document.getElementById('workdir')), domain];
-    const labels = ['Run', 'Workdir', 'Domain'];
-    if (subject) { labels.push('Subject'); context.push(subject); }
+    const context = subject ? [run, workdir, domain, subject] : [domain];
+    const labels = subject ? ['Run', 'Workdir', 'Domain', 'Subject'] : ['Domain'];
     if (mode) { labels.push('Mode'); context.push(mode); }
     if (mode === 'single') {
       labels.push('SELECT run'); context.push(results.querySelector('.page-links [data-source]')?.dataset.source);

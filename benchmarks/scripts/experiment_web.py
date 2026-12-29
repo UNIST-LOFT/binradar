@@ -7,13 +7,14 @@ from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import IPv4Address
 from pathlib import Path
-from typing import cast
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from typing import NamedTuple, cast
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from experiment_monitor import (
     _LABELS,
     Monitor,
     _campaign,
+    _Cell,
     _elapsed,
     _log_paths,
     _MonitorError,
@@ -32,8 +33,92 @@ _SORTS = {"active": "Running first", "longest": "Longest first", "shortest": "Sh
 _STREAMS = ("stdout", "stderr")
 
 
-def _url(path: str, **params: str) -> str:
-    return escape(path + "?" + urlencode(params))
+def _url(path: str, **params: str | tuple[str, ...]) -> str:
+    return escape(path + "?" + urlencode(params, doseq=True))
+
+
+class _Source(NamedTuple):
+    run: str
+    monitor: Monitor
+    subject: str  # Original manifest spelling, even if the view adds a cohort prefix.
+    workdir: str
+
+    def attributes(self) -> str:
+        return f'data-run="{escape(self.run)}" data-workdir="{self.workdir}"'
+
+
+class _View:
+    """Resolve whole subject rows before filtering, reading logs or collecting reports."""
+
+    def __init__(self, monitors: dict[str, Monitor]):
+        self.ids = tuple(monitors)
+        self.merged = len(monitors) > 1
+        self.sources: dict[str, _Source] = {}
+        self.groups: list[tuple[Monitor, dict[str, str]]] = []
+        cohorts = dict.fromkeys(c for m in monitors.values() for c in m.manifest.get('cohorts', ()))
+        # Only the top-level server exposes standalone runs under cohort-qualified IDs.
+        prefixes = {key: key.split('/')[0] for key in monitors if key.startswith(('loftix/', 'arvo/'))}
+        if self.merged and (cohorts or len(set(prefixes.values())) > 1):
+            cohorts.update(dict.fromkeys(prefixes.values()))
+        self.cohorts = tuple(cohorts)
+
+        def newest(key: str):
+            monitor = monitors[key]
+            return monitor.manifest.get('created') or 0, monitor.campaign.name, key
+
+        stages: dict[str, None] = {}
+        for key in sorted(monitors, key=newest, reverse=True):
+            monitor = monitors[key]
+            subjects = monitor.manifest.get('subjects')
+            if not subjects:
+                raise _MonitorError('Campaign manifest has no subjects')
+            prefix = prefixes[key] + '/' if cohorts and key in prefixes else ''
+            names = {s: prefix + s for s in subjects if prefix + s not in self.sources}
+            if not names:
+                continue
+            workdir = _workdir(monitor.campaign, monitor.manifest)
+            for original, display in names.items():
+                self.sources[display] = _Source(key, monitor, original, workdir)
+            self.groups.append((monitor, names))
+            stages.update(dict.fromkeys(monitor.stages))
+        self.stages = tuple(stages)
+        if any(m.stages != self.stages for m, _ in self.groups):
+            self.stages = tuple(s for s in _LABELS if s in stages) + tuple(s for s in stages if s not in _LABELS)
+
+    def inputs(self) -> str:
+        return ''.join(f'<input type="hidden" name="run" value="{escape(key)}">' for key in self.ids)
+
+    def badge(self, subject: str) -> str:
+        if not self.merged:
+            return ''
+        source = self.sources[subject]
+        return f'<small class="source">{escape(source.run)} · {source.workdir}</small>'
+
+    def snapshot(self) -> _Snapshot:
+        if not self.merged:
+            return self.groups[0][0].snapshot()
+        rows = []
+        completed = failed = cancelled = 0
+        terminal = True
+        unknown = False
+        absent = _Cell('absent', None, None, None, None)
+        for monitor, names in self.groups:
+            frame = monitor.snapshot(list(names))
+            terminal &= frame.terminal
+            unknown |= frame.status.startswith('UNKNOWN')
+            completed += frame.completed
+            failed += frame.failed
+            cancelled += frame.cancelled
+            for row in frame.rows:
+                cells = row.cells
+                if frame.stages != self.stages:
+                    by_stage = dict(zip(frame.stages, cells))
+                    cells = [by_stage.get(s, absent) for s in self.stages]
+                rows.append(row._replace(subject=names[row.subject], cells=cells))
+        rows.sort(key=lambda r: (not r.active, -max((c.elapsed or 0 for c in r.cells if c.status == 'running'),
+                                                  default=0), not r.failures))
+        status = 'MERGED' + (' · LIVE' if not terminal else '') + (' · UNKNOWN' if unknown else '')
+        return _Snapshot(None, self.stages, rows, status, '', terminal, completed, failed, cancelled)
 
 
 def _tail(path: Path) -> str:
@@ -55,11 +140,12 @@ def _tail(path: Path) -> str:
     return prefix + "\n".join(lines[-100:])
 
 
-def _log(monitor: Monitor, params: dict[str, str]) -> str:
+def _log(view: _View, params: dict[str, str]) -> str:
     subject, stage, stream = (params.get(key, "") for key in ("subject", "stage", "stream"))
-    if subject not in (monitor.manifest.get("subjects") or []) or stage not in monitor.stages or stream not in _STREAMS:
+    source = view.sources.get(subject)
+    if not source or stage not in source.monitor.stages or stream not in _STREAMS:
         raise ValueError("Choose a campaign subject, stage and output stream.")
-    paths = _log_paths(monitor.campaign, subject, stage)
+    paths = _log_paths(source.monitor.campaign, source.subject, stage)
     return _tail(paths[_STREAMS.index(stream)])
 
 
@@ -104,15 +190,16 @@ def _summary(frame: _Snapshot, params: dict[str, str]) -> str:
     counts = ''.join(f'<div><dt>{name}</dt><dd class="{tone if value else ""}">{value}</dd></div>'
                      for name, value, tone in metrics)
     total = len(frame.rows)
+    timing = f'Elapsed <b>{frame.elapsed}</b>' if frame.elapsed else 'Newest campaign per subject'
     return f'''<section id="summary" hx-swap-oob="true"{poll}>
       <div class="overview"><span class="state {escape(frame.status.partition(' ')[0].lower())}">{escape(frame.status)}</span>
-        <span>Elapsed <b>{frame.elapsed}</b></span></div>
+        <span>{timing}</span></div>
       <dl><div class="progress"><dt>Completed</dt><dd>{frame.completed} <small>/ {total}</small></dd>
         <progress value="{frame.completed}" max="{total}" aria-label="Completed subjects"></progress></div>
         {counts}</dl></section>'''
 
 
-def _matrix(frame: _Snapshot, params: dict[str, str]) -> str:
+def _matrix(view: _View, frame: _Snapshot, params: dict[str, str]) -> str:
     rows = _rows(frame, params)
     stage_sort, _, order = params.get('sort', '').rpartition(':')
     direction = {'longest': 'descending', 'shortest': 'ascending', 'active': 'other'}.get(order)
@@ -123,8 +210,11 @@ def _matrix(frame: _Snapshot, params: dict[str, str]) -> str:
               f'<th>Elapsed</th>{headers}</tr></thead><tbody>')]
     for row in rows:
         duration = _elapsed(row.elapsed) if row.elapsed is not None else '—'
-        parts.append(f'<tr><th scope="row">{escape(row.subject)}</th><td>{duration}</td>')
+        parts.append(f'<tr><th scope="row">{escape(row.subject)}{view.badge(row.subject)}</th><td>{duration}</td>')
         for stage, cell in zip(frame.stages, row.cells):
+            if cell.status == 'absent':
+                parts.append('<td title="Stage not in this campaign">—</td>')
+                continue
             selected = params.get("subject") == row.subject and params.get("stage") == stage
             stream = "stderr" if cell.status == "failed" else "stdout"
             url = _url('/dashboard', subject=row.subject, stage=stage, stream=stream)
@@ -154,10 +244,10 @@ def _matrix(frame: _Snapshot, params: dict[str, str]) -> str:
     return ''.join(parts)
 
 
-def _selection(monitor: Monitor, frame: _Snapshot, params: dict[str, str]) -> str:
+def _selection(view: _View, frame: _Snapshot, params: dict[str, str]) -> str:
     if not any(key in params for key in ("subject", "stage", "stream")):
         return '<aside id="selection" hx-swap-oob="true" hidden></aside>'
-    text = _log(monitor, params)
+    text = _log(view, params)
     subject, stage = params["subject"], params["stage"]
     row = next(row for row in frame.rows if row.subject == subject)
     cell = row.cells[frame.stages.index(stage)]
@@ -168,9 +258,9 @@ def _selection(monitor: Monitor, frame: _Snapshot, params: dict[str, str]) -> st
                      for k in ("subject", "stage", "stream"))
     tabs = ''.join(f'<button hx-get="{_url("/dashboard", subject=subject, stage=stage, stream=s)}"'
                    f' aria-pressed="{str(s == params["stream"]).lower()}">{s}</button>' for s in _STREAMS)
-    raw = _url('/log', run=params['run'], subject=subject, stage=stage, stream=params['stream'])
+    raw = _url('/log', run=view.ids, subject=subject, stage=stage, stream=params['stream'])
     return f'''<aside id="selection" hx-swap-oob="true" aria-label="Stage log">{fields}
-      <div class="log-head"><strong>{escape(subject)}</strong><code>{escape(stage)}</code>
+      <div class="log-head"><strong>{escape(subject)}</strong>{view.badge(subject)}<code>{escape(stage)}</code>
         <span class="{cell.status}">{escape(cell.label())}</span>
         <div class="tabs">{tabs}<a href="{raw}" target="_blank" rel="noreferrer">Text ↗</a>
         <button hx-get="/dashboard" aria-label="Close log">×</button></div></div>
@@ -183,19 +273,17 @@ def _options(choices: dict[str, str], selected: str) -> str:
                    for k, v in choices.items())
 
 
-def _page(monitor: Monitor, params: dict[str, str], *, fragment: bool) -> str:
-    frame = monitor.snapshot()
+def _page(view: _View, params: dict[str, str], *, fragment: bool) -> str:
+    frame = view.snapshot()
     summary = _summary(frame, params)
-    selection = _selection(monitor, frame, params)
-    matrix = _matrix(frame, params)
+    selection = _selection(view, frame, params)
+    matrix = _matrix(view, frame, params)
     if fragment:
         # Swap only the table inside its scroll container. Keep controls and focus intact.
         return matrix + summary + selection
-    run = escape(params['run'])
-    manifest = monitor.manifest
     cohort = ''
-    if manifest.get('cohorts'):
-        choices = {"": "All cohorts", **{c: c.title() for c in manifest['cohorts']}}
+    if view.cohorts:
+        choices = {"": "All cohorts", **{c: c.title() for c in view.cohorts}}
         cohort = f'<select name="cohort" aria-label="Cohort">{_options(choices, params.get("cohort", ""))}</select>'
     order = params.get('sort', 'active')
     sorts = _options(_SORTS, order)
@@ -206,16 +294,16 @@ def _page(monitor: Monitor, params: dict[str, str], *, fragment: bool) -> str:
     pills = ''.join(f'<label><input type="radio" name="status" value="{key}"'
                     f'{" checked" if key == params.get("status", "all") else ""}><span>{label}</span></label>'
                     for key, label in _FILTERS.items())
-    return _header(monitor, params['run'], patches=False) + f'''<main hx-target="#dashboard" hx-include="#filters" hx-sync="#dashboard:replace">
+    return _header(view, patches=False) + f'''<main hx-target="#dashboard" hx-include="#filters" hx-sync="#dashboard:replace">
   {summary}
   <form id="filters" hx-get="/dashboard" hx-include="#selection" hx-swap="innerHTML scroll:#dashboard:top"
         hx-trigger="submit, input delay:160ms" hx-sync="#dashboard:queue last">
-    <input type="hidden" name="run" value="{run}"><div class="pills">{pills}</div>
+    {view.inputs()}<div class="pills">{pills}</div>
     {cohort}<select name="sort" aria-label="Sort subjects">{sorts}</select>
     <label class="pause"><input type="checkbox" name="hide_times" value="1"{' checked' if params.get('hide_times') else ''}>Hide stage times</label>
     <input id="query" type="search" name="q" placeholder="Find subject…" value="{escape(params.get('q', ''))}" aria-label="Find subject">
     <label class="pause"><input type="checkbox" name="pause" value="1"{' checked' if params.get('pause') else ''}>Pause</label>
-    <a href="{_url('/', run=params['run'])}">Reset</a>
+    <a href="{_url('/', run=view.ids)}">Reset</a>
   </form>
   <div id="dashboard">{matrix}</div>
   {selection}
@@ -237,12 +325,20 @@ def _workdir(root: Path, manifest: dict) -> str:
     return escape(workdir) if isinstance(workdir, str) and workdir else 'Workdir unavailable'
 
 
-def _header(monitor: Monitor, run_id: str, *, patches: bool) -> str:
-    manifest = monitor.manifest
-    run = escape(monitor.campaign.name)
-    scope = _scope(monitor.campaign, manifest)
-    workdir = _workdir(monitor.campaign, manifest)
-    mode = 'Paired' if 'post-patch-paired' in monitor.stages else 'Independent'
+def _header(view: _View, *, patches: bool) -> str:
+    source = next(iter(view.sources.values()))
+    monitor = source.monitor
+    if view.merged:
+        run = f'{len(view.ids)} runs'
+        scope = 'Merged'
+        workdir = 'Newest campaign per subject'
+    else:
+        run = escape(monitor.campaign.name)
+        scope = _scope(monitor.campaign, monitor.manifest)
+        workdir = source.workdir
+    mode = 'Independent'
+    if 'post-patch-paired' in view.stages:
+        mode = 'Mixed modes' if 'post-patch-llm' in view.stages else 'Paired'
     return f'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{workdir} · {run} · BinRadar Experiments</title>
@@ -253,10 +349,10 @@ def _header(monitor: Monitor, run_id: str, *, patches: bool) -> str:
   <circle cx="16" cy="16" r="14"/><circle cx="16" cy="16" r="8"/><path d="M16 16 26 6"/>
   <circle cx="10" cy="21" r="2" fill="currentColor"/></svg>BinRadar <span>Experiments</span></h1>
   <nav class="views" aria-label="View">
-    <a href="{_url('/', run=run_id)}" aria-current="{str(not patches).lower()}">Progress</a>
-    <a href="{_url('/patches', run=run_id)}" aria-current="{str(patches).lower()}">Patches</a>
+    <a href="{_url('/', run=view.ids)}" aria-current="{str(not patches).lower()}">Progress</a>
+    <a href="{_url('/patches', run=view.ids)}" aria-current="{str(patches).lower()}">Patches</a>
   </nav><span class="scope">{escape(scope)} · {mode}</span>
-  <details><summary hx-get="{_url('/runs', run=run_id, view='patches' if patches else 'progress')}"
+  <details><summary hx-get="{_url('/runs', run=view.ids, view='patches' if patches else 'progress')}"
     hx-target="#runs" hx-trigger="click"><b>History</b> · {run}<span id="workdir">{workdir}</span></summary>
   <nav id="runs" aria-label="Campaigns"></nav></details></header>'''
 
@@ -264,7 +360,7 @@ def _header(monitor: Monitor, run_id: str, *, patches: bool) -> str:
 class _Server(ThreadingHTTPServer):
     def __init__(self, run: str, stages: tuple[str, ...], address: tuple[str, int]):
         self.initial = _campaign(run)
-        self.monitor = lru_cache(maxsize=4)(partial(Monitor, stages=stages))
+        self.monitor = lru_cache(maxsize=32)(partial(Monitor, stages=stages))
         initial = self.monitor(self.initial)
         base = self.initial.parent
         self.bases = {'': base}
@@ -295,7 +391,7 @@ class _Server(ThreadingHTTPServer):
             raise FileNotFoundError('Campaign not found.')
         return root
 
-    def runs(self, current: Path, *, patches: bool) -> str:
+    def runs(self, current: tuple[str, ...], *, patches: bool) -> str:
         path = '/patches' if patches else '/'
         entries = []
         combined = set()
@@ -310,17 +406,25 @@ class _Server(ThreadingHTTPServer):
                     workdir = _workdir(root, manifest)
                 except _MonitorError:
                     continue  # An incomplete run should not hide the rest of the history.
-                link = _url(path, run=prefix + root.name)
-                item = (f'<a href="{link}" aria-current="{str(root == current).lower()}">'
-                        f'{escape(root.name)} · {_scope(root, manifest)}<span>{workdir}</span></a>')
+                key = prefix + root.name
+                selected = key in current
+                title = f'{escape(root.name)} · {_scope(root, manifest)}'
+                item = (f'<div><input type="checkbox" name="run" value="{escape(key)}" '
+                        f'aria-label="Include {title}"{" checked" if selected else ""}>'
+                        f'<a href="{_url(path, run=key)}" aria-current="{str(selected).lower()}">'
+                        f'{title}<span>{workdir}</span></a></div>')
                 # Sibling views share the reservation and creation time, even if archived separately.
                 identity = (root.name, manifest.get('created'), workdir)
                 if manifest.get('cohorts'):
                     combined.update((identity, name) for name in manifest['cohorts'])
                 cohort = manifest.get('cohort') or prefix.partition('/')[0]
-                entries.append((identity, cohort, item))
+                entries.append((identity, cohort, selected, item))
         entries.sort(key=lambda item: item[0][0], reverse=True)
-        return ''.join(link for identity, cohort, link in entries if (identity, cohort) not in combined)
+        choices = ''.join(item for identity, cohort, selected, item in entries
+                          if selected or (identity, cohort) not in combined)
+        return (f'<form action="{path}" method="get"><div class="merge">'
+                '<span>Check runs to merge.<br>Newest campaign wins per subject.</span>'
+                f'<button type="submit">Merge selected</button></div>{choices}</form>')
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -351,31 +455,34 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             if request.path not in ('/', '/runs', '/dashboard', '/log', '/patches'):
                 raise FileNotFoundError('Not found.')
-            params = dict(parse_qsl(request.query, max_num_fields=20))
-            if 'run' not in params:
-                params['run'] = server.initial.name
+            query = parse_qs(request.query, max_num_fields=256)
+            runs = tuple(dict.fromkeys(query.pop('run', ())))
+            params = {key: values[-1] for key, values in query.items()}
+            if not runs:
+                runs = (server.initial.name,)
                 if request.path in ('/', '/patches'):
-                    self._send(b'', 'text/plain', status=303, url=request.path + '?' + urlencode(params))
+                    url = request.path + '?' + urlencode({'run': runs, **params}, doseq=True)
+                    self._send(b'', 'text/plain', status=303, url=url)
                     return
-            root = server.campaign(params['run'])
+            roots = {key: server.campaign(key) for key in runs}
             if request.path == '/runs':
-                self._send(server.runs(root, patches=params.get('view') == 'patches').encode(), 'text/html')
+                self._send(server.runs(runs, patches=params.get('view') == 'patches').encode(), 'text/html')
                 return
-            monitor = server.monitor(root)
+            view = _View({key: server.monitor(root) for key, root in roots.items()})
             if request.path == '/log':
-                self._send(_log(monitor, params).encode(), 'text/plain')
+                self._send(_log(view, params).encode(), 'text/plain')
                 return
             if request.path == '/patches':
                 from experiment_patch_view import patch_page
                 fragment = self.headers.get('HX-Request') == 'true'
-                html = patch_page(monitor, server.patches, params, fragment=fragment)
+                html = patch_page(view, server.patches, params, fragment=fragment)
                 path = '/patches'
             else:
                 fragment = request.path == '/dashboard'
-                html = _page(monitor, params, fragment=fragment)
+                html = _page(view, params, fragment=fragment)
                 path = '/'
             update_url = fragment and self.headers.get('HX-Trigger') != 'summary'
-            url = path + '?' + urlencode(params) if update_url else ''
+            url = path + '?' + urlencode({'run': runs, **params}, doseq=True) if update_url else ''
             self._send(html.encode(), 'text/html', url=url)
         except ValueError as exc:
             self._send(str(exc).encode(), 'text/plain', status=400)

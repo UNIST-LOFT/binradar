@@ -180,7 +180,7 @@ class _Row(NamedTuple):
 
 
 class _Snapshot(NamedTuple):
-    campaign: Path
+    campaign: Path | None  # A merged web view has no single campaign directory.
     stages: tuple[str, ...]
     rows: list[_Row]
     status: str
@@ -387,9 +387,10 @@ class Monitor:
         self.stages = tuple(self.manifest.get("stages") or stages)
         self.fallbacks: dict[str, str | None] = {}
 
-    def snapshot(self) -> _Snapshot:
+    def snapshot(self, subjects: list[str] | None = None) -> _Snapshot:
         state = _read_json(self.campaign / "state.json")
-        return _snapshot(self.campaign, self.manifest, state, self.stages, self.fallbacks)
+        manifest = self.manifest if subjects is None else {**self.manifest, 'subjects': subjects}
+        return _snapshot(self.campaign, manifest, state, self.stages, self.fallbacks)
 
 
 def display(run: str, stages: tuple[str, ...], *, watch: bool = False) -> int:
