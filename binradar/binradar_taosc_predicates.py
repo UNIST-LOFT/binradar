@@ -684,6 +684,25 @@ def parse_allocator_trace(trace_dir: Path) -> Optional[AllocatorTrace]:
         raise ValueError(f"{calls_path.name} is empty")
     if not returns:
         raise ValueError(f"{returns_path.name} is empty")
+    # Only the innermost pair supplies size/base. Older resolvers can omit
+    # outer calls, so equal list lengths are neither necessary nor sufficient.
+    table = trace_dir / "static.calls"
+    if table.exists():
+        call = calls[0][1].lstrip("0") or "0"
+        site = returns[0].lstrip("0") or "0"
+        found = False
+        with table.open() as stream:
+            for line in stream:
+                if site not in line.lower():
+                    continue
+                fields = line.split()
+                if len(fields) != 2 or (fields[1].lower().lstrip("0") or "0") != site:
+                    continue
+                if (fields[0].lower().lstrip("0") or "0") != call:
+                    raise ValueError(f"inconsistent {kind} call/return pair at {site}")
+                found = True
+        if not found:
+            raise ValueError(f"unresolved {kind} call/return pair at {site}")
     return AllocatorTrace(kind, calls, returns)
 
 

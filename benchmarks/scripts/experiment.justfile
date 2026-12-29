@@ -1,24 +1,24 @@
 # Shared campaign entry points; import from a benchmark's top-level Justfile.
 
-# New campaign on Loftix + upstream Taosc 0.3.0-alpha.14 (without local Taosc fixes; keeps QEMUAFL low-address guard).
+# New campaign on Loftix + upstream Taosc 0.3.0-alpha.16 (without local Taosc fixes; keeps QEMUAFL low-address guard).
 [positional-arguments]
 experiment-taosc-llm-tmp-bug *args:
     #!/usr/bin/env bash
     exec just --justfile {{quote(justfile())}} _experiment-taosc-llm-tmp bug experiment-taosc-llm "$@"
 
-# New paired campaign on Loftix + upstream Taosc 0.3.0-alpha.14 (without local Taosc fixes; keeps QEMUAFL low-address guard).
+# New paired campaign on Loftix + upstream Taosc 0.3.0-alpha.16 (without local Taosc fixes; keeps QEMUAFL low-address guard).
 [positional-arguments]
 experiment-taosc-llm-paired-tmp-bug *args:
     #!/usr/bin/env bash
     exec just --justfile {{quote(justfile())}} _experiment-taosc-llm-tmp bug experiment-taosc-llm-paired "$@"
 
-# New campaign on Loftix + Taosc 0.3.0-alpha.14 with local Taosc and QEMUAFL fixes.
+# New campaign on Loftix + Taosc 0.3.0-alpha.16 with local Taosc and QEMUAFL fixes.
 [positional-arguments]
 experiment-taosc-llm-tmp *args:
     #!/usr/bin/env bash
     exec just --justfile {{quote(justfile())}} _experiment-taosc-llm-tmp patched experiment-taosc-llm "$@"
 
-# New paired campaign on Loftix + Taosc 0.3.0-alpha.14 with local Taosc and QEMUAFL fixes.
+# New paired campaign on Loftix + Taosc 0.3.0-alpha.16 with local Taosc and QEMUAFL fixes.
 [positional-arguments]
 experiment-taosc-llm-paired-tmp *args:
     #!/usr/bin/env bash
@@ -36,7 +36,7 @@ _experiment-taosc-llm-tmp taosc_mode recipe *args:
     overlay=$(mktemp -d)
     trap 'rm -rf -- "$overlay"' EXIT
     repo={{quote(source_directory() / "../..")}}
-    patches="$repo/agent-docs/resources"
+    patches="$repo/agent-docs/resources/patches/taosc-0.3.0-alpha.16"
     mkdir "$overlay/loftix" "$overlay/patches"
     cp "$repo/utils/loftix/"loftix/{emulation,fuzzing,logging,synthesis}.scm "$overlay/loftix/"
     for p in "$repo/utils/loftix/"patches/*; do
@@ -56,15 +56,11 @@ _experiment-taosc-llm-tmp taosc_mode recipe *args:
                         (search-patches "patches/qemuafl-guest-base-null-guard-minimal.patch"))))))))
     SCM
     if [[ "$taosc_mode" == patched ]]; then
-        cp "$patches/taosc-stack-measure-guard-minimal.patch" "$overlay/patches/"
-        cp "$patches/taosc-measure-stack-qasan-fallback-minimal.patch" "$overlay/patches/"
-        cp "$patches/taosc-alpha14-cwe823-filter-minimal.patch" "$overlay/patches/"
-        cp "$patches/taosc-init-dest-timeout-minimal.patch" "$overlay/patches/"
-        cp "$patches/taosc-trace-call-noreturn-minimal.patch" "$overlay/patches/"
-        cp "$patches/taosc-init-weakness-alloc-minimal.patch" "$overlay/patches/"
-        cp "$patches/taosc-scout-destinations-minimal.patch" "$overlay/patches/"
-        cp "$patches/taosc-init-hit-target-minimal.patch" "$overlay/patches/"
-        cat >> "$overlay/loftix/synthesis.scm" <<'SCM'
+        mapfile -t series < "$patches/taosc.series"
+        for p in "${series[@]}"; do
+            cp "$patches/$p" "$overlay/patches/"
+        done
+        cat >> "$overlay/loftix/synthesis.scm" <<SCM
     (let ((base taosc))
       (set! taosc
         (package
@@ -74,14 +70,7 @@ _experiment-taosc-llm-tmp taosc_mode recipe *args:
               (inherit (package-source base))
               (patches
                 (append (origin-patches (package-source base))
-                        (search-patches "patches/taosc-stack-measure-guard-minimal.patch"
-                                        "patches/taosc-measure-stack-qasan-fallback-minimal.patch"
-                                        "patches/taosc-alpha14-cwe823-filter-minimal.patch"
-                                        "patches/taosc-init-dest-timeout-minimal.patch"
-                                        "patches/taosc-trace-call-noreturn-minimal.patch"
-                                        "patches/taosc-init-weakness-alloc-minimal.patch"
-                                        "patches/taosc-scout-destinations-minimal.patch"
-                                        "patches/taosc-init-hit-target-minimal.patch"))))))))
+                        (search-patches $(printf '"patches/%s" ' "${series[@]}")))))))))
     SCM
     fi
     # Both subject recipes start their own `guix shell taosc`.

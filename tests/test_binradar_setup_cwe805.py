@@ -462,6 +462,25 @@ def test_parse_allocator_trace(tmp_path):
         raise AssertionError("empty calls must be rejected")
 
 
+@pytest.mark.parametrize("table", ["", "411990 411995\n", "438333 438338\n411990 411995\n",
+                                   "411990 438338\n438333 438338\n"])
+def test_allocator_rejects_missing_shifted_or_ambiguous_first_pair(tmp_path, table):
+    (tmp_path / "malloc.calls").write_text("0 411990\n")
+    (tmp_path / "malloc.returns").write_text("438338\n411995\n")
+    (tmp_path / "static.calls").write_text(table)
+    with pytest.raises(ValueError, match="call/return pair"):
+        binradar_setup.parse_allocator_trace(tmp_path)
+
+
+def test_allocator_accepts_unique_first_pair_with_unresolved_outer_frame(tmp_path):
+    (tmp_path / "malloc.calls").write_text("0 0043833a\n")
+    (tmp_path / "malloc.returns").write_text("43833F\n411995\n")
+    (tmp_path / "static.calls").write_text("43833A 0043833f\n43833a 43833f\n")
+    trace = binradar_setup.parse_allocator_trace(tmp_path)
+    assert trace.calls[0] == (0, "0043833a")
+    assert trace.returns[0] == "43833f"
+
+
 def test_parse_allocator_trace_calloc_fixture():
     allocator = binradar_setup.parse_allocator_trace(
         FIXTURES / "calloc-trace")
