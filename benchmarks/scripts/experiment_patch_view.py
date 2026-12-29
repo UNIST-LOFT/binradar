@@ -92,6 +92,8 @@ def _result(frame: _Snapshot, row: _Row, cache: PatchCache, detail: str | None =
                 arms[name] = {**arm, 'stage': status}
             matched = (stage == PAIRED and status == 'ok' and data.get('matched') is True
                        and all(_candidate(arms[m]) for m in MODES))
+    if 'single' in arms and SINGLE in cells:
+        arms['single']['mutation_cell'] = cells[SINGLE]
     if detail and detail not in arms:
         raise ValueError('Unknown arm for this subject.')
     return _Result(row.subject, arms, matched, loading)
@@ -141,12 +143,39 @@ def _status(arm: dict) -> str:
     if arm.get('collection_error'):
         return 'Unavailable'
     if arm.get('mode') == 'single':
-        if arm.get('verification_kind') == 'mutation':
-            return f"Mutation: {arm['verification_status']}"
         return 'Fixed artifact'
     if arm.get('target_status') == 'no_candidate':
         return 'Rejected' if arm.get('predicate') else 'Checkpoint' if arm.get('checkpoint_predicate') else 'No candidate'
     return arm.get('publication_status') or arm.get('synthesis_status') or arm['stage']
+
+
+def _facts(fields: dict) -> str:
+    return ''.join(f'<span>{label}: <b data-field="{label}">{_text(value)}</b></span>'
+                   for label, value in fields.items() if value is not None)
+
+
+def _mutation(arm: dict) -> str:
+    cell = arm.get('mutation_cell')
+    details = ''
+    field = 'Mutation result'
+    if cell and cell.status != 'ok':
+        field, verdict = 'Mutation stage', cell.status
+    elif arm.get('verification_kind') == 'mutation' and not arm.get('collection_error'):
+        verdict = arm['verification_status']
+        details = _facts({'Mutation coverage': arm['mutation_coverage'], 'Observed mutations': arm['mutation_observed'],
+                          'Committed mutations': arm['mutation_committed'], 'Reason': arm['mutation_reason'],
+                          'Iteration': arm['mutation_iteration'], 'Stop reason': arm['mutation_stop_reason'],
+                          'Normal branch differences': arm['mutation_normal_branch_differences']})
+    elif cell:
+        # The saved scheduler verdict is independent of report availability.
+        verdict = cell.verification
+        status = 'loading report' if arm.get('loading') else 'report unavailable'
+        details = f'<small data-field="Report">Campaign status only · {status}</small>'
+    else:
+        return ''  # Historical SELECT without a mutation stage.
+    tone = 'failed' if verdict in ('rejected', 'failed') else 'waiting' if verdict == 'unavailable' else ''
+    return (f'<div class="mutation facts"><strong>{SINGLE}</strong>'
+            f'<b class="{tone}" data-field="{field}">{_text(verdict)}</b>{details}</div>')
 
 
 def _matches(result: _Result, kind: str, prefix: str) -> bool:
@@ -205,7 +234,7 @@ def _overview(results: list[_Result], params: dict, prefix: str) -> str:
 
         rows.sort(key=metric)
     if params.get('selection') == 'single':
-        headings = f'<th>Subject · {len(rows)}</th><th colspan="10">Single · Concrete observations</th>'
+        headings = f'<th>Subject · {len(rows)}</th><th colspan="10">Single · Concrete observations and mutation checks</th>'
     else:
         headers = '<th>Result</th>' + ''.join(f'<th>{name}</th>' for name, _ in _RATES.values())
         headings = (f'<th rowspan="2">Subject · {len(rows)}</th><th colspan="5">NO-LLM</th>'
@@ -225,7 +254,7 @@ def _overview(results: list[_Result], params: dict, prefix: str) -> str:
                 parts.append(f'<td colspan="10" class="{tone}" data-arm="single" data-source="{_text(source)}">'
                              f'<div class="native"><a href="{url}"><span>{_text(_status(arm))}</span>'
                              f'<small>{_text(arm.get("patch_format"))}</small>{prior}</a>'
-                             f'{_single_metrics(arm, prefix)}</div></td>')
+                             f'{_single_metrics(arm, prefix)}</div>{_mutation(arm)}</td>')
             else:
                 other = arm.get(prefix + 'candidate_other_crashes')
                 unknown = arm.get(prefix + 'candidate_unknown')
@@ -246,6 +275,8 @@ def _overview(results: list[_Result], params: dict, prefix: str) -> str:
 
 def _card(mode: str, arm: dict, params: dict) -> str:
     pieces = [f'<article><h3>{mode.upper()} <span data-field="Result">{_text(_status(arm))}</span></h3>']
+    if mode == 'single':
+        pieces.append(_mutation(arm))
     if arm.get('collection_error'):
         pieces.append(f'<p class="failed">{_text(arm["collection_error"])}</p>')
     elif not arm.get('mode'):
@@ -279,13 +310,7 @@ def _card(mode: str, arm: dict, params: dict) -> str:
                  'Publication': arm.get('publication_status'), 'Admission': arm.get('final_admission'),
                  'Target': arm.get('target_status') if mode != 'single' else None, 'Verified': arm.get('verified'),
                  'BinRadar': arm.get('binradar_verification'), 'FINAL observed': arm.get('final_observed')}
-        if arm.get('verification_kind') == 'mutation':
-            facts.update({'Mutation coverage': arm['mutation_coverage'], 'Stop reason': arm['mutation_stop_reason'],
-                          'Committed mutations': arm['mutation_committed'], 'Observed mutations': arm['mutation_observed'],
-                          'Reason': arm['mutation_reason'], 'Iteration': arm['mutation_iteration'],
-                          'Normal branch differences': arm['mutation_normal_branch_differences']})
-        pieces.append('<div class="facts">' + ''.join(f'<span>{k}: <b data-field="{k}">{_text(v)}</b></span>'
-                                                      for k, v in facts.items() if v is not None) + '</div>')
+        pieces.append(f'<div class="facts">{_facts(facts)}</div>')
         if mode == 'single' or arm.get('candidate_total'):
             pieces.append(f'<a href="{_link(params, cases=mode)}">Inspect cases →</a>')
     return ''.join(pieces) + '</article>'

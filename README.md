@@ -106,7 +106,14 @@ ERMs enter preparation and independent no-LLM and LLM synthesis. To check only
 retained Singles, use `just experiment-taosc-llm WORKDIR --from-stage post-patch-single`.
 This rerun skips ERMs, does not call a provider and does not repeat selection.
 `MUT` reports `rejected`, `not_rejected`, or `unavailable`, separately from job
-success. A mutation-only check never sets `verified=true`.
+success. At the BinRadar time or representative-run budget limit, MUT judges completed comparisons only:
+`not_rejected` with `partial` coverage means no counterexample was found in
+that subset. Exhausting the mutation queue after a symbolic query/expression
+capacity cutoff likewise retains the observed verdict with `partial` coverage.
+Individual unusable observations or failed attempts are skipped, not counted as
+passes; usable comparisons survive, including before `failure-limit`, with
+`partial` coverage. No usable observations means `unavailable`. A mutation-only
+check never sets `verified=true`.
 The full campaign **makes provider requests** using the
 [taosc-llm configuration](utils/taosc-llm/README.md#setup). It does not run FINAL.
 A failed subject is excluded from later stages and makes the overall exit nonzero.
@@ -136,8 +143,11 @@ installation) to compare saved NO-LLM and LLM candidates. Keep their run directo
 available. **Hide Single** is the default, including after Reset. Choose **All
 patch types** or **Single only** to see native selections, including explicit
 Single skips on downstream reruns. **Prior SELECT** identifies saved evidence
-from a unique matching earlier selection, not a new evaluation. Single reports
-observed crash → normal (all crashes and targets separately) and normal → normal
+from a unique matching earlier selection, not a new evaluation. The **post-patch-single**
+line shows the mutation verdict, coverage, observed and committed counts, normal
+branch differences, stop reason and any rejection or gap reason and iteration.
+These are separate from the selector’s concrete observations and are not FINAL.
+Single reports observed crash → normal (all crashes and targets separately) and normal → normal
 counts. On normal → normal cases **Branch 0 only** means no repair fired on a
 complete, nonempty candidate trace. **All 0 + same hits** also requires the
 original and candidate hit counts to agree. **Branch match** needs both vectors; native
@@ -271,6 +281,7 @@ wrappers with identical behavior. From another directory, use `uv run --project 
 - By default, `binradar` writes numbered runs to `<workdir>/out/<run-prefix>-<run-id:05d>` and logs history in `<workdir>/out/progress.sbsv`.
 - Passing `-o DIR` / `--output DIR` writes directly into `DIR` (**replacing** any existing directory at `DIR`; stop processes using it first). Final verdicts are recorded in `<run_dir>/final.sbsv`.
 - Execution options: `--timeout SECONDS` (default `3600`), `--seq` (run producer phases sequentially), `--run-single-phase <phase>`, `--target-patches all`.
+- MINIMIZER, VERIFIER and BINRADAR deadlines retain acknowledged observations and mark FINAL `wall-time-reached=true`. FUZZOLIC, DIRECTED and FUZZER search budgets emit phase-local progress markers only; AFL++ normally runs until its budget expires. A cutoff before BINRADAR's first commit preserves concrete verifier results with BINRADAR coverage `unavailable`; shutdown-only frames never count. Concurrent BINRADAR runs finish under their own deadline, not a separate timer after concrete verification finishes.
 
 ---
 

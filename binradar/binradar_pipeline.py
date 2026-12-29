@@ -54,13 +54,11 @@ class PipelineCoordinator:
             stream_concrete: Callable[..., object],
             registry: binradar_runtime.ProcessRegistry =
             binradar_runtime.PROCESS_REGISTRY,
-            independent_join_timeout: float = 60.0,
             shutdown_join_timeout: float = 10.0):
         self.less_strict = less_strict
         self.record_tolerated_failure = record_tolerated_failure
         self.stream_concrete = stream_concrete
         self.registry = registry
-        self.independent_join_timeout = independent_join_timeout
         self.shutdown_join_timeout = shutdown_join_timeout
 
     def run(
@@ -106,35 +104,25 @@ class PipelineCoordinator:
             self.stream_concrete(
                 producer_threads=producer_threads,
                 producer_exc_queue=producer_failures)
+
+            for thread in producer_threads:
+                thread.join()
+
+            failure = self._next_failure(failures)
+            if failure is not None:
+                failure.reraise()
+
+            if independent_thread is not None:
+                # The phase owns its deadline, including graceful publication
+                # of evidence after the concrete stream has completed.
+                independent_thread.join()
+
+            failure = self._next_failure(failures)
+            if failure is not None:
+                failure.reraise()
         except BaseException:
             self._cancel_and_join(producer_threads, independent_thread)
             raise
-
-        for thread in producer_threads:
-            thread.join()
-
-        failure = self._next_failure(failures)
-        if failure is not None:
-            self._cancel_and_join([], independent_thread)
-            failure.reraise()
-
-        if independent_thread is not None:
-            independent_thread.join(timeout=self.independent_join_timeout)
-            if independent_thread.is_alive():
-                logger.error(
-                    f"[{independent_thread.name}] did not finish within "
-                    f"{self.independent_join_timeout:g}s after concrete "
-                    "stream completion; stopping registered processes")
-                self.registry.stop_all()
-                independent_thread.join(timeout=self.shutdown_join_timeout)
-                if independent_thread.is_alive():
-                    raise RuntimeError(
-                        f"{independent_thread.name} worker did not stop after "
-                        "process cleanup")
-
-        failure = self._next_failure(failures)
-        if failure is not None:
-            failure.reraise()
 
     def _tolerate(self, name: str, exc: BaseException) -> bool:
         if (not self.less_strict

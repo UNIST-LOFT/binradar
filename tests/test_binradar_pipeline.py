@@ -192,32 +192,150 @@ def test_independent_failure_does_not_enter_producer_failure_queue():
     assert registry.stop_calls == 1
 
 
-def test_unjoined_independent_worker_blocks_successful_return():
+@pytest.mark.parametrize("less_strict", [False, True])
+def test_concrete_completion_retains_independent_evidence_until_worker_finishes(
+        monkeypatch, less_strict):
     registry = RecordingRegistry()
+    independent_started = threading.Event()
+    concrete_done = threading.Event()
     release = threading.Event()
-    worker_thread = []
+    independent_done = threading.Event()
+    evidence = ["committed-prefix"]
+    results = {}
+    join_timeouts = []
+    recorded = []
 
     def independent():
-        worker_thread.append(threading.current_thread())
-        release.wait(timeout=2)
+        thread = threading.current_thread()
+        original_join = thread.join
+
+        def join(timeout=None):
+            assert concrete_done.is_set()
+            assert not independent_done.is_set()
+            join_timeouts.append(timeout)
+            release.set()
+            original_join(timeout=timeout)
+
+        monkeypatch.setattr(thread, "join", join)
+        independent_started.set()
+        assert release.wait(timeout=2)
+        evidence.append("committed-after-concrete")
+        results["remaining_patches"] = [7]
+        independent_done.set()
+
+    def stream_concrete(**kwargs):
+        assert independent_started.wait(timeout=2)
+        assert not independent_done.is_set()
+        concrete_done.set()
+
+    coordinator = binradar_pipeline.PipelineCoordinator(
+        less_strict=less_strict,
+        record_tolerated_failure=lambda name, exc: recorded.append(name),
+        stream_concrete=stream_concrete,
+        registry=registry,
+    )
+
+    coordinator.run(
+        [], independent=binradar_pipeline.IndependentWorker(
+            "binradar", independent))
+
+    assert independent_done.is_set()
+    assert evidence == ["committed-prefix", "committed-after-concrete"]
+    assert results == {"remaining_patches": [7]}
+    assert join_timeouts == [None]
+    assert recorded == []
+    assert registry.stop_calls == 0
+
+
+def test_independent_failure_while_joining_cancels_and_propagates(monkeypatch):
+    registry = RecordingRegistry()
+    independent_started = threading.Event()
+    release = threading.Event()
+    failure = RuntimeError("late binradar failure")
+
+    def independent():
+        thread = threading.current_thread()
+        original_join = thread.join
+
+        def join(timeout=None):
+            release.set()
+            original_join(timeout=timeout)
+
+        monkeypatch.setattr(thread, "join", join)
+        independent_started.set()
+        assert release.wait(timeout=2)
+        raise failure
+
+    def stream_concrete(**kwargs):
+        assert independent_started.wait(timeout=2)
 
     coordinator = binradar_pipeline.PipelineCoordinator(
         less_strict=False,
         record_tolerated_failure=lambda name, exc: None,
-        stream_concrete=lambda **kwargs: None,
+        stream_concrete=stream_concrete,
         registry=registry,
-        independent_join_timeout=0.01,
-        shutdown_join_timeout=0.01,
     )
 
-    try:
-        with pytest.raises(RuntimeError, match="did not stop"):
-            coordinator.run(
-                [], independent=binradar_pipeline.IndependentWorker(
-                    "binradar", independent))
-    finally:
-        release.set()
-        if worker_thread:
-            worker_thread[0].join(timeout=2)
+    with pytest.raises(RuntimeError, match="late binradar failure") as caught:
+        coordinator.run(
+            [], independent=binradar_pipeline.IndependentWorker(
+                "binradar", independent))
 
+    assert caught.value is failure
+    assert registry.stop_calls == 1
+
+
+@pytest.mark.parametrize("less_strict", [False, True])
+@pytest.mark.parametrize("failure_type", [KeyboardInterrupt, SystemExit])
+def test_interruption_while_joining_cancels_independent_worker(
+        monkeypatch, less_strict, failure_type):
+    independent_started = threading.Event()
+    release = threading.Event()
+    independent_done = threading.Event()
+    join_timeouts = []
+    recorded = []
+    failure = failure_type("cancel independent wait")
+
+    class CancellingRegistry(RecordingRegistry):
+        def stop_all(self):
+            super().stop_all()
+            release.set()
+
+    registry = CancellingRegistry()
+
+    def independent():
+        thread = threading.current_thread()
+        original_join = thread.join
+
+        def join(timeout=None):
+            join_timeouts.append(timeout)
+            if timeout is None:
+                raise failure
+            original_join(timeout=timeout)
+
+        monkeypatch.setattr(thread, "join", join)
+        independent_started.set()
+        assert release.wait(timeout=2)
+        independent_done.set()
+
+    def stream_concrete(**kwargs):
+        assert independent_started.wait(timeout=2)
+
+    coordinator = binradar_pipeline.PipelineCoordinator(
+        less_strict=less_strict,
+        record_tolerated_failure=lambda name, exc: recorded.append(name),
+        stream_concrete=stream_concrete,
+        registry=registry,
+        shutdown_join_timeout=2,
+    )
+
+    with pytest.raises(failure_type, match="cancel independent wait") as caught:
+        coordinator.run(
+            [], independent=binradar_pipeline.IndependentWorker(
+                "binradar", independent))
+
+    assert caught.value is failure
+    assert independent_done.is_set()
+    assert join_timeouts == [None, 2]
+    assert recorded == []
     assert registry.stop_calls == 1

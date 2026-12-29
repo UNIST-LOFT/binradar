@@ -125,6 +125,19 @@ def _run_stop(path: str, prefix: str, run_id: int) -> dict[str, str]:
     return stop
 
 
+def _stopped_before_first_commit(stop: dict[str, str]) -> bool:
+    return stop.get("committed") == "0" and stop.get("reason") in (
+        "wall-time-reached", "representative-budget-unavailable", "baseline-unavailable")
+
+
+def _last_acknowledged_attempt(stop: dict[str, str]) -> int | None:
+    """Bound interrupted evidence, including an unacknowledged baseline."""
+    if (stop.get("reason") == "wall-time-reached"
+            and stop.get("representative-runs-partial") == "true"):
+        return int(stop.get("attempt", ""))
+    return None
+
+
 def _has_complete_coverage_contract(
         stop: dict[str, str], raw_committed: int,
         patch0_no_observation: int) -> bool:
@@ -187,14 +200,14 @@ def _plan_attempt_discard_failures(
 
 
 def _has_exhausted_mutation_queue(
-        stop: dict[str, str], raw_committed: int,
-        patch0_no_observation: int) -> bool:
+        stop: dict[str, str], raw_committed: int) -> bool:
     """Check that an exhausted BINRADAR queue accounted for every planned mutation.
 
     Unlike `_has_complete_coverage_contract`, legitimate discarded attempts (such
     as `no-observation` when a mutated execution never reaches the patch site)
     create iteration gaps and increment `discarded` without making an exhausted
-    sweep incomplete.
+    sweep incomplete. Collection capacity limits the generated queue, not the
+    validity of completed comparisons; collection completeness is checked separately.
     """
     integer_fields = (
         "attempt", "remaining", "committed", "discarded", "attempted",
@@ -208,9 +221,7 @@ def _has_exhausted_mutation_queue(
 
     return (
         raw_committed > 0
-        and patch0_no_observation == 0
         and stop.get("reason") == "exhausted"
-        and stop.get("collection-complete") != "false"
         and stop.get("representative-runs-partial") == "false"
         and counters["remaining"] == 0
         and counters["queued"] == 0
@@ -260,18 +271,17 @@ def _mutation_observation(original: dict, candidate: dict, reference: tuple | No
 def single_mutation_result(run_dir: str) -> dict:
     """Reduce a fresh exact-output BINRADAR phase for candidate 1, never a FINAL.
 
-    A committed counterexample survives a later budget cutoff. Absence of one
-    is reportable when the baseline reference is valid and the mutation queue
-    exhausted cleanly; non-target `other-crash` outcomes and `no-observation`
-    discards are recorded separately instead of invalidating the sweep.
+    A committed counterexample survives later gaps or cutoffs. Judge only
+    usable comparisons; skipped observations and failed attempts limit coverage,
+    not the verdict on the remaining evidence.
+    A pending child may still write a frame while being interrupted.
     """
     progress_path = os.path.join(run_dir, "progress.sbsv")
     stop = _run_stop(progress_path, "run", 0)
     if not stop.get("reason"):
         raise ValueError("Single verification has no BINRADAR stop record")
     path = os.path.join(run_dir, "binradar.br")
-    if not os.path.isfile(path) and stop.get("committed") == "0" and stop["reason"] in (
-            "wall-time-reached", "representative-budget-unavailable", "baseline-unavailable"):
+    if not os.path.isfile(path) and _stopped_before_first_commit(stop):
         frames = ()
     else:
         version = binradar_evidence.evidence_version(path, binradar_evidence.EvidenceKind.BINRADAR)
@@ -279,11 +289,16 @@ def single_mutation_result(run_dir: str) -> dict:
             raise ValueError(f"Single verification requires canonical BINRADAR v{binradar_evidence.BINRADAR_VERSION}")
         frames = binradar_evidence.read_binradar(path, allow_truncated_tail=stop["reason"] != "exhausted")
 
+    partial_stop = stop["reason"] in (
+        "wall-time-reached", "representative-budget-reached", "failure-limit")
+    last_reply = _last_acknowledged_attempt(stop)
     reference = rejection = rejected_at = None
     committed = observed = differences = missing_original = missing_candidate = 0
     other_crashes = introduced_other_crashes = 0
     expected = {0, 1}
     for frame in frames:
+        if last_reply is not None and frame.iteration > last_reply:
+            break
         committed += 1
         iteration = frame.iteration
         if iteration == 1:
@@ -317,14 +332,16 @@ def single_mutation_result(run_dir: str) -> dict:
         mutation_discarded = int(stop["mutation-discarded"])
     except (KeyError, ValueError):
         mutation_discarded = 0
-    queue_exhausted = _has_exhausted_mutation_queue(stop, committed, missing_original)
-    strict_complete = _has_complete_coverage_contract(stop, committed, missing_original)
-    plan_attempts, failed_discards = _plan_attempt_discard_failures(progress_path, "run", 0)
-    clean_exhausted = (
-        strict_complete
-        or (queue_exhausted and stop.get("collection-complete") == "true"
-            and (mutation_discarded == 0
-                 or (plan_attempts == mutations + mutation_discarded and failed_discards == 0))))
+    queue_exhausted = _has_exhausted_mutation_queue(stop, committed)
+    clean_exhausted = (queue_exhausted and stop.get("collection-complete") == "true"
+                       and not missing_original and not missing_candidate)
+    if clean_exhausted and mutation_discarded:
+        plan_attempts, failed_discards = _plan_attempt_discard_failures(progress_path, "run", 0)
+        clean_exhausted = plan_attempts == mutations + mutation_discarded and failed_discards == 0
+    # A torn pending tail is harmless, but losing an acknowledged frame is not.
+    observed_prefix = (partial_stop and observed > 0
+                       and stop.get("committed") == str(committed)
+                       and stop.get("mutation-committed") == str(mutations))
     coverage = "complete" if clean_exhausted else "partial" if mutations else "unavailable"
     if rejection is not None:
         status, reason = "rejected", rejection
@@ -332,10 +349,8 @@ def single_mutation_result(run_dir: str) -> dict:
         status, reason = "unavailable", "no-fault-reference"
     elif observed == 0 and other_crashes == 0:
         status, reason = "unavailable", "no-observation"
-    elif not queue_exhausted:
+    elif not (queue_exhausted or observed_prefix):
         status, reason = "unavailable", "incomplete-coverage"
-    elif missing_original or missing_candidate:
-        status, reason = "unavailable", "unclassified-outcome"
     else:
         status, reason = "not_rejected", None
     return {"status": status, "reason": reason, "iteration": rejected_at,
@@ -344,6 +359,8 @@ def single_mutation_result(run_dir: str) -> dict:
                          "fault-reference-valid": reference is not None,
                          "mutation-committed": mutations,
                          "mutation-discarded": mutation_discarded,
+                         "patch0-no-observation": missing_original,
+                         "candidate-no-observation": missing_candidate,
                          "observed": observed,
                          "other-crashes": other_crashes,
                          "introduced-other-crashes": introduced_other_crashes,
@@ -424,7 +441,12 @@ def write_final_result(request: FinalResultRequest) -> None:
     # Exact --output puts progress inside the run, not in its parent.
     progress = request.progress_filename or os.path.join(
         os.path.dirname(os.path.normpath(request.run_dir)), "progress.sbsv")
-    stop = _run_stop(progress, request.run_prefix, request.run_id)
+    stop = ({} if skip_binradar_analysis else
+            _run_stop(progress, request.run_prefix, request.run_id))
+    last_reply = _last_acknowledged_attempt(stop)
+    if stop.get("reason") == "wall-time-reached" and not wall_time_reached:
+        request.record_wall_time_reached()
+        wall_time_reached = True
     if request.disable_binradar:
         logger.info(
             "[FINAL] BinRadar phase disabled; skipping evidence analysis.")
@@ -444,6 +466,8 @@ def write_final_result(request: FinalResultRequest) -> None:
         compact_binradar = True
         binradar_iterations = binradar_evidence.read_binradar(
             binradar_evidence_file)
+    elif _stopped_before_first_commit(stop):
+        binradar_iterations = iter(())
     elif os.path.exists(trace_msg_log_file):
         if source_bearing_policy:
             raise ValueError(f"source-bearing FINAL requires canonical BINRADAR v{required_version} evidence")
@@ -474,6 +498,8 @@ def write_final_result(request: FinalResultRequest) -> None:
         if compact_binradar:
             assert isinstance(frame, binradar_evidence.BinradarIteration)
             iteration = frame.iteration
+            if last_reply is not None and iteration > last_reply:
+                break
             if iteration == 1:
                 fault_reference = binradar_baseline.reference_from_baseline(frame)
                 if (fault_reference is not None
@@ -489,6 +515,8 @@ def write_final_result(request: FinalResultRequest) -> None:
         else:
             assert not isinstance(frame, binradar_evidence.BinradarIteration)
             iteration, iteration_results = frame
+            if last_reply is not None and iteration > last_reply:
+                break
             original = iteration_results.get(0)
             groups = (([patch], result)
                       for patch, result in iteration_results.items())
@@ -648,6 +676,8 @@ def write_final_result(request: FinalResultRequest) -> None:
     elif compact_binradar:
         trace_metadata = (
             f"[evidence {os.path.basename(binradar_evidence_file)}]")
+    elif _stopped_before_first_commit(stop):
+        trace_metadata = "[binradar unavailable]"
     else:
         trace_metadata = f"[trace {os.path.basename(trace_msg_log_file)}]"
 

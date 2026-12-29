@@ -693,8 +693,8 @@ class BinRadarExecutor:
     disable_binradar: bool
     less_strict: bool
     binradar_failed: bool
-    # The concrete minimizer/verifier pair reached its configured wall-clock
-    # budget. This is a planned, graceful cutoff, not a phase failure, so it is
+    # An evidence-producing phase reached its configured wall-clock budget.
+    # This is a planned, graceful cutoff, not a phase failure, so it is
     # tracked separately from ``phase_failures`` throughout.
     wall_time_reached: bool
     feedback_mode: bool
@@ -892,13 +892,13 @@ class BinRadarExecutor:
             return sorted(self.phase_failures)
 
     def _record_wall_time_reached(self, phases: List[str]) -> None:
-        """Record the planned concrete-evidence wall-clock cutoff.
-        Reaching the configured budget is a graceful, expected stop.
+        """Record a minimizer/verifier/BINRADAR wall-clock cutoff.
+        Producer search budgets are phase-local, not interrupted verification.
         """
         self.wall_time_reached = True
         logger.warning(
-            "[MINIMIZER/VERIFIER] Wall-clock budget reached; finalizing "
-            "verdicts and confidence from the evidence collected so far. "
+            "[BINRADAR] Wall-clock budget reached; retaining the evidence "
+            "collected so far. "
             "This is a planned graceful cutoff, not a phase failure.")
         for phase in phases:
             self.save_progress(
@@ -1444,7 +1444,7 @@ class BinRadarExecutor:
                 "wall-clock budget; keeping testcases published before the "
                 "cutoff. This is a planned graceful cutoff, not a failure.")
             self.save_progress(
-                f"[{exec_mode}] [{binradar_utils.WALL_TIME_REACHED}] "
+                f"[{exec_mode}] [wall-time-reached] "
                 f"[prefix {self.run_prefix}] [id {self.run_id}]")
         self.save_progress(
             f"[{exec_mode}] [done] [prefix {self.run_prefix}] "
@@ -1497,7 +1497,7 @@ class BinRadarExecutor:
                 "Fuzzer reached its configured phase wall-clock budget; this "
                 "is a planned graceful cutoff, not a failure.")
             self.save_progress(
-                f"[fuzzer] [{binradar_utils.WALL_TIME_REACHED}] "
+                f"[{exec_mode}] [wall-time-reached] "
                 f"[prefix {self.run_prefix}] [id {self.run_id}]")
         elif not result.success or result.exit_code != 0:
             raise RuntimeError(
@@ -2131,9 +2131,7 @@ class BinRadarExecutor:
             logger.info(
                 f"[BINRADAR] [id {self.run_id}] Phase deadline reached; "
                 "stopping binradar execution.")
-            self.save_progress(
-                f"[binradar] [{binradar_utils.WALL_TIME_REACHED}] "
-                f"[prefix {self.run_prefix}] [id {self.run_id}]")
+            self._record_wall_time_reached([exec_mode])
         if summary is not None and not summary.success:
             error = (
                 f"BinRadar tracer reported "

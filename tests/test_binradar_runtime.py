@@ -438,6 +438,7 @@ def _binradar_executor(tmp_path, timeout):
     executor.test_cmd = "@@"
     executor.fuzzy = False
     executor.timeout = timeout
+    executor.wall_time_reached = False
     executor.forkserver_child_timeout = 900
     executor.symbolic_schedule = binradar_config.SYMBOLIC_SCHEDULE_DEFAULT
     executor.mutation_portfolio = binradar_config.MUTATION_PORTFOLIO_DEFAULT
@@ -480,10 +481,18 @@ def _install_runtime_fakes(monkeypatch, solver_start_delay=0):
             del args
             del kwargs
             self.deadline = deadline
+            self.timed_out = False
+            self.process = SimpleNamespace(returncode=0)
             deadlines.append(deadline)
 
         def start(self):
             time.sleep(solver_start_delay)
+
+        def create_inputs(self):
+            pass
+
+        def wait(self):
+            return 1, True
 
         def stop(self):
             pass
@@ -498,6 +507,7 @@ def _install_runtime_fakes(monkeypatch, solver_start_delay=0):
             self.forkserver_mode = True
             self.iter = 0
             self.representative_runs = 0
+            self.run_result = None
             deadlines.append(deadline)
 
         def start(self):
@@ -533,6 +543,7 @@ def test_binradar_uses_phase_local_deadline_after_prior_work(
     assert tracer.runs == 1
     assert len(deadlines) == 2
     assert deadlines[0] is deadlines[1]
+    assert executor.wall_time_reached is False
     assert not any("wall-time-reached" in row for row in executor.progress)
 
 
@@ -543,8 +554,10 @@ def test_binradar_startup_expiry_is_graceful(tmp_path, monkeypatch):
     executor.run_binradar()
 
     assert tracer.runs == 0
-    assert any("[binradar] [wall-time-reached]" in row
-               for row in executor.progress)
+    assert executor.wall_time_reached is True
+    assert [row for row in executor.progress
+            if "[binradar] [wall-time-reached]" in row] == [
+        "[binradar] [wall-time-reached] [prefix run] [id 0]"]
     assert any("[binradar] [stop]" in row and
                "[reason wall-time-reached]" in row and
                "[attempt 0]" in row and "[remaining unknown]" in row and
@@ -577,11 +590,13 @@ def _summary(attempt, remaining, result, stop, runs=1, success=True):
         attempt_result=result, stop_reason=stop)
 
 
-def _install_binradar_loop_fakes(monkeypatch, tracer):
+def _install_binradar_loop_fakes(monkeypatch, tracer, *, deadline=None):
     class _Session:
         def __init__(self, mode, timeout):
             del mode, timeout
-            self.deadline = binradar_runtime.Deadline.from_timeout(60)
+            self.deadline = (
+                binradar_runtime.Deadline.from_timeout(60)
+                if deadline is None else deadline)
 
         def __enter__(self):
             return self
@@ -616,7 +631,9 @@ def _binradar_loop_executor(tmp_path):
     executor.feedback_mode = False
     executor.disable_binradar = False
     executor.timeout = 60
+    executor.wall_time_reached = False
     executor.fuzzy = False
+    executor.reverse_directed = False
     executor.filter_result = [1, 2]
     executor.artifacts = SimpleNamespace(
         original="orig",
@@ -638,6 +655,241 @@ def _binradar_loop_executor(tmp_path):
         max_bytes=binradar_config.SYMBOLIC_MAX_BYTES_DEFAULT,
         deadline_ms=binradar_config.SYMBOLIC_DEADLINE_MS_DEFAULT)
     return executor
+
+
+@pytest.mark.parametrize("mode", ["fuzzolic", "directed"])
+@pytest.mark.parametrize("stage", ["startup", "tracer", "solver", "exception"])
+@pytest.mark.parametrize("prior_cutoff", [False, True])
+def test_concolic_deadline_preserves_verification_state(
+        tmp_path, monkeypatch, mode, stage, prior_cutoff):
+    tracer, _ = _install_runtime_fakes(monkeypatch)
+    executor = _binradar_loop_executor(tmp_path)
+    executor.wall_time_reached = prior_cutoff
+    rows = []
+    executor.save_progress = rows.append
+    reached = False
+    monkeypatch.setattr(
+        binradar_runtime.Deadline, "expired", lambda self: reached)
+
+    if stage == "startup":
+        def start_solver(self):
+            nonlocal reached
+            reached = True
+
+        monkeypatch.setattr(
+            binradar_runtime.SolverExecutor, "start", start_solver)
+    elif stage in {"tracer", "exception"}:
+        def run_tracer(self):
+            nonlocal reached
+            if stage == "exception":
+                reached = True
+                raise TimeoutError("phase deadline")
+            self.run_result = SimpleNamespace(timed_out=True)
+            return _summary(
+                1, 0, binradar_runtime.AttemptResult.TIMEOUT,
+                binradar_runtime.StopReason.EXHAUSTED, success=False)
+
+        monkeypatch.setattr(tracer, "run", run_tracer)
+    else:
+        def wait_solver(self):
+            self.timed_out = True
+            return 1, False
+
+        monkeypatch.setattr(
+            binradar_runtime.SolverExecutor, "wait", wait_solver)
+
+    getattr(executor, f"run_{mode}")()
+
+    assert executor.wall_time_reached is prior_cutoff
+    assert [row for row in rows if f"[{mode}] [wall-time-reached]" in row] == [
+        f"[{mode}] [wall-time-reached] [prefix run] [id 7]"]
+    assert any(f"[{mode}] [done]" in row for row in rows)
+
+
+@pytest.mark.parametrize("mode", ["fuzzolic", "directed"])
+@pytest.mark.parametrize("outcome", [
+    "completed", "tracer-failed", "solver-failed", "early-timeout",
+])
+def test_concolic_non_cutoff_does_not_set_wall_state(
+        tmp_path, monkeypatch, mode, outcome):
+    tracer, _ = _install_runtime_fakes(monkeypatch)
+    executor = _binradar_loop_executor(tmp_path)
+    rows = []
+    executor.save_progress = rows.append
+
+    if outcome in {"tracer-failed", "early-timeout"}:
+        def run_tracer(self):
+            if outcome == "early-timeout":
+                raise TimeoutError("tracer wait expired before deadline")
+            return _summary(
+                1, 0, binradar_runtime.AttemptResult.UNUSABLE_EXIT,
+                binradar_runtime.StopReason.RESOURCE_FAILURE, success=False)
+
+        monkeypatch.setattr(tracer, "run", run_tracer)
+    elif outcome == "solver-failed":
+        def wait_solver(self):
+            self.process.returncode = 7
+            return 1, False
+
+        monkeypatch.setattr(
+            binradar_runtime.SolverExecutor, "wait", wait_solver)
+
+    run_phase = getattr(executor, f"run_{mode}")
+    if outcome == "completed":
+        run_phase()
+    elif outcome == "early-timeout":
+        with pytest.raises(TimeoutError, match="before deadline"):
+            run_phase()
+    else:
+        message = "tracer failed" if outcome == "tracer-failed" else "status 7"
+        with pytest.raises(RuntimeError, match=message):
+            run_phase()
+
+    assert executor.wall_time_reached is False
+    assert not any("wall-time-reached" in row for row in rows)
+    assert any(f"[{mode}] [done]" in row for row in rows) == (
+        outcome == "completed")
+
+
+def _install_fuzzer_result(monkeypatch, outcome):
+    process = SimpleNamespace(
+        pid=2 ** 30, returncode=0,
+        communicate=lambda timeout=None: (b"", b""))
+    result = binradar.binradar_utils.ExecutionResult(
+        outcome != "wall-cutoff",
+        -15 if outcome == "wall-cutoff" else 7 if outcome == "failed" else 0,
+        "", "", timed_out=outcome == "wall-cutoff")
+    fuzzer = SimpleNamespace(
+        process=process, start=lambda: process, wait=lambda timeout: result)
+    monkeypatch.setattr(
+        binradar.binradar_fuzzer.AFLppFuzzer, "from_env",
+        staticmethod(lambda workdir, outdir, config: fuzzer))
+    return process
+
+
+@pytest.mark.parametrize("outcome", ["completed", "wall-cutoff", "failed"])
+@pytest.mark.parametrize("prior_cutoff", [False, True])
+def test_fuzzer_budget_does_not_cut_off_verification(
+        tmp_path, monkeypatch, outcome, prior_cutoff):
+    executor = _binradar_loop_executor(tmp_path)
+    executor._worker_environment = lambda: {}
+    executor.wall_time_reached = prior_cutoff
+    rows = []
+    executor.save_progress = rows.append
+    process = _install_fuzzer_result(monkeypatch, outcome)
+
+    if outcome == "failed":
+        with pytest.raises(RuntimeError, match="status 7"):
+            executor.run_fuzzer()
+    else:
+        executor.run_fuzzer()
+
+    assert executor.wall_time_reached is prior_cutoff
+    assert [row for row in rows if "[fuzzer] [wall-time-reached]" in row] == (
+        ["[fuzzer] [wall-time-reached] [prefix run] [id 7]"]
+        if outcome == "wall-cutoff" else [])
+    assert any("[fuzzer] [done]" in row for row in rows) == (outcome != "failed")
+    assert not binradar_runtime.PROCESS_REGISTRY.contains(process)
+
+
+@pytest.mark.parametrize("sequential", [False, True])
+@pytest.mark.parametrize("minimizer_cutoff", [False, True])
+def test_generate_concrete_reports_minimizer_not_producer_cutoff(
+        tmp_path, monkeypatch, sequential, minimizer_cutoff):
+    _install_fuzzer_result(monkeypatch, "wall-cutoff")
+    executor = _binradar_loop_executor(tmp_path)
+    executor.generate_concrete = True
+    executor.less_strict = False
+    executor.phase_failure_lock = None
+    executor._worker_environment = lambda: {}
+    executor.set_run_dir = lambda **kwargs: None
+    executor.write_run_settings = lambda mode: None
+    executor.run_probe = lambda: None
+    executor.done = lambda: None
+    executor._concrete_producers = lambda: [
+        binradar.binradar_pipeline.Producer("fuzzer", executor.run_fuzzer)]
+    executor.run_minimizer = lambda **kwargs: (
+        executor._record_wall_time_reached(["minimizer"]) if minimizer_cutoff else None)
+    rows = []
+    executor.save_progress = rows.append
+    monkeypatch.setattr(binradar.logger, "set_file", lambda path: None)
+
+    executor.run_generate_concrete(sequential=sequential)
+
+    done = next(row for row in rows if "[generate-concrete] [done]" in row)
+    assert f"[wall-time-reached {str(minimizer_cutoff).lower()}]" in done
+    assert "[issues false]" in done
+    assert sum("[fuzzer] [wall-time-reached]" in row for row in rows) == 1
+
+
+def test_binradar_preflight_deadline_sets_state_once(tmp_path, monkeypatch):
+    reached = False
+    tracer = _RecordingTracer([])
+    deadline = SimpleNamespace(expired=lambda: reached)
+    _install_binradar_loop_fakes(monkeypatch, tracer, deadline=deadline)
+    executor = _binradar_loop_executor(tmp_path)
+    rows = []
+    executor.save_progress = rows.append
+
+    def validate_baseline(*args):
+        nonlocal reached
+        reached = True
+
+    executor._validate_baseline = validate_baseline
+
+    executor.run_binradar()
+
+    assert tracer.started is False
+    assert executor.wall_time_reached is True
+    assert [row for row in rows if "[binradar] [wall-time-reached]" in row] == [
+        "[binradar] [wall-time-reached] [prefix run] [id 7]"]
+    stop = next(row for row in rows if "[binradar] [stop]" in row)
+    assert "[reason wall-time-reached]" in stop
+    assert "[attempt 0] [remaining unknown]" in stop
+    assert "[planned unknown] [attempted 0]" in stop
+    assert any("[binradar] [done]" in row for row in rows)
+
+
+@pytest.mark.parametrize("stage", ["preflight", "attempt1"])
+@pytest.mark.parametrize("wall_cutoff", [False, True])
+def test_binradar_timeout_sets_wall_state_only_at_phase_deadline(
+        tmp_path, monkeypatch, stage, wall_cutoff):
+    reached = False
+
+    def timeout(*args):
+        nonlocal reached
+        reached = wall_cutoff
+        raise TimeoutError("phase wait expired")
+
+    tracer = _RecordingTracer([])
+    if stage == "attempt1":
+        tracer.run = timeout
+    deadline = SimpleNamespace(expired=lambda: reached)
+    _install_binradar_loop_fakes(monkeypatch, tracer, deadline=deadline)
+    executor = _binradar_loop_executor(tmp_path)
+    rows = []
+    executor.save_progress = rows.append
+    if stage == "preflight":
+        executor._validate_baseline = timeout
+
+    if wall_cutoff:
+        executor.run_binradar()
+    else:
+        with pytest.raises(TimeoutError, match="phase wait expired"):
+            executor.run_binradar()
+
+    assert executor.wall_time_reached is wall_cutoff
+    assert [row for row in rows if "[binradar] [wall-time-reached]" in row] == (
+        ["[binradar] [wall-time-reached] [prefix run] [id 7]"]
+        if wall_cutoff else [])
+    assert any("[binradar] [done]" in row for row in rows) is wall_cutoff
+    if wall_cutoff:
+        stop = next(row for row in rows if "[binradar] [stop]" in row)
+        assert "[reason wall-time-reached]" in stop
+        assert "[attempt 0] [remaining unknown]" in stop
+        assert f"[attempted {int(stage == 'attempt1')}]" in stop
+        assert "[committed 0] [discarded 0]" in stop
+        assert f"[representative-runs-partial {str(stage == 'attempt1').lower()}]" in stop
 
 
 @pytest.mark.parametrize("complete,expected_collection", [
@@ -710,6 +962,10 @@ def test_binradar_inflight_deadline_does_not_reuse_stale_queue_count(
     assert "[planned 2] [attempted 2]" in stop
     assert "[mutation-attempted 1]" in stop
     assert "[mutation-pending 1] [queued unknown]" in stop
+    assert executor.wall_time_reached is True
+    assert [row for row in rows if "[binradar] [wall-time-reached]" in row] == [
+        "[binradar] [wall-time-reached] [prefix run] [id 7]"]
+    assert any("[binradar] [done]" in row for row in rows)
     assert f"[collection-complete {expected_collection}]" in stop
     if not complete:
         assert "[collection-reason expr-capacity]" in stop
@@ -814,6 +1070,8 @@ def test_binradar_representative_budget_unavailable_before_baseline(
     assert "[representative-budget-remaining 2]" in stop
     assert "[representative-reservation 3]" in stop
     assert "[mutation-portfolio replacement]" in stop
+    assert executor.wall_time_reached is False
+    assert not any("wall-time-reached" in row for row in rows)
 
 
 def test_binradar_rejects_reply_above_complete_attempt_reservation(
@@ -856,6 +1114,8 @@ def test_binradar_representative_budget_stops_between_complete_attempts(
     assert "[representative-budget-remaining 2]" in stop
     assert "[planned 2] [attempted 1]" in stop
     assert "[mutation-attempted 0]" in stop
+    assert executor.wall_time_reached is False
+    assert not any("wall-time-reached" in row for row in rows)
 
 
 def test_binradar_loop_reports_baseline_unavailable(tmp_path, monkeypatch):
@@ -875,6 +1135,8 @@ def test_binradar_loop_reports_baseline_unavailable(tmp_path, monkeypatch):
     assert "[reason baseline-unavailable]" in stop_rows[0]
     assert "[remaining 0]" in stop_rows[0]
     assert "[discarded 1]" in stop_rows[0]
+    assert executor.wall_time_reached is False
+    assert not any("wall-time-reached" in row for row in rows)
 
 
 def test_binradar_capacity_discards_current_attempt_and_retains_prior_count(
@@ -971,6 +1233,8 @@ def test_binradar_loop_records_resource_failure_before_raising(
     assert "[attempt 1]" in stop_rows[0]
     assert "[remaining 7]" in stop_rows[0]
     assert "[discarded 1]" in stop_rows[0]
+    assert executor.wall_time_reached is False
+    assert not any("wall-time-reached" in row for row in rows)
     assert not any("[binradar] [done]" in row for row in rows)
 
 

@@ -463,11 +463,12 @@ def _single_run(root, *, baseline=True, pairs=((2, 1),), stop="exhausted"):
     (run / "binradar.br").write_bytes(struct.pack("<8sHHI", b"BRDATAB1", 5, 3, 0)
                                      + b"".join(_frame(4, frame, flags=1) for frame in frames))
     n = len(pairs)
+    remaining = int(stop in ("representative-budget-reached", "failure-limit"))
     (run / "progress.sbsv").write_text(
-        f"[binradar] [stop] [prefix run] [id 0] [reason {stop}] [attempt {n+1}] [remaining 0] "
+        f"[binradar] [stop] [prefix run] [id 0] [reason {stop}] [attempt {n+1}] [remaining {remaining}] "
         f"[committed {n+1}] [discarded 0] [representative-runs {2*n+1}] [representative-runs-partial false] "
-        f"[planned {n}] [attempted {n+1}] [mutation-attempted {n}] [mutation-discarded 0] "
-        f"[mutation-committed {n}] [mutation-pending 0] [queued 0] [collection-complete true]\n")
+        f"[planned {n+remaining}] [attempted {n+1}] [mutation-attempted {n}] [mutation-discarded 0] "
+        f"[mutation-committed {n}] [mutation-pending 0] [queued {remaining}] [collection-complete true]\n")
     return run
 
 
@@ -485,14 +486,67 @@ def test_exact_output_final_uses_own_progress_not_parent(tmp_path):
     assert "[binradar-coverage partial]" in (run / "final.sbsv").read_text()
 
 
+@pytest.mark.parametrize("verification_cutoff", [False, True])
+def test_fuzzer_budget_preserves_completed_final_verification(
+        tmp_path, monkeypatch, verification_cutoff):
+    from types import SimpleNamespace
+
+    run = _single_run(tmp_path, stop="wall-time-reached" if verification_cutoff else "exhausted")
+    binradar_evidence.write_verifier(run / "verifier.br", [
+        binradar_evidence.VerifierPatchResult(1, True, 1, 1, {})])
+    executor = binradar.BinRadarExecutor.__new__(binradar.BinRadarExecutor)
+    executor.run_dir, executor.workdir = str(run), str(tmp_path)
+    executor.run_prefix, executor.run_id = "run", 0
+    executor.progress_filename = str(run / "progress.sbsv")
+    executor.timeout = 1
+    executor.wall_time_reached = verification_cutoff
+    executor.disable_binradar = executor.binradar_failed = False
+    executor.filter_result = [1]
+    executor.phase_failure_lock = None
+    executor.probe_result = SimpleNamespace(memcheck_policy=binradar_verifier.MEMCHECK_POLICY)
+    executor.artifacts = SimpleNamespace(original="original")
+    executor.check_requirements = lambda **kwargs: None
+    executor._worker_environment = lambda: {}
+    rows = []
+    executor.save_progress = rows.append
+    process = SimpleNamespace(pid=2 ** 30, returncode=0, communicate=lambda timeout=None: (b"", b""))
+    fuzzer = SimpleNamespace(
+        process=process, start=lambda: None,
+        wait=lambda timeout: binradar.binradar_utils.ExecutionResult(False, -15, "", "", timed_out=True))
+    monkeypatch.setattr(binradar.binradar_fuzzer.AFLppFuzzer, "from_env",
+                        staticmethod(lambda *args: fuzzer))
+
+    executor.run_fuzzer()
+    executor.run_final()
+
+    report = (run / "final.sbsv").read_text()
+    assert f"[wall-time-reached {str(verification_cutoff).lower()}]" in report
+    assert f"[binradar-coverage {'partial' if verification_cutoff else 'complete'}]" in report
+    assert "[collection-complete true]" in report
+    assert "[fault-reference-valid true]" in report
+    assert "[verifier] [patch 1] [res verified]" in report
+    assert "[binradar] [patch 1] [res verified]" in report
+    assert "[issues false] [failed-phases none]" in report
+    assert sum("[fuzzer] [wall-time-reached]" in row for row in rows) == 1
+
+
 @pytest.mark.parametrize("baseline,pairs,stop,status,reason", [
     (True, [(2, 1), (1, 1)], "exhausted", "not_rejected", None),
     (True, [(2, 2)], "wall-time-reached", "rejected", "same-crash"),
+    (True, [(2, 1)], "wall-time-reached", "not_rejected", None),
+    (True, [], "wall-time-reached", "unavailable", "no-observation"),
+    (True, [(1, 1), (2, None)], "wall-time-reached", "not_rejected", None),
+    (False, [(1, 1)], "wall-time-reached", "unavailable", "no-fault-reference"),
     (True, [(1, 2)], "exhausted", "rejected", "introduced-crash"),
-    (True, [(2, 1)], "representative-budget-reached", "unavailable", "incomplete-coverage"),
+    (True, [(2, 1)], "representative-budget-reached", "not_rejected", None),
+    (True, [(2, 2)], "representative-budget-reached", "rejected", "same-crash"),
+    (True, [], "representative-budget-reached", "unavailable", "no-observation"),
+    (True, [(2, None)], "representative-budget-reached", "unavailable", "no-observation"),
+    (True, [(1, 1), (2, None)], "representative-budget-reached", "not_rejected", None),
+    (False, [(1, 1)], "representative-budget-reached", "unavailable", "no-fault-reference"),
     (True, [], "exhausted", "unavailable", "no-observation"),
     (True, [(2, None)], "exhausted", "unavailable", "no-observation"),
-    (True, [(1, 1), (2, None)], "exhausted", "unavailable", "unclassified-outcome"),
+    (True, [(1, 1), (2, None)], "exhausted", "not_rejected", None),
     (False, [(1, 1)], "exhausted", "unavailable", "no-fault-reference"),
 ])
 def test_single_mutation_distinguishes_rejection_from_gaps(tmp_path, baseline, pairs, stop, status, reason):
@@ -502,6 +556,118 @@ def test_single_mutation_distinguishes_rejection_from_gaps(tmp_path, baseline, p
     assert result["iteration"] == (2 if status == "rejected" else None)
     assert result["coverage"]["mutation-committed"] == len(pairs)
     assert not (run / "final.sbsv").exists()
+
+
+@pytest.mark.parametrize("stop", [
+    "exhausted", "wall-time-reached", "representative-budget-reached", "failure-limit",
+])
+@pytest.mark.parametrize("missing_side", [0, 1])
+@pytest.mark.parametrize("usable_count", [1, 99])
+@pytest.mark.parametrize("rejected", [False, True])
+def test_single_mutation_uses_valid_pairs_despite_branch_gaps(
+        tmp_path, stop, missing_side, usable_count, rejected):
+    gap = (None, 1) if missing_side == 0 else (2, None)
+    pairs = [gap] + [(2, 2 if rejected else 1)] * usable_count
+    run = _single_run(tmp_path, stop=stop, pairs=pairs)
+
+    result = binradar_results.single_mutation_result(str(run))
+    assert (result["status"], result["reason"]) == (
+        ("rejected", "same-crash") if rejected else ("not_rejected", None))
+    assert result["iteration"] == (3 if rejected else None)
+    assert result["coverage"]["binradar-coverage"] == "partial"
+    assert result["coverage"]["observed"] == usable_count
+    assert result["coverage"]["mutation-committed"] == usable_count + 1
+    assert result["coverage"]["patch0-no-observation"] == int(missing_side == 0)
+    assert result["coverage"]["candidate-no-observation"] == int(missing_side == 1)
+
+
+@pytest.mark.parametrize("stop", [
+    "exhausted", "wall-time-reached", "representative-budget-reached", "failure-limit",
+])
+@pytest.mark.parametrize("pair", [(None, 1), (2, None), (None, None)])
+def test_single_mutation_without_any_usable_pair_stays_unavailable(tmp_path, stop, pair):
+    run = _single_run(tmp_path, stop=stop, pairs=[pair])
+    result = binradar_results.single_mutation_result(str(run))
+    assert (result["status"], result["reason"]) == ("unavailable", "no-observation")
+    assert result["coverage"]["observed"] == 0
+    assert result["coverage"]["binradar-coverage"] == "partial"
+
+
+@pytest.mark.parametrize("stop", ["exhausted", "wall-time-reached", "representative-budget-reached"])
+@pytest.mark.parametrize("capacity", ["query-capacity", "expr-capacity"])
+def test_single_mutation_capacity_preserves_completed_comparisons(tmp_path, stop, capacity):
+    run = _single_run(tmp_path, stop=stop)
+    progress = run / "progress.sbsv"
+    progress.write_text(progress.read_text().replace(
+        "[collection-complete true]",
+        f"[collection-complete false] [collection-reason {capacity}]"))
+
+    result = binradar_results.single_mutation_result(str(run))
+    assert (result["status"], result["reason"]) == ("not_rejected", None)
+    assert result["coverage"]["binradar-coverage"] == "partial"
+    assert result["coverage"]["collection-complete"] == "false"
+    assert result["coverage"]["observed"] == 1
+
+
+@pytest.mark.parametrize("stop", ["wall-time-reached", "representative-budget-reached", "failure-limit"])
+def test_single_mutation_budget_requires_all_acknowledged_frames(tmp_path, stop):
+    run = _single_run(tmp_path, stop=stop, pairs=((2, 1), (1, 1)))
+    path = run / "binradar.br"
+    # The stop row acknowledges both comparisons; the last frame is missing its CRC.
+    path.write_bytes(path.read_bytes()[:-2])
+    result = binradar_results.single_mutation_result(str(run))
+    assert (result["status"], result["reason"]) == ("unavailable", "incomplete-coverage")
+    assert result["coverage"]["binradar-coverage"] == "partial"
+    assert result["coverage"]["mutation-committed"] == result["coverage"]["observed"] == 1
+
+
+@pytest.mark.parametrize("tail", ["missing", "baseline", "torn-baseline"])
+def test_single_mutation_baseline_deadline_has_no_acknowledged_reference(tmp_path, tail):
+    run = _single_run(tmp_path, pairs=())
+    path = run / "binradar.br"
+    if tail == "missing":
+        path.unlink()
+    elif tail == "torn-baseline":
+        path.write_bytes(path.read_bytes()[:-2])
+    (run / "progress.sbsv").write_text(
+        "[binradar] [stop] [prefix run] [id 0] [reason wall-time-reached] "
+        "[attempt 0] [attempted 1] [remaining unknown] [committed 0] "
+        "[mutation-committed 0] [mutation-pending 0] [representative-runs-partial true]\n")
+
+    result = binradar_results.single_mutation_result(str(run))
+    assert (result["status"], result["reason"]) == ("unavailable", "no-fault-reference")
+    assert result["coverage"]["fault-reference-valid"] is False
+    assert result["coverage"]["binradar-coverage"] == "unavailable"
+    assert result["coverage"]["mutation-committed"] == result["coverage"]["observed"] == 0
+
+
+@pytest.mark.parametrize("tail", ["interrupted", "torn", "missing-commit"])
+def test_single_mutation_deadline_uses_only_the_acknowledged_prefix(tmp_path, tail):
+    pairs = [(2, 1), (1, 1)]
+    if tail == "interrupted":
+        # Attempt 4 can write a crash frame during shutdown, after the last reply.
+        pairs.append((1, 2))
+    elif tail == "missing-commit":
+        pairs.pop()
+    run = _single_run(tmp_path, pairs=pairs)
+    (run / "progress.sbsv").write_text(
+        "[binradar] [stop] [prefix run] [id 0] [reason wall-time-reached] "
+        "[attempt 3] [attempted 4] [remaining unknown] [queued unknown] [committed 3] "
+        "[mutation-attempted 3] [mutation-committed 2] [mutation-discarded 0] [mutation-pending 1] "
+        "[planned 20] [representative-runs-partial true] [collection-complete unknown]\n")
+    if tail != "interrupted":
+        with (run / "binradar.br").open("ab") as stream:
+            stream.write(b"partial")
+    result = binradar_results.single_mutation_result(str(run))
+    coverage = result["coverage"]
+    assert coverage["stop-reason"] == "wall-time-reached" and coverage["binradar-coverage"] == "partial"
+    assert result["iteration"] is None
+    if tail == "missing-commit":
+        assert (result["status"], result["reason"]) == ("unavailable", "incomplete-coverage")
+    else:
+        assert (result["status"], result["reason"]) == ("not_rejected", None)
+        assert coverage["observed"] == coverage["mutation-committed"] == 2
+        assert coverage["normal-branch-differences"] == 1
 
 
 def test_single_mutation_rejects_torn_exhausted_evidence(tmp_path):
@@ -533,11 +699,12 @@ def test_single_mutation_requires_committed_candidate_and_local_stop(tmp_path):
         binradar_results.single_mutation_result(str(run))
 
 
-def test_single_mutation_allows_no_observation_discards_and_other_crashes(tmp_path):
+@pytest.mark.parametrize("discard", ["no-observation", "timeout", "unusable-exit"])
+def test_single_mutation_allows_no_observation_discards_and_other_crashes(tmp_path, discard):
     run = tmp_path / "verification"
     run.mkdir()
     baseline = _group(0, 2, 0x1234, [0], [0], source="guest-signal")
-    # Attempt 2 was discarded (no-observation), creating an iteration gap (1, 3, 4).
+    # Attempt 2 was discarded, creating an iteration gap (1, 3, 4).
     repaired = (struct.pack("<II", 3, 2)
                 + _group(0, 2, 0x1234, [0], [0], source="guest-signal")
                 + _group(1, 1, 0, [1], [1], source=None))
@@ -550,7 +717,7 @@ def test_single_mutation_allows_no_observation_discards_and_other_crashes(tmp_pa
         + _frame(4, repaired, flags=1)
         + _frame(4, other_crash, flags=1))
     (run / "progress.sbsv").write_text(
-        "[binradar] [plan-attempt] [attempt 2] [attempt-result no-observation] [prefix run] [id 0]\n"
+        f"[binradar] [plan-attempt] [attempt 2] [attempt-result {discard}] [prefix run] [id 0]\n"
         "[binradar] [plan-attempt] [attempt 3] [attempt-result completed] [prefix run] [id 0]\n"
         "[binradar] [plan-attempt] [attempt 4] [attempt-result completed] [prefix run] [id 0]\n"
         "[binradar] [stop] [prefix run] [id 0] [reason exhausted] [attempt 4] [remaining 0] "
@@ -561,18 +728,19 @@ def test_single_mutation_allows_no_observation_discards_and_other_crashes(tmp_pa
     result = binradar_results.single_mutation_result(str(run))
     assert result["status"] == "not_rejected"
     assert result["reason"] is None
-    assert result["coverage"]["binradar-coverage"] == "complete"
+    assert result["coverage"]["binradar-coverage"] == (
+        "complete" if discard == "no-observation" else "partial")
     assert result["coverage"]["mutation-committed"] == 2
     assert result["coverage"]["mutation-discarded"] == 1
     assert result["coverage"]["observed"] == 1
     assert result["coverage"]["other-crashes"] == 1
     assert result["coverage"]["introduced-other-crashes"] == 0
 
-    # A capacity cutoff still keeps coverage partial and status unavailable.
+    # Collection capacity limits coverage, not the completed mutation verdict.
     (run / "progress.sbsv").write_text(
         (run / "progress.sbsv").read_text().replace("[collection-complete true]", "[collection-complete false]"))
     cutoff = binradar_results.single_mutation_result(str(run))
-    assert (cutoff["status"], cutoff["reason"]) == ("unavailable", "incomplete-coverage")
+    assert (cutoff["status"], cutoff["reason"]) == ("not_rejected", None)
     assert cutoff["coverage"]["binradar-coverage"] == "partial"
 
 
@@ -694,6 +862,162 @@ def test_final_reports_unavailable_coverage(tmp_path, disable,
     binradar_results.write_final_result(request)
     report = (run_dir / "final.sbsv").read_text()
     assert "[binradar-coverage unavailable]" in report
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+@pytest.mark.parametrize("attempt", ["3", "malformed"])
+@pytest.mark.parametrize("concrete_cutoff", [False, True])
+def test_final_ignores_stop_rows_for_disabled_or_failed_binradar(
+        tmp_path, disabled, attempt, concrete_cutoff):
+    import dataclasses
+
+    binradar_evidence.write_verifier(tmp_path / "verifier.br", [
+        binradar_evidence.VerifierPatchResult(1, True, 1, 1, {}),
+    ], stop_reason="wall-time-reached" if concrete_cutoff else None)
+    progress = tmp_path / "progress.sbsv"
+    progress.write_text(
+        "[binradar] [stop] [prefix trial] [id 0] [reason wall-time-reached] "
+        f"[attempt {attempt}] [representative-runs-partial true] "
+        "[collection-complete false] [collection-reason query-capacity]\n")
+    recorded = []
+    request = dataclasses.replace(
+        _final_request(tmp_path, [1]), disable_binradar=disabled,
+        binradar_failed=not disabled, progress_filename=str(progress),
+        record_wall_time_reached=lambda: recorded.append(True))
+
+    binradar_results.write_final_result(request)
+    report = (tmp_path / "final.sbsv").read_text()
+    assert "[binradar-coverage unavailable]" in report
+    assert "[collection-complete unknown] [collection-reason unknown]" in report
+    assert f"[wall-time-reached {str(concrete_cutoff).lower()}]" in report
+    assert recorded == ([True] if concrete_cutoff else [])
+    assert "[verifier] [patch 1] [res verified]" in report
+
+
+@pytest.mark.parametrize("reason", [
+    "wall-time-reached", "representative-budget-unavailable", "baseline-unavailable",
+])
+@pytest.mark.parametrize("diagnostic_log", [False, True])
+def test_final_preserves_concrete_verdicts_without_first_binradar_commit(
+        tmp_path, reason, diagnostic_log):
+    import dataclasses
+
+    run = tmp_path / "trial-00000"
+    run.mkdir()
+    binradar_evidence.write_verifier(run / "verifier.br", [
+        binradar_evidence.VerifierPatchResult(1, True, 2, 3, {}),
+        binradar_evidence.VerifierPatchResult(2, False, 0, 1, {}),
+    ])
+    (tmp_path / "progress.sbsv").write_text(
+        f"[binradar] [stop] [prefix trial] [id 0] [reason {reason}] [committed 0]\n")
+    if diagnostic_log:
+        # Preflight can create a diagnostic log, but it is not canonical evidence.
+        (run / "binradar-tracer-msg.log").write_text("[binradar] [start]\n")
+    wall_markers = []
+    request = dataclasses.replace(
+        _final_request(run, [1, 2]),
+        probe_memcheck_policy=binradar_verifier.MEMCHECK_POLICY,
+        record_wall_time_reached=lambda: wall_markers.append(True))
+
+    binradar_results.write_final_result(request)
+    report = (run / "final.sbsv").read_text()
+    assert "[binradar unavailable]" in report
+    assert "[binradar-coverage unavailable] [raw-committed 0] [processed 0]" in report
+    assert "[fault-reference-valid false]" in report
+    assert "[verifier] [patch 1] [res verified]" in report
+    assert "[verifier] [patch 2] [res rejected]" in report
+    assert "[confidence] [patch 1] [score 0.666667] [accept-evidences 2] [total-evidences 3]" in report
+    assert "[binradar] [patch 1] [res unavailable] [reason no-observation]" in report
+    assert f"[wall-time-reached {str(reason == 'wall-time-reached').lower()}]" in report
+    assert wall_markers == ([True] if reason == "wall-time-reached" else [])
+
+
+@pytest.mark.parametrize("reason,committed", [
+    ("wall-time-reached", "1"), ("wall-time-reached", "unknown"), ("exhausted", "0"),
+])
+def test_final_missing_acknowledged_evidence_remains_an_error(tmp_path, reason, committed):
+    import dataclasses
+
+    binradar_evidence.write_verifier(tmp_path / "verifier.br", [
+        binradar_evidence.VerifierPatchResult(1, True, 1, 1, {}),
+    ])
+    progress = tmp_path / "progress.sbsv"
+    progress.write_text(
+        f"[binradar] [stop] [prefix trial] [id 0] [reason {reason}] [committed {committed}]\n")
+    request = dataclasses.replace(_final_request(tmp_path, [1]), progress_filename=str(progress))
+    with pytest.raises(FileNotFoundError, match="BINRADAR evidence"):
+        binradar_results.write_final_result(request)
+    assert not (tmp_path / "final.sbsv").exists()
+
+
+@pytest.mark.parametrize("acknowledged", ["none", "baseline", "normal", "rejection"])
+@pytest.mark.parametrize("tail", ["interrupted", "torn"])
+def test_final_deadline_uses_only_acknowledged_evidence(tmp_path, acknowledged, tail):
+    import dataclasses
+
+    pairs = []
+    if acknowledged in ("normal", "rejection"):
+        pairs.append((2, 2 if acknowledged == "rejection" else 1))
+    committed = 0 if acknowledged == "none" else len(pairs) + 1
+    if acknowledged != "none":
+        pairs.append((1, 2))  # Shutdown crash must not become a rejection.
+    run = _single_run(tmp_path, pairs=pairs)
+    if tail == "torn":
+        path = run / "binradar.br"
+        path.write_bytes(path.read_bytes()[:-2])
+    (run / "progress.sbsv").write_text(
+        "[binradar] [stop] [prefix run] [id 0] [reason wall-time-reached] "
+        f"[attempt {committed}] [attempted {committed + 1}] [committed {committed}] "
+        f"[mutation-committed {max(0, committed - 1)}] "
+        f"[mutation-pending {int(committed > 0)}] [representative-runs-partial true]\n")
+    binradar_evidence.write_verifier(run / "verifier.br", [
+        binradar_evidence.VerifierPatchResult(1, True, 1, 1, {}),
+    ])
+    request = dataclasses.replace(
+        _final_request(run, [1]), run_prefix="run",
+        probe_memcheck_policy=binradar_verifier.MEMCHECK_POLICY,
+        progress_filename=str(run / "progress.sbsv"))
+
+    binradar_results.write_final_result(request)
+    report = (run / "final.sbsv").read_text()
+    coverage = "unavailable" if committed == 0 else "partial"
+    assert f"[binradar-coverage {coverage}] [raw-committed {committed}] [processed {committed}]" in report
+    assert f"[fault-reference-valid {str(committed > 0).lower()}]" in report
+    assert "[wall-time-reached true]" in report
+    assert "[verifier] [patch 1] [res verified]" in report
+    if acknowledged == "rejection":
+        assert "[binradar] [patch 1] [res rejected] [reason same-crash] [iter 2]" in report
+    elif acknowledged == "normal":
+        assert "[binradar] [patch 1] [res verified]" in report
+        assert "[score 1.000000] [accept-evidences 2] [total-evidences 2]" in report
+    else:
+        assert "[binradar] [patch 1] [res unavailable] [reason no-observation]" in report
+    assert "[reason introduced-crash]" not in report
+
+
+def test_final_deadline_excludes_unacknowledged_legacy_comparison(tmp_path):
+    import dataclasses
+
+    binradar_evidence.write_verifier(tmp_path / "verifier.br", [
+        binradar_evidence.VerifierPatchResult(1, True, 1, 1, {}),
+    ])
+    (tmp_path / "binradar-tracer-msg.log").write_text(
+        "[binradar] [normal] [iter 1] [patch 0]\n"
+        "[binradar] [commit] [iter 1] [patch 0] [br 0]\n"
+        "[binradar] [normal] [iter 2] [patch 0]\n"
+        "[binradar] [commit] [iter 2] [patch 0] [br 0]\n"
+        "[binradar] [normal] [iter 2] [patch 1]\n"
+        "[binradar] [commit] [iter 2] [patch 1] [br 1]\n")
+    progress = tmp_path / "progress.sbsv"
+    progress.write_text(
+        "[binradar] [stop] [prefix trial] [id 0] [reason wall-time-reached] "
+        "[attempt 1] [committed 1] [mutation-pending 1] [representative-runs-partial true]\n")
+    request = dataclasses.replace(_final_request(tmp_path, [1]), progress_filename=str(progress))
+    binradar_results.write_final_result(request)
+    report = (tmp_path / "final.sbsv").read_text()
+    assert "[raw-committed 1] [processed 1]" in report
+    assert "[binradar] [patch 1] [res unavailable] [reason no-observation]" in report
+    assert "[score 1.000000] [accept-evidences 1] [total-evidences 1]" in report
 
 
 def test_final_reports_singleton_subject_kind(tmp_path):

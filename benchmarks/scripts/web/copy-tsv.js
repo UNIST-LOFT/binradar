@@ -23,8 +23,10 @@
       ...rates.flatMap(labels), 'Other crashes', 'Unknown'];
     const native = Array.from(table.querySelector('[data-arm="single"]')?.querySelectorAll('[data-native]') ?? [],
       el => 'Single ' + el.dataset.native).flatMap(labels);
+    const mutation = [...new Set(Array.from(table.querySelectorAll('.mutation [data-field]'), el => el.dataset.field))];
     const rows = [['Subject', ...groups.flatMap(group => columns.map(name => text(group) + ' ' + name)),
-      'Matched pair', 'Single result', 'Single format', 'SELECT run', ...native]];
+      'Matched pair', 'Single result', 'Single format', 'SELECT run', ...native,
+      ...mutation.map(name => 'post-patch-single ' + name.replace(/^Mutation /, ''))]];
     for (const row of table.tBodies[0].rows) {
       const subject = row.querySelector('th a');
       if (!subject) continue; // Predicate continuation or empty-state row.
@@ -34,6 +36,7 @@
         values.push(...Array(groups.length * columns.length).fill(''), '', text(single.querySelector('a span')),
           text(single.querySelector('a small')), single.dataset.source,
           ...Array.from(single.querySelectorAll('[data-native]')).flatMap(measure));
+        for (const name of mutation) values.push(text(single.querySelector(`[data-field="${name}"]`)));
       } else {
         const extra = row.nextElementSibling;
         for (const [i, result] of row.querySelectorAll('[data-arm]').entries()) {
@@ -48,7 +51,7 @@
           }
           values.push(result.dataset.other, result.dataset.unknown);
         }
-        values.push(text(row.querySelector('th small')), '', '', '', ...Array(native.length).fill(''));
+        values.push(text(row.querySelector('th small')), '', '', '', ...Array(native.length + mutation.length).fill(''));
       }
       rows.push(values);
     }
