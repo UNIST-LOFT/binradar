@@ -10,6 +10,7 @@ from experiment_monitor import _log_paths
 
 MODES = ('no-llm', 'llm')
 SELECT = 'binradar-select-patch'
+SINGLE = 'post-patch-single'
 REUSED_SINGLE = 'reused-single'
 PAIRED = 'post-patch-paired'
 
@@ -159,6 +160,10 @@ def _single(subject: str, saved: dict, files: set[Path], cases: bool) -> dict:
     if (saved.get('selection') != 'single' or not saved.get('trials')
             or any(saved.get(k) != marker.get(k) for k in ('selection', 'patch_format', 'patch_destination', 'trials'))):
         raise ValueError('Single selection no longer matches the campaign log')
+    return _single_report(subject, root, files, cases)
+
+
+def _single_report(subject: str, root: Path, files: set[Path], cases: bool) -> dict:
     row = _report(subject, root, files, False)
     if row['collection_error']:
         return row
@@ -233,6 +238,26 @@ def read_stage(campaign: Path, subject: str, stage: str, detail_mode: str) -> tu
                 saved = _read(_log_paths(campaign, subject, SELECT)[0], files)
             row = _single(subject, saved, files, bool(detail_mode))
             row['selector_run'] = source_run
+            result = {'arms': {'single': row}}
+        elif stage == SINGLE:
+            saved = _read(_log_paths(campaign, subject, stage)[0], files)
+            root = _directory(saved)
+            record = _runner(root, 'single', files)
+            selection = _directory(record, 'selection_workdir')
+            if (record != saved or record.get('patch_selection') != _read(selection / 'patch-selection.json', files)
+                    or record['patch_selection'].get('selection') != 'single'
+                    or record.get('verification', {}).get('kind') != 'mutation'):
+                raise ValueError('Single mutation attempt or selected patch changed since this campaign')
+            selector, _ = _log_paths(campaign, subject, SELECT)
+            files.add(selector)
+            if selector.is_file():
+                logged = _read(selector, files)
+                if (_directory(logged, 'output') != selection or not logged.get('trials')
+                        or logged['trials'] != record['patch_selection'].get('trials')):
+                    raise ValueError('Single mutation does not match this campaign selection')
+            row = _single_report(subject, root, files, bool(detail_mode))
+            if selector.is_file():
+                row['selector_run'] = campaign.name
             result = {'arms': {'single': row}}
         else:
             stdout, _ = _log_paths(campaign, subject, stage)

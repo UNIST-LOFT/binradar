@@ -753,6 +753,42 @@ def test_binradar_loop_continues_after_a_discarded_attempt(
            "[mutation-committed 1] [mutation-pending 0]" in stop_rows[0]
 
 
+def test_binradar_loop_preserves_baseline_collection_complete_across_mutations(
+        tmp_path, monkeypatch):
+    """Mutation attempts (>1) retire symbolic collection and emit unknown status."""
+    tracer = _RecordingTracer([
+        binradar_runtime.RunSummary(
+            elapsed_ms=1, success=True, attempt=1, representative_runs=1,
+            remaining_plans=2,
+            attempt_result=binradar_runtime.AttemptResult.COMPLETED,
+            stop_reason=binradar_runtime.StopReason.CONTINUE,
+            collection=binradar_runtime.CollectionStatus(True, "none", 4, 64, 16, 1024)),
+        binradar_runtime.RunSummary(
+            elapsed_ms=1, success=True, attempt=2, representative_runs=2,
+            remaining_plans=1,
+            attempt_result=binradar_runtime.AttemptResult.NO_OBSERVATION,
+            stop_reason=binradar_runtime.StopReason.CONTINUE,
+            collection=binradar_runtime.CollectionStatus()),
+        binradar_runtime.RunSummary(
+            elapsed_ms=1, success=True, attempt=3, representative_runs=2,
+            remaining_plans=0,
+            attempt_result=binradar_runtime.AttemptResult.COMPLETED,
+            stop_reason=binradar_runtime.StopReason.EXHAUSTED,
+            collection=binradar_runtime.CollectionStatus()),
+    ])
+    _install_binradar_loop_fakes(monkeypatch, tracer)
+    executor = _binradar_loop_executor(tmp_path)
+    rows: list[str] = []
+    executor.save_progress = rows.append
+
+    executor.run_binradar()
+
+    stop = next(row for row in rows if "[binradar] [stop]" in row)
+    assert "[reason exhausted]" in stop
+    assert "[collection-complete true]" in stop
+    assert "[collection-reason none]" in stop
+
+
 def test_binradar_representative_budget_unavailable_before_baseline(
         tmp_path, monkeypatch):
     tracer = _RecordingTracer([

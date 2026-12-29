@@ -6,7 +6,7 @@ from typing import NamedTuple
 
 from experiment_monitor import Monitor, _Row, _Snapshot
 from experiment_patch_cache import PatchCache
-from experiment_patch_data import MODES, PAIRED, REUSED_SINGLE, SELECT
+from experiment_patch_data import MODES, PAIRED, REUSED_SINGLE, SELECT, SINGLE
 from experiment_web import _header, _options, _url
 
 _DOMAINS = {'all': 'All cases', 'system': 'System', 'function': 'Function'}
@@ -64,7 +64,8 @@ def _single(row: _Row) -> bool:
 def _result(frame: _Snapshot, row: _Row, cache: PatchCache, detail: str | None = None) -> _Result:
     cells = dict(zip(frame.stages, row.cells))
     if _single(row):
-        groups = {SELECT: ('single',)}
+        stage = SINGLE if SINGLE in cells and cells[SINGLE].status not in ('blocked', 'skipped') else SELECT
+        groups = {stage: ('single',)}
     elif PAIRED in cells:
         groups = {PAIRED: MODES}
     else:
@@ -140,6 +141,8 @@ def _status(arm: dict) -> str:
     if arm.get('collection_error'):
         return 'Unavailable'
     if arm.get('mode') == 'single':
+        if arm.get('verification_kind') == 'mutation':
+            return f"Mutation: {arm['verification_status']}"
         return 'Fixed artifact'
     if arm.get('target_status') == 'no_candidate':
         return 'Rejected' if arm.get('predicate') else 'Checkpoint' if arm.get('checkpoint_predicate') else 'No candidate'
@@ -276,6 +279,11 @@ def _card(mode: str, arm: dict, params: dict) -> str:
                  'Publication': arm.get('publication_status'), 'Admission': arm.get('final_admission'),
                  'Target': arm.get('target_status') if mode != 'single' else None, 'Verified': arm.get('verified'),
                  'BinRadar': arm.get('binradar_verification'), 'FINAL observed': arm.get('final_observed')}
+        if arm.get('verification_kind') == 'mutation':
+            facts.update({'Mutation coverage': arm['mutation_coverage'], 'Stop reason': arm['mutation_stop_reason'],
+                          'Committed mutations': arm['mutation_committed'], 'Observed mutations': arm['mutation_observed'],
+                          'Reason': arm['mutation_reason'], 'Iteration': arm['mutation_iteration'],
+                          'Normal branch differences': arm['mutation_normal_branch_differences']})
         pieces.append('<div class="facts">' + ''.join(f'<span>{k}: <b data-field="{k}">{_text(v)}</b></span>'
                                                       for k, v in facts.items() if v is not None) + '</div>')
         if mode == 'single' or arm.get('candidate_total'):

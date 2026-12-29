@@ -56,7 +56,8 @@ _ENVIRONMENT_FILES = ("generate-concrete.env",)
 _SELECTION = "patch-selection.json"
 _ACCEPTANCE_POLICY = "target-normal-v2"
 _DIAGNOSTIC_LIMIT = 1024 * 1024
-_PUBLISHED_SINGLE = ("patched", "brpatched", "brpatched.json")
+_PUBLISHED_SINGLE = ("patched", "brpatched", "brpatched.json",
+                     "brpatched.e9map.json", "brpatched.brobs.json")
 
 
 class SelectionError(RuntimeError):
@@ -1414,8 +1415,8 @@ def load_patch_selection(workdir: Path, *, strict_verify: bool = False) -> dict:
         if value["selection"] == "single":
             required.update((f"{binary}.brpatched", f"{binary}.brpatched.json", "evaluation.json"))
             publication = value.get("publication", {})
-            if (publication.get("kind") != "single-patch" or publication.get("status") != "published"
-                    or publication.get("verified") is not False
+            if (not isinstance(publication, dict) or publication.get("kind") != "single-patch"
+                    or publication.get("status") != "published" or publication.get("verified") is not False
                     or publication.get("artifact") != artifacts.get(f"{binary}.brpatched")):
                 raise SelectionError("single selection lacks a fixed publication")
         else:

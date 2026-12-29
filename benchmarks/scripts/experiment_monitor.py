@@ -23,6 +23,7 @@ _LABELS = {
     "taosc-init": "INIT",
     "br-gen-con": "GEN",
     "binradar-select-patch": "SELECT",
+    "post-patch-single": "MUT",
     "post-patch-plan": "PLAN",
     "post-patch-no-llm": "NO-LLM",
     "post-patch-llm": "LLM",
@@ -140,8 +141,13 @@ class _Cell(NamedTuple):
     elapsed: float | None
     fallback: str | None
     selection: str | None
+    verification: str | None = None
 
     def label(self, width: int = 0) -> str:
+        if self.verification:
+            if not width:
+                return self.verification.upper()
+            return {"not_rejected": "NO-RJ", "rejected": "REJ", "unavailable": "GAP"}[self.verification]
         if not width:
             value = self.phase or self.status.upper()
             if self.status in ("running", "unknown") and self.elapsed is not None:
@@ -245,8 +251,8 @@ def _snapshot(campaign: Path, manifest: dict[str, Any], state: dict[str, Any],
                 failures.append(f"{stage}: {'; '.join(details)}" if details else stage)
             selection = None
             if stage == "binradar-select-patch":
-                if status == "ok":
-                    selection = cell.get("selection")
+                if status in ("ok", "skipped") and cell.get("selection") in ("single", "erm"):
+                    selection = cell["selection"]
                 elif status == "skipped" and any(
                     name.startswith("post-patch-") and job.get("status") == "skipped"
                     and job.get("reason") == "selected Single; no synthesis or FINAL"
@@ -254,7 +260,10 @@ def _snapshot(campaign: Path, manifest: dict[str, Any], state: dict[str, Any],
                 ):
                     # Downstream-only reruns record the decision on the skipped arm, not SELECT.
                     selection = "single"
-            rendered.append(_Cell(status, phase, elapsed, fallback, selection))
+            verdict = cell.get("verification") if stage == "post-patch-single" and status == "ok" else None
+            if verdict not in ("not_rejected", "rejected", "unavailable"):
+                verdict = None
+            rendered.append(_Cell(status, phase, elapsed, fallback, selection, verdict))
         statuses = {cell.status for cell in rendered}
         active = "running" in statuses
         failed += bool(failures)

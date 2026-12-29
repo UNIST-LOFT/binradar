@@ -128,9 +128,9 @@ def _matrix(frame: _Snapshot, params: dict[str, str]) -> str:
             selected = params.get("subject") == row.subject and params.get("stage") == stage
             stream = "stderr" if cell.status == "failed" else "stdout"
             url = _url('/dashboard', subject=row.subject, stage=stage, stream=stream)
-            label = cell.phase or cell.status.upper()
+            label = cell.phase or (cell.verification or cell.status).upper()
             if cell.selection in ('erm', 'single'):
-                label = 'SINGLE (skipped)' if cell.status == 'skipped' else cell.selection.upper()
+                label = cell.selection.upper() + (' (skipped)' if cell.status == 'skipped' else '')
             title = f'{stage} · {cell.status}'
             timing = ''
             if cell.elapsed is not None:

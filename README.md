@@ -68,7 +68,7 @@ the published `patch-selection.json` and `observation-plan.json`.
 1. taosc-init                 -> init workdir (patch location, weakness, destinations)
 2. br-gen-con                 -> original-only concrete corpus (out/br-gen-con)
 3. binradar-select-patch      -> fresh <workdir>-patch with patch-selection.json
-   ├─ Single accepted         -> run BinRadar FINAL verification
+   ├─ Single accepted         -> check .brpatched with BINRADAR mutations (FINAL is separate)
    └─ ERM selected            -> 4. plan observations (observation-plan.json, BRCH v4)
                               -> 5. synthesize predicate (no-llm / llm / other)
                               -> 6. run BinRadar FINAL & collect results
@@ -87,7 +87,10 @@ just br-gen-con workdir
 # 3. Run Single-first selection -> creates workdir-patch
 just binradar-select-patch workdir
 
-# 4. For selected ERM: plan extended observations once (reusable by all synthesizers)
+# 4. For selected Single only: verify the fixed artifact without synthesis
+just post-patch single workdir-patch
+
+# Alternatively, for selected ERM: plan extended observations once (reusable by all synthesizers)
 just post-patch plan workdir-patch
 
 # 5. Synthesize ERM predicates with taosc-llm (see utils/taosc-llm/README.md)
@@ -98,8 +101,13 @@ just post-patch llm workdir-patch
 #### Batch cohort (`benchmarks/loftix`)
 Edit `exp.list` to choose subjects (one `<project>/<cve>` per line). For a **fresh**
 Loftix campaign, run `just experiment-taosc-llm workdir-trial-01` from `benchmarks/loftix/`.
-This runs init through preparation and launches independent no-LLM and LLM synthesis
-for successfully prepared ERMs. It **makes provider requests** using the
+After selection, Singles run `post-patch-single` under the ordinary job limit;
+ERMs enter preparation and independent no-LLM and LLM synthesis. To check only
+retained Singles, use `just experiment-taosc-llm WORKDIR --from-stage post-patch-single`.
+This rerun skips ERMs, does not call a provider and does not repeat selection.
+`MUT` reports `rejected`, `not_rejected`, or `unavailable`, separately from job
+success. A mutation-only check never sets `verified=true`.
+The full campaign **makes provider requests** using the
 [taosc-llm configuration](utils/taosc-llm/README.md#setup). It does not run FINAL.
 A failed subject is excluded from later stages and makes the overall exit nonzero.
 
@@ -164,6 +172,9 @@ just binradar-select-patch workdir exp.list 4
 
 # Inspect how many subjects selected ERM vs Single
 just post-patch-list workdir-patch exp.list
+
+# Check selected Singles on the original PoC with the BINRADAR mutation phase
+just post-patch single workdir-patch exp.list 4
 
 # Run post-selection stages for the selected ERM cohort
 just post-patch plan   workdir-patch exp.list 4

@@ -21,10 +21,11 @@ from zoneinfo import ZoneInfo
 from experiment_monitor import display, log
 
 
-STAGES = (
-    "taosc-init", "br-gen-con", "binradar-select-patch",
-    "post-patch-plan", "post-patch-no-llm", "post-patch-llm",
-)
+UPSTREAM = ("taosc-init", "br-gen-con", "binradar-select-patch")
+SINGLE = "post-patch-single"
+PLAN = "post-patch-plan"
+ARMS = ("post-patch-no-llm", "post-patch-llm")
+STAGES = (*UPSTREAM, SINGLE, PLAN, *ARMS)
 HEADER = "Seq\tHost\tStarttime\tJobRuntime\tSend\tReceive\tExitval\tSignal\tCommand\n"
 
 
@@ -210,14 +211,11 @@ class Campaign:
         self.llm_slots = args.llm_slots
         self.grace_seconds = args.graceful_timeout
         self.paired = args.paired
-        self.stages = STAGES[:4] + ("post-patch-paired",) if self.paired else STAGES
+        self.arms = ("post-patch-paired",) if self.paired else ARMS
+        self.stages = (*UPSTREAM, SINGLE, PLAN, *self.arms)
         self.from_stage = args.from_stage
-        if self.from_stage == "post-patch-synthesis":
-            self.start_index = 4
-        elif self.from_stage not in self.stages:
+        if self.from_stage not in (*self.stages, "post-patch-synthesis"):
             raise ValueError(f"{self.from_stage} is incompatible with {'paired' if self.paired else 'independent'} mode")
-        else:
-            self.start_index = self.stages.index(self.from_stage)
         self.llm_slot_dir = (args.llm_slot_dir or Path(f"/tmp/binradar-llm-slots-{os.getuid()}")).resolve()
         roots = _reserve_runs(inventories, self.stages)
         manifest: dict = dict(schema_version=1, created=time.time(), from_stage=self.from_stage,
@@ -266,24 +264,40 @@ class Campaign:
         return selection["selection"]
 
     def start_subject(self, subject: str) -> None:
-        prefix_end = min(self.start_index, 4)
-        initial = self.stages[4:] if self.from_stage == "post-patch-synthesis" else (self.from_stage,)
-        skip_stages = list(self.stages[:prefix_end])
-        if prefix_end == 4:
-            skip_stages.extend(stage for stage in self.stages[4:] if stage not in initial)
-        for stage in skip_stages:
-            self.transition(subject, stage, "skipped", reason=f"not rerun (--from-stage {self.from_stage})")
-        try:
-            if prefix_end >= 3 and self.selection_kind(subject) == "single":
-                for stage in (self.stages[3:] if prefix_end == 3 else initial):
-                    self.transition(subject, stage, "skipped", reason="selected Single; no synthesis or FINAL")
+        reason = f"not rerun (--from-stage {self.from_stage})"
+        for stage in UPSTREAM:
+            if stage == self.from_stage:
+                self.enqueue(subject, stage)
                 return
+            if stage != UPSTREAM[-1]:
+                self.transition(subject, stage, "skipped", reason=reason)
+        try:
+            selection = self.selection_kind(subject)
         except (OSError, ValueError) as exc:
+            self.transition(subject, UPSTREAM[-1], "skipped", reason=reason)
+            initial = self.arms if self.from_stage == "post-patch-synthesis" else (self.from_stage,)
             for stage in initial:
                 self.transition(subject, stage, "failed", finished=time.time(), error=str(exc))
             return
-        for stage in initial:
-            self.enqueue(subject, stage)
+        self.transition(subject, UPSTREAM[-1], "skipped", reason=reason, selection=selection)
+        self._post_selection(subject, selection)
+
+    def _post_selection(self, subject: str, selection: str) -> None:
+        # Single verification and ERM preparation are siblings, not prerequisites
+        # of each other. A targeted rerun must never launch the other branch.
+        if self.from_stage in UPSTREAM:
+            requested = (SINGLE, PLAN)
+        elif self.from_stage == "post-patch-synthesis":
+            requested = self.arms
+        else:
+            requested = (self.from_stage,)
+        for stage in (SINGLE, PLAN, *self.arms):
+            if (stage == SINGLE) != (selection == "single"):
+                self.transition(subject, stage, "skipped", reason=f"selected {selection}; not applicable")
+            elif stage in requested:
+                self.enqueue(subject, stage)
+            elif stage not in self.arms or PLAN not in requested:
+                self.transition(subject, stage, "skipped", reason=f"not rerun (--from-stage {self.from_stage})")
 
     def _signal_process(self, process: asyncio.subprocess.Process, signum: int) -> None:
         if process.returncode is not None:
@@ -332,9 +346,9 @@ class Campaign:
 
     def command(self, subject: str, stage: str) -> list[str]:
         command = ["just", "--justfile", f"{subject}/Justfile"]
-        if stage in STAGES[:2]:
+        if stage in UPSTREAM[:-1]:
             return command + [stage, self.work]
-        if stage == STAGES[2]:
+        if stage == UPSTREAM[-1]:
             return command + [stage, self.work, f"{self.work}/out/br-gen-con", "--output", self.patch]
         return command + ["post-patch", stage.removeprefix("post-patch-"), self.patch, self.plan]
 
@@ -355,7 +369,7 @@ class Campaign:
             progress = str(local.progress.resolve())
             environment["BINRADAR_EXPERIMENT_PROGRESS"] = progress
             details["progress_file"] = progress
-            if stage != "post-patch-no-llm":
+            if stage in ("post-patch-llm", "post-patch-paired"):
                 environment["BINRADAR_EXPERIMENT_LLM_SLOTS"] = str(self.llm_slots)
                 environment["BINRADAR_EXPERIMENT_LLM_SLOT_DIR"] = str(self.llm_slot_dir)
         cmd = launch.command
@@ -392,19 +406,29 @@ class Campaign:
                                 error=f"exit {exitval}, signal {sig}; stderr: {stderr_path.absolute()}")
             return
         try:
-            if stage == STAGES[2]:
+            if stage == UPSTREAM[-1]:
                 details["selection"] = self.selection_kind(subject)
+            elif stage == SINGLE:
+                record = json.loads(stdout_path.read_bytes())
+                verification = record.get("verification") if isinstance(record, dict) else None
+                if (not isinstance(verification, dict) or record.get("mode") != "single"
+                        or record.get("status") != "finished" or record.get("exit_code") != 0
+                        or verification.get("kind") != "mutation" or record.get("verified") is not False
+                        or verification.get("final_observed") is not False
+                        or verification.get("status") not in ("not_rejected", "rejected", "unavailable")
+                        or verification["status"] != record.get("binradar_verification")):
+                    raise ValueError("missing completed Single mutation result")
+                details["verification"] = verification["status"]
             self.transition(subject, stage, "ok", **details)
             if self.stop_signal is not None:
                 return
-            if stage == STAGES[2] and details["selection"] == "single":
-                for following in self.stages[3:]:
-                    self.transition(subject, following, "skipped", reason="selected Single; no synthesis or FINAL")
-            elif stage == STAGES[3]:
-                for following in self.stages[4:]:
+            if stage == UPSTREAM[-1]:
+                self._post_selection(subject, details["selection"])
+            elif stage == PLAN:
+                for following in self.arms:
                     self.enqueue(subject, following)
-            elif stage in STAGES[:3]:
-                self.enqueue(subject, STAGES[STAGES.index(stage) + 1])
+            elif stage in UPSTREAM:
+                self.enqueue(subject, UPSTREAM[UPSTREAM.index(stage) + 1])
         except (OSError, ValueError) as exc:
             self.transition(subject, stage, "failed", **details, error=str(exc))
 
@@ -427,10 +451,10 @@ class Campaign:
                             view.finish(interrupted=False)
                 slots = {False: self.jobs, True: self.llm_jobs}
                 for _, stage in self.active.values():
-                    slots[stage == STAGES[5]] -= 1
+                    slots[stage == "post-patch-llm"] -= 1
                 for _ in range(len(self.ready)):
                     subject, stage = self.ready.popleft()
-                    llm = stage == STAGES[5]
+                    llm = stage == "post-patch-llm"
                     if slots[llm]:
                         task = asyncio.create_task(self.execute(subject, stage))
                         self.active[task] = (subject, stage)
@@ -484,9 +508,10 @@ def main() -> int:
     run.add_argument("--exp-list", type=Path,
                      help="replace the default list(s); paths relative to cwd, prefixed with loftix/ or arvo/ in combined mode")
     run.add_argument("--from-stage",
-                     choices=(*STAGES[:4], "post-patch-synthesis", *STAGES[4:], "post-patch-paired"),
+                     choices=(*STAGES, "post-patch-synthesis", "post-patch-paired"),
                      default=STAGES[0],
-                     help="start from this stage; post-patch-no-llm/llm/paired run only that arm, "
+                     help="post-patch-single checks selected Singles only, without synthesis or providers; "
+                          "post-patch-no-llm/llm/paired run only that arm, "
                           "post-patch-synthesis runs all synthesis arms for the mode (default taosc-init)")
     run.add_argument("--paired", action="store_true", help="share one resident across no-LLM then gated LLM synthesis")
     run.add_argument("--llm-slot-dir", type=Path, default=os.environ.get("BINRADAR_EXPERIMENT_LLM_SLOT_DIR") or None,

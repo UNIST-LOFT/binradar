@@ -510,8 +510,9 @@ def _parse_binradar_iteration(payload: bytes, version: int = BINRADAR_VERSION) -
     return BinradarIteration(iteration, groups)
 
 
-def read_binradar(path: os.PathLike[str] | str) -> Generator[BinradarIteration, None, None]:
-    """Expand one compact BINRADAR attempt frame at a time.
+def read_binradar(path: os.PathLike[str] | str, *, allow_truncated_tail: bool = True
+                  ) -> Generator[BinradarIteration, None, None]:
+    """Expand committed frames. A closed, exhausted writer can require a clean EOF.
 
     Version 2 permits strictly increasing attempt ids with gaps: a discarded
     attempt commits no frame, so contiguity is not a valid invariant.  The
@@ -527,7 +528,7 @@ def read_binradar(path: os.PathLike[str] | str) -> Generator[BinradarIteration, 
     contiguous = version == VERSION
     previous_iteration = 0
     for record_type, flags, payload in _open_frames(
-            path, EvidenceKind.BINRADAR, allow_truncated_tail=True):
+            path, EvidenceKind.BINRADAR, allow_truncated_tail=allow_truncated_tail):
         allowed_flags = (BINRADAR_ITERATION_TIMEOUT_EXCLUDED |
                          BINRADAR_ITERATION_EXTERNAL_UNSUPPORTED) if version >= 4 else 0
         if record_type != RecordType.BINRADAR_ITERATION or flags & ~allowed_flags:

@@ -521,8 +521,11 @@ class FakeBackend:
 
     def setup(self, workdir, timeout, environment):
         self.setups.append(Path(workdir).name)
-        destination = (Path(workdir) / "patch-destination").read_text().strip()
-        total = 0 if destination in self.setup_rejected else 1
+        raw_destination = (Path(workdir) / "patch-destination").read_text().strip()
+        destination = f"0x{raw_destination.removeprefix('0x')}"
+        total = 0 if raw_destination in self.setup_rejected or destination in self.setup_rejected else 1
+        for suffix in ("e9map.json", "brobs.json"):
+            _write(Path(workdir) / f"fixture.brpatched.{suffix}", f"{suffix}:{destination}")
         _write(Path(workdir) / "binradar.env",
                f'TOTAL_PATCHES="{total}"\nFILTER_TOTAL_PATCHES="{total}"\n')
         _write(Path(workdir) / "filter.sbsv",
@@ -619,11 +622,18 @@ def test_selector_publishes_accepted_single_and_authenticates_it(
     assert saved["publication"]["artifact"]["path"] == "fixture.brpatched"
     assert (output / "evaluation.json").is_file()
     assert (output / "fixture.brpatched").read_text() == "brpatched:0x401a1f"
+    for suffix in ("e9map.json", "brobs.json"):
+        name = f"fixture.brpatched.{suffix}"
+        assert saved["artifacts"][name]["sha256"] == _sha(f"{suffix}:0x401a1f".encode())
+        assert (output / name).read_text() == f"{suffix}:0x401a1f"
     # Source preparation and the produced corpus stay byte-identical.
     after = {str(path.relative_to(source)): path.read_bytes()
              for path in source.rglob("*") if path.is_file()}
     assert after == before
     assert not (tmp_path / "patch" / "trials" / "000-cwe-823-0x401a1f" / "trials").exists()
+    (output / "patch-selection.json").write_text(json.dumps(dict(saved, publication=None)))
+    with pytest.raises(SelectionError, match="fixed publication"):
+        selector.load_patch_selection(output)
 
 
 @pytest.mark.parametrize("branches,selection", [([1], "erm"), ([0, 1], "erm"),

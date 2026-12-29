@@ -130,15 +130,18 @@ binradar-select-patch workdir="workdir-0.3.0-alpha.1-init" argfile="exp.list" jo
 
 # Inventory only: each runner authenticates the selection, corpus and supplied plan.
 [positional-arguments]
-post-patch-list workdir=selected_patch_workdir argfile="exp.list":
+post-patch-list workdir=selected_patch_workdir argfile="exp.list" family="erm":
     #!/usr/bin/env -S uv run --no-project python
     import json, sys
     from pathlib import Path
-    work, subjects = map(Path, sys.argv[1:])
+    work, subjects = map(Path, sys.argv[1:3])
+    family = sys.argv[3]
+    if family not in ('erm', 'single'):
+        sys.exit('Expected family: erm or single')
     if work.is_absolute() or '..' in work.parts:
         sys.exit('workdir must be relative to each subject')
     eligible = []
-    missing = singles = 0
+    missing = skipped = 0
     for subject in dict.fromkeys(subjects.read_text().splitlines()):
         if not subject:
             continue
@@ -152,25 +155,30 @@ post-patch-list workdir=selected_patch_workdir argfile="exp.list":
             sys.exit(f'{marker}: {exc}')
         if not isinstance(record, dict) or record.get('status') != 'selected' or record.get('selection') not in ('erm', 'single'):
             sys.exit(f'{marker}: not a published ERM or Single selection')
-        if record['selection'] == 'single':
-            singles += 1
-        else:
+        if record['selection'] == family:
             eligible.append(subject)
-    print(f'ERM: {len(eligible)}, skipped Single: {singles}, missing selection: {missing}', file=sys.stderr)
+        else:
+            skipped += 1
+    selected, other = ('ERM', 'Single') if family == 'erm' else ('Single', 'ERM')
+    print(f'{selected}: {len(eligible)}, skipped {other}: {skipped}, missing selection: {missing}', file=sys.stderr)
     if not eligible:
-        sys.exit('No selected ERM subjects to run')
+        sys.exit(f'No selected {selected} subjects to run')
     print(*eligible, sep='\n')
 
-# Run one stage for the selected ERM cohort. Only llm and paired authorize provider calls.
+# Run one stage for the matching selected cohort. Only llm and paired authorize provider calls.
 [positional-arguments]
 post-patch stage workdir=selected_patch_workdir argfile="exp.list" jobs="1" plan_run=(workdir + "/out/observations"):
     #!/usr/bin/env bash
     set -euo pipefail
     stage=$1; work=$2; argfile=$3; jobs=$4; plan_run=$5
-    case "$stage" in plan|no-llm|llm|paired) ;; *) echo 'Expected stage: plan, no-llm, llm or paired' >&2; exit 2 ;; esac
+    case "$stage" in
+        single) family=single ;;
+        plan|no-llm|llm|paired) family=erm ;;
+        *) echo 'Expected stage: single, plan, no-llm, llm or paired' >&2; exit 2 ;;
+    esac
     [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { echo 'jobs must be a positive integer' >&2; exit 2; }
     case "/$plan_run/" in //*|*/../*) echo 'plan_run must be relative to each subject' >&2; exit 2 ;; esac
-    subjects=$(just --justfile {{quote(justfile())}} post-patch-list "$work" "$argfile")
+    subjects=$(just --justfile {{quote(justfile())}} post-patch-list "$work" "$argfile" "$family")
     printf '%s\n' "$subjects" | just --justfile {{quote(justfile())}} _parallel-subjects \
         run "post-patch-$stage" "" "$jobs" - \
         just --justfile '{}/Justfile' post-patch "$stage" "$work" "$plan_run"

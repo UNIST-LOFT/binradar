@@ -1897,8 +1897,13 @@ class BinRadarExecutor:
                             self._replay_service.update_generation(
                                 remaining_plans=summary.remaining_plans,
                                 retained_mutations=summary.retained_mutations)
-                        collection = binradar_runtime.aggregate_collection_status(
-                            collection, summary.collection)
+                        # Forkserver attempts > 1 retire symbolic collection and unlink
+                        # the sidecar, so an absent (unknown) status on mutation attempts
+                        # must not overwrite the baseline attempt's completeness.
+                        if not (tracer.forkserver_mode and summary.attempt > 1
+                                and summary.collection.complete is None):
+                            collection = binradar_runtime.aggregate_collection_status(
+                                collection, summary.collection)
                         if summary.representative_runs == 0:
                             # Pre-banner cutoff is not a real child attempt.
                             attempted -= 1
@@ -2173,6 +2178,7 @@ class BinRadarExecutor:
                 run_id=self.run_id,
                 candidates=self.filter_result,
                 probe_memcheck_policy=self.probe_result.memcheck_policy,
+                progress_filename=self.progress_filename,
                 disable_binradar=self.disable_binradar,
                 binradar_failed=self.binradar_failed,
                 wall_time_reached=self.wall_time_reached,

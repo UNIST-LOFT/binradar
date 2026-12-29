@@ -32,6 +32,7 @@ class FinalResultRequest:
     failed_phases: Sequence[str]
     save_progress: Callable[[str], None]
     record_wall_time_reached: Callable[[], None]
+    progress_filename: str | None = None
 
 
 def _fault_identity_key(result: dict) -> tuple:
@@ -109,10 +110,8 @@ def iter_legacy_binradar_results(trace_file: str) -> Iterator[IterationResults]:
         yield current_iteration, current
 
 
-def _run_stop(run_dir: str, prefix: str, run_id: int) -> dict[str, str]:
+def _run_stop(path: str, prefix: str, run_id: int) -> dict[str, str]:
     """Read the last terminal row for this run, not another run's progress."""
-    path = os.path.join(os.path.dirname(os.path.normpath(run_dir)),
-                        "progress.sbsv")
     stop: dict[str, str] = {}
     if not os.path.isfile(path):
         return stop
@@ -165,6 +164,190 @@ def _has_complete_coverage_contract(
         and counters["mutation-discarded"] == 0
         and counters["mutation-committed"] == planned
         and counters["mutation-pending"] == 0)
+
+
+def _plan_attempt_discard_failures(
+        path: str, prefix: str, run_id: int) -> tuple[int, int]:
+    """Count total and non-`no-observation` discarded mutation plan-attempts."""
+    total = failed = 0
+    if not os.path.isfile(path):
+        return total, failed
+    with open(path, encoding="utf-8") as stream:
+        for line in stream:
+            if not line.startswith("[binradar] [plan-attempt] "):
+                continue
+            fields = dict(re.findall(r"\[([\w-]+) ([^\]]*)\]", line))
+            if fields.get("prefix") != prefix or fields.get("id") != str(run_id):
+                continue
+            total += 1
+            result = fields.get("attempt-result")
+            if result not in ("completed", "no-observation"):
+                failed += 1
+    return total, failed
+
+
+def _has_exhausted_mutation_queue(
+        stop: dict[str, str], raw_committed: int,
+        patch0_no_observation: int) -> bool:
+    """Check that an exhausted BINRADAR queue accounted for every planned mutation.
+
+    Unlike `_has_complete_coverage_contract`, legitimate discarded attempts (such
+    as `no-observation` when a mutated execution never reaches the patch site)
+    create iteration gaps and increment `discarded` without making an exhausted
+    sweep incomplete.
+    """
+    integer_fields = (
+        "attempt", "remaining", "committed", "discarded", "attempted",
+        "representative-runs", "planned", "queued", "mutation-attempted",
+        "mutation-discarded", "mutation-committed", "mutation-pending",
+    )
+    try:
+        counters = {name: int(stop[name]) for name in integer_fields}
+    except (KeyError, ValueError):
+        return False
+
+    return (
+        raw_committed > 0
+        and patch0_no_observation == 0
+        and stop.get("reason") == "exhausted"
+        and stop.get("collection-complete") != "false"
+        and stop.get("representative-runs-partial") == "false"
+        and counters["remaining"] == 0
+        and counters["queued"] == 0
+        and counters["mutation-pending"] == 0
+        and counters["committed"] == raw_committed
+        and counters["mutation-committed"] == raw_committed - 1
+        and counters["committed"] + counters["discarded"] == counters["attempted"]
+        and counters["attempted"] == counters["attempt"]
+        and (counters["mutation-committed"] + counters["mutation-discarded"]
+             == counters["mutation-attempted"])
+        and counters["mutation-attempted"] == counters["planned"]
+        and counters["representative-runs"] >= raw_committed)
+
+
+def _compact_outcomes(frame: binradar_evidence.BinradarIteration, expected_mutation: set[int]):
+    expected = {0} if frame.iteration == 1 else expected_mutation
+    actual = {member for group in frame.groups for member in group.members}
+    if actual != expected:
+        raise ValueError(
+            f"BINRADAR iteration {frame.iteration} coverage mismatch: "
+            f"missing {sorted(expected - actual)}; unexpected {sorted(actual - expected)}")
+
+    def outcome(group):
+        return {"result": group.outcome, "br": group.branches, "fault_addr": group.fault_addr,
+                "image_id": group.image_id, "image_offset": group.image_offset}
+
+    original = next(group for group in frame.groups if 0 in group.members)
+    return outcome(original), ((group.members, outcome(group)) for group in frame.groups)
+
+
+def _mutation_observation(original: dict, candidate: dict, reference: tuple | None) -> str | None:
+    """One comparable pair under the artifact's committed patch-0 oracle."""
+    if original.get("br") in (None, "null") or candidate.get("br") in (None, "null"):
+        return None
+    if candidate["result"] == "normal":
+        if original["result"] == "crash":
+            return "crash-normal"
+        return "normal-equal" if original["br"] == candidate["br"] else "normal-different"
+    if reference is not None and _fault_identity_key(candidate) == reference:
+        if original["result"] == "normal":
+            return "introduced-crash"
+        if _fault_identity_key(original) == reference:
+            return "same-crash"
+    return None
+
+
+def single_mutation_result(run_dir: str) -> dict:
+    """Reduce a fresh exact-output BINRADAR phase for candidate 1, never a FINAL.
+
+    A committed counterexample survives a later budget cutoff. Absence of one
+    is reportable when the baseline reference is valid and the mutation queue
+    exhausted cleanly; non-target `other-crash` outcomes and `no-observation`
+    discards are recorded separately instead of invalidating the sweep.
+    """
+    progress_path = os.path.join(run_dir, "progress.sbsv")
+    stop = _run_stop(progress_path, "run", 0)
+    if not stop.get("reason"):
+        raise ValueError("Single verification has no BINRADAR stop record")
+    path = os.path.join(run_dir, "binradar.br")
+    if not os.path.isfile(path) and stop.get("committed") == "0" and stop["reason"] in (
+            "wall-time-reached", "representative-budget-unavailable", "baseline-unavailable"):
+        frames = ()
+    else:
+        version = binradar_evidence.evidence_version(path, binradar_evidence.EvidenceKind.BINRADAR)
+        if version != binradar_evidence.BINRADAR_VERSION:
+            raise ValueError(f"Single verification requires canonical BINRADAR v{binradar_evidence.BINRADAR_VERSION}")
+        frames = binradar_evidence.read_binradar(path, allow_truncated_tail=stop["reason"] != "exhausted")
+
+    reference = rejection = rejected_at = None
+    committed = observed = differences = missing_original = missing_candidate = 0
+    other_crashes = introduced_other_crashes = 0
+    expected = {0, 1}
+    for frame in frames:
+        committed += 1
+        iteration = frame.iteration
+        if iteration == 1:
+            baseline = binradar_baseline.reference_from_baseline(frame)
+            if baseline is not None:
+                reference = baseline.identity_key
+            missing_original += frame.groups[0].branches is None
+            continue
+        original, groups = _compact_outcomes(frame, expected)
+        if original["br"] in (None, "null"):
+            missing_original += 1
+            continue
+        candidate = next(result for members, result in groups if 1 in members)
+        if candidate["br"] in (None, "null"):
+            missing_candidate += 1
+            continue
+        outcome = _mutation_observation(original, candidate, reference)
+        if outcome is None:
+            if reference is not None and candidate["result"] == "crash":
+                other_crashes += 1
+                if original["result"] == "normal":
+                    introduced_other_crashes += 1
+            continue
+        observed += 1
+        differences += outcome == "normal-different"
+        if rejection is None and outcome in ("same-crash", "introduced-crash"):
+            rejection, rejected_at = outcome, iteration
+
+    mutations = max(0, committed - 1)
+    try:
+        mutation_discarded = int(stop["mutation-discarded"])
+    except (KeyError, ValueError):
+        mutation_discarded = 0
+    queue_exhausted = _has_exhausted_mutation_queue(stop, committed, missing_original)
+    strict_complete = _has_complete_coverage_contract(stop, committed, missing_original)
+    plan_attempts, failed_discards = _plan_attempt_discard_failures(progress_path, "run", 0)
+    clean_exhausted = (
+        strict_complete
+        or (queue_exhausted and stop.get("collection-complete") == "true"
+            and (mutation_discarded == 0
+                 or (plan_attempts == mutations + mutation_discarded and failed_discards == 0))))
+    coverage = "complete" if clean_exhausted else "partial" if mutations else "unavailable"
+    if rejection is not None:
+        status, reason = "rejected", rejection
+    elif reference is None:
+        status, reason = "unavailable", "no-fault-reference"
+    elif observed == 0 and other_crashes == 0:
+        status, reason = "unavailable", "no-observation"
+    elif not queue_exhausted:
+        status, reason = "unavailable", "incomplete-coverage"
+    elif missing_original or missing_candidate:
+        status, reason = "unavailable", "unclassified-outcome"
+    else:
+        status, reason = "not_rejected", None
+    return {"status": status, "reason": reason, "iteration": rejected_at,
+            "coverage": {"binradar-coverage": coverage, "stop-reason": stop["reason"],
+                         "collection-complete": stop.get("collection-complete", "unknown"),
+                         "fault-reference-valid": reference is not None,
+                         "mutation-committed": mutations,
+                         "mutation-discarded": mutation_discarded,
+                         "observed": observed,
+                         "other-crashes": other_crashes,
+                         "introduced-other-crashes": introduced_other_crashes,
+                         "normal-branch-differences": differences}}
 
 
 def write_final_result(request: FinalResultRequest) -> None:
@@ -238,7 +421,10 @@ def write_final_result(request: FinalResultRequest) -> None:
     source_bearing_policy = request.probe_memcheck_policy in (
         "coverage-v5", "coverage-v6", "coverage-v7", binradar_verifier.MEMCHECK_POLICY)
     required_version = 5 if request.probe_memcheck_policy == binradar_verifier.MEMCHECK_POLICY else 4
-    stop = _run_stop(request.run_dir, request.run_prefix, request.run_id)
+    # Exact --output puts progress inside the run, not in its parent.
+    progress = request.progress_filename or os.path.join(
+        os.path.dirname(os.path.normpath(request.run_dir)), "progress.sbsv")
+    stop = _run_stop(progress, request.run_prefix, request.run_id)
     if request.disable_binradar:
         logger.info(
             "[FINAL] BinRadar phase disabled; skipping evidence analysis.")
@@ -299,26 +485,7 @@ def write_final_result(request: FinalResultRequest) -> None:
                 fault_reference_valid = fault_reference is not None
                 poc_fault_loc = (fault_reference.identity_key
                                  if fault_reference_valid else None)
-            actual = {member for group in frame.groups for member in group.members}
-            expected = {0} if iteration == 1 else expected_mutation
-            if actual != expected:
-                raise ValueError(
-                    f"BINRADAR iteration {iteration} coverage mismatch: "
-                    f"missing {sorted(expected - actual)}; "
-                    f"unexpected {sorted(actual - expected)}")
-            original_group = next(group for group in frame.groups
-                                  if 0 in group.members)
-            original = {"result": original_group.outcome,
-                        "br": original_group.branches,
-                        "fault_addr": original_group.fault_addr,
-                        "image_id": original_group.image_id,
-                        "image_offset": original_group.image_offset}
-            groups = ((group.members,
-                       {"result": group.outcome, "br": group.branches,
-                        "fault_addr": group.fault_addr,
-                        "image_id": group.image_id,
-                        "image_offset": group.image_offset})
-                      for group in frame.groups)
+            original, groups = _compact_outcomes(frame, expected_mutation)
         else:
             assert not isinstance(frame, binradar_evidence.BinradarIteration)
             iteration, iteration_results = frame
@@ -341,39 +508,25 @@ def write_final_result(request: FinalResultRequest) -> None:
         else:
             original_unclassified_crash += 1
         for members, patch_result in groups:
-            if ("result" not in patch_result or "br" not in patch_result
-                    or patch_result["br"] in (None, "null")):
+            if "result" not in patch_result:
                 continue
-            same_crash = (original["result"] == "crash"
-                          and patch_result["result"] == "crash"
-                          and fault_reference_valid
-                          and _fault_identity_key(original) == poc_fault_loc
-                          and _fault_identity_key(patch_result) == poc_fault_loc)
-            introduced_crash = (original["result"] == "normal"
-                                and patch_result["result"] == "crash"
-                                and fault_reference_valid
-                                and _fault_identity_key(patch_result) == poc_fault_loc)
-            same_branch = original["br"] == patch_result["br"]
+            observation = _mutation_observation(original, patch_result, poc_fault_loc)
+            if observation is None:
+                continue
             for patch in members:
                 if patch not in expected_candidates:
                     continue
-                if same_crash or introduced_crash:
+                if observation in ("same-crash", "introduced-crash"):
                     standalone_rejections.add(patch)
                     if patch in remaining_patches:
                         record_evidence(patch, False)
                         binradar_remaining_patches.discard(patch)
-                        binradar_reject_reasons[patch] = (
-                            "same-crash" if same_crash else "introduced-crash",
-                            iteration)
+                        binradar_reject_reasons[patch] = (observation, iteration)
                 elif patch in remaining_patches:
-                    if (original["result"] == "crash"
-                            and patch_result["result"] == "normal"):
-                        record_evidence(patch, True)
-                    elif (original["result"] == "normal"
-                          and patch_result["result"] == "normal"):
-                        record_evidence(patch, same_branch)
-                        if not same_branch:
-                            normal_branch_differences += 1
+                    different = observation == "normal-different"
+                    record_evidence(patch, not different)
+                    if different:
+                        normal_branch_differences += 1
 
     if not skip_binradar_analysis and not fault_reference_valid:
         logger.warning(

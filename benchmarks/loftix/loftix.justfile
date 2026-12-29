@@ -106,11 +106,18 @@ post-patch stage workdir=selected_patch_workdir plan_run=(workdir + "/out/observ
     set -eu
     stage={{quote(stage)}}; work={{quote(workdir)}}; plan_run={{quote(plan_run)}}
     [[ -f "$work/patch-selection.json" ]] || { echo "Missing selection: $work/patch-selection.json" >&2; exit 1; }
+    if [[ "$stage" == single ]]; then
+        args=(--workdir "$work" --mode single)
+        if [[ -n "${BINRADAR_EXPERIMENT_PROGRESS:-}" ]]; then args+=(--progress-file "$BINRADAR_EXPERIMENT_PROGRESS"); fi
+        unset TAOSC_LLM_MOUNT_NAMESPACE TAOSC_LLM_WARM_TIMEOUT BINRADAR_EXPERIMENT_PROGRESS
+        unset BINRADAR_EXPERIMENT_LLM_SLOTS BINRADAR_EXPERIMENT_LLM_SLOT_DIR
+        exec uv run --project {{quote(FUZZOLIC_ROOT + "/utils/taosc-llm")}} taosc-llm-run "${args[@]}"
+    fi
     [[ -n "$plan_run" ]] || { echo 'Expected a plan-run directory' >&2; exit 2; }
     case "$stage" in
         plan) exec just _plan-observations preparation "$work" "$plan_run" ;;
         no-llm|llm|paired) exec just _run-synthesis "$stage" "$work" "" "$plan_run" ;;
-        *) echo 'Expected stage: plan, no-llm, llm or paired' >&2; exit 2 ;;
+        *) echo 'Expected stage: single, plan, no-llm, llm or paired' >&2; exit 2 ;;
     esac
 
 _run-synthesis mode workdir observation_plan prepared_run="":

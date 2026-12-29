@@ -212,6 +212,7 @@ def test_final_analysis_consumes_compact_equivalence_groups(tmp_path, policy, or
 
     executor = binradar.BinRadarExecutor.__new__(binradar.BinRadarExecutor)
     executor.run_dir = str(tmp_path)
+    executor.progress_filename = str(tmp_path / "progress.sbsv")
     executor.run_prefix = "run"
     executor.run_id = 0
     executor.filter_result = [1, 2, 300]
@@ -446,6 +447,133 @@ def test_exhausted_queue_with_full_evidence_is_complete(
     assert (f"[wall-time-reached {str(other_phase_cutoff).lower()}] "
             f"[binradar-coverage {expected}]") in report
     assert f"[collection-complete {collection_complete}]" in report
+
+
+def _single_run(root, *, baseline=True, pairs=((2, 1),), stop="exhausted"):
+    run = root / "verification"
+    run.mkdir()
+
+    def group(patch, outcome):
+        return _group(patch, outcome or 1, 0x1234 if outcome == 2 else 0,
+                      [patch] if outcome else None, [patch], source="guest-signal" if outcome == 2 else None)
+
+    frames = [struct.pack("<II", 1, 1) + group(0, 2 if baseline else 1)]
+    for attempt, (original, candidate) in enumerate(pairs, 2):
+        frames.append(struct.pack("<II", attempt, 2) + group(0, original) + group(1, candidate))
+    (run / "binradar.br").write_bytes(struct.pack("<8sHHI", b"BRDATAB1", 5, 3, 0)
+                                     + b"".join(_frame(4, frame, flags=1) for frame in frames))
+    n = len(pairs)
+    (run / "progress.sbsv").write_text(
+        f"[binradar] [stop] [prefix run] [id 0] [reason {stop}] [attempt {n+1}] [remaining 0] "
+        f"[committed {n+1}] [discarded 0] [representative-runs {2*n+1}] [representative-runs-partial false] "
+        f"[planned {n}] [attempted {n+1}] [mutation-attempted {n}] [mutation-discarded 0] "
+        f"[mutation-committed {n}] [mutation-pending 0] [queued 0] [collection-complete true]\n")
+    return run
+
+
+def test_exact_output_final_uses_own_progress_not_parent(tmp_path):
+    import dataclasses
+    run = _single_run(tmp_path)
+    binradar_evidence.write_verifier(run / "verifier.br", [
+        binradar_evidence.VerifierPatchResult(1, True, 1, 1, {})])
+    request = dataclasses.replace(_final_request(run, [1]), run_prefix="run",
+        probe_memcheck_policy=binradar_verifier.MEMCHECK_POLICY, progress_filename=str(run / "progress.sbsv"))
+    binradar_results.write_final_result(request)
+    assert "[binradar-coverage complete]" in (run / "final.sbsv").read_text()
+    (run / "progress.sbsv").rename(tmp_path / "progress.sbsv")
+    binradar_results.write_final_result(request)
+    assert "[binradar-coverage partial]" in (run / "final.sbsv").read_text()
+
+
+@pytest.mark.parametrize("baseline,pairs,stop,status,reason", [
+    (True, [(2, 1), (1, 1)], "exhausted", "not_rejected", None),
+    (True, [(2, 2)], "wall-time-reached", "rejected", "same-crash"),
+    (True, [(1, 2)], "exhausted", "rejected", "introduced-crash"),
+    (True, [(2, 1)], "representative-budget-reached", "unavailable", "incomplete-coverage"),
+    (True, [], "exhausted", "unavailable", "no-observation"),
+    (True, [(2, None)], "exhausted", "unavailable", "no-observation"),
+    (True, [(1, 1), (2, None)], "exhausted", "unavailable", "unclassified-outcome"),
+    (False, [(1, 1)], "exhausted", "unavailable", "no-fault-reference"),
+])
+def test_single_mutation_distinguishes_rejection_from_gaps(tmp_path, baseline, pairs, stop, status, reason):
+    run = _single_run(tmp_path, baseline=baseline, pairs=pairs, stop=stop)
+    result = binradar_results.single_mutation_result(str(run))
+    assert (result["status"], result["reason"]) == (status, reason)
+    assert result["iteration"] == (2 if status == "rejected" else None)
+    assert result["coverage"]["mutation-committed"] == len(pairs)
+    assert not (run / "final.sbsv").exists()
+
+
+def test_single_mutation_rejects_torn_exhausted_evidence(tmp_path):
+    run = _single_run(tmp_path)
+    with (run / "binradar.br").open("ab") as stream:
+        stream.write(b"partial")
+    with pytest.raises(binradar_evidence.EvidenceError, match="truncated"):
+        binradar_results.single_mutation_result(str(run))
+
+
+def test_single_mutation_preflight_budget_exhaustion_is_not_a_pass(tmp_path):
+    (tmp_path / "progress.sbsv").write_text(
+        "[binradar] [stop] [prefix run] [id 0] [reason representative-budget-unavailable] [committed 0]\n")
+    result = binradar_results.single_mutation_result(str(tmp_path))
+    assert result["status"] == "unavailable" and result["coverage"]["observed"] == 0
+    assert result["coverage"]["stop-reason"] == "representative-budget-unavailable"
+
+
+def test_single_mutation_requires_committed_candidate_and_local_stop(tmp_path):
+    run = _single_run(tmp_path)
+    path = run / "binradar.br"
+    baseline = struct.pack("<II", 1, 1) + _group(0, 2, 1, [0], [0], source="guest-signal")
+    patch_zero = struct.pack("<II", 2, 1) + _group(0, 1, 0, [0], [0])
+    path.write_bytes(struct.pack("<8sHHI", b"BRDATAB1", 5, 3, 0) + _frame(4, baseline) + _frame(4, patch_zero))
+    with pytest.raises(ValueError, match="coverage mismatch"):
+        binradar_results.single_mutation_result(str(run))
+    (run / "progress.sbsv").rename(tmp_path / "progress.sbsv")
+    with pytest.raises(ValueError, match="stop record"):
+        binradar_results.single_mutation_result(str(run))
+
+
+def test_single_mutation_allows_no_observation_discards_and_other_crashes(tmp_path):
+    run = tmp_path / "verification"
+    run.mkdir()
+    baseline = _group(0, 2, 0x1234, [0], [0], source="guest-signal")
+    # Attempt 2 was discarded (no-observation), creating an iteration gap (1, 3, 4).
+    repaired = (struct.pack("<II", 3, 2)
+                + _group(0, 2, 0x1234, [0], [0], source="guest-signal")
+                + _group(1, 1, 0, [1], [1], source=None))
+    other_crash = (struct.pack("<II", 4, 2)
+                   + _group(0, 2, 0x1234, [0], [0], source="guest-signal")
+                   + _group(1, 2, 0x5678, [1], [1], source="guest-signal"))
+    (run / "binradar.br").write_bytes(
+        struct.pack("<8sHHI", b"BRDATAB1", 5, 3, 0)
+        + _frame(4, struct.pack("<II", 1, 1) + baseline, flags=1)
+        + _frame(4, repaired, flags=1)
+        + _frame(4, other_crash, flags=1))
+    (run / "progress.sbsv").write_text(
+        "[binradar] [plan-attempt] [attempt 2] [attempt-result no-observation] [prefix run] [id 0]\n"
+        "[binradar] [plan-attempt] [attempt 3] [attempt-result completed] [prefix run] [id 0]\n"
+        "[binradar] [plan-attempt] [attempt 4] [attempt-result completed] [prefix run] [id 0]\n"
+        "[binradar] [stop] [prefix run] [id 0] [reason exhausted] [attempt 4] [remaining 0] "
+        "[committed 3] [discarded 1] [representative-runs 5] [representative-runs-partial false] "
+        "[planned 3] [attempted 4] [mutation-attempted 3] [mutation-discarded 1] "
+        "[mutation-committed 2] [mutation-pending 0] [queued 0] [collection-complete true]\n")
+
+    result = binradar_results.single_mutation_result(str(run))
+    assert result["status"] == "not_rejected"
+    assert result["reason"] is None
+    assert result["coverage"]["binradar-coverage"] == "complete"
+    assert result["coverage"]["mutation-committed"] == 2
+    assert result["coverage"]["mutation-discarded"] == 1
+    assert result["coverage"]["observed"] == 1
+    assert result["coverage"]["other-crashes"] == 1
+    assert result["coverage"]["introduced-other-crashes"] == 0
+
+    # A capacity cutoff still keeps coverage partial and status unavailable.
+    (run / "progress.sbsv").write_text(
+        (run / "progress.sbsv").read_text().replace("[collection-complete true]", "[collection-complete false]"))
+    cutoff = binradar_results.single_mutation_result(str(run))
+    assert (cutoff["status"], cutoff["reason"]) == ("unavailable", "incomplete-coverage")
+    assert cutoff["coverage"]["binradar-coverage"] == "partial"
 
 
 def test_converter_renders_each_evidence_kind_and_filters_patch(tmp_path):
