@@ -9,7 +9,7 @@ RUN apt update -y && \
 	llvm-8 clang-8 nano \
 	qemu-user git libglib2.0-dev libfdt-dev \
 	libpixman-1-dev zlib1g-dev libcapstone-dev \
-	strace cmake python3 libprotobuf10 \
+	strace cmake python3 python3-venv libprotobuf10 \
 	libibverbs-dev libjpeg62-dev \
 	libpng16-16 libjbig-dev \
 	build-essential libtool-bin python3-dev \
@@ -76,13 +76,8 @@ RUN cd solver/fuzzy-sat && make -j `nproc`
 # Build solver frontend
 RUN cd solver && cmake . && make -j `nproc`
 
-# Build AFL++
-RUN cd utils && git clone https://github.com/AFLplusplus/AFLplusplus.git && \
-	cd AFLplusplus && git checkout 2dac4e7 && \
-	git apply ../afl-showmap.c.patch && \
-	make -j `nproc` all && cd qemu_mode && ./build_qemu_support.sh
-ENV AFL_PATH=/home/ubuntu/fuzzolic/utils/AFLplusplus
-RUN echo "export AFL_PATH=/home/ubuntu/fuzzolic/utils/AFLplusplus" >> $BASH_ENV
+ENV AFL_PATH=/home/ubuntu/fuzzolic/utils/binradar-aflplusplus
+RUN sh docker/fuzzolic-runner/build-afl.sh
 
 # Build fuzzolic tests
 RUN cd tests && make

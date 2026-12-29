@@ -8,6 +8,18 @@ __pycache__
 
 # docker
 docker/
+!docker/fuzzolic-runner/build-afl.sh
+
+# Build the pinned AFL++ and QEMUAFL sources inside the image.
+utils/binradar-aflplusplus/.git
+utils/binradar-aflplusplus/qemu_mode/qemuafl/.git
+utils/binradar-aflplusplus/qemu_mode/qemuafl/build
+utils/binradar-aflplusplus/qemu_mode/venv
+utils/binradar-aflplusplus/**/*.o
+utils/binradar-aflplusplus/*.so
+utils/binradar-aflplusplus/afl-fuzz
+utils/binradar-aflplusplus/afl-showmap
+utils/binradar-aflplusplus/afl-qemu-trace
 
 # build results
 build/

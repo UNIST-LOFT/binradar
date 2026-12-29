@@ -47,7 +47,7 @@ uv run binradar-select-patch --help
 uv run binradar-plan-observations --help
 ```
 
-*(Optional)* Build the runner Docker image:
+*(Optional)* Build the runner Docker image from the repository root after the recursive submodule checkout. The runner builds AFL++ and QEMUAFL from `utils/binradar-aflplusplus` and sets `AFL_PATH` to that same build.
 ```sh
 docker build --build-arg UID=$(id -u) --build-arg GID=$(id -g) \
   -t fuzzolic:2204 -f docker/fuzzolic-runner/Dockerfile.Ubuntu2204v2 .
