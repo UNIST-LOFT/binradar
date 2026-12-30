@@ -37,8 +37,17 @@ def _frame(record_type: int, payload: bytes, *, flags: int = 0) -> bytes:
 
 
 def _group(representative: int, outcome: int, fault_addr: int,
-           branches, members, *, source=None, finding_stopped=False) -> bytes:
+           branches, members, *, source=None, finding_stopped=False,
+           version=4, signal=None, callee=None) -> bytes:
     flags = (0 if branches is not None else 1) | (4 if finding_stopped else 0)
+    identity = b""
+    if version == 6 and outcome == 2:
+        if signal is None:
+            signal = 11 if source == "guest-signal" else 0
+        identity = struct.pack("<H", signal)
+        if callee is not None:
+            flags |= 8
+            identity += struct.pack("<32sQ", *callee)
     branches = [] if branches is None else branches
     packed = bytearray((len(branches) + 3) // 4)
     for index, branch in enumerate(branches):
@@ -51,7 +60,7 @@ def _group(representative: int, outcome: int, fault_addr: int,
     return (struct.pack("<IBBHQII", representative, outcome, flags,
                         {None: 0, "guest-signal": 1, "provenance-access": 2, "syscall-request": 3}[source],
                         fault_addr, len(branches), len(members))
-            + packed + member_bytes)
+            + identity + packed + member_bytes)
 
 
 def _write_binradar(path: Path, *, truncated_tail: bool = False,
@@ -60,13 +69,13 @@ def _write_binradar(path: Path, *, truncated_tail: bool = False,
     source = "guest-signal" if version >= 4 else None
     baseline = (struct.pack("<II", attempts[0], 1)
                 + _group(0, 2 if version >= 4 else 1,
-                         0x1234 if version >= 4 else 0, [0], [0], source=source))
+                         0x1234 if version >= 4 else 0, [0], [0], source=source, version=version))
     payload = (struct.pack("<II", attempts[1], 2)
                + _group(0, original_outcome,
                         0x1234 if original_outcome == 2 else 0,
                         [0, 1, 2, 1], [0],
-                        source=source if original_outcome == 2 else None)
-               + _group(2, 2, 0x1234, [2, 0], [1, 2, 300], source=source))
+                        source=source if original_outcome == 2 else None, version=version)
+               + _group(2, 2, 0x1234, [2, 0], [1, 2, 300], source=source, version=version))
     data = (struct.pack("<8sHHI", b"BRDATAB1", version, 3, 0)
             + _frame(4, baseline) + _frame(4, payload))
     if truncated_tail:
@@ -105,6 +114,40 @@ def test_compact_stop_rejects_invalid_flags_sources_and_outcomes(tmp_path, versi
         + _frame(4, struct.pack("<II", 1, 1) + group))
     with pytest.raises(binradar_evidence.EvidenceError, match="flags|finding-stop"):
         list(binradar_evidence.read_binradar(path))
+
+
+@pytest.mark.parametrize("source,signal,callee,same", [
+    ("guest-signal", 11, 0x100, True), ("guest-signal", 6, 0x100, False),
+    ("guest-signal", 11, 0x200, False), ("guest-signal", 11, None, False),
+    ("provenance-access", 0, 0x100, False), ("syscall-request", 0, 0x100, False),
+])
+def test_v6_final_caller_requires_same_source_signal_and_callee(tmp_path, source, signal, callee, same):
+    import dataclasses
+    image = b"a" * 32
+    baseline = _group(0, 2, 0x404e06, [0], [0], source="guest-signal", version=6,
+                      callee=(image, 0x100))
+    candidate = _group(1, 2, 0x404e06, [0], [1], source=source, version=6, signal=signal,
+                       finding_stopped=source != "guest-signal",
+                       callee=None if callee is None else (image, callee))
+    path = tmp_path / "binradar.br"
+    path.write_bytes(binradar_evidence.HEADER_STRUCT.pack(binradar_evidence.MAGIC, 6, 3, 0)
+                     + _frame(4, struct.pack("<II", 1, 1) + baseline)
+                     + _frame(4, struct.pack("<II", 2, 2) + baseline + candidate))
+    binradar_evidence.write_verifier(tmp_path / "verifier.br", [
+        binradar_evidence.VerifierPatchResult(1, True, 0, 0, {})])
+    binradar_results.write_final_result(dataclasses.replace(
+        _final_request(tmp_path, [1]), probe_memcheck_policy="coverage-v9"))
+    report = (tmp_path / "final.sbsv").read_text()
+    assert ("[reason same-crash]" in report) is same
+    assert f"[signal 11] [callee-image {image.hex()}] [callee-offset 100]" in report
+
+
+@pytest.mark.parametrize("source,signal", [("guest-signal", 0), ("provenance-access", 11)])
+def test_v6_rejects_inconsistent_signal(source, signal):
+    group = _group(0, 2, 0, [], [0], source=source, version=6, signal=signal,
+                   finding_stopped=source == "provenance-access")
+    with pytest.raises(binradar_evidence.EvidenceError, match="signal"):
+        binradar_evidence._parse_binradar_iteration(struct.pack("<II", 1, 1) + group)
 
 
 def test_filter_and_verifier_round_trip_and_detect_corruption(tmp_path):
@@ -198,10 +241,10 @@ def test_binradar_v2_accepts_gaps_but_rejects_bad_ids(tmp_path):
 
 
 @pytest.mark.parametrize("original_outcome", [1, 2])
-@pytest.mark.parametrize("policy", ["coverage-v2", "coverage-v5", "coverage-v6", "coverage-v7", binradar_verifier.MEMCHECK_POLICY])
+@pytest.mark.parametrize("policy", ["coverage-v2", "coverage-v5", "coverage-v6", "coverage-v7", "coverage-v8", binradar_verifier.MEMCHECK_POLICY])
 def test_final_analysis_consumes_compact_equivalence_groups(tmp_path, policy, original_outcome):
     _write_binradar(tmp_path / "binradar.br",
-                    version=5 if policy == binradar_verifier.MEMCHECK_POLICY else 4,
+                    version=binradar_evidence.MUTATION_VERSIONS.get(policy, (4, 3))[0],
                     original_outcome=original_outcome)
     binradar_evidence.write_verifier(
         tmp_path / "verifier.br",
@@ -218,7 +261,7 @@ def test_final_analysis_consumes_compact_equivalence_groups(tmp_path, policy, or
     executor.filter_result = [1, 2, 300]
     saved_probe = binradar_verifier.BinRadarProbeResult(
         0, 0, [], "crash", 1, 1, 0, [],
-        binradar_verifier.TracerFaultReference(0xDEAD, "guest-signal"), policy)
+        binradar_verifier.TracerFaultReference(0xDEAD, "guest-signal", signal=11 if policy == "coverage-v9" else 0), policy)
     probe_row = "[probe-info] " + saved_probe.serialize()
     (tmp_path / "probe-results.sbsv").write_text(probe_row + "\n")
     executor.probe_result = binradar_verifier.BinRadarProbeResult.deserialize(probe_row)
@@ -242,12 +285,12 @@ def test_final_analysis_consumes_compact_equivalence_groups(tmp_path, policy, or
 @pytest.mark.parametrize("candidate_finding", [False, True])
 def test_current_final_uses_completed_finding_stop_only_as_oracle_rejection(tmp_path, source, candidate_finding):
     import dataclasses
-    baseline = _group(0, 2, 0x1234, [0], [0], source=source, finding_stopped=True)
+    baseline = _group(0, 2, 0x1234, [0], [0], source=source, finding_stopped=True, version=6)
     candidate = _group(1, 2 if candidate_finding else 1, 0x1234 if candidate_finding else 0,
                        [1], [1], source=source if candidate_finding else None,
-                       finding_stopped=candidate_finding)
+                       finding_stopped=candidate_finding, version=6)
     (tmp_path / "binradar.br").write_bytes(binradar_evidence.HEADER_STRUCT.pack(
-        binradar_evidence.MAGIC, 5, 3, 0)
+        binradar_evidence.MAGIC, 6, 3, 0)
         + _frame(4, struct.pack("<II", 1, 1) + baseline, flags=1)
         + _frame(4, struct.pack("<II", 2, 2) + baseline + candidate, flags=1))
     binradar_evidence.write_verifier(tmp_path / "verifier.br", [
@@ -262,10 +305,11 @@ def test_current_final_uses_completed_finding_stop_only_as_oracle_rejection(tmp_
 
 
 @pytest.mark.parametrize("policy,version,required", [
-    (binradar_verifier.MEMCHECK_POLICY, 1, 5),
-    (binradar_verifier.MEMCHECK_POLICY, 2, 5),
-    (binradar_verifier.MEMCHECK_POLICY, 3, 5),
-    (binradar_verifier.MEMCHECK_POLICY, 4, 5),
+    (binradar_verifier.MEMCHECK_POLICY, 1, 6),
+    (binradar_verifier.MEMCHECK_POLICY, 2, 6),
+    (binradar_verifier.MEMCHECK_POLICY, 3, 6),
+    (binradar_verifier.MEMCHECK_POLICY, 4, 6),
+    (binradar_verifier.MEMCHECK_POLICY, 5, 6), ("coverage-v8", 6, 5),
     ("coverage-v7", 5, 4),
 ])
 def test_final_rejects_mixed_live_and_historical_evidence(tmp_path, policy, version, required):
@@ -455,12 +499,12 @@ def _single_run(root, *, baseline=True, pairs=((2, 1),), stop="exhausted"):
 
     def group(patch, outcome):
         return _group(patch, outcome or 1, 0x1234 if outcome == 2 else 0,
-                      [patch] if outcome else None, [patch], source="guest-signal" if outcome == 2 else None)
+                      [patch] if outcome else None, [patch], source="guest-signal" if outcome == 2 else None, version=6)
 
     frames = [struct.pack("<II", 1, 1) + group(0, 2 if baseline else 1)]
     for attempt, (original, candidate) in enumerate(pairs, 2):
         frames.append(struct.pack("<II", attempt, 2) + group(0, original) + group(1, candidate))
-    (run / "binradar.br").write_bytes(struct.pack("<8sHHI", b"BRDATAB1", 5, 3, 0)
+    (run / "binradar.br").write_bytes(struct.pack("<8sHHI", b"BRDATAB1", 6, 3, 0)
                                      + b"".join(_frame(4, frame, flags=1) for frame in frames))
     n = len(pairs)
     remaining = int(stop in ("representative-budget-reached", "failure-limit"))
@@ -689,9 +733,9 @@ def test_single_mutation_preflight_budget_exhaustion_is_not_a_pass(tmp_path):
 def test_single_mutation_requires_committed_candidate_and_local_stop(tmp_path):
     run = _single_run(tmp_path)
     path = run / "binradar.br"
-    baseline = struct.pack("<II", 1, 1) + _group(0, 2, 1, [0], [0], source="guest-signal")
+    baseline = struct.pack("<II", 1, 1) + _group(0, 2, 1, [0], [0], source="guest-signal", version=6)
     patch_zero = struct.pack("<II", 2, 1) + _group(0, 1, 0, [0], [0])
-    path.write_bytes(struct.pack("<8sHHI", b"BRDATAB1", 5, 3, 0) + _frame(4, baseline) + _frame(4, patch_zero))
+    path.write_bytes(struct.pack("<8sHHI", b"BRDATAB1", 6, 3, 0) + _frame(4, baseline) + _frame(4, patch_zero))
     with pytest.raises(ValueError, match="coverage mismatch"):
         binradar_results.single_mutation_result(str(run))
     (run / "progress.sbsv").rename(tmp_path / "progress.sbsv")
@@ -703,16 +747,16 @@ def test_single_mutation_requires_committed_candidate_and_local_stop(tmp_path):
 def test_single_mutation_allows_no_observation_discards_and_other_crashes(tmp_path, discard):
     run = tmp_path / "verification"
     run.mkdir()
-    baseline = _group(0, 2, 0x1234, [0], [0], source="guest-signal")
+    baseline = _group(0, 2, 0x1234, [0], [0], source="guest-signal", version=6)
     # Attempt 2 was discarded, creating an iteration gap (1, 3, 4).
     repaired = (struct.pack("<II", 3, 2)
-                + _group(0, 2, 0x1234, [0], [0], source="guest-signal")
+                + _group(0, 2, 0x1234, [0], [0], source="guest-signal", version=6)
                 + _group(1, 1, 0, [1], [1], source=None))
     other_crash = (struct.pack("<II", 4, 2)
-                   + _group(0, 2, 0x1234, [0], [0], source="guest-signal")
-                   + _group(1, 2, 0x5678, [1], [1], source="guest-signal"))
+                   + _group(0, 2, 0x1234, [0], [0], source="guest-signal", version=6)
+                   + _group(1, 2, 0x5678, [1], [1], source="guest-signal", version=6))
     (run / "binradar.br").write_bytes(
-        struct.pack("<8sHHI", b"BRDATAB1", 5, 3, 0)
+        struct.pack("<8sHHI", b"BRDATAB1", 6, 3, 0)
         + _frame(4, struct.pack("<II", 1, 1) + baseline, flags=1)
         + _frame(4, repaired, flags=1)
         + _frame(4, other_crash, flags=1))

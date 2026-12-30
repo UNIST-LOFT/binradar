@@ -2421,8 +2421,8 @@ def test_probe_reference_discriminates_guest_and_termination_signals(
         return SimpleNamespace(
             success=success, timed_out=timed_out, exit_code=exit_code,
             stdout="",
-            stderr=policy_ack + "[snapshot] [fault-reference] [version 3] [valid true] "
-                   "[source guest-signal] [address 4000affb90] [image none] [image-offset 0]\n")
+            stderr=policy_ack + "[snapshot] [fault-reference] [version 4] [valid true] "
+                   "[source guest-signal] [address 4000affb90] [image none] [image-offset 0] [signal 11] [callee-image none] [callee-offset 0]\n")
 
     def fake_file_trace(
             self, testcase, patch_func_entry=0, verbose=True, timeout=60.0):

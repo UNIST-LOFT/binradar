@@ -93,6 +93,7 @@ def _branch_text(branches: Optional[Iterable[int]]) -> str:
 def _write_binradar(path: Path, output: TextIO,
                     selected_iteration: Optional[int],
                     selected_patch: Optional[int]) -> None:
+    exact = binradar_evidence.evidence_version(path, binradar_evidence.EvidenceKind.BINRADAR) == 6
     for iteration in binradar_evidence.read_binradar(path):
         if selected_iteration is not None \
                 and iteration.iteration != selected_iteration:
@@ -102,13 +103,15 @@ def _write_binradar(path: Path, output: TextIO,
                 if selected_patch is not None and patch != selected_patch:
                     continue
                 if group.outcome == "crash":
+                    extra = (f" [signal {group.fault_signal}] [callee-image {group.callee_image_id or 'none'}]"
+                             f" [callee-offset {group.callee_image_offset or 0:x}]" if exact else "")
                     output.write(
                         f"[binradar] [crash] [iter {iteration.iteration}] "
                         f"[patch {patch}] [guest_pc 0] [guest_cs_base 0] "
                         f"[fault_addr {group.fault_addr:x}] "
                         f"[host_fault_addr 0] [source {group.source or 'unknown'}] "
                         f"[image {group.image_id or 'none'}] "
-                        f"[image-offset {group.image_offset or 0:x}]\n")
+                        f"[image-offset {group.image_offset or 0:x}]{extra}\n")
                 else:
                     output.write(
                         f"[binradar] [normal] [iter {iteration.iteration}] "

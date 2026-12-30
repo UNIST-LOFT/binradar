@@ -84,7 +84,8 @@ def _write_legacy_probe(tmp_path: Path, address: int) -> Path:
 
 
 def test_new_policy_restoration_preserves_valid_pc_zero(tmp_path):
-    original = _probe(binradar_verifier.TracerFaultReference(0, "guest-signal"))
+    original = _probe(binradar_verifier.TracerFaultReference(
+        0, "guest-signal", signal=11, callee_image_id="ab" * 32, callee_image_offset=123))
     original.memcheck_policy = binradar_verifier.MEMCHECK_POLICY
     path = tmp_path / "current.sbsv"
     path.write_text("[probe-info] " + original.serialize()

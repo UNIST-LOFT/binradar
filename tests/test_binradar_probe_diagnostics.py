@@ -27,12 +27,12 @@ STOP = "[snapshot] [finding-stop] [version 1] [process-outcome unknown] [entrypo
 CRASH = ("[snapshot] [crash] [hit-count 1] [reason unhandled_target_signal] "
          "[guest_pc 401234] [guest_cs_base 0] [fault_addr 0] "
          "[host_fault_addr 0]\n")
-REFERENCE = ("[snapshot] [fault-reference] [version 3] [valid true] "
+REFERENCE = ("[snapshot] [fault-reference] [version 4] [valid true] "
              "[source guest-signal] [address 401234] [image none] "
-             "[image-offset 0]\n")
-UNAVAILABLE = ("[snapshot] [fault-reference] [version 3] [valid false] "
+             "[image-offset 0] [signal 11] [callee-image none] [callee-offset 0]\n")
+UNAVAILABLE = ("[snapshot] [fault-reference] [version 4] [valid false] "
                "[source unavailable] [address 0] [image none] "
-               "[image-offset 0]\n")
+               "[image-offset 0] [signal 0] [callee-image none] [callee-offset 0]\n")
 PENDING = ("[prov] [pending-finding] [version 1] [origin syscall-request] "
            "[quality tagged] [site_kind main] [site_image none] [site_offset 0] "
            "[access_pc 401111] [actual_pc 401111] [access_addr 10000] "
@@ -172,7 +172,7 @@ def test_reference_subprocess_admission(
         assert probe.result.tracer_fault_reference is None
     else:
         assert probe.result.tracer_fault_reference == verifier.TracerFaultReference(
-            address, "guest-signal")
+            address, "guest-signal", signal=11)
         assert record["reference"]["address"] == address
         assert record["reference"]["source"] == "guest-signal"
     assert probe.calls == ["qasan", "filetrace"]
@@ -180,7 +180,7 @@ def test_reference_subprocess_admission(
 
 @pytest.mark.parametrize("source", ["provenance-access", "syscall-request"])
 def test_completed_finding_probe_preserves_unknown_process_outcome(probe, monkeypatch, source):
-    stderr = POLICY + PENDING + REFERENCE.replace("source guest-signal", f"source {source}") + STOP
+    stderr = POLICY + PENDING + REFERENCE.replace("signal 11", "signal 0").replace("source guest-signal", f"source {source}") + STOP
     _emit(probe, monkeypatch, stderr)
     probe.instance.run_probe()
     record = _record(probe)
@@ -225,15 +225,15 @@ def test_managed_timeout_retains_drained_kill_pc_but_rejects_reference(probe, mo
     ("[memcheck] [policy wrong]\n" + CRASH + REFERENCE,
      "policy-error", SystemExit),
     ("[memcheck] [policy]\n" + NORMAL, "policy-error", (Exception, SystemExit)),
-    (POLICY + CRASH + REFERENCE.replace("version 3", "version 999"),
+    (POLICY + CRASH + REFERENCE.replace("version 4", "version 999"),
      "reference-error", ValueError),
     (POLICY + CRASH + REFERENCE.replace("address 401234", "address not-hex"),
      "reference-error", Exception),
-    (POLICY + PENDING + REFERENCE.replace("source guest-signal", "source provenance-access"),
+    (POLICY + PENDING + REFERENCE.replace("signal 11", "signal 0").replace("source guest-signal", "source provenance-access"),
      "reference-error", ValueError),
-    (POLICY + REFERENCE.replace("source guest-signal", "source syscall-request") + STOP.rstrip("\n"),
+    (POLICY + REFERENCE.replace("signal 11", "signal 0").replace("source guest-signal", "source syscall-request") + STOP.rstrip("\n"),
      "reference-error", ValueError),
-    (POLICY + REFERENCE.replace("source guest-signal", "source provenance-access")
+    (POLICY + REFERENCE.replace("signal 11", "signal 0").replace("source guest-signal", "source provenance-access")
      + STOP.replace("process-outcome unknown", "process-outcome normal"),
      "reference-error", ValueError),
 ])

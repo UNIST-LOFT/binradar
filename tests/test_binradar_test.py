@@ -19,8 +19,8 @@ def test_tracer_reference_requires_explicit_valid_v2_row():
 
 
 def test_standalone_current_request_reference_and_full_width_finding():
-    row = ("[snapshot] [fault-reference] [version 3] [valid true] "
-           "[source syscall-request] [address 0] [image none] [image-offset 0]\n"
+    row = ("[snapshot] [fault-reference] [version 4] [valid true] "
+           "[source syscall-request] [address 0] [image none] [image-offset 0] [signal 0] [callee-image none] [callee-offset 0]\n"
            "[snapshot] [finding-stop] [version 1] [process-outcome unknown] [entrypoint-hit 1]\n")
     reference = binradar_test.extract_tracer_fault_reference(row, require_current=True)
     assert reference.source == "syscall-request"
@@ -42,8 +42,8 @@ def test_standalone_live_probe_requires_current_policy(monkeypatch, tmp_path):
     (tmp_path / "out/plt_info.txt").write_text("malloc free")
     for policy in ("coverage-v4", "coverage-v5", "coverage-v6", MEMCHECK_POLICY):
         log = (f"[memcheck] [policy {policy}]\n"
-               "[snapshot] [fault-reference] [version 3] [valid true] "
-               "[source syscall-request] [address 0] [image none] [image-offset 0]\n"
+               "[snapshot] [fault-reference] [version 4] [valid true] "
+               "[source syscall-request] [address 0] [image none] [image-offset 0] [signal 0] [callee-image none] [callee-offset 0]\n"
                "[snapshot] [finding-stop] [version 1] [process-outcome unknown] [entrypoint-hit 1]\n")
         def fake_execute(command, **kwargs):
             assert kwargs["env"]["BINRADAR_MEMCHECK_POLICY"] == MEMCHECK_POLICY

@@ -424,6 +424,22 @@ def test_normalized_historical_trace_rows_remain_readable_without_stop_relabelli
     assert all("finding-stopped" not in trace for trace in historical.traces.values())
 
 
+@pytest.mark.parametrize("source,signal,callee", [
+    ("syscall-request", 0, 16), ("guest-signal", 6, 16), ("guest-signal", 11, 32)])
+def test_v9_unrelated_crash_cannot_supply_a_crash_pass(tmp_path, source, signal, callee):
+    run = _CaptureRun(tmp_path)
+    image = b"a" * 32
+    _commits(run.run_dir, [(2, [
+        _group(0, 2, 0x1234, [0], [0], source=source, signal=signal, callee=(image, callee)),
+        _group(1, 1, 0, [1], [1])])],
+        baseline=_group(0, 2, 0x1234, [0], [0], source="guest-signal", callee=(image, 16)))
+    bundle = run.export()
+    assert bundle.inputs["m2"]["label"] == "other-crash"
+    assert bundle.traces["m2-r0"]["fault-signal"] == signal
+    assert bundle.traces["m2-r0"]["fault-callee-offset"] == callee
+    assert bundle.observations[0]["bin"] == "ignored-other-fault"
+
+
 @pytest.mark.parametrize("artifact_fault", [0, 0x5678])
 def test_mutation_oracle_is_immutable_artifact_attempt_one_not_probe_or_later_baseline(tmp_path, artifact_fault):
     from test_binradar_feedback import _pair
@@ -433,10 +449,10 @@ def test_mutation_oracle_is_immutable_artifact_attempt_one_not_probe_or_later_ba
     run.case(0, outcome="crash")
     run.trace(0, 1, observation="crash-pass")
     _pair(run.run_dir, patch=0, branches=(0,), outcome="crash", fault=artifact_fault,
-          source="syscall-request", poc_source="provenance-access", poc_fault=artifact_fault)
+          source="provenance-access", poc_source="provenance-access", poc_fault=artifact_fault)
     _pair(run.run_dir, patch=1, branches=(1,), poc_source="provenance-access", poc_fault=artifact_fault)
     _commits(run.run_dir, [
-        (2, [_group(0, 2, artifact_fault, [0], [0], source="syscall-request"),
+        (2, [_group(0, 2, artifact_fault, [0], [0], source="provenance-access"),
              _group(1, 1, 0, [1], [1])]),
         (3, [_group(0, 2, 0x1234, [0], [0], source="guest-signal"),
              _group(1, 1, 0, [1], [1])]),
@@ -448,7 +464,8 @@ def test_mutation_oracle_is_immutable_artifact_attempt_one_not_probe_or_later_ba
         ("c0", "crash-pass"), ("m2", "crash-pass"), ("m3", "ignored-other-fault")}
     assert result.predicates[1]["mutation-counts"] == "0,1,0,0,0,0"
     assert result.metadata["oracles"]["mutation_reference"] == {
-        "address": artifact_fault, "source": "provenance-access", "image": None, "offset": None}
+        "address": artifact_fault, "source": "provenance-access", "image": None, "offset": None,
+        "signal": 0, "callee_image": None, "callee_offset": None}
     assert result.metadata["oracles"]["concrete_reference"] == 0x1234
 
 
@@ -458,12 +475,13 @@ def test_unavailable_mutation_oracle_metadata_never_inherits_original_probe(tmp_
     if kind != "missing":
         _commits(run.run_dir, [(2, [
             _group(0, 1, 0, [0], [0]),
-            _group(1, 2, 0x1234, [0], [1], source=None if kind == "legacy" else "guest-signal")])],
+            _group(1, 2, 0x1234, [0], [1], source=None if kind == "legacy" else "guest-signal",
+                   version=3 if kind == "legacy" else 6)])],
             baseline=(_group(0, 1, 0, [], [0]) if kind == "normal"
-                      else _group(0, 2, 0x1234, [], [0])),
-            version=3 if kind == "legacy" else 5)
+                      else _group(0, 2, 0x1234, [], [0], version=3)),
+            version=3 if kind == "legacy" else 6)
     if kind == "legacy":
-        with pytest.raises(ValueError, match="canonical BINRADAR v5"):
+        with pytest.raises(ValueError, match="canonical BINRADAR v6"):
             run.export()
         return
     result = run.export()

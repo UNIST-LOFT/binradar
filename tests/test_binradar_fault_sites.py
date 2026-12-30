@@ -197,8 +197,8 @@ def test_final_compares_dso_site_not_raw_pc(tmp_path, image, offset, expected, v
 def test_baseline_compares_dso_sites_across_aslr(image, offset, expected):
     result = SimpleNamespace(success=True, timed_out=False, exit_code=0, stderr=(
         f"[memcheck] [policy {verifier.MEMCHECK_POLICY}]\n"
-        "[snapshot] [fault-reference] [version 3] [valid true] "
-        f"[source provenance-access] [address 9000123] [image {image}] [image-offset {offset:x}]\n"
+        "[snapshot] [fault-reference] [version 4] [valid true] "
+        f"[source provenance-access] [address 9000123] [image {image}] [image-offset {offset:x}] [signal 0] [callee-image none] [callee-offset 0]\n"
         "[snapshot] [finding-stop] [version 1] [process-outcome unknown] [entrypoint-hit 1]\n"))
     reference = verifier.TracerFaultReference(0x7000123, "provenance-access", IMAGE, 0x123)
     check = binradar_baseline._classify(".orig", result, reference)
@@ -269,6 +269,15 @@ def test_feedback_sidecar_uses_precise_identity():
 def test_feedback_sidecar_rejects_missing_malformed_or_normal_sites(line):
     with pytest.raises(ValueError):
         binradar_feedback._validate_feedback_identity(line)
+
+
+@pytest.mark.parametrize("signal,callee,offset", [(0, IMAGE, 0), (11, "none", 1), (11, "bad", 0)])
+def test_current_snapshot_rejects_malformed_exact_identity(signal, callee, offset):
+    row = ("[snapshot] [fault-reference] [version 4] [valid true] [source guest-signal] "
+           f"[address 44] [image none] [image-offset 0] [signal {signal}] "
+           f"[callee-image {callee}] [callee-offset {offset}]\n")
+    with pytest.raises(ValueError):
+        verifier.read_snapshot_fault_reference(row, require_current=True)
 
 
 def test_standalone_reader_preserves_dso_reference():

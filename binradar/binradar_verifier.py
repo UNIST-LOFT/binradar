@@ -134,7 +134,7 @@ class ConcreteInputSweep:
         return index
 
 
-MEMCHECK_POLICY = "coverage-v8"
+MEMCHECK_POLICY = "coverage-v9"
 PROBE_RESULT_SCHEMA_V3 = PROBE_RESULT_SCHEMA_V2.replace(
     "[tracer-fault-addr: hex]", "[tracer-fault-addr: hex] "
     "[tracer-fault-image: str] [tracer-fault-image-offset: hex] "
@@ -283,24 +283,41 @@ class TracerFaultReference:
     source: str
     image_id: Optional[str] = None
     image_offset: Optional[int] = None
+    signal: int = 0
+    callee_image_id: Optional[str] = None
+    callee_image_offset: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.source not in TRACER_FAULT_SOURCES:
             raise ValueError(f"unsupported tracer fault source: {self.source!r}")
         if self.address < 0:
             raise ValueError("tracer fault address must be non-negative")
-        if (self.image_id is None) != (self.image_offset is None):
-            raise ValueError("fault image and offset must be supplied together")
-        if self.image_id is not None:
-            if (len(self.image_id) != 64
-                    or any(c not in "0123456789abcdef" for c in self.image_id)):
+        if (type(self.signal) is not int or not 0 <= self.signal <= 0xffff
+                or (self.signal and self.source != "guest-signal")):
+            raise ValueError("invalid tracer fault signal")
+        if self.image_id is not None and self.callee_image_id is not None:
+            raise ValueError("only a main caller can carry a callee site")
+        for image, offset in ((self.image_id, self.image_offset),
+                              (self.callee_image_id, self.callee_image_offset)):
+            if (image is None) != (offset is None):
+                raise ValueError("fault image and offset must be supplied together")
+            if image is None:
+                continue
+            if not isinstance(image, str) or not re.fullmatch(r"[0-9a-f]{64}", image):
                 raise ValueError("fault image must be 64 lowercase hex digits")
-            if (not isinstance(self.image_offset, int)
-                    or isinstance(self.image_offset, bool)
-                    or not 0 <= self.image_offset <= 0xffffffffffffffff):
+            if type(offset) is not int or not 0 <= offset <= 0xffffffffffffffff:
                 raise ValueError("fault image offset must be an unsigned u64")
             if not self.valid:
                 raise ValueError("unavailable fault reference cannot carry an image")
+
+    @property
+    def exact_fault_key(self) -> tuple:
+        return (self.source, self.identity_key, self.signal,
+                self.callee_image_id, self.callee_image_offset)
+
+    def same_fault(self, other: "TracerFaultReference") -> bool:
+        return (self.valid and other.valid and (self.source != "guest-signal" or self.signal > 0)
+                and self.exact_fault_key == other.exact_fault_key)
 
     @property
     def identity_key(self) -> tuple:
@@ -341,6 +358,15 @@ def decode_fault_image_fields(row: Any, image_field: str = "image",
     return image, offset
 
 
+def _exact_fault_fields(row, prefix, valid, source):
+    signal = _row_field(row, prefix + "signal")
+    image, offset = decode_fault_image_fields(row, prefix + "callee-image", prefix + "callee-offset")
+    if (type(signal) is not int or (signal > 0) != (valid and source == "guest-signal")
+            or (not valid and (signal or image is not None or source != "unavailable"))):
+        raise ValueError("invalid signal or callee for tracer fault reference")
+    return signal, image, offset
+
+
 def decode_snapshot_fault_reference(row: Any) -> Optional[TracerFaultReference]:
     version = _row_field(row, "version")
     if version not in (2, 3, 4):
@@ -349,11 +375,12 @@ def decode_snapshot_fault_reference(row: Any) -> Optional[TracerFaultReference]:
                          or _row_field(row, "image-offset") is not None):
         raise ValueError("historical snapshot cannot carry fault image fields")
     image, offset = decode_fault_image_fields(row, required=version in (3, 4))
+    exact = _exact_fault_fields(row, "", row["valid"], row["source"]) if version == 4 else ()
     if not row["valid"]:
         if row["address"] != 0 or image is not None:
             raise ValueError("invalid snapshot fault reference carries identity")
         return None
-    reference = TracerFaultReference(row["address"], row["source"], image, offset)
+    reference = TracerFaultReference(row["address"], row["source"], image, offset, *exact)
     if not reference.valid:
         raise ValueError("invalid snapshot fault reference source")
     return reference
@@ -388,9 +415,12 @@ def read_snapshot_fault_reference(log: str, *, require_current: bool = False) ->
     historical = sbsv.parser()
     historical.add_schema(prefix + " [version: int] [valid: bool] "
                           "[source: str] [address: hex]")
+    spatial = sbsv.parser()
+    schema = (prefix + " [version: int] [valid: bool] [source: str] [address: hex] "
+              "[image: str] [image-offset: hex]")
+    spatial.add_schema(schema)
     current = sbsv.parser()
-    current.add_schema(prefix + " [version: int] [valid: bool] "
-                       "[source: str] [address: hex] [image: str] [image-offset: hex]")
+    current.add_schema(schema + " [signal: int] [callee-image: str] [callee-offset: hex]")
     if require_current and "[tracer] [host-fault]" in log:
         raise ValueError("host fault cannot authorize a current snapshot reference")
     reference = None
@@ -406,11 +436,17 @@ def read_snapshot_fault_reference(log: str, *, require_current: bool = False) ->
         version = header.parse_line_detached(line)["version"]
         if version not in (2, 3, 4):
             raise ValueError(f"unsupported snapshot fault reference version: {version!r}")
-        if require_current and version != 3:
+        if require_current and version != 4:
             raise ValueError("historical snapshot cannot authorize current memcheck policy; start a fresh run")
         if version == 2 and ("[image " in line or "[image-offset " in line):
             raise ValueError("historical snapshot cannot carry fault image fields")
-        row = (current if version == 3 else historical).parse_line_detached(line)
+        if version < 4 and any(field in line for field in ("[signal ", "[callee-image ", "[callee-offset ")):
+            raise ValueError("historical snapshot cannot carry exact fault fields")
+        if version == 4 and re.findall(r"\[([\w-]+) ", line) != [
+                "version", "valid", "source", "address", "image", "image-offset",
+                "signal", "callee-image", "callee-offset"]:
+            raise ValueError("invalid snapshot fault reference fields")
+        row = {2: historical, 3: spatial, 4: current}[version].parse_line_detached(line)
         reference = decode_snapshot_fault_reference(row)
     if require_current:
         stopped = read_snapshot_finding_stop(log)
@@ -448,6 +484,8 @@ def _decode_tracer_fault_reference(row: Any) -> Optional[TracerFaultReference]:
     image_id, image_offset = decode_fault_image_fields(
         row, "tracer-fault-image", "tracer-fault-image-offset",
         required=version in (3, 4))
+    exact = (_exact_fault_fields(row, "tracer-fault-", valid, source)
+             if _row_field(row, "memcheck-policy") == MEMCHECK_POLICY else ())
     if not valid:
         if image_id is not None:
             raise ValueError("invalid tracer reference carries a fault image")
@@ -457,7 +495,7 @@ def _decode_tracer_fault_reference(row: Any) -> Optional[TracerFaultReference]:
         return None
     if source not in TRACER_FAULT_VALID_SOURCES:
         raise ValueError(f"invalid tracer fault source for valid row: {source!r}")
-    return TracerFaultReference(address, source, image_id, image_offset)
+    return TracerFaultReference(address, source, image_id, image_offset, *exact)
 
 
 def _decode_legacy_tracer_fault_reference(address: int) -> Optional[TracerFaultReference]:
@@ -568,6 +606,13 @@ def load_cached_predicate_set(manifest: Path, cached_binary: Path,
 
 
 class BinRadarProbeResult:
+    # Keep the concrete v4 schema independent of tracer policy. Only a v9
+    # PROBE has the additional fault fields, after the concrete record.
+    exact_line_parser = sbsv.parser()
+    exact_line_parser.add_schema(PROBE_RESULT_SCHEMA_V4 + " [tracer-fault-signal: int] "
+                                 "[tracer-fault-callee-image: str] [tracer-fault-callee-offset: hex]")
+    exact_line_parser.add_schema("[main-image] [load-bias: hex]")
+    exact_line_parser.add_schema("[file-trace] [need-file-hook: bool]")
     current_line_parser: sbsv.parser = sbsv.parser()
     current_line_parser.add_schema(PROBE_RESULT_SCHEMA_V4)
     current_line_parser.add_schema("[main-image] [load-bias: hex]")
@@ -760,7 +805,7 @@ class BinRadarProbeResult:
         with open(sbsv_file, "r", encoding="utf-8") as f:
             data = f.read()
         result = None
-        for parser in (BinRadarProbeResult.current_line_parser,
+        for parser in (BinRadarProbeResult.exact_line_parser, BinRadarProbeResult.current_line_parser,
                        BinRadarProbeResult.v3_oracle_line_parser,
                        BinRadarProbeResult.line_parser,
                        BinRadarProbeResult.v2_line_parser,
@@ -881,6 +926,14 @@ if version in (3, 4) else False),
         valid, source, address = _probe_reference_fields(
             self.tracer_fault_reference)
         valid_text = "true" if valid else "false"
+        extra = ""
+        if self.memcheck_policy == MEMCHECK_POLICY:
+            ref = self.tracer_fault_reference if valid else None
+            if ref and ref.source == "guest-signal" and not ref.signal:
+                raise ValueError("current guest-signal reference requires a target signal")
+            extra = (f" [tracer-fault-signal {ref.signal if ref else 0}]"
+                     f" [tracer-fault-callee-image {ref.callee_image_id if ref and ref.callee_image_id else 'none'}]"
+                     f" [tracer-fault-callee-offset {ref.callee_image_offset if ref and ref.callee_image_id else 0:x}]")
         return (
             f"[version 4] [exit {self.exit_info}] [patch-loc {self.patch_loc:x}] "
             f"[func-entry {self.patch_func_entry:x}] [patch-hit {self.patch_hit_cnt}] "
@@ -895,7 +948,7 @@ if version in (3, 4) else False),
             f"[concrete-oracle {self.concrete_oracle or 'unavailable'}] "
             f"[concrete-fault-valid {'true' if self.concrete_fault_addr is not None else 'false'}] "
             f"[raw-fault-addr {self.raw_fault_addr:x}] "
-            f"[concrete-fault-source {self.concrete_fault_source}]")
+            f"[concrete-fault-source {self.concrete_fault_source}]{extra}")
 
     def serialize_file_trace_result(self) -> str:
         return f"[need-file-hook {self.need_file_hook}]"
@@ -904,7 +957,7 @@ if version in (3, 4) else False),
     def deserialize(cls, data: str) -> Optional["BinRadarProbeResult"]:
         for line in data.splitlines():
             res = None
-            for parser in (cls.current_line_parser, cls.v3_oracle_line_parser, cls.line_parser,
+            for parser in (cls.exact_line_parser, cls.current_line_parser, cls.v3_oracle_line_parser, cls.line_parser,
                            cls.v2_line_parser, cls.legacy_line_parser):
                 try:
                     res = parser.parse_line_detached(line)

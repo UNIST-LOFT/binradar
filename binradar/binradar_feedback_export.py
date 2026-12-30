@@ -33,10 +33,12 @@ def _label(trace, reference, *, mutation=False):
         observed = verifier.TracerFaultReference(
             trace["fault_addr"], trace["fault_source"],
             None if trace["fault_image"] == "none" else trace["fault_image"],
-            None if trace["fault_image"] == "none" else trace["fault_offset"])
+            None if trace["fault_image"] == "none" else trace["fault_offset"],
+            trace.get("fault_signal", 0), trace.get("callee_image_id"), trace.get("callee_image_offset"))
         if not observed.valid or not reference.valid:
             return "unknown"
-        same = observed.identity_key == reference.identity_key
+        same = (observed.same_fault(reference) if "fault_signal" in trace
+                else observed.identity_key == reference.identity_key)
     else:
         same = trace["fault_addr"] == reference
     return "target-crash" if same else "other-crash"
@@ -151,7 +153,12 @@ class _Writer:
             state = self.payload(trace, source)
         if state == "none" and trace["state_reason"] == "none":
             raise ValueError("complete feedback state has no payload")
-        self.emit("trace", **{
+        extra = {}
+        if "fault_signal" in trace:
+            extra = {"fault-signal": trace["fault_signal"],
+                     "fault-callee-image": trace["callee_image_id"] or "none",
+                     "fault-callee-offset": trace["callee_image_offset"] or 0}
+        self.emit("trace", **extra, **{
             "key": trace["key"], "input": key, "representative": trace["representative"],
             "artifact": trace["artifact"], "outcome": trace["outcome"],
             "fault-valid": trace["fault_valid"], "fault-source": trace["fault_source"],
@@ -273,9 +280,9 @@ class _Writer:
             if pairs:
                 raise ValueError("mutation evidence disappeared during export")
             return
-        expected_version = 5 if self.request.poc_memcheck_policy == verifier.MEMCHECK_POLICY else 4
+        expected_version, _ = evidence.MUTATION_VERSIONS.get(self.request.poc_memcheck_policy, (None, None))
         if evidence.evidence_version(path, evidence.EvidenceKind.BINRADAR) != expected_version:
-            if self.request.poc_memcheck_policy in (verifier.MEMCHECK_POLICY, "coverage-v5", "coverage-v6", "coverage-v7"):
+            if expected_version is not None:
                 raise ValueError(f"Mutation feedback requires canonical BINRADAR v{expected_version} evidence")
             return  # Historical evidence is not upgraded into typed observations.
         universe = self.selected | {0}
@@ -308,6 +315,9 @@ class _Writer:
                          "fault_source": group.source or "unavailable", "fault_image": group.image_id or "none",
                          "fault_offset": group.image_offset or 0, "hits": hits, "branches": branches,
                          "state_sha256": "none", "state_reason": "not-published", "capture_id": -1}
+                if expected_version == 6:
+                    trace.update(fault_signal=group.fault_signal, callee_image_id=group.callee_image_id,
+                                 callee_image_offset=group.callee_image_offset)
                 pair = pairs.pop((frame.iteration, group.representative), None)
                 if pair is not None:
                     if pair.binding != self.observation:
@@ -406,7 +416,7 @@ def write_classification(request, root, pairs, reference):
         if (mutation_context.get("version") != VERSION
                 or (mutation_context.get("memcheck_policy") != request.poc_memcheck_policy
                     and ("memcheck_policy" in mutation_context
-                         or request.poc_memcheck_policy == verifier.MEMCHECK_POLICY))
+                         or request.poc_memcheck_policy in ("coverage-v8", verifier.MEMCHECK_POLICY)))
                 or mutation_context.get("brpatches.json") is not None
                 or mutation_context.get("observation") != observation
                 or set(decode_ids(mutation_context["candidates"])) != selected
@@ -450,6 +460,10 @@ def write_classification(request, root, pairs, reference):
                            "minimum": "crash-pass and a normal-baseline observation",
                            "bins": list(BINS)},
     }
+    if reference and reference.valid and request.poc_memcheck_policy == verifier.MEMCHECK_POLICY:
+        metadata["oracles"]["mutation_reference"].update(
+            signal=reference.signal, callee_image=reference.callee_image_id,
+            callee_offset=reference.callee_image_offset)
     (root / "metadata.json").write_text(json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n")
     with (root / "feedback.sbsv").open("w", encoding="utf-8") as stream:
         writer = _Writer(request, root, stream, selected, binding)

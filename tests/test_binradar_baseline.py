@@ -67,8 +67,9 @@ def _log(*rows: str) -> str:
 
 def _reference_row(address: int, source: str = "provenance-access",
                    valid: str = "true") -> str:
-    row = (f"[snapshot] [fault-reference] [version 3] [valid {valid}] "
-           f"[source {source}] [address {address:x}] [image none] [image-offset 0]")
+    row = (f"[snapshot] [fault-reference] [version 4] [valid {valid}] "
+           f"[source {source}] [address {address:x}] [image none] [image-offset 0] "
+           f"[signal {11 if source == 'guest-signal' and valid == 'true' else 0}] [callee-image none] [callee-offset 0]")
     if valid == "true" and source in ("provenance-access", "syscall-request"):
         row += "\n" + STOP_ROW
     return row
@@ -119,13 +120,13 @@ def test_stale_probe_policy_prevents_baseline_execution(tmp_path, monkeypatch, p
 
 @pytest.mark.parametrize("address", [0, REFERENCE.address])
 def test_matching_identity_is_reproduced(address):
-    reference = binradar_verifier.TracerFaultReference(address, "guest-signal")
+    reference = binradar_verifier.TracerFaultReference(address, "provenance-access")
     check = _classify(_log(_reference_row(address), CRASH_ROW), reference=reference)
     assert check.status is binradar_baseline.BaselineStatus.REPRODUCED
 
 
 def test_canonical_non_call_identity_is_compared_without_remapping():
-    reference = binradar_verifier.TracerFaultReference(0x4585dd, "guest-signal")
+    reference = binradar_verifier.TracerFaultReference(0x4585dd, "provenance-access")
     check = _classify(_log(_reference_row(0x4585dd), CRASH_ROW),
                       reference=reference)
     assert check.status is binradar_baseline.BaselineStatus.REPRODUCED
@@ -231,6 +232,7 @@ def test_genuine_guest_fault_signal_is_not_a_cancellation():
     crash_log = _log(_reference_row(0x44eced, "guest-signal"), CRASH_ROW)
     check = _classify(
         crash_log,
+        reference=binradar_verifier.TracerFaultReference(0x44eced, "guest-signal", signal=11),
         result=_result(exit_code=-int(signal.SIGSEGV), stderr=crash_log))
     assert check.status is binradar_baseline.BaselineStatus.REPRODUCED
 
@@ -523,9 +525,9 @@ def test_selected_check_tracks_the_artifact_the_phase_executes():
     assert "[.brpatched normal]" in result.summary()
 
 
-@pytest.mark.parametrize("version", [2, 4])
+@pytest.mark.parametrize("version", [2, 3])
 def test_live_baseline_rejects_noncurrent_snapshot_ack(version):
-    row = _reference_row(0, "syscall-request").replace("[version 3]", f"[version {version}]")
+    row = _reference_row(0, "syscall-request").replace("[version 4]", f"[version {version}]")
     if version == 2:
         row = row.replace(" [image none] [image-offset 0]", "")
     check = _classify(_log(row), reference=binradar_verifier.TracerFaultReference(0, "syscall-request"))
@@ -534,10 +536,11 @@ def test_live_baseline_rejects_noncurrent_snapshot_ack(version):
 
 
 @pytest.mark.parametrize("source", ["guest-signal", "provenance-access", "syscall-request"])
-def test_baseline_request_source_retained_but_not_site_equality_key(source):
-    reference = binradar_verifier.TracerFaultReference(0, source)
+def test_baseline_source_is_part_of_same_fault(source):
+    reference = binradar_verifier.TracerFaultReference(0, source, signal=11 if source == "guest-signal" else 0)
     check = _classify(_log(_reference_row(0, "syscall-request")), reference=reference)
-    assert check.status is binradar_baseline.BaselineStatus.REPRODUCED
+    assert check.status is (binradar_baseline.BaselineStatus.REPRODUCED if source == "syscall-request"
+                            else binradar_baseline.BaselineStatus.DIFFERENT_FAULT)
     assert check.reference.source == "syscall-request"
     cancelled = _result(exit_code=-15, stderr=_log(_reference_row(0, "syscall-request")))
     check = _classify(cancelled.stderr, reference=reference, result=cancelled)
@@ -574,7 +577,7 @@ def test_real_baseline_signal_retains_host_stderr_and_guest_evidence(
     check = binradar_baseline._classify(
         ".orig", result, REFERENCE, stderr_path=str(diagnostic))
     if guest_fault:
-        assert check.status is binradar_baseline.BaselineStatus.REPRODUCED
+        assert check.status is binradar_baseline.BaselineStatus.DIFFERENT_FAULT
         assert check.reference.identity_key == REFERENCE.identity_key
     else:
         assert check.status is binradar_baseline.BaselineStatus.UNUSABLE

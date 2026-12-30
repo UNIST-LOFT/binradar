@@ -36,6 +36,8 @@ class FinalResultRequest:
 
 
 def _fault_identity_key(result: dict) -> tuple:
+    if "exact_fault_key" in result:
+        return result["exact_fault_key"]
     image = result.get("image_id")
     offset = result.get("image_offset")
     if (image is None) != (offset is None):
@@ -236,7 +238,7 @@ def _has_exhausted_mutation_queue(
         and counters["representative-runs"] >= raw_committed)
 
 
-def _compact_outcomes(frame: binradar_evidence.BinradarIteration, expected_mutation: set[int]):
+def _compact_outcomes(frame: binradar_evidence.BinradarIteration, expected_mutation: set[int], *, exact: bool):
     expected = {0} if frame.iteration == 1 else expected_mutation
     actual = {member for group in frame.groups for member in group.members}
     if actual != expected:
@@ -245,8 +247,13 @@ def _compact_outcomes(frame: binradar_evidence.BinradarIteration, expected_mutat
             f"missing {sorted(expected - actual)}; unexpected {sorted(actual - expected)}")
 
     def outcome(group):
-        return {"result": group.outcome, "br": group.branches, "fault_addr": group.fault_addr,
-                "image_id": group.image_id, "image_offset": group.image_offset}
+        result = {"result": group.outcome, "br": group.branches, "fault_addr": group.fault_addr,
+                  "image_id": group.image_id, "image_offset": group.image_offset}
+        if exact and group.outcome == "crash":
+            result["exact_fault_key"] = binradar_verifier.TracerFaultReference(
+                group.fault_addr, group.source, group.image_id, group.image_offset,
+                group.fault_signal, group.callee_image_id, group.callee_image_offset).exact_fault_key
+        return result
 
     original = next(group for group in frame.groups if 0 in group.members)
     return outcome(original), ((group.members, outcome(group)) for group in frame.groups)
@@ -304,10 +311,10 @@ def single_mutation_result(run_dir: str) -> dict:
         if iteration == 1:
             baseline = binradar_baseline.reference_from_baseline(frame)
             if baseline is not None:
-                reference = baseline.identity_key
+                reference = baseline.exact_fault_key
             missing_original += frame.groups[0].branches is None
             continue
-        original, groups = _compact_outcomes(frame, expected)
+        original, groups = _compact_outcomes(frame, expected, exact=True)
         if original["br"] in (None, "null"):
             missing_original += 1
             continue
@@ -433,11 +440,10 @@ def write_final_result(request: FinalResultRequest) -> None:
     skip_binradar_analysis = (
         request.disable_binradar or request.binradar_failed)
     compact_binradar = False
-    # coverage-v5 introduced source-bearing canonical evidence.
-    # Historical coverage-v5/v6/v7 FINAL retains its recorded v4 contract.
-    source_bearing_policy = request.probe_memcheck_policy in (
-        "coverage-v5", "coverage-v6", "coverage-v7", binradar_verifier.MEMCHECK_POLICY)
-    required_version = 5 if request.probe_memcheck_policy == binradar_verifier.MEMCHECK_POLICY else 4
+    required_version, _ = binradar_evidence.MUTATION_VERSIONS.get(
+        request.probe_memcheck_policy, (None, None))
+    source_bearing_policy = required_version is not None
+    exact = required_version == 6
     # Exact --output puts progress inside the run, not in its parent.
     progress = request.progress_filename or os.path.join(
         os.path.dirname(os.path.normpath(request.run_dir)), "progress.sbsv")
@@ -460,6 +466,8 @@ def write_final_result(request: FinalResultRequest) -> None:
     elif os.path.exists(binradar_evidence_file):
         version = binradar_evidence.evidence_version(
             binradar_evidence_file, binradar_evidence.EvidenceKind.BINRADAR)
+        if version == 6 and not source_bearing_policy:
+            raise ValueError("BINRADAR v6 FINAL requires coverage-v9")
         if source_bearing_policy and version != required_version:
             raise ValueError(
                 f"{request.probe_memcheck_policy} FINAL requires canonical BINRADAR v{required_version} evidence")
@@ -509,9 +517,9 @@ def write_final_result(request: FinalResultRequest) -> None:
                         "syscall-request FINAL requires source-bearing memcheck policy "
                         "and matching canonical BINRADAR evidence")
                 fault_reference_valid = fault_reference is not None
-                poc_fault_loc = (fault_reference.identity_key
+                poc_fault_loc = ((fault_reference.exact_fault_key if exact else fault_reference.identity_key)
                                  if fault_reference_valid else None)
-            original, groups = _compact_outcomes(frame, expected_mutation)
+            original, groups = _compact_outcomes(frame, expected_mutation, exact=exact)
         else:
             assert not isinstance(frame, binradar_evidence.BinradarIteration)
             iteration, iteration_results = frame
@@ -694,13 +702,19 @@ def write_final_result(request: FinalResultRequest) -> None:
         crash_classification = (
             "available" if fault_reference_valid and not skip_binradar_analysis
             else "unavailable")
+        extra = ""
+        if exact:
+            ref = fault_reference
+            extra = (f"[signal {ref.signal if ref else 0}] "
+                     f"[callee-image {ref.callee_image_id if ref and ref.callee_image_id else 'none'}] "
+                     f"[callee-offset {ref.callee_image_offset if ref and ref.callee_image_id else 0:x}] ")
         result_file.write(
-            f"[final] [fault-reference] [version 3] "
+            f"[final] [fault-reference] [version {4 if exact else 3}] "
             f"[valid {str(fault_reference_valid).lower()}] "
             f"[source {reference_source}] [address {reference_address:x}] "
             f"[image {fault_reference.image_id if fault_reference_valid and fault_reference.image_id is not None else 'none'}] "
             f"[image-offset {fault_reference.image_offset if fault_reference_valid and fault_reference.image_offset is not None else 0:x}] "
-            f"[hard-crash-classification {crash_classification}]\n")
+            f"{extra}[hard-crash-classification {crash_classification}]\n")
         result_file.write(coverage_row + "\n")
         result_file.write(rejection_sets_row + "\n")
         if failed_phases:

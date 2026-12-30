@@ -102,7 +102,7 @@ def _make_workdir(tmp_path):
         f"[tracer-fault-image-offset 0] [memcheck-policy {binradar_verifier.MEMCHECK_POLICY}] "
         "[patch-func-candidates []] [stacktrace []] "
         "[concrete-oracle qasan-main-v2] [concrete-fault-valid true] "
-        "[raw-fault-addr 1234] [concrete-fault-source native]\n"
+        "[raw-fault-addr 1234] [concrete-fault-source native] [tracer-fault-signal 0] [tracer-fault-callee-image none] [tracer-fault-callee-offset 0]\n"
         "[file-trace] [need-file-hook false]\n")
     # Already-produced testcases (as the fuzzolic producer phase would leave).
     testcases = rundir / "fuzzolic-tests"
@@ -118,7 +118,7 @@ def test_live_restoration_rejects_stale_probe_with_valid_reference(tmp_path, pol
     probe_file = rundir / "probe-results.sbsv"
     row = probe_file.read_text().replace(
         "[tracer-fault-valid false] [tracer-fault-source unavailable]",
-        "[tracer-fault-valid true] [tracer-fault-source guest-signal]")
+        "[tracer-fault-valid true] [tracer-fault-source guest-signal]").replace("tracer-fault-signal 0", "tracer-fault-signal 11")
     if policy is None:
         row = row.replace("[version 4]", "[version 2]").replace(
             f"[memcheck-policy {binradar_verifier.MEMCHECK_POLICY}] ", "").replace(

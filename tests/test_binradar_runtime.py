@@ -196,6 +196,20 @@ def test_plan_attempt_crash_classification_requires_typed_valid_probe_reference(
     ) == "other-crash"
 
 
+@pytest.mark.parametrize("signal,offset,expected", [(11, "10", "poc-crash"), (6, "10", "other-crash"),
+                                                     (11, "20", "other-crash"), (0, "10", "unclassified-crash")])
+def test_v3_plan_attempt_requires_signal_and_callee(signal, offset, expected):
+    reference = binradar.binradar_verifier.TracerFaultReference(
+        0x401234, "guest-signal", signal=11, callee_image_id="ab" * 32, callee_image_offset=16)
+    row = binradar._normalize_plan_attempt(_plan_attempt(**{
+        "version": "3", "patch0-exit": "crash", "patch0-fault-valid": "true",
+        "patch0-fault-source": "guest-signal", "patch0-fault-addr": "401234",
+        "patch0-fault-image": "none", "patch0-fault-image-offset": "0",
+        "patch0-fault-signal": str(signal), "patch0-fault-callee-image": "ab" * 32,
+        "patch0-fault-callee-offset": offset}))
+    assert binradar._classify_plan_attempt_outcome(row, reference) == expected
+
+
 def test_not_applicable_read_witness_is_not_reported_as_unknown():
     row = _plan_attempt(
         advisor="0", source_kind="argument-pointer",

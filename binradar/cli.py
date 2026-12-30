@@ -273,7 +273,7 @@ def _hex_diagnostic_value(value: str) -> Optional[int]:
 
 def _normalize_plan_attempt(fields: Dict[str, str]) -> Optional[Dict[str, str]]:
     """Validate and normalize one complete tracer plan-attempt row."""
-    if fields.get("version") not in ("1", "2"):
+    if fields.get("version") not in ("1", "2", "3"):
         return None
     attempt = _unsigned_diagnostic_value(fields.get("attempt", ""))
     if attempt is None or attempt == 0:
@@ -287,8 +287,11 @@ def _normalize_plan_attempt(fields: Dict[str, str]) -> Optional[Dict[str, str]]:
     )
     if any(name not in fields for name in required):
         return None
-    if fields["version"] == "2" and any(name not in fields for name in (
-            "patch0-fault-image", "patch0-fault-image-offset")):
+    site_fields = ("patch0-fault-image", "patch0-fault-image-offset")
+    exact_fields = ("patch0-fault-signal", "patch0-fault-callee-image", "patch0-fault-callee-offset")
+    if fields["version"] in ("2", "3") and any(name not in fields for name in site_fields):
+        return None
+    if fields["version"] == "3" and any(name not in fields for name in exact_fields):
         return None
 
     def number_or_unknown(name: str) -> str:
@@ -338,7 +341,7 @@ def _normalize_plan_attempt(fields: Dict[str, str]) -> Optional[Dict[str, str]]:
         "committed": bool_or_unknown("committed"),
         "source-retained": bool_or_unknown("source-retained"),
     }
-    for name in ("patch0-fault-image", "patch0-fault-image-offset"):
+    for name in site_fields + exact_fields:
         if name in fields:
             normalized[name] = fields[name]
     if normalized["patch0-fault-source"] not in (
@@ -372,6 +375,17 @@ def _classify_plan_attempt_outcome(
         return "unclassified-crash"
     image = row.get("patch0-fault-image")
     offset_text = row.get("patch0-fault-image-offset")
+    if row.get("version") == "3" or "patch0-fault-signal" in row:
+        try:
+            observed = binradar_verifier.decode_snapshot_fault_reference({
+                "version": 4, "valid": True, "source": row["patch0-fault-source"],
+                "address": address, "image": image, "image-offset": _hex_diagnostic_value(offset_text),
+                "signal": _unsigned_diagnostic_value(row["patch0-fault-signal"]),
+                "callee-image": row["patch0-fault-callee-image"],
+                "callee-offset": _hex_diagnostic_value(row["patch0-fault-callee-offset"])})
+        except (KeyError, TypeError, ValueError):
+            return "unclassified-crash"
+        return "poc-crash" if observed.same_fault(reference) else "other-crash"
     if reference.image_id is not None or image is not None or offset_text is not None:
         if image is None or offset_text is None:
             return "unclassified-crash"

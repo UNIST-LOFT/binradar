@@ -90,7 +90,8 @@ def reference_from_baseline(
     if group.outcome != "crash" or group.source is None:
         return None
     reference = binradar_verifier.TracerFaultReference(
-        group.fault_addr, group.source, group.image_id, group.image_offset)
+        group.fault_addr, group.source, group.image_id, group.image_offset,
+        group.fault_signal, group.callee_image_id, group.callee_image_offset)
     if not reference.valid:
         raise ValueError("BINRADAR baseline has an invalid fault reference")
     return reference
@@ -279,11 +280,11 @@ def _classify(artifact: str, result, reference, *,
 
     if observed.image_id is not None or reference.image_id is not None:
         status = (BaselineStatus.REPRODUCED
-                  if observed.identity_key == reference.identity_key
+                  if observed.same_fault(reference)
                   else BaselineStatus.DIFFERENT_FAULT)
         return BaselineCheck(artifact, status, observed,
-                             f"fault identity {observed.identity_key!r}")
-    if observed.identity_key == reference.identity_key:
+                             f"fault identity {observed.exact_fault_key!r}")
+    if observed.same_fault(reference):
         return BaselineCheck(artifact, BaselineStatus.REPRODUCED, observed,
                              f"{observed.source} at {observed.address:#x}")
     return BaselineCheck(

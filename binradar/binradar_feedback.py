@@ -32,7 +32,7 @@ class FeedbackExportRequest:
     poc_memcheck_policy: str | None = None
 
 
-def _validate_feedback_identity(line: str) -> None:
+def _validate_feedback_identity(line: str):
     pairs = re.findall(r"\[([\w-]+) ([^\[\]]*)\]", line)
     fields = dict(pairs)
     if len(fields) != len(pairs):
@@ -42,20 +42,23 @@ def _validate_feedback_identity(line: str) -> None:
         valid = fields[prefix + "fault-valid"]
         if valid not in ("true", "false"):
             raise ValueError("invalid feedback fault validity")
-        image, offset = binradar_verifier.decode_fault_image_fields({
-            "image": fields[prefix + "fault-image"],
-            "image-offset": int(fields[prefix + "fault-image-offset"], 16)})
-        address = int(fields[prefix + "fault-addr"], 16)
-        if valid == "false":
-            if image is not None or address != 0 or fields[prefix + "fault-source"] != "unavailable":
-                raise ValueError("unavailable feedback fault carries identity or source")
-            return None
-        result = binradar_verifier.TracerFaultReference(
-            address, fields[prefix + "fault-source"], image, offset)
-        if not result.valid:
-            raise ValueError("invalid feedback fault source")
-        return result
+        source = fields[prefix + "fault-source"]
+        if valid == "false" and source != "unavailable":
+            raise ValueError("unavailable feedback fault carries source")
+        row = {"version": 4 if exact else 3, "valid": valid == "true", "source": source,
+               "address": int(fields[prefix + "fault-addr"], 16),
+               "image": fields[prefix + "fault-image"],
+               "image-offset": int(fields[prefix + "fault-image-offset"], 16)}
+        if exact:
+            row.update({"signal": int(fields[prefix + "fault-signal"]),
+                        "callee-image": fields[prefix + "fault-callee-image"],
+                        "callee-offset": int(fields[prefix + "fault-callee-offset"], 16)})
+        return binradar_verifier.decode_snapshot_fault_reference(row)
 
+    exact = fields.get("version") == "5"
+    if not exact and any(name.endswith(("fault-signal", "fault-callee-image", "fault-callee-offset"))
+                         for name in fields):
+        raise ValueError("historical feedback cannot carry exact fault fields")
     try:
         observed = reference("")
         poc = reference("poc-")
@@ -65,10 +68,11 @@ def _validate_feedback_identity(line: str) -> None:
         if fields["outcome"] == "normal" and observed is not None:
             raise ValueError("normal feedback outcome carries fault identity")
         expected = (fields["outcome"] == "crash" and observed is not None
-                    and poc is not None and observed.identity_key == poc.identity_key)
+                    and poc is not None and (observed.same_fault(poc) if exact
+                                             else observed.identity_key == poc.identity_key))
         if fields["same-fault"] != str(expected).lower():
             raise ValueError("feedback same-fault claim disagrees with identity")
-        if fields["version"] == "4":
+        if fields["version"] in ("4", "5"):
             for prefix, ref in (("", observed), ("poc-", poc)):
                 expected_stop = ref is not None and ref.source in (
                     "provenance-access", "syscall-request")
@@ -78,6 +82,7 @@ def _validate_feedback_identity(line: str) -> None:
             raise ValueError("historical feedback cannot carry finding-stop flags")
     except (KeyError, TypeError) as exc:
         raise ValueError("missing feedback fault identity fields") from exc
+    return observed, poc
 
 
 _PAIR_NAME = re.compile(r"iteration-([0-9]{8,10})-patch-([0-9]{8,10})\.(brch(?:\.zlib)?|sbsv)\Z")
@@ -91,6 +96,11 @@ _FEEDBACK_SCHEMA = (
     "[poc-fault-image: str] [poc-fault-image-offset: hex]")
 _FEEDBACK_SCHEMA_V4 = (_FEEDBACK_SCHEMA
                        + " [finding-stopped: bool] [poc-finding-stopped: bool]")
+_FEEDBACK_SCHEMA_V5 = (_FEEDBACK_SCHEMA_V4
+                       + " [fault-signal: int] [poc-fault-signal: int]"
+                       + " [fault-callee-image: str] [fault-callee-offset: hex]"
+                       + " [poc-fault-callee-image: str] [poc-fault-callee-offset: hex]")
+FEEDBACK_SCHEMAS = {3: _FEEDBACK_SCHEMA, 4: _FEEDBACK_SCHEMA_V4, 5: _FEEDBACK_SCHEMA_V5}
 _MUTATION_SCHEMA = (
     "[binradar-mutation] [index: int] [kind: str] [addr: hex] "
     "[size: int] [value: str] [target-extent: int]")
@@ -104,28 +114,17 @@ def _validate_mutation_pair(reference, pair, iteration, group, parser, binding, 
         header = parser.parse_line_detached(line)
         if not line.endswith("\n") or header is None or header.get_name() != "binradar-feedback":
             raise ValueError(f"Invalid mutation feedback header: {sidecar_path}")
-        _validate_feedback_identity(line)
+        observed, poc = _validate_feedback_identity(line)
         if (header["iteration"] != iteration or header["patch"] != group.representative
                 or header["snapshot-file"] != os.path.basename(snapshot_path)):
             raise ValueError(f"Mutation feedback pair identity mismatch: {sidecar_path}")
-        references = []
-        for prefix in ("", "poc-"):
-            references.append(binradar_verifier.decode_snapshot_fault_reference({
-                "version": 3, "valid": header[prefix + "fault-valid"],
-                "source": header[prefix + "fault-source"], "address": header[prefix + "fault-addr"],
-                "image": header[prefix + "fault-image"],
-                "image-offset": header[prefix + "fault-image-offset"]}))
-        observed, poc = references
-        expected_poc = reference
-        expected_key = (expected_poc.identity_key
-                        if expected_poc is not None and expected_poc.valid else None)
-        if ((poc.identity_key if poc is not None else None) != expected_key
-                or (poc.source if poc is not None else None)
-                != (expected_poc.source if expected_key is not None else None)):
+        expected_poc = reference if reference is not None and reference.valid else None
+        if ((poc is None) != (expected_poc is None)
+                or (poc is not None and poc.exact_fault_key != expected_poc.exact_fault_key)):
             raise ValueError(f"Mutation feedback POC reference mismatch: {sidecar_path}")
         if header["version"] != sidecar_version:
             raise ValueError(f"Mutation feedback requires sidecar version {sidecar_version}: {sidecar_path}")
-        if header["version"] == 4 and (
+        if header["version"] >= 4 and (
                 header["finding-stopped"] != group.finding_stopped
                 or header["poc-finding-stopped"] != poc_finding_stopped):
             raise ValueError(f"Mutation feedback finding-stop mismatch: {sidecar_path}")
@@ -135,7 +134,10 @@ def _validate_mutation_pair(reference, pair, iteration, group, parser, binding, 
                 or (observed.source if observed is not None else None) != group.source
                 or header["fault-addr"] != group.fault_addr
                 or (observed.image_id if observed is not None else None) != group.image_id
-                or (observed.image_offset if observed is not None else None) != group.image_offset):
+                or (observed.image_offset if observed is not None else None) != group.image_offset
+                or (observed.signal if observed else 0) != group.fault_signal
+                or (observed.callee_image_id if observed else None) != group.callee_image_id
+                or (observed.callee_image_offset if observed else None) != group.callee_image_offset):
             raise ValueError(f"Mutation feedback disagrees with committed outcome: {sidecar_path}")
         writes = 0
         for raw_line in sidecar:
@@ -201,20 +203,18 @@ def _matched_mutations(request: FeedbackExportRequest, reference, *, evidence_pa
     A split rename or truncated final evidence frame is an interruption remnant,
     not a published pair. Never recover it by recursively reading staging.
     """
-    current = request.poc_memcheck_policy == binradar_verifier.MEMCHECK_POLICY
-    historical = request.poc_memcheck_policy in ("coverage-v5", "coverage-v6", "coverage-v7")
-    required_evidence_version = 5 if current else 4
+    required_evidence_version, required_sidecar_version = binradar_evidence.MUTATION_VERSIONS.get(
+        request.poc_memcheck_policy, (None, None))
     if evidence_path is None:
         evidence_path = os.path.join(request.run_dir, "binradar.br")
-    if (current or historical) and os.path.isfile(evidence_path) and binradar_evidence.evidence_version(
+    if required_evidence_version is not None and os.path.isfile(evidence_path) and binradar_evidence.evidence_version(
             evidence_path, binradar_evidence.EvidenceKind.BINRADAR) != required_evidence_version:
         raise ValueError(f"Mutation feedback requires canonical BINRADAR v{required_evidence_version} evidence; use a fresh run")
     directory = os.path.join(request.run_dir, "binradar-feedback")
     if not os.path.isdir(directory):
         return
-    if not current and not historical:
+    if required_evidence_version is None:
         raise ValueError("Mutation feedback requires a source-bearing memcheck policy; use a fresh run")
-    required_sidecar_version = 4 if current else 3
     version_parser = sbsv.parser()
     version_parser.add_schema("[binradar-feedback] [version: int]")
     names = set()
@@ -260,7 +260,7 @@ def _matched_mutations(request: FeedbackExportRequest, reference, *, evidence_pa
     if not candidates:
         return
     parser = sbsv.parser()
-    parser.add_schema(_FEEDBACK_SCHEMA_V4 if current else _FEEDBACK_SCHEMA)
+    parser.add_schema(FEEDBACK_SCHEMAS[required_sidecar_version])
     parser.add_schema(_MUTATION_SCHEMA)
     from .observation_plan import load_observation_binding
     from .binradar_taosc_predicates import load_runtime_observation
