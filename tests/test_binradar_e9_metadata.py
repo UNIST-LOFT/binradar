@@ -398,11 +398,14 @@ def test_verifier_from_env_stores_all_prefixed_metadata(tmp_path):
 
 def test_verifier_command_selects_records_by_binary(tmp_path):
     """The stacktrace command carries the executed artifact's records."""
+    _write_bound_identity_artifacts(tmp_path)
     env = {
         "BINARY": "nm",
         "TEST_CMD": "-l @@",
         "PATCH_LOC": "0x4585dd",
+        "BRPATCHED_E9_EXCLUDE_RANGES": "0x54b000-0x54c000",
         "BRPATCHED_E9_RELOCATED_CALL_JUMPS": "0x54b091:0x4d60a5:0x4d60aa",
+        "BRCACHED_E9_EXCLUDE_RANGES": "0x7c254000-0x7c255000",
         "BRCACHED_E9_RELOCATED_CALL_JUMPS": "0x7c254091:0x4d60a5:0x4d60aa",
     }
     runner = binradar.binradar_verifier.BinRadarQemuRunner.from_env(
@@ -411,8 +414,10 @@ def test_verifier_command_selects_records_by_binary(tmp_path):
     assert "--e9-relocated-call" in patched_cmd
     assert "0x54b091:0x4d60a5:0x4d60aa" in patched_cmd
     assert "0x7c254091:0x4d60a5:0x4d60aa" not in patched_cmd
+    assert patched_cmd[patched_cmd.index("--e9-original-entrypoint") + 1] == "0x400100"
     orig_cmd = runner.get_qemu_stacktrace_command(False, "poc")
     assert "--e9-relocated-call" not in orig_cmd
+    assert "--e9-original-entrypoint" not in orig_cmd
 
 
 def test_file_trace_forwards_explicit_timeout(tmp_path, monkeypatch):
@@ -488,10 +493,11 @@ def test_verifier_selects_brcached_by_binary_path(tmp_path):
     assert runner.e9_metadata_for_binary(
         str(tmp_path / "nm.brcached")) == (
             "0x7c254000-0x7c255000", ["0x7c254091:0x4d60a5:0x4d60aa"])
-    # The .brpatched stacktrace command never unions in cached records.
-    cmd = runner.get_qemu_stacktrace_command(True, "poc")
-    assert "0x54b091:0x4d60a5:0x4d60aa" in cmd
-    assert "0x7c254091:0x4d60a5:0x4d60aa" not in cmd
+    _write_bound_identity_artifacts(tmp_path)
+    cmd = runner.get_qemu_stacktrace_command_for_binary(runner.cached_binary(), "poc")
+    assert "0x7c254091:0x4d60a5:0x4d60aa" in cmd
+    assert "0x54b091:0x4d60a5:0x4d60aa" not in cmd
+    assert cmd[cmd.index("--e9-original-entrypoint") + 1] == "0x400100"
 
 
 @pytest.mark.parametrize("payload", [

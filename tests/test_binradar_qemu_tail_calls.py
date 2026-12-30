@@ -113,11 +113,12 @@ def native_guest(tmp_path_factory):
     return build_guest(work, ASSEMBLY)
 
 
-def build_guest(work, assembly, *, stripped=True):
+def build_guest(work, assembly, *, stripped=True, pie=False):
     source = work / "tail.S"
     source.write_text(assembly)
     guest = work / "tail"
-    subprocess.run(["cc", "-nostdlib", "-static", "-no-pie",
+    linkage = ["-static-pie"] if pie else ["-static", "-no-pie"]
+    subprocess.run(["cc", "-nostdlib", *linkage,
                     "-Wl,--eh-frame-hdr", str(source), "-o", str(guest)],
                    check=True, capture_output=True)
     listing = subprocess.run(["nm", "-n", str(guest)], check=True,
@@ -180,6 +181,87 @@ def test_tail_crash_retains_original_caller(native_guest, tmp_path):
     assert owners == [(guest[1]["leaf"], 1)], log
     assert re.search(rf"\[stacktrace\] \[idx 1\] \[addr 0x{guest[1]['caller_return']:x}\]",
                      log), log
+
+
+@pytest.mark.parametrize("pie", [False, True])
+@pytest.mark.parametrize("mode", ["default", "loader", "before", "after", "direct"])
+def test_e9_root_requires_execution(native_guest, tmp_path, pie, mode):
+    # A small wrapper stands in for the loader. The unmatched return drops
+    # every caller, so only an executed root can supply an in-image frame.
+    guest, symbols = build_guest(tmp_path, r"""
+.text
+.globl _start
+_start:
+    xor %edi, %edi
+    cmpq $1, (%rsp)
+    je fail
+    cmpq $2, (%rsp)
+    je loader_fault
+    call original_entry
+loader_fault:
+    ud2
+original_entry:
+    call counted
+    inc %edi
+    cmp $2, %edi
+    jb original_entry
+    cmpq $4, 8(%rsp)
+    je direct_fault
+    call fail
+counted:
+    ret
+fail:
+    pushq $0
+    ret
+direct_fault:
+    ud2
+.section .note.GNU-stack,"",@progbits
+""", pie=pie)
+    entry = symbols["original_entry"]
+    args = [str(QEMU), "--asan", "none", "--patch-loc", hex(entry)]
+    if mode != "default":
+        args += ["--e9-original-entrypoint", hex(entry)]
+    argc = {"before": 1, "loader": 2, "direct": 4}.get(mode, 3)
+    result = subprocess.run([*args, str(guest), *(["arg"] * (argc - 1))],
+                            env={"PATH": os.defpath}, capture_output=True,
+                            text=True, timeout=10)
+    log = result.stderr
+    assert "[exit] [result crash]" in log, log
+    bias = int(re.search(r"\[main-image\] \[load-bias (0x[0-9a-f]+)\]", log)[1], 16)
+    assert bool(bias) == pie, log
+    if mode == "before":
+        assert "[fault-addr]" not in log, log
+    elif mode in ("loader", "direct"):
+        fault = symbols[mode + "_fault"]
+        assert f"[fault-addr] [idx 0] [addr {fault:#x}]" in log, log
+    else:
+        root = symbols["_start"] if mode == "default" else entry
+        assert f"[fault-addr] [idx 1] [addr {root:#x}]" in log, log
+        assert f"[stacktrace] [idx 1] [addr {root + bias:#x}]" in log, log
+    if mode in ("before", "loader"):
+        assert "[stacktrace] [idx 1]" not in log, log
+    elif mode != "default":
+        assert f"[patch-cov] [location {entry + bias:#x}] [covered true] [hits 2]" in log, log
+        assert f"[patch-func] [location {entry + bias:#x}] [entry {entry:#x}] [hits 1]" in log, log
+
+
+@pytest.mark.parametrize("value", ["", "0", "0x", "-1", "+1", "0x1z", "0x10000000000000000", "0x1"])
+def test_e9_entry_rejects_invalid_or_unmapped_pc(native_guest, value):
+    guest, _ = native_guest
+    result = subprocess.run([str(QEMU), "--e9-original-entrypoint", value, str(guest)],
+                            env={"PATH": os.defpath}, text=True, capture_output=True, timeout=10)
+    assert result.returncode != 0 and "--e9-original-entrypoint" in result.stderr
+    assert "[exit]" not in result.stderr
+
+
+def test_e9_entry_rejects_duplicate_flag(native_guest):
+    guest, symbols = native_guest
+    entry = hex(symbols["_start"])
+    result = subprocess.run(
+        [str(QEMU), "--e9-original-entrypoint", entry, "--e9-original-entrypoint", entry, str(guest)],
+        env={"PATH": os.defpath}, text=True, capture_output=True, timeout=10)
+    assert result.returncode != 0 and "--e9-original-entrypoint" in result.stderr
+    assert "[exit]" not in result.stderr
 
 
 def test_secondary_fde_inside_sized_function_is_not_a_tail(native_guest, tmp_path):

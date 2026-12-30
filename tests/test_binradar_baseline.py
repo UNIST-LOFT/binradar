@@ -481,6 +481,8 @@ def test_signal_root_uses_authenticated_original_entry_not_patch_site(tmp_path):
         str(tmp_path), "guest", "@@", "0x401000", e9_metadata=runner.e9_metadata)
     with pytest.raises(ValueError, match="original-sha256 mismatch"):
         fresh.tracer_original_entrypoint(str(cached))
+    with pytest.raises(ValueError, match="original-sha256 mismatch"):
+        fresh.get_qemu_stacktrace_command_for_binary(str(cached), "poc")
 
 
 @pytest.mark.parametrize("entry,extra_ranges", [

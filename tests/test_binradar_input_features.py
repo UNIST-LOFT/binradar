@@ -42,6 +42,7 @@ def _record(*, flags=0, branch=0, patch_id=0, stack=b""):
 def runner(tmp_path, monkeypatch):
     original = bytearray(64)
     original[:7] = b"\x7fELF\x02\x01\x01"
+    struct.pack_into("<Q", original, 24, 0x1100)
     struct.pack_into("<Q", original, 32, 64)
     struct.pack_into("<HH", original, 54, 56, 1)
     original += struct.pack("<IIQQQQQQ", 1, 5, 0, 0x1000, 0x1000, 0, 0x3000, 0x1000)

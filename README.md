@@ -40,6 +40,13 @@ Upgrade Python and the rebuilt tracer together and start a fresh `--run-id n`:
 compact BINRADAR evidence is v5 and mutation sidecars are v4. Historical runs stay
 readable under their recorded policy; do not relabel or resume them as v8.
 
+Rebuild `afl-qemu-trace` with the matching `libqasan.so` when upgrading the
+concrete verifier. E9 probes require `--e9-original-entrypoint`: the shadow
+stack can fall back to the original ELF entry only after it executes. Use the
+same build for init, concrete generation, selection and synthesis, including
+any `BINRADAR_QASAN_QEMU` override. Start a fresh campaign after changing
+engines; do not relabel old observations.
+
 Verify the CLI installation:
 ```sh
 uv run binradar --help

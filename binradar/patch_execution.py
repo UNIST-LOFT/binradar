@@ -131,7 +131,7 @@ def _prepared_metadata(workdir: Path, artifact: str, original: str, settings: tu
                 if budget_limited:
                     raise ExecutionUnavailable('observation-deadline-exceeded') from exc
                 raise
-            key = str(work / artifact)
+            key = os.path.abspath(work / artifact)
             mapping = runner.load_instruction_map(key)
             result = (runner.observed_metadata, mapping,
                       runner._instruction_native_ranges.get(key, []),
@@ -310,7 +310,7 @@ def observe(workdir: Path, environment: dict, input_path: Path, *, artifact: str
                 metadata, mapping, ranges, entry = _prepared_metadata(
                     workdir, artifact, original, tuple(sorted(settings.items())), identities, deadline)
                 runner.observed_metadata = metadata
-                key = str(work / artifact)
+                key = os.path.abspath(work / artifact)
                 runner._instruction_maps[key] = mapping
                 runner._instruction_native_ranges[key] = ranges
                 runner._instruction_entrypoints[key] = entry

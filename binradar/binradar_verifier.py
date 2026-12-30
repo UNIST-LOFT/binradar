@@ -1445,12 +1445,16 @@ class BinRadarQemuRunner:
     def tracer_original_entrypoint(self, binary: str) -> str:
         """Bind the signal root to the original ELF, not E9's loader entry.
 
-        The native tracer installs the root only after this exact PC executes.
+        Both tracers install the root only after this exact PC executes.
         Instruction maps already authenticate both ELF files; no new sidecar
         field or guessed patch-site/function address is needed.
         """
-        if not binary.endswith((".brpatched", ".brcached")):
+        if not binary.endswith((".brpatched", ".brcached", ".patched")):
             return ""
+        # The Single observer passes a basename as guest argv[0], but binds
+        # its private .patched/.brpatched copies by their worker paths.
+        if not os.path.dirname(binary):
+            binary = os.path.join(self.dir, binary)
         self.load_instruction_map(binary)
         key = os.path.abspath(binary)
         entry = self._instruction_entrypoints[key]
@@ -1509,6 +1513,9 @@ class BinRadarQemuRunner:
                "--patch-loc", self.patch_loc, "--asan", "host"]
         if patch_func_entry != 0:
             cmd += ["--patch-func-entry", f"0x{patch_func_entry:x}"]
+        original_entry = self.tracer_original_entrypoint(binary)
+        if original_entry:
+            cmd += ["--e9-original-entrypoint", f"0x{original_entry}"]
         _, relocated_calls = self.e9_metadata_for_binary(binary)
         for addr in relocated_calls:
             cmd += ["--e9-relocated-call", addr]
@@ -1568,8 +1575,6 @@ class BinRadarQemuRunner:
         RLE tail after exit. Cached artifacts write BRCH separately. Invalid
         branch evidence returns None, distinct from an empty branch channel.
         """
-        if binary.endswith((".brpatched", ".brcached")):
-            self.load_instruction_map(binary)
         command = self.get_qemu_stacktrace_command_for_binary(binary, testcase)
         # Keep ownership explicit even when pipe creation, spawning, or a
         # host cancellation raises before execute_await can clean up.
