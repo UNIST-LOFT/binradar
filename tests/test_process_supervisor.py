@@ -108,6 +108,36 @@ sys.exit(7)
                for fd in Path("/proc/self/fd").iterdir() if fd.exists())
 
 
+@pytest.mark.parametrize('disconnect', [False, True])
+def test_terminal_receipt_waits_for_descendant_drain_even_after_disconnect(processes, tmp_path, disconnect):
+    import json
+
+    factory, pin = processes
+    supervisor = factory()
+    marker = tmp_path / 'receipt-child'
+    receipt = tmp_path / 'terminal.json'
+    child = command(STUBBORN, marker)
+    leader = command('import subprocess,sys,time;from pathlib import Path;'
+                     'subprocess.Popen(sys.argv[2:],start_new_session=True);'
+                     '\nwhile not Path(sys.argv[1]).exists():time.sleep(.01)'
+                     '\nraise SystemExit(7)', marker, *child)
+    job = supervisor.start(leader, name='receipt owner',
+                           terminal={'path': str(receipt), 'token': 'fixture-owner-token'})
+    pid, descriptor = pin(marker)
+    eventually(lambda: job.poll() == 7)
+    assert not receipt.exists()
+    if disconnect:
+        job._channel.connection.close()
+        job.process.wait(timeout=3)
+    else:
+        supervisor.close()
+    assert_reaped(pid, descriptor)
+    terminal = json.loads(receipt.read_text())
+    assert terminal == {'returncode': 7, 'survivors': [], 'token': 'fixture-owner-token',
+                        'guardian_pid': job.process.pid, 'command_pid': job.pid}
+    assert not receipt.with_name(receipt.name + '.tmp').exists()
+
+
 def test_idle_guardian_sleeps_until_signal_and_poll_reaps_it(processes, tmp_path):
     factory, pin = processes
     marker = tmp_path / "pid"

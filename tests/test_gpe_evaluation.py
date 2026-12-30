@@ -728,6 +728,141 @@ def test_real_native_zero_hit_and_signal_are_completed(native_generation, tmp_pa
     assert actual.verdict == 'pass' and actual.outcome == Outcome('signal', signal.SIGILL)
 
 
+@pytest.mark.parametrize('mutable', [False, True])
+def test_absolute_execution_watchdog_preserves_case_identity_and_retryable_gaps(
+        evaluator, tmp_path, monkeypatch, mutable):
+    from contextlib import contextmanager
+    import os
+    from types import SimpleNamespace
+    from binradar import gpe_evaluation as native
+
+    case = system_case(evaluator, tmp_path)
+    identity = case.identity
+    actual = evaluator.selection(statement('false'), id=0)
+    clock = SimpleNamespace(now=10., deadline=100. if mutable else 10.2, complete=False)
+    evaluator.execution_deadline = (lambda: clock.deadline) if mutable else clock.deadline
+    monkeypatch.setattr(native, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    waits, reaped = [], []
+    raw = codec.encode_capture(evaluator.binding,
+        [codec.Frame(evaluator.generation.plan, id=0, iteration=0, branch=0, regs=(0,) * 16)])
+
+    class Process:
+        def wait(self, *, timeout):
+            waits.append(timeout)
+            if clock.complete:
+                return 17
+            clock.now += timeout
+            if mutable and len(waits) == 1:
+                # Producer cutoff tightens an already-running native wait.
+                clock.deadline = clock.now + .01
+            raise subprocess.TimeoutExpired('benign-watchdog-fixture', timeout)
+
+    @contextmanager
+    def spawn(*args, **kwargs):
+        if clock.complete:
+            branches, capture = kwargs['pass_fds']
+            os.write(branches, b'[patch] [id 0] [br 0] [v 0]\n')
+            os.write(capture, raw)
+        try:
+            yield SimpleNamespace(process=Process(), failure=None)
+        finally:
+            reaped.append(True)
+
+    monkeypatch.setattr(native.qasan_execution, 'spawn', spawn)
+    result = evaluator.evaluate(case, actual)
+    assert result.verdict == 'unavailable' and result.reason == 'execution-deadline'
+    assert result.outcome is None
+    assert len(reaped) == 1
+    assert sum(waits) == pytest.approx(.06 if mutable else .2)
+    assert case.timeout == 60 and case.identity == identity
+    assert evaluator.system_case(case.input_path, oracle=case.oracle, timeout=60).identity == identity
+
+    # A subject watchdog gap is not a reusable native outcome for this identity.
+    clock.complete, clock.deadline = True, 20.
+    if not mutable:
+        evaluator.execution_deadline = clock.deadline
+    retried = evaluator.evaluate(case, actual)
+    assert retried.verdict == 'pass' and retried.source == 'executed'
+    assert retried.outcome == Outcome('normal', 17)
+    assert len(reaped) == 2
+
+
+@pytest.mark.parametrize('crossing', ['wait-return', 'cleanup', 'capture-decode'])
+def test_completed_native_result_survives_host_deadline_crossing(
+        evaluator, tmp_path, monkeypatch, crossing):
+    from contextlib import contextmanager
+    import os
+    from types import SimpleNamespace
+    from binradar import gpe_evaluation as native
+
+    case = system_case(evaluator, tmp_path)
+    actual = evaluator.selection(statement('false'), id=0)
+    clock = SimpleNamespace(now=1.)
+    evaluator.execution_deadline = 2.
+    monkeypatch.setattr(native, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    raw = codec.encode_capture(evaluator.binding, [
+        codec.Frame(evaluator.generation.plan, id=0, iteration=0, branch=0, regs=(0,) * 16)])
+    reaped = []
+
+    class Process:
+        def wait(self, *, timeout):
+            assert timeout == 1.
+            if crossing == 'wait-return':
+                clock.now = 3.
+            return 17
+
+    @contextmanager
+    def spawn(*args, **kwargs):
+        branches, capture = kwargs['pass_fds']
+        os.write(branches, b'[patch] [id 0] [br 0] [v 0]\n')
+        os.write(capture, raw)
+        try:
+            yield SimpleNamespace(process=Process(), failure=None)
+        finally:
+            reaped.append(True)
+            if crossing == 'cleanup':
+                clock.now = 3.
+
+    temporary_file = native.tempfile.TemporaryFile
+    files = []
+
+    @contextmanager
+    def outputs(*args, **kwargs):
+        with temporary_file(*args, **kwargs) as output:
+            files.append(output)
+            if crossing == 'capture-decode' and len(files) == 2:
+                def read():
+                    raw = output.read()
+                    clock.now = 3.
+                    return raw
+                yield SimpleNamespace(fileno=output.fileno, seek=output.seek, read=read)
+            else:
+                yield output
+
+    monkeypatch.setattr(native.qasan_execution, 'spawn', spawn)
+    monkeypatch.setattr(native.tempfile, 'TemporaryFile', outputs)
+    result = evaluator.evaluate(case, actual)
+    assert reaped == [True] and clock.now == 3.
+    assert result.verdict == 'pass' and result.outcome == Outcome('normal', 17)
+    assert result.recording.completed and result.recording.gap is None
+    assert result.recording.capture == raw
+    assert result.recording.branch_log.branches == (0,)
+
+
+def test_expired_absolute_watchdog_does_not_spawn(evaluator, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from binradar import gpe_evaluation as native
+
+    case = system_case(evaluator, tmp_path)
+    evaluator.execution_deadline = 5.
+    monkeypatch.setattr(native, 'time', SimpleNamespace(monotonic=lambda: 5.))
+    monkeypatch.setattr(native.qasan_execution, 'spawn',
+                        lambda *args, **kwargs: pytest.fail('expired native work was launched'))
+    result = evaluator.evaluate(case, evaluator.selection(statement('false'), id=0))
+    assert result.verdict == 'unavailable' and result.reason == 'execution-deadline'
+    assert case.timeout == 60
+
+
 def test_real_observed_trap_survives_timeout(native_generation, tmp_path):
     evaluator = Evaluator(native_generation)
     input_path = tmp_path / 'timeout-input'

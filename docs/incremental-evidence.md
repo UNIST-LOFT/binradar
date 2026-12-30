@@ -46,7 +46,10 @@ closure. `--follow --budget 120` also polls for new commits while workers run.
 Worker completion releases a slot immediately, independently of producer polling.
 If the budget expires even during input admission or a queue claim, remaining
 unsubmitted cases become `unstarted-at-cutoff`. Submitted executions drain under
-their finite per-case timeout; the budget is not a hard child-kill deadline.
+their finite per-case timeout; the standalone warm budget is not a hard
+child-kill deadline. A Python `WarmRunner` can additionally receive an absolute
+`execution_deadline`; the subject coordinator uses it to bound native waits and
+join cleanup inside the subject limit without changing case identity.
 `--seal` prints the resulting epoch ID.
 
 The representative is submitted and completed before ordinary cases. At most
@@ -104,7 +107,12 @@ bindings must agree. Files alone are not commits. Missing, truncated or mismatch
 case evidence stays an explicit gap; orphan pairs cannot add cases. Repeating a
 completed import checks the live READY identity and inventory and the committed
 file version, without rereading unchanged frames or all previous pool cases.
-An interrupted join does not count as a completed import. Only retained IDs
+An interrupted join does not count as a completed import. The Python importer
+also accepts an absolute monotonic `deadline`; expiry retains earlier committed
+batches without a completed-import receipt. The subject coordinator advances a
+bounded iterator between other work: at most 128 frames/cases per tick, with an
+elapsed budget checked between cases and no open SQLite transaction while idle.
+It accounts for the remaining retained inventory in its closing scope. Only retained IDs
 become FUNCTION obligations. `discarded_unretained` counts committed attempts
 outside the retained inventory without adding them to every epoch or report.
 A retained ID missing its commit or capture still produces a case-level gap.
@@ -175,6 +183,16 @@ cases remain visible as partial coverage. No result sets `verified=true`.
 Authenticated trap rejection is sticky for that descriptor/generation, including
 when an older report is revisited. Transient unavailable executions are retried
 as deltas, not cached as passing outcomes or allowed to shrink the scope.
+The coordinator additionally checkpoints one unfinished host assessment's ordered
+cursor and temporary gap rows at suspension or bounded gap batches. Successful
+case results already live in the execution cache; ordinary cache hits do not
+write and delete a second assessment corpus or hash each result again. A FUNCTION
+batch containing gaps commits those checkpoints in batches, not once per case.
+Resuming that assessment skips cases already attempted, including timeouts, so
+one slow case cannot starve the remaining scope.
+These rows are not reusable execution-cache outcomes: a later independent
+assessment retries transient gaps, and a changed epoch cannot reuse the old
+assessment cursor.
 
 ## Ownership, persistence and audit
 
@@ -212,5 +230,7 @@ The Python interfaces live in `taosc_llm.incremental.store.EvidencePool`,
 `taosc_llm.warm.bind_epoch` binds an existing consumer handle to a scope digest;
 it does not relax `bind_population` for ordinary prepared datasets. A host
 coordinator can call `pump()`, `seal()` and `evaluate()` between producer events.
-Subject-wide deadline coordination, resident interleaving, campaign default
-changes, held-out checks and independent FINAL remain separate work.
+The opt-in [subject coordinator](coordinator.md) owns concurrent producers,
+concrete-first search, deadline closure and cumulative resume budgets. Native
+resident interleaving, campaign default changes, held-out checks and independent
+FINAL remain separate work.

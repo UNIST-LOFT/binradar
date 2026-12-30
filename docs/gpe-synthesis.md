@@ -123,6 +123,17 @@ use D's case-cache delta; new contenders account for the whole sealed scope.
 Late warm completion cannot enter a running comparison. No candidate-specific
 failure removes an obligation.
 
+Fixed and no-LLM traversal retain their live iterator/frontier across host slices
+and remember settled proposals by epoch and search settings. A completed partial
+assessment is settled work in that sweep, not a reason to retry the same timeout
+on every slice. Process resume rebuilds traversal once and skips settled IDs
+without restoring their reports or spending fresh admissions. A changed epoch or
+explicit independent recheck can retry transient gaps. Only admitted evaluations
+are pending work; a denied draft cannot consume the final shortlist allowance.
+Closing reconciliation can reuse a completed same-scope partial host assessment
+without another admission, including at a budget cap. It cannot discard a newer
+admitted recheck, and all trap/fixed vetoes still apply; gaps remain partial coverage.
+
 All ranking compares one epoch: fewer designated target outcomes on shared known
 case IDs, then fewer branch regressions on shared comparable normal controls;
 ties retain the incumbent. For the same descriptor, a host retry that resolves
@@ -167,7 +178,11 @@ Add `--mode llm --provider-env PROVIDER.env --rounds 4`. Pi SDK 1.4.0 and the
 existing provider configuration are required only when fixed trials do not
 already qualify. Each operation has a fresh epoch-local context; the default
 round count is four, with a 1–16 range and a 3,600-second per-operation ceiling
-inside the cumulative search budget.
+inside the cumulative search budget. Explicit abstention is reported as
+`abstained`; expiry is `model-operation-deadline`, not evidence that the model
+completed its search. The coordinator exposes `--llm-operation-timeout` separately
+from its non-LLM search slice and may retry expired operations within the same
+cumulative subject budget.
 
 Only these GPE tools are exposed:
 
@@ -213,16 +228,20 @@ known-trapping results do not publish. Partial coverage stays partial. Fixed
 publication additionally requires its observed qualification. New vetoes withdraw
 owned stale publication files; the archive retains the historical evidence.
 A stale or invalid caller cannot remove a different valid current publication.
-A rejected, unknown or budget-blocked manual attempt reports `no_candidate` for
-that attempt without withdrawing a different still-valid publication.
+A rejected or unknown manual attempt reports `no_candidate` for that attempt
+without withdrawing a different still-valid publication. A budget/deadline stop
+before any host assessment on the current scope reports `partial` instead of
+claiming a completed empty search.
 Opening an older archive for search upgrades its storage transactionally to
 version 2. Host provenance is recovered only from recorded host reports, not
 from past exploratory tool calls. Older versions cannot read the upgraded
 archive. Keep a separate copy before reopening if rollback is needed.
 
 Every result has `verified=false` and independent verification `not_run`.
-Subject-wide producer scheduling/deadlines, interleaved resident generation,
-campaign default cutover, held-out checks and independent FINAL remain separate.
+The separate [subject coordinator](coordinator.md) overlaps these searches with
+owned evidence producers and manages subject deadlines and resume budgets.
+Interleaved resident generation, campaign default cutover, held-out checks and
+independent FINAL remain separate.
 The Python entry point is `incremental.session.Session`; `fixed_trials` coordinates
 already prepared action sessions. `Session.advance()` changes the scope and
 reconciles pending candidates, while model handles from the old scope reject.

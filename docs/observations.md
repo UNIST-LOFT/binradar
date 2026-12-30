@@ -56,6 +56,12 @@ uv run binradar-plan-observations \
   --concrete-run "$RUN" --stream --output-dir "$ANALYSIS"
 ```
 
+With `--stream`, `--fault-reference` may be omitted: the authenticated committed
+representative supplies the concrete target fault. Missing or empty init
+`trace/crash.address` is not a planning failure when that evidence exists.
+Non-streaming invocations still require an explicit reference; neither path
+invents an address or substitutes an empty plan for a missing target.
+
 The planner waits for a consistent representative target crash at the site,
 then pins one prefix when **eight distinct targets and eight normals** are
 available, **300 seconds since concrete generation started** have elapsed, or

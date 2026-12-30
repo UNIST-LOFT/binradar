@@ -7,6 +7,7 @@ against the independent branch channel. No capture restores a function snapshot.
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import InitVar, dataclass, field, replace
 import hashlib
 import json
@@ -15,6 +16,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 
 from . import gpe_capture as codec
 from .general_patch import compile_patch
@@ -274,7 +276,12 @@ class Evaluator:
     used for the current request without evicting smaller cached evidence.
     """
     def __init__(self, generation, *, directory: Path | None = None,
-                 cache_bytes: int = 64 * 1024 * 1024):
+                 cache_bytes: int = 64 * 1024 * 1024,
+                 execution_deadline: float | Callable[[], float | None] | None = None):
+        deadline = execution_deadline() if callable(execution_deadline) else execution_deadline
+        if deadline is not None and not math.isfinite(deadline):
+            raise ValueError('execution deadline must be finite')
+        self.execution_deadline = execution_deadline
         self._cache = _EvidenceCache(cache_bytes)
         self.generation = generation
         self.binding = generation.binding
@@ -562,6 +569,16 @@ class Evaluator:
         return result
 
     def _execute_system(self, case: Case, candidate: Selection) -> Evaluation:
+        def execution_deadline():
+            source = self.execution_deadline
+            return source() if callable(source) else source
+
+        def expired():
+            deadline = execution_deadline()
+            return deadline is not None and time.monotonic() >= deadline
+
+        if expired():
+            return Evaluation('unavailable', 'unavailable', 'execution-deadline')
         if self._policy != NATIVE_POLICY:
             return Evaluation('unavailable', 'unavailable', 'unsupported-native-execution-policy')
         if candidate.iteration != 0:
@@ -578,6 +595,8 @@ class Evaluator:
                 digest = hashlib.sha256()
                 with case.input_path.open('rb') as source, staged.open('wb') as output:
                     while chunk := source.read(65536):
+                        if expired():
+                            return Evaluation('unavailable', 'unavailable', 'execution-deadline')
                         digest.update(chunk)
                         output.write(chunk)
                 if digest.hexdigest() != case.input_sha256:
@@ -591,18 +610,38 @@ class Evaluator:
                       tempfile.TemporaryFile(dir=work) as errors):
                     env.update(PATCH_FD=str(branches.fileno()), PATCH_CACHED_FD=str(capture.fileno()))
                     completed, outcome, gap = False, None, None
+                    if expired():
+                        return Evaluation('unavailable', 'unavailable', 'execution-deadline')
                     with qasan_execution.spawn(command, limits=qasan_execution.Limits(case.memory_mb),
                             env=env, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=errors, pass_fds=(branches.fileno(), capture.fileno())) as run:
-                        try:
-                            status = run.process.wait(timeout=case.timeout)
+                        case_deadline = time.monotonic() + case.timeout
+                        while True:
+                            now, deadline = time.monotonic(), execution_deadline()
+                            stop = case_deadline if deadline is None else min(case_deadline, deadline)
+                            if now >= stop:
+                                gap = ('execution-deadline' if deadline is not None and deadline <= now
+                                       else 'timeout')
+                                break
+                            try:
+                                # A shared deadline can shrink at producer cutoff.
+                                # Poll only that mutable source; fixed deadlines
+                                # still use one ordinary bounded native wait.
+                                delay = stop - now
+                                if callable(self.execution_deadline):
+                                    delay = min(delay, .05)
+                                status = run.process.wait(timeout=delay)
+                            except subprocess.TimeoutExpired:
+                                continue
                             if run.failure:
                                 gap = run.failure
                             else:
+                                # A successful bounded wait establishes completion.
+                                # Host scheduling, cleanup or capture decoding may
+                                # cross the deadline without erasing that outcome.
                                 completed = True
                                 outcome = Outcome('normal', status) if status >= 0 else Outcome('signal', -status)
-                        except subprocess.TimeoutExpired:
-                            gap = 'timeout'
+                            break
                     branches.seek(0)
                     text = branches.read()
                     capture.seek(0)

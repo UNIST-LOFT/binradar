@@ -309,7 +309,9 @@ def resident(generation: Generation, source: Path, concrete_run: Path, output: P
     """
     source, concrete_run = source.resolve(strict=True), concrete_run.resolve(strict=True)
     output = output.resolve()
-    if not math.isfinite(timeout) or timeout < 0 or child_timeout <= 0 or attempts < 0:
+    if (not math.isfinite(timeout) or timeout < 0
+            or type(child_timeout) is not int or not 0 < child_timeout <= (1 << 31) - 1
+            or type(attempts) is not int or attempts < 0):
         raise ValueError('invalid resident time or attempt budget')
     if any(output.is_relative_to(path) or path.is_relative_to(output)
            for path in (source, concrete_run, generation.artifact.parent)):
@@ -340,6 +342,11 @@ def resident(generation: Generation, source: Path, concrete_run: Path, output: P
                     while not session.deadline.expired():
                         if service.shutdown_requested.is_set():
                             raise InterruptedError('GPE resident shutdown during generation')
+                        # Complete baseline/current attempt before FINISH. No replay
+                        # is admitted until the existing READY transition below.
+                        if tracer.iter and service.generation_stop_requested.is_set():
+                            stop_reason = 'collection-stopped'
+                            break
                         summary = tracer.run()
                         service.update_generation(remaining_plans=summary.remaining_plans,
                                                   retained_mutations=summary.retained_mutations)

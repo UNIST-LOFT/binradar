@@ -1693,8 +1693,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline opt-in fault-to-patch observation planning (no patch execution).")
     parser.add_argument("--binary", type=Path, required=True, help="local original x86-64 ELF")
     parser.add_argument("--patch-location", type=_address, required=True, help="original ELF hexadecimal PC")
-    parser.add_argument("--fault-reference", type=_address, required=True,
-                        help="supplied/QASAN main-image fault PC; representative replay freezes native identity")
+    parser.add_argument("--fault-reference", type=_address,
+                        help="main-image fault PC (defaults to committed representative fault with --stream)")
     parser.add_argument("--concrete-run", type=Path, help="br-gen-con original-only run (completed unless --stream)")
     parser.add_argument("--stream", action="store_true",
                         help="wait for one committed planning snapshot without waiting for producer completion")
@@ -1729,6 +1729,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-slots", type=int, default=64)
     args = parser.parse_args(argv)
     started = time.monotonic()
+    if not args.stream and args.fault_reference is None:
+        parser.error("--fault-reference is required without --stream")
     if args.stream and not args.concrete_run:
         parser.error("--stream requires --concrete-run")
     if not args.stream and (args.subject_timeout is not None or args.wait_timeout is not None):
@@ -1783,9 +1785,10 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as error:
         parser.error(f"output directory must be new: {error}")
     failed = False
+    supplied = hex(args.fault_reference) if args.fault_reference is not None else None
     plan = {"schema_version": 1, "artifact_orig_sha256": None,
-            "patch_location": hex(args.patch_location), "fault_reference": hex(args.fault_reference),
-            "supplied_fault_reference": hex(args.fault_reference), "native_fault_reference": None,
+            "patch_location": hex(args.patch_location), "fault_reference": supplied,
+            "supplied_fault_reference": supplied, "native_fault_reference": None,
             "analysis_status": "execution_error", "unobservable_reason": None,
             "diagnostics": [], "rejected_candidates": [],
             "alloc_hooks": [], "slots": [], "cooccurrence_groups": [],
@@ -1816,6 +1819,11 @@ def main(argv: list[str] | None = None) -> int:
             ready = pinned is not None
             if ready:
                 reader, args._stream_snapshot = pinned
+                if args.fault_reference is None:
+                    # Sampling puts the authenticated representative first, never a later crash.
+                    args.fault_reference = args._stream_snapshot['selected'][0]['fault']
+                    plan['fault_reference'] = hex(args.fault_reference)
+                    plan['concrete_snapshot']['fault_reference'] = plan['fault_reference']
                 seconds = args.timeout
                 if args.subject_timeout is not None:
                     remaining = args.subject_timeout - (time.monotonic() - started)

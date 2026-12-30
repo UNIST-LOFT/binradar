@@ -187,7 +187,7 @@ class Supervisor:
 
     def start(self, argv: list[str], *, cwd: Path | None = None,
               stdout: Path | None = None, stderr: Path | None = None,
-              env: dict | None = None, name: str) -> Job:
+              env: dict | None = None, name: str, terminal: dict | None = None) -> Job:
         if self._closed:
             raise RuntimeError("supervisor is closed")
         self.check()
@@ -215,7 +215,7 @@ class Supervisor:
             self._active.append(job)
             parent.settimeout(10)
             channel.send({"argv": argv, "cwd": str(cwd) if cwd is not None else None,
-                          "env": env, "grace": self.graceful_timeout})
+                          "env": env, "grace": self.graceful_timeout, "terminal": terminal})
             parent.setblocking(False)
             startup_deadline = time.monotonic() + 10
             while True:
@@ -451,11 +451,13 @@ def _guardian() -> None:
             return
         signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGCHLD, signal.SIGINT, signal.SIGTERM})
         # A cancellation can share the first recv with the configuration.
-        _watch(command, channel, reader, stop_signal, configuration["grace"], initial[1:])
+        _watch(command, channel, reader, stop_signal, configuration["grace"], initial[1:],
+               terminal=configuration.get("terminal"))
 
 
 def _watch(command: subprocess.Popen, channel: _Channel, reader: int,
-           stop_signal: list[bool], grace: float, requests: list[dict]) -> None:
+           stop_signal: list[bool], grace: float, requests: list[dict], *,
+           terminal: dict | None = None) -> None:
     connection = channel.connection
     connection.setblocking(False)
     events = select.poll()
@@ -484,7 +486,14 @@ def _watch(command: subprocess.Popen, channel: _Channel, reader: int,
                 except ChildProcessError:
                     # ECHILD, unlike a /proc snapshot, establishes that the
                     # subreaper has no live or newly adopted children left.
-                    notify({"returncode": command.returncode, "survivors": []})
+                    result = {"returncode": command.returncode, "survivors": []}
+                    if terminal is not None:
+                        path = Path(terminal["path"])
+                        temporary = path.with_name(path.name + '.tmp')
+                        temporary.write_text(json.dumps({**result, "token": terminal["token"],
+                            "guardian_pid": os.getpid(), "command_pid": command.pid}) + '\n')
+                        temporary.replace(path)
+                    notify(result)
                     return
                 if not pid:
                     break

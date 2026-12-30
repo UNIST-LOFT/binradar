@@ -2,7 +2,9 @@
 
 The orchestrator publishes ``<rundir>/replay.sock`` as a symlink to its short,
 private Unix-domain socket under ``/tmp``. Clients resolve it before connecting.
-Requests are newline-delimited JSON, one per connection:
+Requests are newline-delimited JSON, one per connection. GPE endpoints also
+accept ``stop-generation``: request FINISH after the current complete attempt,
+without shutting down the resident or opening replay before READY.
 
     {"op":"status"}
     {"op":"evaluate","patches":[{"id":1,"predicate":"rax <= 0"}]}
@@ -125,6 +127,9 @@ def parse_request(data: bytes, *, gpe: bool = False) -> dict[str, object]:
     if op == "shutdown":
         _reject_extra_keys(request, {"op"})
         return {"op": "shutdown"}
+    if op == "stop-generation" and gpe:
+        _reject_extra_keys(request, {"op"})
+        return {"op": "stop-generation"}
     if op == "evaluate":
         allowed = {"op", "patches", "mutation_ids"}
         if gpe:
@@ -240,6 +245,8 @@ class ReplayServer:
         self.stack_size = stack_size
         self.progress = GenerationProgress()
         self.shutdown_requested = threading.Event()
+        # GPE collection closure never cancels a native attempt or its parent.
+        self.generation_stop_requested = threading.Event()
         self._lock = threading.RLock()
         self._evaluation_idle = threading.Event()
         self._evaluation_idle.set()
@@ -514,6 +521,12 @@ class ReplayServer:
         operation = request["op"]
         if operation == "status":
             self._send(connection, self._status())
+        elif operation == "stop-generation":
+            with self._lock:
+                if self.shutdown_requested.is_set():
+                    raise ReplayProtocolError("resident is stopping")
+                self.generation_stop_requested.set()
+            self._send(connection, {"accepted": True})
         elif operation == "shutdown":
             with self._lock:
                 self.progress.state = "stopping"

@@ -3408,7 +3408,9 @@ def test_stream_wait_timeout_does_not_start_analyzer(tmp_path, monkeypatch, has_
 
 
 @pytest.mark.parametrize("invalidate", [None, "invalidated", "identity"])
-def test_stream_native_plan_pins_sample_across_appends(tmp_path, observation_guests, monkeypatch, invalidate):
+@pytest.mark.parametrize("supplied_reference", [False, True])
+def test_stream_native_plan_pins_sample_across_appends(
+        tmp_path, observation_guests, monkeypatch, invalidate, supplied_reference):
     from binradar import plan_observations as planner
 
     guest, symbols = observation_guests[False]
@@ -3431,12 +3433,14 @@ def test_stream_native_plan_pins_sample_across_appends(tmp_path, observation_gue
         return execute(command, scratch, environment, timeout, prefix)
 
     monkeypatch.setattr(planner, "_run_worker", worker)
+    reference = ["--fault-reference", hex(symbols["fault_site"])] if supplied_reference else []
     result = planner.main(["--binary", str(guest), "--patch-location", hex(symbols["patch_site"]),
-                           "--fault-reference", hex(symbols["fault_site"]), "--concrete-run", str(producer.run),
+                           *reference, "--concrete-run", str(producer.run),
                            "--stream", "--timeout", "3600", "--subject-timeout", "40",
                            "--output-dir", str(tmp_path / "plan")])
     plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
     assert 0 < plan["collection"]["timeout_seconds"] <= 10
+    assert plan["supplied_fault_reference"] == (hex(symbols["fault_site"]) if supplied_reference else None)
     assert plan["concrete_snapshot"]["boundary"]["sequence"] == 1
     assert plan["concrete_source"]["sequence"] == 1
     assert "minimizer_sha256" not in plan["concrete_source"]
@@ -3789,3 +3793,13 @@ def test_stream_cli_rejects_invalid_wait_and_subject_budget(tmp_path, option, se
                       "--concrete-run", "unused", "--stream", option, seconds,
                       "--output-dir", str(tmp_path / "plan")])
     assert error.value.code == 2 and not (tmp_path / "plan").exists()
+
+
+def test_non_stream_requires_explicit_fault_reference(tmp_path, capsys):
+    from binradar import plan_observations as planner
+    with pytest.raises(SystemExit) as error:
+        planner.main(['--binary', 'unused', '--patch-location', '0x401000',
+                      '--concrete-run', 'unused', '--output-dir', str(tmp_path / 'plan')])
+    assert error.value.code == 2
+    assert '--fault-reference is required without --stream' in capsys.readouterr().err
+    assert not (tmp_path / 'plan').exists()

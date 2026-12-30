@@ -1,0 +1,184 @@
+# Concurrent GPE subject coordinator
+
+`coordinate` is an opt-in source-checkout workflow. It overlaps the existing
+original-only concrete producer with neutral warming and GPE synthesis. The
+ordinary selector, schema-3 runner, benchmark recipes and FINAL are unchanged.
+Use matching BinRadar and `utils/taosc-llm` sources and the existing GPE native
+peers. Native children run with the caller's permissions, not in a sandbox.
+
+## Start one subject
+
+Prepare `generate-concrete.env` in the init snapshot with ordinary
+[concrete setup](workflow.md#prepare-and-select), then keep that snapshot immutable:
+
+```sh
+uv run --project utils/taosc-llm python -m taosc_llm.incremental coordinate \
+  --source "$INIT" --output "$SUBJECT_RESULT" --mode no-llm
+```
+
+The coordinator copies init inputs to a private workdir, runs concrete setup
+there using the frozen `generate-concrete.env` rather than a stale source
+`config.env`, and launches exactly one `binradar --generate-concrete` schedule. It waits
+for the producer identity, runs the existing streaming observation planner and
+builds one selectable GPE generation. The default action is the first admitted
+init destination; `--destination HEX` chooses another admitted action. A changed
+action or plan needs a fresh generation, not an epoch. `--observation-plan FILE`
+uses an explicit plan instead of running discovery. Planning and build failures
+remain infrastructure failures; no failed analysis is replaced by an empty plan.
+
+Concrete, resident generation and search have independent process owners,
+outputs, logs and scratch directories under `runs/<run-id>/`. The GPE resident
+uses the matching `binradar.gpe_replay` path, not a legacy BRCH artifact. The
+coordinator does not launch a second copy of the concrete producer's inner
+schedule. Four bounded warm workers are the default. An independent persistent
+search worker retains its artifact, archive and private evaluation cache across
+epochs. This is concrete-first scheduling, **not** native generation/replay
+interleaving: FUNCTION replay still waits for READY.
+
+To consume an explicitly existing live producer and frozen generation:
+
+```sh
+uv run --project utils/taosc-llm python -m taosc_llm.incremental coordinate \
+  --generation "$GENERATION" --concrete-run "$RUN" \
+  --resident-run "$RESIDENT" --output "$SUBJECT_RESULT"
+```
+
+These named producers are borrowed: no duplicate is started and they are never
+signalled. Admission freezes at the subject cutoff. Instead of `--resident-run`,
+supply `--source` to start a private matching resident, or explicitly select
+`--system-only`. A missing/late resident is a visible FUNCTION gap, not a barrier
+to useful SYSTEM search. A replacement parent cannot inherit old mutation IDs.
+A borrowed inventory must have a matching READY acknowledgement before
+`T_collect`. Its frozen join may drain afterward; a parent still generating at
+cutoff, or a READY reply received afterward, remains an explicit FUNCTION gap.
+The coordinator never polls a later inventory to fill that gap.
+
+## Epochs and search
+
+The original representative must authenticate the target identity and is warmed
+first. The first epoch needs at least one usable neutral target; a representative
+neutral timeout, drift or miss remains a case-local exclusion, not a barrier when
+another target is usable. It starts on 32 usable SYSTEM cases, 120 seconds since warm startup,
+a drained backlog after 30 seconds, or concrete closure. Normal controls and READY
+are not prerequisites. `--first-cases`, `--first-wait` and `--drained-wait` change
+these triggers independently of the planner's trigger.
+
+At round boundaries, seal on 64 new SYSTEM or FUNCTION cases, at least 25% growth
+with 16 new cases, or 300 seconds with changed evidence. First normals and the first
+FUNCTION batch receive priority after a 60-second cooldown. `--epoch-cases`,
+`--epoch-interval` and `--priority-cooldown` expose those thresholds. Idle ticks do
+not seal epochs. Concrete closure is consumed once, not on every backlog
+completion. Counts advance with committed case changes; only resume reconstructs
+their baseline. A seal's counts/time are journaled before the pool handoff, and
+recovery restores that baseline even while the original producer remains live.
+Out-of-order completions enter the next explicit ID inventory, never an in-flight
+report. READY FUNCTION import advances at most 128 frames/cases per tick with an
+elapsed budget checked between cases, committing before yielding. Search progress,
+warm completions and stop requests continue between those batches.
+
+Fixed templates precede manual/no-LLM/LLM fallback according to the existing
+[GPE search contract](gpe-synthesis.md). Manual mode needs `--statement`; LLM mode
+needs `--provider-env`. The model's tools, epoch handles and host-only execution
+boundary are unchanged. Non-LLM search slices use 30 seconds by default
+(`--search-slice`). LLM operations instead use `--llm-operation-timeout` (default
+and maximum 3,600 seconds), always capped by remaining subject/search time.
+An operation deadline is retryable; explicit abstention pauses proposals. Epoch
+changes cancel the model operation and invalidate its old handles. The coordinator
+rechecks the incumbent/diverse shortlist on scope changes. An observed optimum
+pauses proposals, not collection. Later normals can
+revoke fixed qualification. Confirmed traps remain generation-wide vetoes.
+
+## Deadlines and budgets
+
+| Boundary | Default at 7,200 seconds | Operation |
+|---|---:|---|
+| `T_collect` | 6,300 | Stop owned producers cooperatively; stop new warm submission |
+| Drain cap | 60 | Finish bounded in-flight work, record unwarmed and unavailable obligations |
+| `T_search` | 6,900 | Stop proposals; pin the final shortlist and reconcile on the closing pool |
+| `T_end` | 7,200 | Persist result and release owned workers/parent |
+| Cleanup reserve | 60 | Reserved inside `T_end` |
+
+Use `--subject-timeout`, `--collect-until`, `--search-until`, `--drain-timeout`
+and `--cleanup-reserve`. Boundaries are elapsed seconds from subject startup and
+must satisfy `T_collect <= T_search < T_end`. For short experiments set all three
+boundaries/reserves explicitly rather than using the two-hour offsets.
+`--case-timeout` is preserved as requested, including values longer than the
+drain allowance. Each submitted native warm execution is separately bounded by
+the actual collection/drain and subject-cleanup deadline. A long configured drain is allowed; it cannot extend
+`T_end`. Cutoff can shorten an already running watchdog, and workers are joined
+and their native children reaped before the pool closes. Original labels and
+immutable case/oracle identities remain those of [incremental evidence](incremental-evidence.md).
+`--child-timeout` and `--attempts` bound the resident. `--normal-exit` supplies the
+SYSTEM exact-exit oracle, not a functional correctness claim.
+
+`--max-evaluations` defaults to 512 **cumulative host admissions**, including
+interrupted evaluations. Completed report count, case executions and cache hits
+are different metrics. A small allowance is reserved for final rechecks (up to
+the shortlist size, capped at one quarter of the allowance). Final work shares
+the same cumulative cap. A stopped assessment retains its cursor and temporary
+gap rows as well as successful case-cache deltas; continuation uses its already
+charged admission, including across restart. It never publishes incomplete
+membership. Completing that assessment releases the temporary rows so an
+independent recheck can retry a timeout. FUNCTION replay uses bounded batches
+sized from remaining operation time and observed replay cost, not one socket
+request per case. Ordinary search responses carry only status and IDs; full
+reports stay in the archive.
+
+Search time reserves at most one `--search-slice` initially. An acknowledged
+completion settles actual elapsed time, refunding unused reserved time and
+charging overruns. The larger LLM operation window is not charged up front.
+Unknown/interrupted work retains at least its reservation on resume; evaluation
+admissions are never refunded. Subject elapsed time includes downtime using only
+the monotonic clock on the same boot. Wall-clock/NTP adjustments cannot stop that
+run or reset its budget. A changed boot/host uses checked wall-time fallback;
+negative fallback downtime and monotonic regression still fail explicitly. Final `budget.evaluations` reads the durable archive admission counter, not
+the last polled progress snapshot.
+
+At collection cutoff the GPE-only `stop-generation` control completes the current
+native attempt and FINISH before READY; it does not destroy the replay parent.
+A producer that cannot drain is terminated with explicit partial accounting.
+A naturally completed concrete producer drains its already admitted warm backlog
+before closure, subject to the same deadline. Temporary resident connection gaps
+do not close collection early. The ready resident stays owned until reconciliation
+and cleanup. Borrowed producers are not stopped. This is not a change to ordinary
+resident clients. Collection closure is distinct from success: `failed`, an
+unrequested `cancelled`, or an unexpected producer exit preserves committed
+cases but adds a producer-domain gap. Such a result cannot claim complete
+coverage merely because every retained case was usable.
+
+## Resume and results
+
+Repeat the same command/output to resume. `coordinator.sqlite3` binds arguments,
+generation identity, epoch lineage, pending operations, process identities,
+archive checkpoints and spent budgets. Active writers are excluded. Interrupted
+host admissions remain charged even when no aggregate report was completed.
+A lost original producer leaves its committed prefix partial; it is never
+restarted into the same output. An interrupted launch recovers its recorded owner;
+if ownership was never recorded, it fails explicitly rather than starting a
+possible duplicate. A lost resident stays unavailable for divergent replay.
+The same compatible archive/cache can still use authenticated evidence.
+A completed subject returns its saved result without ingesting a larger corpus.
+
+`--overwrite` starts a new run directory and journal while retaining old run
+directories and unrelated files. It cannot replace an active writer or an input
+tree. It does not publish any source checkout or run FINAL.
+
+`result.json` distinguishes `evaluated`, `no_candidate`, `partial` and
+`infrastructure_error`. Coverage and producer gaps are separate from candidate
+selection. The final epoch includes all consumed committed obligations, including
+unwarmed exclusions and unavailable producer-domain accounting. A deadline-limited
+FUNCTION join preserves completed batches and pins the remaining retained IDs
+without double-counting already admitted cases. A final-pool
+winner requires completed reconciliation on that same scope. An interrupted
+closing pass retains only a labelled checkpoint, never a stale final winner.
+The search owner stops before a terminal partial/error result is persisted, so it
+cannot publish a late candidate afterward. Infrastructure failures exit nonzero;
+`no_candidate` is a completed quality outcome, not an execution failure. With
+no completed host assessment and a pending proposal or exhausted admission/time
+budget, reconciliation reports `partial`, not a completed empty search.
+
+The selected `search/candidate.json`, `selector.json` and `candidate.brgm` refer
+to the exact evaluated `.brgpatched` and descriptor; nothing is rebuilt. Every
+publication has `verified=false`, with independent verification `not_run`.
+Normal preservation beyond the admitted controls, provider coverage, campaign
+comparisons, held-out functional checks and [FINAL](verdicts.md) remain separate.

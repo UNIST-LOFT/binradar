@@ -127,6 +127,10 @@ def test_legacy_socket_is_not_a_gpe_peer(tmp_path):
         client = GPEReplayClient(Path(server.path), generation)
         with pytest.raises(ValueError, match='another generation or GPE ABI'):
             client.status()
+        with pytest.raises(ValueError, match='unknown op'):
+            client._request({'op': 'stop-generation'})
+        assert not server.generation_stop_requested.is_set()
+        assert not server.shutdown_requested.is_set()
     finally:
         server.close()
 
@@ -201,6 +205,24 @@ def test_resident_rejects_nonfinite_timeout_before_output(service, tmp_path, tim
     assert not output.exists()
 
 
+@pytest.mark.parametrize('budget', [
+    {'child_timeout': float('nan')}, {'child_timeout': float('inf')},
+    {'child_timeout': 1.5}, {'child_timeout': True}, {'child_timeout': 1 << 31},
+    {'attempts': float('inf')}, {'attempts': 1.5}, {'attempts': True},
+])
+def test_resident_rejects_invalid_native_budgets_before_output(service, tmp_path, budget):
+    from binradar.gpe_replay import resident
+    _, generation = service
+    source, concrete = tmp_path / 'source', tmp_path / 'concrete'
+    source.mkdir()
+    concrete.mkdir()
+    output = tmp_path / 'unstarted'
+    with pytest.raises(ValueError, match='invalid resident time or attempt budget'):
+        with resident(generation, source, concrete, output, **budget):
+            pytest.fail('invalid child watchdogs must not start a resident')
+    assert not output.exists()
+
+
 @pytest.mark.parametrize('failure,timeout,message', [
     ('baseline', 10, 'no usable committed baseline'),
     ('resource', 10, 'failed at attempt 2: resource-failure'),
@@ -223,14 +245,15 @@ def test_generation_diagnostic_distinguishes_resource_failure(service, tmp_path,
     outcomes = ([summary(1, stop.BASELINE_UNAVAILABLE, False)] if failure == 'baseline' else
                 [summary(1, stop.CONTINUE, True), summary(2, stop.RESOURCE_FAILURE, False)])
     outcomes = iter(outcomes)
-    tracer = SimpleNamespace(run=lambda: next(outcomes))
+    tracer = SimpleNamespace(run=lambda: next(outcomes), iter=0)
     session = SimpleNamespace(deadline=SimpleNamespace(expired=lambda: False),
                               shared_memory=lambda *args, **kwargs: None,
                               start_tracer=lambda **kwargs: tracer)
     closed = []
     listener = SimpleNamespace(start=lambda: None, update_generation=lambda **kwargs: None,
                                attach_tracer=lambda tracer: None, close=lambda: closed.append(True),
-                               shutdown_requested=SimpleNamespace(is_set=lambda: False))
+                               shutdown_requested=SimpleNamespace(is_set=lambda: False),
+                               generation_stop_requested=SimpleNamespace(is_set=lambda: False))
     monkeypatch.setattr(replay, '_environment', lambda *args, **kwargs:
                         ({}, generation.artifact, '', source / 'input'))
     monkeypatch.setattr(replay, 'ReplayServer', lambda *args, **kwargs: listener)

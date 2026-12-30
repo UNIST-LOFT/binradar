@@ -217,8 +217,15 @@ byte budget (`Evaluator(..., cache_bytes=64 * 1024 * 1024)` by default). Set it
 to zero to disable retention. Oversized evidence remains usable for the current
 comparison; eviction can cost another decode or execution. The budget is not a
 process RSS limit and does not cover results kept by the caller. Execution gaps
-remain retryable. No Python source hashing or corpus scan is needed.
-Private directories and process cleanup are not a sandbox.
+remain retryable. An optional `execution_deadline` caps native SYSTEM waits by
+an absolute monotonic time; the case's immutable timeout/oracle identity does not
+change. A deadline stop is unavailable evidence, never an inferred outcome.
+A native execution that already completed keeps its result if host decoding crosses
+the deadline; capture validation still applies. The warm coordinator can shorten
+that watchdog at drain, interruption or error, and joins workers/reaps owned
+executions before closing the pool or publishing a terminal result. Queued work
+cancelled before execution remains `unstarted-at-cutoff`, not an execution failure. No Python source hashing or
+corpus scan is needed. Private directories and process cleanup are not a sandbox.
 
 ### Opt-in resident command
 
@@ -249,7 +256,11 @@ generation or resident writer. This path owns its scratch input/output, native
 parent and `replay.sock`; `gpe-run.json` records the model digest, effective
 limits, audit setting, execution identity and `verified=false`. It retains the
 existing ready barrier and single execution owner. There is no interleaved
-generation/replay scheduler.
+generation/replay scheduler. GPE endpoints additionally accept
+`{"op":"stop-generation"}`: finish the baseline/current complete native attempt,
+then FINISH and transition to READY while retaining the replay parent. This
+idempotent collection-close request does not cancel an active attempt, authorize
+replay while generating, or change ordinary non-GPE endpoints.
 
 Use `binradar.gpe_replay.GPEReplayClient(endpoint, generation)` for status and
 evaluation. The socket has the ordinary request shape, but its `predicate` is
@@ -301,8 +312,10 @@ Native `/proc/self/maps` permission plans are not admitted by this tracer: it
 needs an actual guest-mapping provider. Artifacts with E9 B0 loader traps also
 remain unsupported. Other scalar/observation/scoped allocator capabilities need
 no such restriction. A missing target oracle, timeout, incomplete capture or
-unretained case never becomes a successful repair. UAF provider coverage,
-subject-wide scheduling and independent FINAL remain separate gates.
+unretained case never becomes a successful repair. The opt-in
+[subject coordinator](coordinator.md) supplies concrete-first scheduling around
+this READY boundary. UAF provider coverage, native interleaving and independent
+FINAL remain separate gates.
 
 ## Incremental evidence pools
 

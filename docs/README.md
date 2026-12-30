@@ -28,6 +28,7 @@ For installation and runnable subject recipes, start with the
 | What survives a snapshot, a timeout or a server restart? | [Mutation execution and resident replay](replay.md) |
 | How can evidence grow while comparisons stay fixed? | [Incremental GPE evidence and epochs](incremental-evidence.md) |
 | How do I try fixed guards first, then synthesize and publish a candidate? | [GPE synthesis over sealed evidence](gpe-synthesis.md) |
+| How do collection and search overlap under one resumable subject budget? | [Concurrent GPE subject coordinator](coordinator.md) |
 | Which type information is actually used? | [Experimental type inference](type-inference.md) |
 
 ## Reference material
