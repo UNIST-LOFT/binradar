@@ -138,7 +138,7 @@ HTTP requests. Waiting runners retain their resident processes. Use
 against `--jobs`, not `--llm-jobs`, and share `--llm-slots` for the LLM arm.
 
 From the launch directory, run `just experiment-web [RUN] [--bind ADDRESS] [--port PORT]` and
-open `http://127.0.0.1:8080/` (default). The read-only dashboard pins `latest`
+open `http://127.0.0.1:8080/` (default). The dashboard pins `latest`
 on startup unless you specify a run ID or campaign directory. **History** shows
 run IDs and workdir names. From `benchmarks/`, each combined run appears once
 alongside standalone Loftix and ARVO runs. Cohort links still work; launch from
@@ -150,6 +150,41 @@ campaign supplies the entire row, including failed, running or skipped stages.
 Selection order does not matter. **Progress**, **Patches**, logs and **Copy TSV**
 use that row’s source run and workdir. Bookmark the merged URL to reopen the
 same selection, or click a run name in History to return to one campaign.
+
+**Preserve an experiment.** On the default loopback dashboard, open the run or
+merge it with its partial restarts. Use the cohort filter for just Loftix or
+ARVO. Choose **Preserve → Create archive**. `.tar.xz` usually saves space;
+`.tar.gz` compresses faster. The server writes one archive at a time to
+`logs/archives/` under the dashboard’s launch scope. Keep the dashboard server
+running until it shows the file path and download link. You can also transfer
+the file directly between servers with `scp` or `rsync`.
+
+- Only settled campaigns (including failed or interrupted ones) can be saved.
+  Stop other writers to those workdirs first. This copies what exists **now**,
+  not earlier contents of an overwritten directory. Reserve space for the archive.
+- Search, status and patch filters do not trim the archive. It keeps the selected
+  runs’ original logs, subject workdirs, patchdirs and separate plan directories,
+  including displaced attempts. Shared directories are stored once. A cohort-only
+  export uses its matching local campaign logs; it never substitutes the other cohort.
+- Workdirs and logs can contain sensitive data. Share only with trusted recipients.
+  Preserve and download are disabled on non-loopback binds; use SSH forwarding.
+
+On the other server, extract the trusted archive in a fresh directory. From
+`benchmarks/` in a compatible checkout, point the dashboard at the directory
+containing `archive.json`, **not** a nested campaign or `latest`:
+
+```sh
+mkdir /tmp/saved-experiment
+tar -xf /path/to/experiment-RUN.tar.xz -C /tmp/saved-experiment
+just experiment-web /tmp/saved-experiment/experiment-*/
+```
+
+The dashboard reopens the same merge and maps recorded paths to the extracted
+`data/` tree without rewriting evidence. **Patches** needs a matching
+`utils/taosc-llm` checkout with `collect_report(..., relocate=...)`. Inspect
+`archive.json` for subject sources, missing directories and omitted paths
+(including external workdir links and special files). This is an analysis copy,
+not a runnable environment, proof of repair or a way to resume jobs.
 
 In **Progress**, sort by whole subject or by any stage (running first, longest or shortest). **Hide stage times** hides
 the cell durations without changing the sort. Click a stage to inspect stdout/stderr. The viewer

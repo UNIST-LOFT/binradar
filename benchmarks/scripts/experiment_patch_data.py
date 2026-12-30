@@ -30,27 +30,46 @@ def _collector():
         sys.path.pop(0)
 
 
-def _read(path: Path, files: set[Path]) -> dict:
+class _Files(set[Path]):
+    """Track the actual inputs consulted, never fall back to the source host."""
+
+    def __init__(self, relocation: tuple[Path, Path] | None):
+        super().__init__()
+        self.relocation = relocation
+
+    def relocate(self, path: Path) -> Path:
+        if self.relocation is None:
+            return path
+        source, destination = self.relocation
+        if '..' in path.parts or not path.is_relative_to(source):
+            raise ValueError(f'Path outside the archived experiment: {path}')
+        return destination / path.relative_to(source)
+
+    def directory(self, record: dict, key: str = 'run_directory') -> Path:
+        value = record.get(key)
+        if not isinstance(value, str) or not Path(value).is_absolute() or Path(value).name == 'latest':
+            raise ValueError(f'Missing or unpinned {key}')
+        return self.relocate(Path(value))
+
+
+def _read(path: Path, files: _Files) -> dict:
     files.add(path)
     return _collector()._read_json(path)
 
 
-def _directory(record: dict, key: str = 'run_directory') -> Path:
-    value = record.get(key)
-    if not isinstance(value, str) or not Path(value).is_absolute() or Path(value).name == 'latest':
-        raise ValueError(f'Missing or unpinned {key}')
-    return Path(value)
-
-
-def _report(subject: str, root: Path, files: set[Path], cases: bool) -> dict:
+def _report(subject: str, root: Path, files: _Files, cases: bool) -> dict:
     collector = _collector()
-    row = collector.collect_report(collector.RunSpec(subject, root), cases=cases)
+    spec = collector.RunSpec(subject, root)
+    if files.relocation:
+        row = collector.collect_report(spec, cases=cases, relocate=files.relocate)
+    else:
+        row = collector.collect_report(spec, cases=cases)
     files.add(root / 'run.json')
     files.update(row.pop('dependencies'))
     return row
 
 
-def _prior_single(campaign: Path, subject: str, files: set[Path]) -> tuple[str, dict]:
+def _prior_single(campaign: Path, subject: str, files: _Files) -> tuple[str, dict]:
     """A skipped SELECT has no stdout. Only show a uniquely identified earlier selection."""
     current = _read(campaign / 'manifest.json', files)
     logs = campaign.parent.parent
@@ -83,7 +102,7 @@ def _prior_single(campaign: Path, subject: str, files: set[Path]) -> tuple[str, 
                         or job['finished'] > current['created']):
                     continue
                 saved = _read(stdout, files)
-                if _directory(saved, 'output') == expected:
+                if files.directory(saved, 'output') == expected:
                     files.add(prior / 'manifest.json')
                     matches.append((prior.name, saved))
             except (OSError, ValueError, KeyError, TypeError):
@@ -152,8 +171,8 @@ def _native_observations(observations: list, cases: bool) -> tuple[dict, list]:
     return counts, rows
 
 
-def _single(subject: str, saved: dict, files: set[Path], cases: bool) -> dict:
-    root = _directory(saved, 'output')
+def _single(subject: str, saved: dict, files: _Files, cases: bool) -> dict:
+    root = files.directory(saved, 'output')
     marker = _read(root / 'patch-selection.json', files)
     # A workdir can be replaced after the campaign. Bind the accepted trial
     # (including its evaluation digest), not just the destination address.
@@ -163,7 +182,7 @@ def _single(subject: str, saved: dict, files: set[Path], cases: bool) -> dict:
     return _single_report(subject, root, files, cases)
 
 
-def _single_report(subject: str, root: Path, files: set[Path], cases: bool) -> dict:
+def _single_report(subject: str, root: Path, files: _Files, cases: bool) -> dict:
     row = _report(subject, root, files, False)
     if row['collection_error']:
         return row
@@ -177,10 +196,10 @@ def _single_report(subject: str, root: Path, files: set[Path], cases: bool) -> d
     return row
 
 
-def _runner(root: Path, mode: str, files: set[Path]) -> dict:
+def _runner(root: Path, mode: str, files: _Files) -> dict:
     record = _read(root / 'run.json', files)
     if (record.get('engine') != 'taosc-llm-run' or record.get('mode') != mode
-            or _directory(record) != root):
+            or files.directory(record) != root):
         raise ValueError(f'Mismatched {mode} runner: {root.name}')
     return record
 
@@ -189,9 +208,9 @@ def _finished(record: dict) -> bool:
     return record.get('status') == 'finished' and record.get('exit_code') == 0
 
 
-def _synthesis(subject: str, stage: str, saved: dict, files: set[Path], detail: str) -> dict:
+def _synthesis(subject: str, stage: str, saved: dict, files: _Files, detail: str) -> dict:
     mode = stage.removeprefix('post-patch-')
-    root = _directory(saved)
+    root = files.directory(saved)
     record = _runner(root, mode, files)
     if saved.get('mode') != mode or ('created_at' in saved and saved['created_at'] != record.get('created_at')):
         raise ValueError('Runner identity changed since this campaign')
@@ -211,11 +230,11 @@ def _synthesis(subject: str, stage: str, saved: dict, files: set[Path], detail: 
             continue
         try:
             slot = record['arms'][name]
-            child = _directory(slot)
-            if saved.get('arms') is not None and _directory(saved['arms'][name]) != child:
+            child = files.directory(slot)
+            if saved.get('arms') is not None and files.directory(saved['arms'][name]) != child:
                 raise ValueError('Campaign and coordinator disagree on the arm directory')
             arm = _runner(child, name, files)
-            if _directory(arm, 'pair_directory') != root:
+            if files.directory(arm, 'pair_directory') != root:
                 raise ValueError('Arm belongs to a different pair')
             matched = matched and _finished(slot) and _finished(arm) and arm.get('paired_evidence') == evidence
             arms[name] = _report(subject, child, files, bool(detail))
@@ -226,9 +245,10 @@ def _synthesis(subject: str, stage: str, saved: dict, files: set[Path], detail: 
     return {'arms': arms, 'matched': matched and not detail}
 
 
-def read_stage(campaign: Path, subject: str, stage: str, detail_mode: str) -> tuple[dict, tuple[Path, ...]]:
+def read_stage(campaign: Path, subject: str, stage: str, detail_mode: str, *,
+               relocation: tuple[Path, Path] | None = None) -> tuple[dict, tuple[Path, ...]]:
     """Read a pinned stage or explicitly attributed prior SELECT, tracking cache inputs."""
-    files: set[Path] = set()
+    files = _Files(relocation)
     try:
         if stage in (SELECT, REUSED_SINGLE):
             if stage == REUSED_SINGLE:
@@ -241,9 +261,9 @@ def read_stage(campaign: Path, subject: str, stage: str, detail_mode: str) -> tu
             result = {'arms': {'single': row}}
         elif stage == SINGLE:
             saved = _read(_log_paths(campaign, subject, stage)[0], files)
-            root = _directory(saved)
+            root = files.directory(saved)
             record = _runner(root, 'single', files)
-            selection = _directory(record, 'selection_workdir')
+            selection = files.directory(record, 'selection_workdir')
             if (record != saved or record.get('patch_selection') != _read(selection / 'patch-selection.json', files)
                     or record['patch_selection'].get('selection') != 'single'
                     or record.get('verification', {}).get('kind') != 'mutation'):
@@ -252,7 +272,7 @@ def read_stage(campaign: Path, subject: str, stage: str, detail_mode: str) -> tu
             files.add(selector)
             if selector.is_file():
                 logged = _read(selector, files)
-                if (_directory(logged, 'output') != selection or not logged.get('trials')
+                if (files.directory(logged, 'output') != selection or not logged.get('trials')
                         or logged['trials'] != record['patch_selection'].get('trials')):
                     raise ValueError('Single mutation does not match this campaign selection')
             row = _single_report(subject, root, files, bool(detail_mode))

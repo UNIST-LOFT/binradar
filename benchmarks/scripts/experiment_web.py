@@ -1,7 +1,9 @@
-"""Read-only HTML view of saved experiment campaigns; local by default."""
+"""View saved campaigns and preserve portable snapshots on a local dashboard."""
 from __future__ import annotations
 
+import shutil
 import sys
+import threading
 from functools import lru_cache, partial
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,6 +12,7 @@ from pathlib import Path
 from typing import NamedTuple, cast
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from experiment_archive import ArchiveJob, launch_root, open_archive
 from experiment_monitor import (
     _LABELS,
     Monitor,
@@ -50,7 +53,9 @@ class _Source(NamedTuple):
 class _View:
     """Resolve whole subject rows before filtering, reading logs or collecting reports."""
 
-    def __init__(self, monitors: dict[str, Monitor]):
+    def __init__(self, monitors: dict[str, Monitor], *, preserve: bool = False):
+        self.monitors = monitors
+        self.preserve = preserve
         self.ids = tuple(monitors)
         self.merged = len(monitors) > 1
         self.sources: dict[str, _Source] = {}
@@ -307,7 +312,7 @@ def _page(view: _View, params: dict[str, str], *, fragment: bool) -> str:
   </form>
   <div id="dashboard">{matrix}</div>
   {selection}
-  <footer>Click a stage to inspect its logs · * K=0 fallback <span>Read only · Refresh every 2s while active</span></footer>
+  <footer>Click a stage to inspect its logs · * K=0 fallback <span>Refresh every 2s while active</span></footer>
 </main></body></html>'''
 
 
@@ -354,17 +359,61 @@ def _header(view: _View, *, patches: bool) -> str:
   </nav><span class="scope">{escape(scope)} · {mode}</span>
   <details><summary hx-get="{_url('/runs', run=view.ids, view='patches' if patches else 'progress')}"
     hx-target="#runs" hx-trigger="click"><b>History</b> · {run}<span id="workdir">{workdir}</span></summary>
-  <nav id="runs" aria-label="Campaigns"></nav></details></header>'''
+  <nav id="runs" aria-label="Campaigns"></nav></details>{_preserve_panel() if view.preserve else ''}</header>'''
+
+
+def _preserve_panel() -> str:
+    return '''<details class="preserve"><summary hx-get="/preserve" hx-target="#archive-status">
+    <b>Preserve</b></summary><section>
+    <strong>Preserve experiment</strong>
+    <p>All subjects in the selected cohort, including the selected runs’ original logs and workdirs.
+    Search and status filters do not apply. Stop writers first.</p>
+    <form hx-post="/preserve" hx-include="#filters" hx-target="#archive-status" hx-disabled-elt="find button">
+      <select name="compression" aria-label="Archive format">
+        <option value="xz">.tar.xz · Smaller</option><option value="gz">.tar.gz · Faster</option>
+      </select><button type="submit">Create archive</button>
+    </form><div id="archive-status" role="status"></div></section></details>'''
+
+
+def _archive_status(job: ArchiveJob | None) -> str:
+    if job is None:
+        return 'Saved on this server in logs/archives/.'
+    title = escape(', '.join(job.view.ids))
+    if job.error:
+        return f'<span class="failed">{title}: {escape(job.error)}</span>'
+    path = job.path
+    if path is None:
+        return (f'<div hx-get="/preserve" hx-trigger="every 2s" hx-target="#archive-status">'
+                f'{title} · Archiving… {job.count:,} entries</div>')
+    warning = (f'<p class="waiting">{job.warnings} missing or omitted paths. Check archive.json.</p>'
+               if job.warnings else '')
+    return (f'{title} · {job.count:,} entries{warning}<p><code>{escape(str(path))}</code></p>'
+            f'<a href="/archives/{path.name}" download>Download {job.compression} archive</a>')
 
 
 class _Server(ThreadingHTTPServer):
     def __init__(self, run: str, stages: tuple[str, ...], address: tuple[str, int]):
-        self.initial = _campaign(run)
         self.monitor = lru_cache(maxsize=32)(partial(Monitor, stages=stages))
+        self.archive_lock = threading.Lock()
+        self.job: ArchiveJob | None = None
+        self.downloads: dict[str, Path] = {}
+        self.archive_root = None
+        relocation = None
+        if (Path(run) / 'archive.json').is_file():
+            runs, relocation = open_archive(Path(run))
+            self.initial_runs = tuple(runs)
+            self.initial = next(iter(runs.values()))
+            self.bases = {key.removesuffix(path.name): path.parent for key, path in runs.items()}
+        else:
+            self.initial = _campaign(run)
+            self.initial_runs = (self.initial.name,)
+            self.bases = {'': self.initial.parent}
         initial = self.monitor(self.initial)
         base = self.initial.parent
-        self.bases = {'': base}
-        if base.name == 'experiment-taosc-llm' and base.parent.name == 'logs':
+        if relocation is None and base.name == 'experiment-taosc-llm' and base.parent.name in ('logs', 'old'):
+            if IPv4Address(address[0]).is_loopback and (base.parent.name == 'logs' or base.parent.parent.name == 'logs'):
+                self.archive_root = launch_root(self.initial)
+        if relocation is None and base.name == 'experiment-taosc-llm' and base.parent.name == 'logs':
             launch = base.parent.parent
             if launch.name == 'benchmarks' or initial.manifest.get('cohorts'):
                 for cohort in ('loftix', 'arvo'):
@@ -373,10 +422,63 @@ class _Server(ThreadingHTTPServer):
                 self.bases[prefix + 'old/'] = directory.parent / 'old' / directory.name
         self.assets = {f'/{name}': (mime, (_ASSETS / name).read_bytes()) for name, mime in (
             (_HTMX, 'text/javascript'), ('copy-tsv.js', 'text/javascript'), ('experiment.css', 'text/css'))}
-        self.patches = PatchCache(read_stage)
+        self.patches = PatchCache(partial(read_stage, relocation=relocation))
         super().__init__(address, _Handler)
 
+    def preserve(self, runs: tuple[str, ...], cohort: str, compression: str) -> ArchiveJob:
+        if self.archive_root is None or not runs:
+            raise ValueError('Open the local dashboard and select a campaign.')
+        monitors = {key: self.monitor(self.campaign(key)) for key in runs}
+        if cohort and (cohort not in ('loftix', 'arvo') or cohort not in _View(monitors).cohorts):
+            raise ValueError('Invalid cohort.')
+        # Keep the scheduler's local views for cohort-only exports and prior SELECT
+        # lookups by a local retry. Never cut subjects out of a saved manifest/TSV.
+        selected = {}
+        siblings = set()
+        for key, monitor in monitors.items():
+            if not cohort or key.startswith(cohort + '/'):
+                selected[key] = monitor
+            for name in monitor.manifest.get('cohorts', ()):
+                if name not in ('loftix', 'arvo') or (cohort and name != cohort):
+                    continue
+                match = self._sibling(monitor, name)
+                if match:
+                    local, sibling = match
+                    if cohort:
+                        selected[local] = sibling
+                    else:
+                        siblings.add(sibling.campaign)
+                elif cohort:
+                    raise ValueError(f'No matching {cohort} campaign logs for {key}.')
+        if not selected:
+            raise ValueError('No campaigns in this cohort.')
+        with self.archive_lock:
+            if self.job and self.job.thread.is_alive():
+                raise ValueError('An archive is already in progress. Reopen Preserve to see its status.')
+            job = ArchiveJob(self.archive_root, _View(selected), cohort, compression, runs, siblings)
+            if self.job and self.job.path:
+                self.downloads[self.job.path.name] = self.job.path
+            self.job = job
+            job.thread.start()
+            return job
+
+    def _sibling(self, joint: Monitor, cohort: str) -> tuple[str, Monitor] | None:
+        base = launch_root(joint.campaign) / cohort / 'logs'
+        expected = [s.removeprefix(cohort + '/') for s in joint.manifest['subjects'] if s.startswith(cohort + '/')]
+        for prefix in ('', 'old/'):
+            path = base / prefix / joint.campaign.parent.name / joint.campaign.name
+            if path.is_symlink() or not (path / 'manifest.json').is_file():
+                continue
+            local = self.monitor(path)
+            if (local.manifest.get('subjects') == expected and
+                    all(local.manifest.get(k) == joint.manifest.get(k) for k in ('created', 'workdir', 'patchdir', 'plan'))):
+                return f'{cohort}/{prefix}{path.name}', local
+        return None
+
     def server_close(self) -> None:
+        if self.job:
+            self.job.cancel.set()
+            self.job.thread.join()
         self.patches.close()
         super().server_close()
 
@@ -445,10 +547,50 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_POST(self) -> None:
+        server = cast(_Server, self.server)
+        if self.path != '/preserve' or server.archive_root is None:
+            self._send(b'Not found.', 'text/plain', status=404)
+            return
+        # A cross-origin form cannot set this HTMX header. No CORS is enabled.
+        if self.headers.get('HX-Request') != 'true':
+            self._send(b'Use the dashboard to preserve a campaign.', 'text/plain', status=403)
+            return
+        try:
+            size = int(self.headers.get('Content-Length', '0'))
+            if not 0 < size <= 65536:
+                raise ValueError('Invalid preservation request size.')
+            params = parse_qs(self.rfile.read(size).decode(), max_num_fields=256)
+            runs = tuple(dict.fromkeys(params.get('run', ())))
+            job = server.preserve(runs, params.get('cohort', [''])[-1], params.get('compression', ['xz'])[-1])
+            html = _archive_status(job)
+        except (ValueError, OSError, _MonitorError) as exc:
+            html = f'<span class="failed">{escape(str(exc))}</span>'
+        self._send(html.encode(), 'text/html')
+
     def do_GET(self) -> None:
         server = cast(_Server, self.server)
         try:
             request = urlsplit(self.path)
+            if request.path == '/preserve' and server.archive_root is not None:
+                self._send(_archive_status(server.job).encode(), 'text/html')
+                return
+            if request.path.startswith('/archives/'):
+                name = request.path.removeprefix('/archives/')
+                path = server.job.path if server.job else None
+                if not path or path.name != name:
+                    path = server.downloads.get(name)
+                if not path:
+                    raise FileNotFoundError('Archive not found.')
+                with path.open('rb') as stream:
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/octet-stream')
+                    self.send_header('Content-Disposition', f'attachment; filename="{path.name}"')
+                    self.send_header('Content-Length', str(path.stat().st_size))
+                    self.send_header('Cache-Control', 'no-store')
+                    self.end_headers()
+                    shutil.copyfileobj(stream, self.wfile, 1024 * 1024)
+                return
             if request.path in server.assets:
                 mime, data = server.assets[request.path]
                 self._send(data, mime)
@@ -459,7 +601,7 @@ class _Handler(BaseHTTPRequestHandler):
             runs = tuple(dict.fromkeys(query.pop('run', ())))
             params = {key: values[-1] for key, values in query.items()}
             if not runs:
-                runs = (server.initial.name,)
+                runs = server.initial_runs
                 if request.path in ('/', '/patches'):
                     url = request.path + '?' + urlencode({'run': runs, **params}, doseq=True)
                     self._send(b'', 'text/plain', status=303, url=url)
@@ -468,7 +610,8 @@ class _Handler(BaseHTTPRequestHandler):
             if request.path == '/runs':
                 self._send(server.runs(runs, patches=params.get('view') == 'patches').encode(), 'text/html')
                 return
-            view = _View({key: server.monitor(root) for key, root in roots.items()})
+            view = _View({key: server.monitor(root) for key, root in roots.items()},
+                         preserve=server.archive_root is not None)
             if request.path == '/log':
                 self._send(_log(view, params).encode(), 'text/plain')
                 return

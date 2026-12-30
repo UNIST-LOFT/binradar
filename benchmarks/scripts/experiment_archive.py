@@ -1,0 +1,175 @@
+"""Preserve pinned campaign logs and subject trees without modifying the originals."""
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+import re
+import tarfile
+import tempfile
+import threading
+from typing import TYPE_CHECKING
+
+from experiment_monitor import _CAMPAIGN_TERMINAL, _MonitorError, _read_json
+
+if TYPE_CHECKING:
+    from experiment_web import _View
+
+
+def launch_root(campaign: Path) -> Path:
+    logs = campaign.parent.parent
+    if logs.name == 'old':
+        logs = logs.parent
+    if logs.name != 'logs' or campaign.parent.name != 'experiment-taosc-llm':
+        raise ValueError('Preserve requires a campaign in the standard logs directory.')
+    return logs.parent
+
+
+def _relative(value: str) -> Path:
+    path = Path(value)
+    if not path.parts or path.is_absolute() or '..' in path.parts:
+        raise ValueError(f'Invalid relative archive path: {value!r}')
+    return path
+
+
+def open_archive(root: Path) -> tuple[dict[str, Path], tuple[Path, Path]]:
+    index = _read_json(root / 'archive.json')
+    if index.get('format') != 'binradar-experiment-v1' or not index.get('runs'):
+        raise ValueError('Not a BinRadar experiment archive.')
+    data = root.resolve() / 'data'
+    runs = {key: data / _relative(value) for key, value in index['runs'].items()}
+    return runs, (Path(index['source_root']), data)
+
+
+def _inventory(root: Path, view: _View, cohort: str) -> tuple[dict, set[Path]]:
+    runs = {}
+    paths = set()
+    missing = set()
+    for key, monitor in view.monitors.items():
+        campaign, manifest = monitor.campaign, monitor.manifest
+        state = _read_json(campaign / 'state.json')
+        if state.get('status') not in _CAMPAIGN_TERMINAL:
+            raise ValueError(f'{key} is not settled. Preserve completed, failed or interrupted campaigns only.')
+        runs[key] = str(campaign.relative_to(root))
+        base = launch_root(campaign)
+        work = manifest.get('workdir') or state.get('workdir')
+        if not work:
+            raise ValueError(f'{key}: missing workdir in manifest and state.')
+        patch = manifest.get('patchdir') or f'{work}-patch'
+        plan = manifest.get('plan') or f'{patch}/out/observations'
+        directories = tuple(map(_relative, (work, patch, plan)))
+        for subject in manifest['subjects']:
+            subject_root = base / _relative(subject)
+            for directory in directories:
+                path = subject_root / directory
+                if not path.resolve().is_relative_to(root) or path.is_symlink():
+                    raise ValueError(f'Expected a local directory: {path}')
+                if path.is_dir():
+                    paths.add(path)
+                elif directory != directories[2] or state['subjects'][subject].get('post-patch-plan', {}).get('status') == 'ok':
+                    missing.add(str(path.relative_to(root)))
+    # A restart often reuses the same workdir, with one or more plans inside it.
+    trees = {p for p in paths if not any(parent in paths for parent in p.parents)}
+    sources = {name: {'run': source.run, 'subject': source.subject} for name, source in view.sources.items()}
+    index = dict(format='binradar-experiment-v1', source_root=str(root), cohort=cohort,
+                 runs=runs, subjects=sources, directories=sorted(str(p.relative_to(root)) for p in trees),
+                 missing=sorted(missing), omitted=[])
+    return index, trees
+
+
+class ArchiveJob:
+    """One background writer. Only a closed, complete tar stream gets a public name."""
+
+    def __init__(self, root: Path, view: _View, cohort: str, compression: str,
+                 requested: tuple[str, ...], siblings: set[Path]):
+        if compression not in ('xz', 'gz'):
+            raise ValueError('Choose xz or gzip.')
+        self.root = root
+        self.view = view
+        self.cohort = cohort
+        self.compression = compression
+        self.requested = requested
+        self.siblings = siblings
+        self._logs: dict[Path, str] = {}
+        self.count = 0
+        self.warnings = 0
+        self.path: Path | None = None
+        self.error = ''
+        self.cancel = threading.Event()
+        self.thread = threading.Thread(target=self._run, name='experiment-archive')
+
+    def _run(self) -> None:
+        try:
+            index, trees = _inventory(self.root, self.view, self.cohort)
+            index['requested_runs'] = self.requested
+            logs = set(index['runs'].values())
+            logs.update(str(p.relative_to(self.root)) for p in self.siblings)
+            index['logs'] = sorted(logs)
+            directory = self.root / 'logs/archives'
+            if any(directory.is_relative_to(tree) or tree.is_relative_to(directory) for tree in trees):
+                raise ValueError('Output directory overlaps a workdir.')
+            directory.mkdir(parents=True, exist_ok=True)
+            run = re.sub(r'[^A-Za-z0-9_-]', '_', self.view.ids[0])[:80]
+            prefix = f'experiment-{run}-' + ('merged-' if self.view.merged else '')
+            with tempfile.NamedTemporaryFile(dir=directory, prefix=prefix, suffix='.part') as output:
+                stem = Path(output.name).stem
+                writer = (tarfile.open(fileobj=output, mode='w:xz', preset=2) if self.compression == 'xz'
+                          else tarfile.open(fileobj=output, mode='w:gz', compresslevel=5))
+                with writer as tar:
+                    for campaign in index['logs']:
+                        self._add(tar, self.root / campaign, f'{stem}/data/{campaign}', index, trees, log=True)
+                    for path in sorted(trees):
+                        self._add(tar, path, f'{stem}/data/{path.relative_to(self.root)}', index, trees, log=False)
+                    raw = json.dumps(index, indent=2).encode() + b'\n'
+                    info = tarfile.TarInfo(f'{stem}/archive.json')
+                    info.size = len(raw)
+                    tar.addfile(info, io.BytesIO(raw))
+                output.flush()
+                self.warnings = len(index['missing']) + len(index['omitted'])
+                result = directory / f'{stem}.tar.{self.compression}'
+                os.link(output.name, result)
+                self.path = result
+        except (OSError, RuntimeError, ValueError, TypeError, tarfile.TarError, _MonitorError) as exc:
+            self.error = str(exc)
+        finally:
+            self._logs.clear()
+
+    def _add(self, tar: tarfile.TarFile, path: Path, name: str, index: dict, trees: set[Path], *, log: bool) -> None:
+        if self.cancel.is_set():
+            raise InterruptedError('Preservation cancelled.')
+        # Stage directories, TSVs and combined streams point into other log directories.
+        # Materialize those pinned targets; never dereference a guest workdir link.
+        if log and path.is_symlink():
+            target = path.resolve()
+            if not any(target.is_relative_to(self.root / scope / 'logs') for scope in ('', 'loftix', 'arvo')):
+                raise ValueError(f'Log link points outside the campaign logs: {path}')
+            if not target.exists():
+                index['omitted'].append(str(path.relative_to(self.root)))
+                return
+            path = target
+        info = tar.gettarinfo(str(path), arcname=name)
+        if info is None or not (info.isfile() or info.isdir() or info.islnk() or info.issym()):
+            index['omitted'].append(str(path.relative_to(self.root)))
+            return
+        if info.issym():
+            target = path.resolve()
+            if not any(p in trees for p in (target, *target.parents)):
+                index['omitted'].append(str(path.relative_to(self.root)))
+                return
+            info.linkname = os.path.relpath(target, path.parent)
+        if log and info.isfile():
+            previous = self._logs.setdefault(path, name)
+            if previous != name:
+                info.type, info.linkname, info.size = tarfile.LNKTYPE, previous, 0
+        if info.isfile():
+            with path.open('rb') as stream:
+                tar.addfile(info, stream)
+        else:
+            tar.addfile(info)
+        # tarfile retains headers by default, even when writing a million-file corpus.
+        tar.getmembers().clear()
+        self.count += 1
+        if info.isdir():
+            for child in path.iterdir():
+                self._add(tar, child, f'{name}/{child.name}', index, trees, log=log)

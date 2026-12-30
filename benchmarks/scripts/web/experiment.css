@@ -132,7 +132,17 @@ footer { padding: 10px 2px 13px; justify-content: space-between; font-size: 12px
 #patch-results #summary { border: none; border-radius: 0; }
 .patch-title, .page-links { justify-content: space-between; padding: 14px 18px; flex-wrap: wrap; }
 .patch-title h2 { font-size: 16px; margin: 0 auto 0 0; overflow-wrap: anywhere; }
-#copy-tsv, #copy-manual button, #runs button {
+.preserve { margin-left: 0; flex: none; }
+.preserve section {
+  position: absolute; z-index: 6; right: 0; top: calc(100% + 6px); width: min(360px, 91vw);
+  padding: 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  box-shadow: 0 12px 32px #0006; font-size: 13px; overflow-wrap: anywhere;
+}
+.preserve form { justify-content: space-between; }
+.preserve p, #archive-status { color: var(--muted); }
+.preserve a { color: var(--accent); text-decoration: underline; }
+.preserve p.waiting { color: var(--gold); }
+#copy-tsv, #copy-manual button, #runs button, .preserve button {
   color: var(--accent); background: #20373a; border: 1px solid #36585c; border-radius: 6px;
   padding: 6px 12px; font-size: 13px; font-weight: 600;
 }

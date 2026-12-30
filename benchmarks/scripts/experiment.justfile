@@ -107,7 +107,7 @@ experiment-watch run="latest":
     #!/usr/bin/env bash
     exec uv run --no-project python {{quote(source_directory() / "experiment.py")}} watch "$@"
 
-# Read-only dashboard: [RUN] [--bind ADDRESS] [--port PORT] (default latest, 127.0.0.1:8080; no authentication).
+# Dashboard: [RUN|EXTRACTED_ARCHIVE] [--bind ADDRESS] [--port PORT] (default latest, 127.0.0.1:8080; Preserve on loopback only).
 [positional-arguments]
 experiment-web *args:
     #!/usr/bin/env bash

@@ -528,8 +528,8 @@ def main() -> int:
     for name in ("status", "watch"):
         command = commands.add_parser(name, help="read existing campaign state")
         command.add_argument("run", nargs="?", default="latest")
-    web = commands.add_parser("web", help="serve a read-only campaign dashboard (default 127.0.0.1:8080)")
-    web.add_argument("run", nargs="?", default="latest", help="campaign ID or directory (default latest)")
+    web = commands.add_parser("web", help="view campaigns and preserve local archives (default 127.0.0.1:8080)")
+    web.add_argument("run", nargs="?", default="latest", help="campaign ID, campaign or extracted archive directory (default latest)")
     web.add_argument("--bind", type=IPv4Address, default="127.0.0.1", metavar="ADDRESS",
                      help="IPv4 address (default 127.0.0.1; 0.0.0.0 exposes logs on all interfaces without authentication)")
     web.add_argument("--port", type=int, default=8080, help="local port (default 8080, 0 for automatic)")
