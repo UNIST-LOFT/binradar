@@ -25,11 +25,11 @@ def _probe(exit_info="ok", fault_addr=0x1234):
     return binradar_verifier.BinRadarProbeResult(
         patch_loc=0x1000, patch_func_entry=0x2000, stacktrace=[],
         exit_info=exit_info, patch_hit_cnt=1, patch_func_hit_cnt=1,
-        fault_addr=fault_addr, patch_func_candidates=[],
+        fault_addr=fault_addr if crash else 0, patch_func_candidates=[],
         tracer_fault_reference=None,
-        concrete_oracle=(binradar_verifier.CONCRETE_ORACLE if crash else None),
+        concrete_oracle=binradar_verifier.CONCRETE_ORACLE,
         concrete_fault_valid=crash,
-        raw_fault_addr=fault_addr,
+        raw_fault_addr=fault_addr if crash else 0,
         concrete_fault_source="native" if crash else "unavailable")
 
 
@@ -284,6 +284,26 @@ def test_binradar_generation_rejects_other_phases_before_run_mutation(
     assert not (rundir / "binradar-setting.sbsv").exists()
     assert not (workdir / "out" / "progress.sbsv").exists()
     assert not (workdir / "out" / "run-00001").exists()
+
+
+def test_original_active_writer_blocks_exact_output_replacement(tmp_path):
+    from binradar.concrete_stream import ConcreteError, _writer_lock
+    work = tmp_path / "work"
+    run = tmp_path / "run"
+    work.mkdir()
+    run.mkdir()
+    evidence = run / "minimizer.sbsv"
+    evidence.write_bytes(b"committed evidence")
+    retained = run / "minimized"
+    retained.mkdir()
+    (retained / "0_poc").write_bytes(b"representative")
+    with _writer_lock(run):
+        with pytest.raises(ConcreteError, match="active writer"):
+            binradar.BinRadarExecutor._prepare_exact_output(str(work), str(run))
+        assert evidence.read_bytes() == b"committed evidence"
+        assert (retained / "0_poc").read_bytes() == b"representative"
+    binradar.BinRadarExecutor._prepare_exact_output(str(work), str(run))
+    assert not evidence.exists() and not retained.exists()
 
 
 def test_phase_name_mapping_accepts_dashed_names():

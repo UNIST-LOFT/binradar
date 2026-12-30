@@ -528,6 +528,149 @@ def output_cli(tmp_path, monkeypatch):
     return workdir, invoke
 
 
+@pytest.mark.parametrize("mode", [[], ["--seq"], ["--run-single-phase", "minimizer"]])
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_concrete_probe_failure_is_visible_and_releases_output(
+        output_cli, tmp_path, monkeypatch, mode, cancelled):
+    from binradar.concrete_stream import (
+        PRODUCER_STATUS, WATERMARK, ConcreteError, ConcreteReader, _writer_lock,
+        producer_status)
+    _, invoke = output_cli
+    output = tmp_path / "concrete-run"
+    original = KeyboardInterrupt("probe cancelled") if cancelled else RuntimeError("probe startup failed")
+    def probe(executor):
+        assert producer_status(output)["state"] == "starting"
+        assert ConcreteReader(output).poll() == []
+        with pytest.raises(ConcreteError, match="active writer"):
+            binradar.BinRadarExecutor._prepare_exact_output(executor.workdir, str(output))
+        raise original
+    monkeypatch.setattr(binradar.BinRadarExecutor, "run_probe", probe)
+    with pytest.raises(type(original)) as caught:
+        invoke("--generate-concrete", "--output", str(output), *mode)
+    assert caught.value is original
+    status = producer_status(output)
+    assert status["state"] == ("cancelled" if cancelled else "failed")
+    assert str(original) in status["reason"]
+    assert (output / PRODUCER_STATUS).is_file()
+    assert not (output / WATERMARK).exists()
+    assert not (output / "original-identity.json").exists()
+    assert not (output / "minimizer.sbsv").exists()
+    with pytest.raises(ConcreteError, match="producer"):
+        ConcreteReader(output).poll()
+    with _writer_lock(output):
+        pass
+
+
+def test_concrete_status_failure_does_not_replace_probe_error(
+        output_cli, tmp_path, monkeypatch, caplog):
+    from binradar import concrete_stream
+
+    _, invoke = output_cli
+    output = tmp_path / "concrete-run"
+    original = RuntimeError("probe failure sentinel")
+    publish = concrete_stream._atomic_json
+    def fail_status(path, value):
+        if value.get("state") == "failed":
+            raise OSError("status write sentinel")
+        return publish(path, value)
+    def probe(executor):
+        raise original
+    monkeypatch.setattr(concrete_stream, "_atomic_json", fail_status)
+    monkeypatch.setattr(binradar.BinRadarExecutor, "run_probe", probe)
+    with pytest.raises(RuntimeError) as caught:
+        invoke("--generate-concrete", "--output", str(output))
+    assert caught.value is original
+    assert "status write sentinel" in caplog.text
+    with concrete_stream._writer_lock(output):
+        pass
+
+
+def test_concrete_constructor_setup_failure_leaves_no_output_lock(
+        output_cli, tmp_path, monkeypatch):
+    from binradar.concrete_stream import _writer_lock
+    _, invoke = output_cli
+    output = tmp_path / "concrete-run"
+    original = OSError("PLT setup start failed")
+    def fail_setup(*args, **kwargs):
+        raise original
+    monkeypatch.setattr(binradar.BinRadarExecutor, "set_plt_info", fail_setup)
+    with pytest.raises(OSError) as caught:
+        invoke("--generate-concrete", "--output", str(output))
+    assert caught.value is original
+    with _writer_lock(output):
+        pass
+
+
+@pytest.mark.parametrize("sequential", [False, True])
+def test_concrete_output_stays_owned_through_producers_and_minimizer(
+        output_cli, tmp_path, monkeypatch, sequential):
+    from binradar.concrete_stream import ConcreteError, _writer_lock
+    _, invoke = output_cli
+    output = tmp_path / "concrete-run"
+    visited = []
+    def owned(executor, *args, **kwargs):
+        visited.append(True)
+        with pytest.raises(ConcreteError, match="active writer"):
+            with _writer_lock(output):
+                pass
+        with pytest.raises(ConcreteError, match="active writer"):
+            binradar.BinRadarExecutor._prepare_exact_output(executor.workdir, str(output))
+    for name in ("run_probe", "run_fuzzolic", "run_directed", "run_fuzzer", "run_minimizer"):
+        monkeypatch.setattr(binradar.BinRadarExecutor, name, owned)
+    invoke("--generate-concrete", "--output", str(output), *(["--seq"] if sequential else []))
+    assert len(visited) == 5
+    with _writer_lock(output):
+        pass
+
+
+def test_concrete_sequential_first_prefix_gets_fresh_planning_window(
+        output_cli, tmp_path, monkeypatch):
+    from binradar import binradar_verifier
+    from binradar.concrete_stream import ConcreteReader, ConcreteWriter
+    workdir, invoke = output_cli
+    (workdir / "guest.orig").write_bytes(b"fake original")
+    (workdir / "poc").write_bytes(b"representative")
+    output = tmp_path / "concrete-run"
+    clock = [10.0]
+    monkeypatch.setattr(binradar.time, "time", lambda: clock[0])
+    def producer(*args, **kwargs):
+        clock[0] += 200
+    for name in ("run_fuzzolic", "run_directed", "run_fuzzer"):
+        monkeypatch.setattr(binradar.BinRadarExecutor, name, producer)
+    class Runner:
+        binary, test_cmd, patch_loc = "guest", "@@", "0x401000"
+        def original_binary(self):
+            return str(workdir / "guest.orig")
+        def test_with_original(self, *args, **kwargs):
+            return binradar_verifier.BinRadarProbeResult(
+                patch_loc=0x401000, patch_func_entry=0x401000, stacktrace=[],
+                exit_info="crash", patch_hit_cnt=1, patch_func_hit_cnt=1,
+                fault_addr=0x402000, patch_func_candidates=[],
+                tracer_fault_reference=None,
+                concrete_oracle=binradar_verifier.CONCRETE_ORACLE,
+                concrete_fault_valid=True, raw_fault_addr=0x402000,
+                concrete_fault_source="native")
+    monkeypatch.setattr(binradar_verifier.BinRadarQemuRunner, "from_env",
+                        staticmethod(lambda *args: Runner()))
+    first = []
+    commit = ConcreteWriter.commit
+    def observe_commit(writer, digest):
+        commit(writer, digest)
+        reader = ConcreteReader(output)
+        first.extend(reader.poll())
+        assert reader.boundary["started_at"] == 10.0
+        assert reader.boundary["planning_started_at"] == 610.0
+        assert reader.elapsed == 0
+    monkeypatch.setattr(ConcreteWriter, "commit", observe_commit)
+    def minimize(executor):
+        factory = executor._concrete_worker_factory(require_verifier=False)
+        minimizer = factory.build_minimizer()
+        assert not minimizer.run_testcases(writer_lock=executor._concrete_writer_lock)
+    monkeypatch.setattr(binradar.BinRadarExecutor, "run_minimizer", minimize)
+    invoke("--generate-concrete", "--output", str(output), "--seq")
+    assert [row["id"] for row in first] == [0]
+
+
 @pytest.mark.parametrize("flags,baseline,child", [
     ([], 900, 60), (["--forkserver-child-timeout", "60"], 60, 60),
     (["--forkserver-child-timeout", "121"], 121, 121),

@@ -72,7 +72,41 @@ or deduplicate equivalent program states. Look for:
 - `minimizer.sbsv`: original baseline, one `original-result` per retained input
   and a `done` or graceful `wall-time-reached` terminal marker.
 - `minimized/`: the retained input bytes. A manifest without its files, a
-  changed digest or an interrupted log without a terminal marker is not a run.
+  changed digest or an interrupted log without a terminal marker is not a
+  completed run.
+- `concrete-watermark.json`: on new runs, the published committed prefix.
+  It binds the execution identity, run ID, committed count, log byte offset
+  and prefix digest. The first representative commit is published immediately;
+  later commits are batched at 16 inputs or five seconds, and at closure.
+  An unchanged prefix is not rewritten as a heartbeat.
+- `concrete-producer.json`: startup/termination diagnostics before the first
+  watermark. A failed or cancelled PROBE stops a waiting streaming planner
+  without waiting for its full timeout. This file is not input evidence or a
+  substitute for a completed manifest.
+
+### Planning while collection continues
+
+The independent [observation planner](observations.md#plan-from-a-live-concrete-run)
+can consume committed prefixes with `--stream`. It does not read unpublished
+rows, partial lines or orphan files. A snapshot pins an exact boundary and case
+IDs; later inputs do not change the planning sample.
+
+A producer failure leaves the last committed prefix explicitly partial. Identity
+invalidation makes it unusable. A restarted consumer can restore its pinned
+cursor; rerunning the producer creates a new run identity, not a continuation
+of the old stream. Do not replace a live producer's output. New native streams
+also bind the concrete engine/runtime and execution settings. Incremental reads
+validate new inputs rather than repeatedly rehashing the corpus. Completed-run
+loading parses the log once, including watermark verification. Cursor recovery
+ignores metadata-only permission/link changes and rechecks content only when an
+input's recorded file version changed. Ordinary metadata checks are not a
+continuous audit of already consumed bytes. Missing or unusable representative
+inputs retain their specific diagnostic instead of a generic watermark mismatch.
+
+The selector and existing synthesis runner still require completed evidence.
+A watermark is not a completion marker, and interrupted historical runs without
+one do not become streaming inputs. Early planning does not start synthesis or
+change candidate verification.
 
 The representative must be present with a consistent, valid concrete crash.
 Its fault identity defines the target class, not the address of the patch or

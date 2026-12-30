@@ -45,11 +45,11 @@ def _probe(exit_info="ok", fault_addr=0x1234):
     return binradar_verifier.BinRadarProbeResult(
         patch_loc=0x1000, patch_func_entry=0x2000, stacktrace=[],
         exit_info=exit_info, patch_hit_cnt=1, patch_func_hit_cnt=1,
-        fault_addr=fault_addr, patch_func_candidates=[],
+        fault_addr=fault_addr if crash else 0, patch_func_candidates=[],
         tracer_fault_reference=None,
-        concrete_oracle=(binradar_verifier.CONCRETE_ORACLE if crash else None),
+        concrete_oracle=binradar_verifier.CONCRETE_ORACLE,
         concrete_fault_valid=crash,
-        raw_fault_addr=fault_addr,
+        raw_fault_addr=fault_addr if crash else 0,
         concrete_fault_source="native" if crash else "unavailable")
 
 
@@ -458,14 +458,16 @@ def test_original_producer_never_completes_with_changed_execution_identity(
     with pytest.raises(RuntimeError, match="identity changed"):
         minimizer.run_testcases()
     text = (tmp_path / "run/minimizer.sbsv").read_text()
-    assert "[original-result]" not in text
     assert "[minimizer] [done]" not in text and "[minimizer] [stopped]" not in text
+    from binradar.concrete_stream import ConcreteError, ConcreteReader
+    with pytest.raises(ConcreteError, match="invalidated"):
+        ConcreteReader(tmp_path / "run").poll()
 
 
 @pytest.mark.parametrize("damage", ["original", "poc"])
-def test_original_producer_checks_identity_even_when_no_cases_execute(
+def test_original_producer_invalidates_discovery_identity_changes(
         tmp_path, monkeypatch, damage):
-    runner = _original_runner(tmp_path, lambda *args, **kwargs: pytest.fail("unexpected execution"))
+    runner = _original_runner(tmp_path, lambda *args, **kwargs: _probe("crash"))
     monkeypatch.setattr(binradar_verifier.BinRadarQemuRunner, "from_env",
                         staticmethod(lambda workdir, env: runner))
     minimizer = _make_minimizer(tmp_path, [], baseline=binradar_config.ConcreteBaseline.ORIGINAL)
@@ -517,6 +519,263 @@ def test_original_producer_rechecks_identity_before_graceful_cutoff(
         minimizer.run_testcases(timeout=1)
     text = (tmp_path / "run/minimizer.sbsv").read_text()
     assert "[minimizer] [done]" not in text and "[minimizer] [stopped]" not in text
+
+
+@pytest.mark.parametrize("damage", [None, "engine", "runtime", "settings", "missing"])
+def test_original_stream_binds_native_engine_once(tmp_path, monkeypatch, damage):
+    from binradar import concrete_stream, native_exec
+    settings = _original_settings(tmp_path)
+    engine, runtime = tmp_path / "qemu", tmp_path / "libqasan.so"
+    engine.write_bytes(b"controlled concrete engine")
+    runtime.write_bytes(b"controlled runtime")
+    monkeypatch.setattr(paths, "QASAN_QEMU_BIN", str(engine))
+    monkeypatch.setattr(paths, "qasan_library", lambda: runtime)
+    runner = binradar_verifier.BinRadarQemuRunner(
+        str(tmp_path), "nm", "-l @@", "0x1000")
+    def observe(testcase, entry, timeout, verbose):
+        if damage in ("engine", "runtime"):
+            (engine if damage == "engine" else runtime).write_bytes(b"changed engine identity")
+        elif damage == "settings":
+            runner.exec_timeout += 1
+        return _probe("crash")
+    # Exercise native identity construction, but never launch a guest process.
+    monkeypatch.setattr(runner, "_original_probe", observe)
+    monkeypatch.setattr(binradar_verifier.BinRadarQemuRunner, "from_env",
+                        staticmethod(lambda *args: runner))
+    hashed = []
+    sha256 = native_exec.cached_sha256
+    def record_hash(path, **kwargs):
+        hashed.append(Path(path).name)
+        return sha256(path, **kwargs)
+    monkeypatch.setattr(native_exec, "cached_sha256", record_hash)
+    run = tmp_path / "run"
+    run.mkdir()
+    minimizer = binradar_minimizer.BinRadarMinimizer(
+        str(tmp_path), str(run), _probe("crash"), [], settings,
+        baseline=binradar_config.ConcreteBaseline.ORIGINAL)
+    if damage == "missing":
+        engine.unlink()
+        with pytest.raises(RuntimeError, match="engine is unavailable"):
+            minimizer.run_testcases()
+        assert not (run / concrete_stream.WATERMARK).exists()
+    elif damage is not None:
+        with pytest.raises(RuntimeError, match="identity changed"):
+            minimizer.run_testcases()
+        with pytest.raises(concrete_stream.ConcreteError, match="invalidated"):
+            concrete_stream.ConcreteReader(run).poll()
+    else:
+        assert minimizer.run_testcases() is False
+        reader = concrete_stream.ConcreteReader(run)
+        assert [row["id"] for row in reader.poll()] == [0]
+        execution = reader.boundary["execution"]
+        assert execution["oracle"] == binradar_verifier.CONCRETE_ORACLE
+        assert execution["engine"] == {"path": str(engine), "sha256": hashlib.sha256(engine.read_bytes()).hexdigest()}
+        assert execution["runtime"] == {"path": str(runtime), "sha256": hashlib.sha256(runtime.read_bytes()).hexdigest()}
+        assert execution["settings"]["timeout"] == runner.exec_timeout
+        assert reader.closed
+    assert hashed == ([] if damage == "missing" else [engine.name, runtime.name])
+
+
+def test_original_active_writer_blocks_second_minimizer_before_deletion(tmp_path, monkeypatch):
+    from binradar.concrete_stream import ConcreteError, _writer_lock
+    runner = _original_runner(tmp_path, lambda *args, **kwargs: _probe("crash"))
+    monkeypatch.setattr(binradar_verifier.BinRadarQemuRunner, "from_env",
+                        staticmethod(lambda *args: runner))
+    minimizer = _make_minimizer(tmp_path, [], baseline=binradar_config.ConcreteBaseline.ORIGINAL)
+    run = tmp_path / "run"
+    (run / "minimized").mkdir()
+    (run / "minimized/retained").write_bytes(b"preserve active bytes")
+    (run / "minimizer.sbsv").write_bytes(b"preserve manifest")
+    with _writer_lock(run):
+        replacement = binradar_minimizer.BinRadarMinimizer(
+            str(tmp_path), str(run), _probe(), [], dict(minimizer.config),
+            baseline=binradar_config.ConcreteBaseline.ORIGINAL)
+        with pytest.raises(ConcreteError, match="active writer"):
+            replacement.run_testcases()
+        assert (run / "minimized/retained").read_bytes() == b"preserve active bytes"
+        assert (run / "minimizer.sbsv").read_bytes() == b"preserve manifest"
+    # Unused constructors hold no lock; the actual run claims and replaces.
+    assert not minimizer.run_testcases()
+    assert not replacement.run_testcases()
+    assert not (run / "minimized/retained").exists()
+
+
+@pytest.mark.parametrize("failure_at", ["construction", "setup", "runner"])
+def test_original_startup_errors_release_run_ownership(tmp_path, monkeypatch, failure_at):
+    from binradar.concrete_stream import _writer_lock
+    settings = _original_settings(tmp_path)
+    run = tmp_path / "run"
+    run.mkdir()
+    original = RuntimeError("startup sentinel")
+    if failure_at == "construction":
+        settings["BINRADAR_CONCRETE_STARTED_AT"] = "not-a-clock"
+        with pytest.raises(ValueError):
+            binradar_minimizer.BinRadarMinimizer(
+                str(tmp_path), str(run), _probe(), [], settings,
+                baseline=binradar_config.ConcreteBaseline.ORIGINAL)
+    else:
+        minimizer = binradar_minimizer.BinRadarMinimizer(
+            str(tmp_path), str(run), _probe(), [], settings,
+            baseline=binradar_config.ConcreteBaseline.ORIGINAL)
+        def fail(*args, **kwargs):
+            raise original
+        if failure_at == "setup":
+            monkeypatch.setattr(minimizer, "_prepare_outputs", fail)
+        else:
+            monkeypatch.setattr(binradar_verifier.BinRadarQemuRunner, "from_env", fail)
+        with pytest.raises(RuntimeError) as caught:
+            minimizer.run_testcases()
+        assert caught.value is original
+    with _writer_lock(run):
+        pass
+
+
+@pytest.mark.parametrize("identity_changed", [False, True])
+@pytest.mark.parametrize("error_type", [RuntimeError, OSError])
+def test_original_failure_preserves_exception_and_invalidates_once(
+        tmp_path, monkeypatch, identity_changed, error_type):
+    from binradar.concrete_stream import ConcreteError, ConcreteReader, ConcreteWriter, _writer_lock
+    original = error_type("original execution sentinel")
+    publications = []
+    publish = ConcreteWriter.publish
+    def record_publish(writer):
+        publications.append(writer.invalidated)
+        return publish(writer)
+    monkeypatch.setattr(ConcreteWriter, "publish", record_publish)
+    def observe(*args, **kwargs):
+        if identity_changed:
+            (tmp_path / "nm.orig").write_bytes(b"changed executed identity")
+        raise original
+    runner = _original_runner(tmp_path, observe)
+    monkeypatch.setattr(binradar_verifier.BinRadarQemuRunner, "from_env",
+                        staticmethod(lambda *args: runner))
+    minimizer = _make_minimizer(tmp_path, [], baseline=binradar_config.ConcreteBaseline.ORIGINAL)
+    with pytest.raises(error_type) as caught:
+        minimizer.run_testcases()
+    assert caught.value is original
+    assert publications.count(True) == int(identity_changed)
+    reader = ConcreteReader(tmp_path / "run")
+    if identity_changed:
+        with pytest.raises(ConcreteError, match="invalidated"):
+            reader.poll()
+    else:
+        assert reader.poll() == []
+        assert reader.boundary["terminal_reason"] == "failed"
+    with _writer_lock(tmp_path / "run"):
+        pass
+
+
+@pytest.mark.parametrize("phase", ["identity", "publication", "publisher"])
+def test_original_cleanup_failure_preserves_execution_error(tmp_path, monkeypatch, caplog, phase):
+    from binradar.concrete_stream import ConcreteWriter, _writer_lock
+
+    original = RuntimeError("original execution sentinel")
+    cleanup = OSError("cleanup diagnostic sentinel")
+    def observe(*args, **kwargs):
+        raise original
+    runner = _original_runner(tmp_path, observe)
+    monkeypatch.setattr(binradar_verifier.BinRadarQemuRunner, "from_env",
+                        staticmethod(lambda *args: runner))
+    minimizer = _make_minimizer(tmp_path, [], baseline=binradar_config.ConcreteBaseline.ORIGINAL)
+    if phase == "identity":
+        check = minimizer._check_original_identity
+        def check_identity(runner, *, final=False):
+            if final:
+                raise cleanup
+            return check(runner)
+        monkeypatch.setattr(minimizer, "_check_original_identity", check_identity)
+    elif phase == "publication":
+        close = ConcreteWriter.close
+        def close_stream(writer, reason, *, invalidated=False):
+            if reason == "failed" and not invalidated:
+                raise cleanup
+            return close(writer, reason, invalidated=invalidated)
+        monkeypatch.setattr(ConcreteWriter, "close", close_stream)
+    else:
+        stop = ConcreteWriter._stop_publisher
+        def stop_publisher(writer):
+            stop(writer)
+            raise cleanup
+        monkeypatch.setattr(ConcreteWriter, "_stop_publisher", stop_publisher)
+    with pytest.raises(RuntimeError) as caught:
+        minimizer.run_testcases()
+    assert caught.value is original
+    assert str(cleanup) in caplog.text
+    assert not minimizer._concrete_stream._publisher.is_alive()
+    with _writer_lock(tmp_path / "run"):
+        pass
+
+
+def test_original_publisher_startup_failure_releases_ownership(tmp_path, monkeypatch):
+    from binradar.concrete_stream import ConcreteReader, _writer_lock
+    original = RuntimeError("publisher start sentinel")
+    runner = _original_runner(tmp_path, lambda *args, **kwargs: pytest.fail("unexpected execution"))
+    monkeypatch.setattr(binradar_verifier.BinRadarQemuRunner, "from_env",
+                        staticmethod(lambda *args: runner))
+    def fail_start(*args, **kwargs):
+        raise original
+    monkeypatch.setattr(threading.Thread, "start", fail_start)
+    minimizer = _make_minimizer(tmp_path, [], baseline=binradar_config.ConcreteBaseline.ORIGINAL)
+    with pytest.raises(RuntimeError) as caught:
+        minimizer.run_testcases()
+    assert caught.value is original
+    reader = ConcreteReader(tmp_path / "run")
+    assert reader.poll() == []
+    assert reader.boundary["terminal_reason"] == "failed"
+    with _writer_lock(tmp_path / "run"):
+        pass
+
+
+def test_original_native_discovery_is_not_repeated_per_case(tmp_path, monkeypatch):
+    settings = _original_settings(tmp_path)
+    engine, runtime = tmp_path / "qemu", tmp_path / "libqasan.so"
+    engine.write_bytes(b"fake engine")
+    runtime.write_bytes(b"fake runtime")
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    for index in range(34):
+        (inputs / str(index)).write_bytes(f"normal {index}".encode())
+    monkeypatch.setattr(paths, "QASAN_QEMU_BIN", str(engine))
+    discoveries = []
+    def library():
+        discoveries.append("runtime")
+        return runtime
+    monkeypatch.setattr(paths, "qasan_library", library)
+    runner = binradar_verifier.BinRadarQemuRunner(
+        str(tmp_path), "nm", "-l @@", "0x1000")
+    environment = runner.get_env_for_exec
+    def get_environment(*args, **kwargs):
+        discoveries.append("environment")
+        return environment(*args, **kwargs)
+    monkeypatch.setattr(runner, "get_env_for_exec", get_environment)
+    initial_discoveries = []
+    observed = []
+    def observe(*args, **kwargs):
+        if not observed:
+            initial_discoveries.extend(discoveries)
+        assert discoveries == initial_discoveries
+        observed.append(True)
+        return _probe("crash")
+    monkeypatch.setattr(runner, "_original_probe", observe)
+    monkeypatch.setattr(binradar_verifier.BinRadarQemuRunner, "from_env",
+                        staticmethod(lambda *args: runner))
+    run = tmp_path / "run"
+    run.mkdir()
+    minimizer = binradar_minimizer.BinRadarMinimizer(
+        str(tmp_path), str(run), _probe(), [str(inputs)], settings,
+        baseline=binradar_config.ConcreteBaseline.ORIGINAL)
+    validations = []
+    validate = minimizer._check_original_identity
+    def check_identity(*args, **kwargs):
+        validations.append(kwargs.get("final", False))
+        return validate(*args, **kwargs)
+    monkeypatch.setattr(minimizer, "_check_original_identity", check_identity)
+    assert not minimizer.run_testcases()
+    assert len(observed) == 35
+    assert len(validations) < len(observed)
+    assert validations.count(True) == 1
+    assert discoveries == initial_discoveries
+    assert discoveries.count("environment") == 1
 
 
 @pytest.mark.parametrize("config", [

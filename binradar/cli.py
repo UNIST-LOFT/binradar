@@ -840,7 +840,17 @@ class BinRadarExecutor:
         if os.path.islink(outdir):
             os.unlink(outdir)
         elif os.path.isdir(outdir):
-            shutil.rmtree(outdir)
+            # Preserve the lock inode while replacing an inactive run. Removing
+            # the directory first would let a second writer bypass its lock.
+            from .concrete_stream import _writer_lock
+            with _writer_lock(Path(outdir)):
+                for entry in Path(outdir).iterdir():
+                    if entry.name == ".concrete-writer.lock":
+                        continue
+                    if entry.is_dir() and not entry.is_symlink():
+                        shutil.rmtree(entry)
+                    else:
+                        entry.unlink()
         elif os.path.lexists(outdir):
             raise ValueError("--output must be a directory, not a regular file or other entry")
         os.makedirs(outdir, exist_ok=True)
@@ -1526,11 +1536,18 @@ class BinRadarExecutor:
                 raise ValueError("--generate-concrete does not execute patch verification")
             verifier_binary = self.artifacts.select_verifier(
                 self.filter_result).path
+        environment = self._worker_environment()
+        if self.generate_concrete:
+            environment["BINRADAR_CONCRETE_STARTED_AT"] = str(
+                getattr(self, "_concrete_started_at", time.time()))
+            planning_started_at = getattr(self, "_concrete_planning_started_at", None)
+            if planning_started_at is not None:
+                environment["BINRADAR_CONCRETE_PLANNING_STARTED_AT"] = str(planning_started_at)
         return binradar_pipeline.ConcreteWorkerFactory.create(
             workdir=self.workdir,
             run_dir=self.run_dir,
             probe_result=self.probe_result,
-            config=self._worker_environment(),
+            config=environment,
             fuzzer_outdir=self.fuzzer_outdir(),
             patches=self.filter_result,
             verifier_binary=verifier_binary,
@@ -1553,7 +1570,8 @@ class BinRadarExecutor:
         timed_out = minimizer.run_testcases(
             producer_threads=producer_threads,
             producer_exc_queue=producer_exc_queue,
-            timeout=self.remaining_concrete_timeout(deadline))
+            timeout=self.remaining_concrete_timeout(deadline),
+            writer_lock=getattr(self, "_concrete_writer_lock", None))
         if timed_out:
             self._record_wall_time_reached(["minimizer"])
         self.save_progress(f"[minimizer] [done] [prefix {self.run_prefix}] [id {self.run_id}]")
@@ -2229,23 +2247,64 @@ class BinRadarExecutor:
                     f"[id {self.run_id}]")
         self.done()
 
+    @contextmanager
+    def _concrete_producer(self):
+        if not self.generate_concrete:
+            yield
+            return
+        from .concrete_stream import PRODUCER_STATUS, _atomic_json, _writer_lock
+        # Hold one stable lock across PROBE, producer startup and collection.
+        # The minimizer borrows it rather than acquiring a second flock.
+        with _writer_lock(Path(self.run_dir)) as lock:
+            self._concrete_writer_lock = lock
+            self._concrete_started_at = time.time()
+            self._concrete_planning_started_at = None
+            status_path = Path(self.run_dir) / PRODUCER_STATUS
+
+            def publish(state, reason=None):
+                _atomic_json(status_path, {
+                    "schema_version": 1, "state": state,
+                    "started_at": self._concrete_started_at, "reason": reason})
+
+            try:
+                publish("starting")
+                yield publish
+                publish("done")
+            except BaseException as error:
+                state = ("cancelled" if isinstance(error, (
+                    KeyboardInterrupt, SystemExit, binradar_minimizer._MinimizerCancelled))
+                         else "failed")
+                try:
+                    publish(state, f"{type(error).__name__}: {error}")
+                except BaseException as cleanup_error:
+                    logger.warning(f"Concrete producer status: {cleanup_error}")
+                raise
+            finally:
+                self._concrete_writer_lock = None
+
     def run_generate_concrete(self, run_prefix: str = "run", *,
                               sequential: bool = False) -> None:
         """Generate an original-only corpus without making patch verdicts."""
         if not self.generate_concrete:
             raise ValueError("Concrete generation requires original-only configuration")
         self.set_run_dir(run_prefix=run_prefix)
+        with self._concrete_producer() as publish:
+            self._generate_concrete(sequential, publish)
+
+    def _generate_concrete(self, sequential, publish) -> None:
         logger.set_file(os.path.join(self.run_dir, "binradar.log"))
         self.write_run_settings(
             "generate-concrete-sequential" if sequential else "generate-concrete")
         self.save_progress(
             f"[generate-concrete] [start] [prefix {self.run_prefix}] [id {self.run_id}]")
         self.run_probe()
+        publish("collecting")
         self.prepare_fuzzer_output()
         producers = self._concrete_producers()
         if sequential:
             for producer in producers:
                 self._run_optional_phase(producer.name, producer.target)
+            self._concrete_planning_started_at = time.time()
             self.run_minimizer()
         else:
             binradar_pipeline.PipelineCoordinator(
@@ -2334,6 +2393,10 @@ class BinRadarExecutor:
             self.run_prefix = run_prefix
             self.run_dir = os.path.join(self.outdir, f"{run_prefix}-{self.run_id:05d}")
             os.makedirs(self.run_dir, exist_ok=True)
+        with self._concrete_producer():
+            self._run_selected_phase(phase)
+
+    def _run_selected_phase(self, phase: BinRadarPhase) -> None:
         logger.set_file(os.path.join(self.run_dir, "binradar.log"))
         phase_name = phase.name.lower().replace("_", "-")
         mode = ("generate-binradar-" if self.generate_binradar else

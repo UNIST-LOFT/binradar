@@ -272,80 +272,12 @@ def _concrete_rows(run: Path, location: int, *, check_inputs: bool) -> tuple[lis
     retained corpora; a missing marker may mean an interrupted append, so its
     rows cannot establish the corpus. The marker kind is part of the identity.
     """
-    from binradar import binradar_verifier
-    import sbsv
+    from .concrete_stream import ConcreteError, completed_rows
 
-    path = run / "minimizer.sbsv"
-    if path.is_symlink() or not path.is_file():
-        raise SelectionError(f"concrete run has no minimizer manifest: {path}")
-    parser = sbsv.parser()
-    parser.add_schema("[testcase] [original-result] [id: int] [file: str] [input-sha256: str] "
-                      + binradar_verifier.PROBE_RESULT_SCHEMA_V4.removeprefix("[probe-info] ")
-                      + " [time: int]")
-    rows, seen, terminal = [], set(), None
-    with path.open() as stream:
-        header = stream.readline()
-        if header != "[minimizer] [baseline] [version 1] [baseline original]\n":
-            raise SelectionError("concrete run is not an original-only baseline v1")
-        for line in stream:
-            if not line.endswith("\n"):
-                raise SelectionError("incomplete concrete manifest row")
-            if "[minimizer] [done]" in line:
-                terminal = "done"
-            elif "[minimizer] [stopped] [reason wall-time-reached]" in line:
-                terminal = "wall-time-reached"
-            elif "[original-result" in line:
-                if terminal is not None:
-                    raise SelectionError("concrete result follows terminal marker")
-                try:
-                    row = parser.parse_line_detached(line)
-                except (ValueError, TypeError, KeyError) as error:
-                    raise SelectionError("malformed concrete original-result row") from error
-                if row is None:
-                    raise SelectionError("malformed concrete original-result row")
-                data = dict(row.data)
-                if data.get("version") != binradar_verifier.CURRENT_PROBE_RESULT_VERSION:
-                    raise SelectionError("unsupported concrete original-result version")
-                if data.get("concrete-oracle") != binradar_verifier.CONCRETE_ORACLE:
-                    raise SelectionError("concrete result has an unknown oracle")
-                case_id, filename = data.pop("id", None), data.pop("file", None)
-                expected = data.pop("input-sha256", None)
-                if type(case_id) is not int or case_id < 0 or case_id in seen:
-                    raise SelectionError("invalid or duplicate concrete case id")
-                if (not isinstance(filename, str) or Path(filename).name != filename
-                        or not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected)):
-                    raise SelectionError("invalid concrete input identity")
-                if data.get("patch-loc") != location or type(data.get("patch-hit")) is not int or data["patch-hit"] <= 0:
-                    raise SelectionError("concrete result belongs to another site or has no hit")
-                if data.get("exit") not in ("crash", "ok"):
-                    raise SelectionError("concrete result has an unknown exit outcome")
-                if data.get("exit") == "crash":
-                    if (data.get("concrete-fault-valid") is not True
-                            or type(data.get("fault-addr")) is not int or data["fault-addr"] <= 0
-                            or data.get("concrete-fault-source") not in ("native", "relocated")
-                            or type(data.get("raw-fault-addr")) is not int
-                            or not 0 <= data["raw-fault-addr"] <= 0xffffffffffffffff
-                            or (data["concrete-fault-source"] == "native"
-                                and data["raw-fault-addr"] != data["fault-addr"])):
-                        raise SelectionError("concrete crash lacks a proved fault identity")
-                elif data.get("concrete-fault-valid") is not False or data.get("fault-addr") != 0:
-                    raise SelectionError("concrete normal result has a fault identity")
-                # The producer may legitimately retain a crash at another site;
-                # setup filter admits that shape too. Only the exact original
-                # fault is a target crash/repair obligation.
-                source = run / "minimized" / filename
-                if source.is_symlink() or not source.is_file():
-                    raise SelectionError(f"concrete input is missing: {source}")
-                if check_inputs and _sha256(source) != expected:
-                    raise SelectionError(f"concrete input identity changed: {source}")
-                seen.add(case_id)
-                rows.append({"id": case_id, "path": source, "sha256": expected,
-                             "original": data})
-    if terminal is None:
-        raise SelectionError("concrete run lacks a completed minimizer marker")
-    if not rows:
-        raise SelectionError("concrete run has no admitted original-site cases")
-    return rows, terminal
+    try:
+        return completed_rows(run, location, check_inputs=check_inputs)
+    except ConcreteError as error:
+        raise SelectionError(str(error)) from error
 
 
 def _observation_budget(run: Path) -> float:
@@ -400,16 +332,12 @@ def _execution_identity(run: Path) -> dict:
     path = run / "original-identity.json"
     if path.is_symlink() or not path.is_file():
         raise SelectionError("concrete run lacks producer original-identity.json; regenerate original-only evidence")
-    identity = _read_json(path)
-    invocation, poc = identity.get("invocation"), identity.get("poc")
-    if (identity.get("schema_version") != 1 or identity.get("kind") != "original-only-minimizer"
-            or not isinstance(invocation, list) or any(not isinstance(arg, str) for arg in invocation)
-            or not isinstance(poc, dict) or not isinstance(poc.get("path"), str)
-            or not re.fullmatch(r"[0-9a-f]{64}", str(poc.get("sha256", "")))
-            or not re.fullmatch(r"[0-9a-f]{64}", str(identity.get("original_sha256", "")))):
-        raise SelectionError("invalid producer original-only execution identity")
-    _parse_hex(identity.get("patch_location"))
-    return identity
+    from .concrete_stream import ConcreteError, execution_identity
+
+    try:
+        return execution_identity(run)
+    except ConcreteError as error:
+        raise SelectionError(str(error)) from error
 
 
 def _match_execution_identity(identity: dict, metadata: dict) -> None:

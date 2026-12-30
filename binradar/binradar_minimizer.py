@@ -17,13 +17,16 @@ import fcntl
 
 from typing import List, Dict, Set, Tuple, Optional, Sequence
 
-from . import binradar_utils
+from . import binradar_utils, logger
 from . import binradar_verifier
 from . import binradar_config
 from .binradar_feedback_capture import CaptureJournal
 from .binradar_input_features import BaselineFeatureCollector
 from .binradar_input_schedule import InputScore, NoveltyScorer
 from .native_exec import safe_input_suffix
+from .concrete_stream import (
+    ConcreteError, ConcreteWriter, _validate_original_observation, _writer_lock,
+)
 
 
 class TestcaseInfo:
@@ -60,7 +63,7 @@ class BinRadarMinimizer:
     probe_result: binradar_verifier.BinRadarProbeResult
     minimized_dir: str
     testcases_dirs: List[str]
-    files: Dict[str, Tuple[int, int, int, int]]
+    files: Dict[str, Tuple[int, int, int, int, int]]
     seen_hashes: Set[str]
     pending: List[TestcaseInfo]
     min_file_age: float
@@ -90,9 +93,6 @@ class BinRadarMinimizer:
         self.work_dir = work_dir
         self.run_dir = run_dir
         self.minimized_dir = os.path.join(run_dir, "minimized")
-        if os.path.exists(self.minimized_dir):
-            shutil.rmtree(self.minimized_dir)
-        os.makedirs(self.minimized_dir, exist_ok=True)
         self.testcases_dirs = testcases_dirs
         self.files = {}
         self.seen_hashes = set()
@@ -112,15 +112,25 @@ class BinRadarMinimizer:
             self.representative_hash = representative.hash
             self._enqueue(representative)
         self.start_time = time.time()
+        self._concrete_stream = None
+        self.concrete_started_at = float(config.get("BINRADAR_CONCRETE_STARTED_AT", self.start_time))
+        self.planning_started_at = float(config.get(
+            "BINRADAR_CONCRETE_PLANNING_STARTED_AT", self.concrete_started_at))
         self.log_file = os.path.join(run_dir, "minimizer.sbsv")
-        with open(self.log_file, "a+", encoding="utf-8") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
-            f.seek(0)
-            f.truncate()
+        # Original evidence is replaced only inside the run's ownership scope.
+        # A constructed worker owns no FD and cannot erase an active producer.
+        if self.baseline is not binradar_config.ConcreteBaseline.ORIGINAL:
+            self._prepare_outputs()
+
+    def _prepare_outputs(self) -> None:
+        if os.path.exists(self.minimized_dir):
+            shutil.rmtree(self.minimized_dir)
+        os.makedirs(self.minimized_dir, exist_ok=True)
+        if self.baseline is binradar_config.ConcreteBaseline.ORIGINAL:
+            (Path(self.run_dir) / "concrete-watermark.json").unlink(missing_ok=True)
+        with open(self.log_file, "w", encoding="utf-8") as stream:
             if self.baseline is binradar_config.ConcreteBaseline.ORIGINAL:
-                f.write("[minimizer] [baseline] [version 1] [baseline original]\n")
-            f.flush()
-            fcntl.flock(f, fcntl.LOCK_UN)
+                stream.write("[minimizer] [baseline] [version 1] [baseline original]\n")
 
     def log(self, msg: str):
         elapsed = int((time.time() - self.start_time) * 1000)
@@ -131,6 +141,8 @@ class BinRadarMinimizer:
             f.write(line)
             f.flush()
             fcntl.flock(f, fcntl.LOCK_UN)
+        if self._concrete_stream is not None and self._concrete_stream.terminal_reason is None:
+            self._concrete_stream.append(line.encode("utf-8"))
 
     def load_testcases(self):
         """One-shot discovery: scan every testcase dir once (standalone runs
@@ -179,8 +191,8 @@ class BinRadarMinimizer:
             heapq.heappush(self.pending, testcase)
 
     @staticmethod
-    def _file_version(stat: os.stat_result) -> Tuple[int, int, int, int]:
-        return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    def _file_version(stat: os.stat_result) -> Tuple[int, int, int, int, int]:
+        return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
     def run_testcases(self,
                       producer_threads: Optional[List[threading.Thread]] = None,
@@ -188,7 +200,8 @@ class BinRadarMinimizer:
                       poll_interval: float = 0.2,
                       scan_interval: float = 1.0,
                       cancel_event: Optional[threading.Event] = None,
-                      timeout: Optional[float] = None) -> bool:
+                      timeout: Optional[float] = None, *,
+                      writer_lock=None) -> bool:
         """Run the discovered testcases and log one row per kept testcase.
 
         With ``producer_threads`` (streaming mode), testcases are discovered
@@ -205,10 +218,51 @@ class BinRadarMinimizer:
         the complete-run ``[minimizer] [done]`` marker and ``True`` is
         returned.
         """
+        with ExitStack() as ownership:
+            if self.baseline is binradar_config.ConcreteBaseline.ORIGINAL:
+                if writer_lock is None:
+                    ownership.enter_context(_writer_lock(Path(self.run_dir)))
+                self._prepare_outputs()
+            failure = None
+            try:
+                return self._run_testcases(
+                    producer_threads, producer_exc_queue, poll_interval, scan_interval,
+                    cancel_event, timeout)
+            except BaseException as error:
+                failure = error
+                stream = self._concrete_stream
+                if stream is not None and not stream.invalidated:
+                    # Validate even failed executions, but cleanup must never
+                    # replace the producer's exception or its traceback.
+                    try:
+                        self._check_original_identity(self._original_runner, final=True)
+                    except BaseException as cleanup_error:
+                        logger.warning(f"Concrete identity validation: {cleanup_error}")
+                    if not stream.invalidated:
+                        reason = ("cancelled" if isinstance(error, (
+                            _MinimizerCancelled, KeyboardInterrupt, SystemExit)) else "failed")
+                        try:
+                            stream.close(reason)
+                        except BaseException as cleanup_error:
+                            logger.warning(f"Concrete failure publication: {cleanup_error}")
+                raise
+            finally:
+                if self._concrete_stream is not None:
+                    try:
+                        self._concrete_stream._stop_publisher()
+                    except BaseException as cleanup_error:
+                        if failure is None:
+                            raise
+                        logger.warning(f"Concrete publisher cleanup: {cleanup_error}")
+
+    def _run_testcases(self, producer_threads, producer_exc_queue, poll_interval,
+                       scan_interval, cancel_event, timeout) -> bool:
         runner = binradar_verifier.BinRadarQemuRunner.from_env(self.work_dir, self.config)
         if self.baseline is binradar_config.ConcreteBaseline.ORIGINAL:
+            self._original_runner = runner
             self._record_original_identity(runner)
             if self.representative_hash != self._original_execution_identity["poc"]["sha256"]:
+                self._concrete_stream.close("failed", invalidated=True)
                 raise RuntimeError(
                     "original-only representative bytes changed before observation")
         deadline = (time.monotonic() + timeout
@@ -246,6 +300,8 @@ class BinRadarMinimizer:
                 suffix = safe_input_suffix(self.config.get("POC_INPUT"))
                 current_testcase = os.path.join(tmpdir, f".cur_input{suffix}")
                 while True:
+                    if self._concrete_stream is not None:
+                        self._concrete_stream.tick()
                     self._raise_if_cancelled(cancel_event)
                     self._raise_if_timed_out(deadline)
                     self._raise_producer_failure(producer_exc_queue)
@@ -278,6 +334,8 @@ class BinRadarMinimizer:
                 self._capture_journal.finish(binradar_utils.WALL_TIME_REACHED)
             self.log(f"[minimizer] [stopped] "
                      f"[reason {binradar_utils.WALL_TIME_REACHED}]")
+            if self._concrete_stream is not None:
+                self._concrete_stream.close("wall-time-reached")
             return True
         except _MinimizerCancelled:
             if self._capture_journal is not None:
@@ -295,6 +353,8 @@ class BinRadarMinimizer:
         if self.baseline is binradar_config.ConcreteBaseline.ORIGINAL:
             self._check_original_identity(runner, final=True)
         self.log("[minimizer] [done]")
+        if self._concrete_stream is not None:
+            self._concrete_stream.close("done")
         return False
 
     @staticmethod
@@ -370,7 +430,7 @@ class BinRadarMinimizer:
         self._original_execution_settings = (runner.binary, runner.test_cmd, runner.patch_loc,
                                              self.config["POC_INPUT"])
         self._original_execution_files = {
-            path: self._file_version(path.stat()) for path in (
+            path: self._identity_file_version(path) for path in (
                 Path(runner.original_binary()), Path(self.work_dir) / self.config["POC_INPUT"])}
         path = Path(self.run_dir) / "original-identity.json"
         temporary = path.with_suffix(".json.tmp")
@@ -381,32 +441,110 @@ class BinRadarMinimizer:
             os.replace(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
+        self._original_execution_files[path] = self._identity_file_version(path)
+        execution = None
+        # Stub runners and deliberately replaced execution methods are the
+        # controlled test seam; native runs must identify their real engine.
+        if (isinstance(runner, binradar_verifier.BinRadarQemuRunner)
+                and getattr(runner.test_with_original, "__func__", None)
+                is binradar_verifier.BinRadarQemuRunner.test_with_original):
+            from . import paths
+            from .native_exec import cached_sha256
+            engine, runtime = Path(paths.QASAN_QEMU_BIN).resolve(), paths.qasan_library().resolve()
+            for native in (engine, runtime):
+                if not native.is_file():
+                    raise RuntimeError(f"original-only concrete engine is unavailable: {native}")
+                self._original_execution_files[native] = self._identity_file_version(native)
+            environment = runner.get_env_for_exec("0", binary=runner.original_binary())
+            execution = {"schema_version": 1, "oracle": binradar_verifier.CONCRETE_ORACLE,
+                         "engine": {"path": str(engine), "sha256": cached_sha256(engine)},
+                         "runtime": {"path": str(runtime), "sha256": cached_sha256(runtime)},
+                         "settings": {"engine_path": str(engine), "runtime_path": str(runtime),
+                                      "timeout": runner.exec_timeout, "memory_mb": runner.limits.memory,
+                                      "environment": self._native_environment(environment)}}
+            self._original_native_stability = self._native_stability(runner)
+        self._original_native_execution = execution
+        self._concrete_stream = ConcreteWriter(
+            Path(self.run_dir), self._original_execution_identity,
+            started_at=self.concrete_started_at, planning_started_at=self.planning_started_at,
+            execution=execution, check_identity=lambda: self._check_original_identity(runner))
+        self._concrete_stream._start_publisher()
+
+    @staticmethod
+    def _identity_file_version(path: Path) -> tuple:
+        stat = path.stat()
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+    @staticmethod
+    def _native_environment(environment) -> dict:
+        return {key: value for key, value in environment.items()
+                if key.startswith(("AFL_", "QEMU_", "QASAN_", "ASAN_", "LD_"))}
+
+    @classmethod
+    def _native_stability(cls, runner) -> tuple:
+        from . import paths
+        # No environment copy, path resolution or runtime discovery on the
+        # publication path. Artifacts were bound once and are checked by stat.
+        return (paths.QASAN_QEMU_BIN, runner.exec_timeout, runner.limits.memory,
+                cls._native_environment(os.environ))
 
     def _check_original_identity(self, runner, *, final: bool = False) -> None:
-        if ((runner.binary, runner.test_cmd, runner.patch_loc, self.config["POC_INPUT"])
+        try:
+            changed = (
+                (runner.binary, runner.test_cmd, runner.patch_loc, self.config["POC_INPUT"])
                 != self._original_execution_settings
-                or any(path.is_symlink() or self._file_version(path.stat()) != version
+                or any(path.is_symlink() or self._identity_file_version(path) != version
                        for path, version in self._original_execution_files.items())
+                or (self._original_native_execution is not None
+                    and self._native_stability(runner) != self._original_native_stability)
                 or (final and (self._original_identity(runner) != self._original_execution_identity
                                or json.loads((Path(self.run_dir) / "original-identity.json").read_text())
-                               != self._original_execution_identity))):
+                               != self._original_execution_identity)))
+        except (OSError, ValueError, KeyError, RuntimeError):
+            changed = True
+        if changed:
+            if self._concrete_stream is not None:
+                self._concrete_stream.close("failed", invalidated=True)
             raise RuntimeError("original-only execution identity changed during minimization")
 
     def _process_original(self, runner, testcase: TestcaseInfo, id: int,
                           current_testcase: str, check) -> int:
-        self._check_original_identity(runner)
         run_res = runner.test_with_original(current_testcase, verbose=False)
-        self._check_original_identity(runner)
         check()
+        if testcase.representative and (run_res is None or not run_res.patch_hit()):
+            # Keep the legacy collector useful, but it cannot supply a stream
+            # whose first admitted case is the identity-bound representative.
+            self._concrete_stream.unavailable("missing-representative")
         if run_res is None:
             self.log(f"Failed {testcase.filename} with error.")
             return id
         if not run_res.patch_hit():
             self.log(f"[testcase] [skip] [id {id}] [file {testcase.filename}] {run_res.serialize()}")
             return id
+        try:
+            _validate_original_observation({
+                "version": run_res._probe_serialization_version,
+                "concrete-oracle": run_res.concrete_oracle,
+                "patch-loc": run_res.patch_loc, "patch-hit": run_res.patch_hit_cnt,
+                "exit": run_res.exit_info, "fault-addr": run_res.fault_addr,
+                "concrete-fault-valid": run_res.concrete_fault_valid,
+                "concrete-fault-source": run_res.concrete_fault_source,
+                "raw-fault-addr": run_res.raw_fault_addr,
+            }, int(runner.patch_loc, 16))
+        except ConcreteError as error:
+            if testcase.representative:
+                self._concrete_stream.unavailable("unusable-representative")
+            else:
+                self.log(f"[testcase] [skip] [id {id}] [file {testcase.filename}] "
+                         f"[reason unavailable-observation] [detail {error}] {run_res.serialize()}")
+                return id
+        if testcase.representative and run_res.exit_info != "crash":
+            self._concrete_stream.unavailable("unusable-representative")
         save_file = self._save_testcase(testcase, id)
         self.log(f"[testcase] [original-result] [id {id}] [file {save_file}] "
                  f"[input-sha256 {testcase.hash}] {run_res.serialize()}")
+        if self._concrete_stream.terminal_reason is None:
+            self._concrete_stream.commit(testcase.hash)
         return id + 1
 
     def _process_patched(self, runner, testcase: TestcaseInfo, id: int,

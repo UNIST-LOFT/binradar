@@ -7,6 +7,7 @@ The output is analysis evidence, not a repair verdict or runtime slot ABI.
 from __future__ import annotations
 
 import argparse
+import copy
 import gzip
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import hashlib
@@ -25,11 +26,12 @@ import zlib
 from collections.abc import Mapping
 
 import orjson
-import sbsv
 from elftools.common.exceptions import ELFError
 from elftools.elf.elffile import ELFFile
 
 from . import binradar_config, binradar_utils, binradar_verifier as verifier, paths
+from .concrete_stream import (ConcreteError, ConcreteReader, completed_rows, execution_identity,
+                              validate_execution_identity)
 from .native_exec import safe_input_suffix
 from .observation_analysis import _Reject, plan_observations, resolve_snapshot_payloads
 
@@ -152,83 +154,164 @@ def _concrete_source(run: Path) -> dict[str, str]:
     return result
 
 
-def _corpus(run: Path, digest: str, location: int) -> tuple[list[dict], list[str], str]:
-    """Read the existing original-only producer contract, not a new corpus ABI."""
-    identity_path = run / "original-identity.json"
-    if identity_path.is_symlink():
-        raise AnalysisError("symlinked concrete identity")
-    identity = json.loads(identity_path.read_text())
-    invocation = identity.get("invocation")
-    if (identity.get("schema_version") != 1
-            or identity.get("kind") != "original-only-minimizer"
-            or identity.get("original_sha256") != digest
-            or int(str(identity.get("patch_location")), 16) != location
-            or not isinstance(invocation, list)
-            or any(not isinstance(arg, str) for arg in invocation)):
+def _concrete_identity(identity: dict, digest: str, location: int) -> tuple[list[str], str]:
+    try:
+        identity = validate_execution_identity(identity)
+    except ConcreteError as error:
+        raise AnalysisError(str(error)) from error
+    if (identity["original_sha256"] != digest
+            or int(identity["patch_location"], 16) != location):
         raise AnalysisError("concrete producer artifact/site/invocation identity mismatch")
-    poc = identity.get("poc")
-    if not isinstance(poc, dict) or not isinstance(poc.get("sha256"), str):
-        raise AnalysisError("concrete producer lacks representative PoC identity")
-    manifest = run / "minimizer.sbsv"
-    if manifest.is_symlink():
-        raise AnalysisError("symlinked concrete manifest")
-    parser = sbsv.parser()
-    parser.add_schema("[testcase] [original-result] [id: int] [file: str] [input-sha256: str] "
-                      + verifier.PROBE_RESULT_SCHEMA_V4.removeprefix("[probe-info] ")
-                      + " [time: int]")
-    cases, seen, terminal = [], set(), False
-    with manifest.open() as stream:
-        if stream.readline() != "[minimizer] [baseline] [version 1] [baseline original]\n":
-            raise AnalysisError("concrete corpus is not an original-only v1 baseline")
-        for line in stream:
-            if not line.endswith("\n"):
-                raise AnalysisError("incomplete concrete manifest")
-            if "[minimizer] [done]" in line or "[minimizer] [stopped] [reason wall-time-reached]" in line:
-                terminal = True
-            elif "[original-result" in line:
-                if terminal:
-                    raise AnalysisError("concrete row follows terminal marker")
-                row = parser.parse_line_detached(line)
-                if row is None:
-                    raise AnalysisError("malformed concrete observation")
-                data = dict(row.data)
-                case_id, filename = data.get("id"), data.get("file")
-                if (type(case_id) is not int or case_id < 0 or case_id in seen
-                        or not isinstance(filename, str) or Path(filename).name != filename
-                        or filename in ("", ".", "..")
-                        or data.get("version") != verifier.CURRENT_PROBE_RESULT_VERSION
-                        or data.get("concrete-oracle") != verifier.CONCRETE_ORACLE
-                        or data.get("patch-loc") != location
-                        or type(data.get("patch-hit")) is not int or data["patch-hit"] <= 0):
-                    raise AnalysisError("invalid concrete observation identity")
-                source = run / "minimized" / filename
-                if source.is_symlink() or not source.is_file() or _sha256(source) != data.get("input-sha256"):
-                    raise AnalysisError("concrete input identity changed")
-                fault = None
-                if data.get("exit") == "crash":
-                    fault = verifier.concrete_fault_addr_from_row(data)
-                    if not fault:
-                        raise AnalysisError("concrete crash lacks current QASAN fault identity")
-                    outcome = "crash"
-                elif (data.get("exit") == "ok" and data.get("concrete-fault-valid") is False
-                      and data.get("fault-addr") == 0):
-                    outcome = "normal"
-                else:
-                    raise AnalysisError("unknown concrete outcome")
-                seen.add(case_id)
-                cases.append({"case_id": f"corpus:{case_id}", "path": source,
-                              "sha256": data["input-sha256"], "outcome": outcome, "fault": fault,
-                              "representative": data["input-sha256"] == poc["sha256"]})
-    if not terminal:
-        raise AnalysisError("concrete corpus lacks completed minimizer marker")
-    faults = {case["fault"] for case in cases if case["representative"]}
-    if len(faults) != 1 or None in faults:
+    return identity["invocation"], safe_input_suffix(identity["poc"]["path"])
+
+
+class _PlanningCorpus:
+    """Classify newly admitted inputs once; repeated bytes never inflate counts."""
+
+    def __init__(self, identity: dict):
+        self.poc_sha256 = identity["poc"]["sha256"]
+        self.cases: list[dict] = []
+        self.seen: dict[str, dict] = {}
+        self.target: int | None = None
+        self.targets = self.normals = 0
+
+    def admit(self, rows: list[dict]) -> None:
+        for row in rows:
+            original = row["original"]
+            fault = None
+            if original.get("exit") == "crash":
+                fault = verifier.concrete_fault_addr_from_row(original)
+                if not fault:
+                    raise AnalysisError("concrete crash lacks current QASAN fault identity")
+                outcome = "crash"
+            elif (original.get("exit") == "ok" and original.get("concrete-fault-valid") is False
+                  and original.get("fault-addr") == 0):
+                outcome = "normal"
+            else:
+                raise AnalysisError("unknown concrete outcome")
+            representative = row["sha256"] == self.poc_sha256
+            if representative:
+                if fault is None or self.target is not None and self.target != fault:
+                    raise AnalysisError("representative PoC lacks a consistent concrete target crash")
+                if self.target is None:
+                    self.target = fault
+                    for case in self.cases:
+                        if case["fault"] is not None:
+                            case["outcome"] = "target_crash" if case["fault"] == fault else "other_crash"
+                    self.targets = sum(case["outcome"] == "target_crash" for case in self.cases)
+            previous = self.seen.get(row["sha256"])
+            if previous is not None:
+                if previous["fault"] != fault or (previous["outcome"] == "normal") != (outcome == "normal"):
+                    raise AnalysisError("conflicting concrete outcomes for identical input")
+                continue
+            if fault is not None and self.target is not None:
+                outcome = "target_crash" if fault == self.target else "other_crash"
+            case = {"case_id": f"corpus:{row['id']}", "path": row["path"], "sha256": row["sha256"],
+                    "outcome": outcome, "fault": fault, "representative": representative}
+            self.seen[row["sha256"]] = case
+            self.cases.append(case)
+            self.targets += outcome == "target_crash"
+            self.normals += outcome == "normal"
+
+
+def _corpus(run: Path, digest: str, location: int) -> tuple[list[dict], list[str], str]:
+    """Keep completed legacy admission strict while sharing the row reader."""
+    try:
+        identity = execution_identity(run)
+        invocation, suffix = _concrete_identity(identity, digest, location)
+        rows, _ = completed_rows(run, location, check_inputs=True)
+    except ConcreteError as error:
+        raise AnalysisError(str(error)) from error
+    corpus = _PlanningCorpus(identity)
+    corpus.admit(rows)
+    if corpus.target is None:
         raise AnalysisError("representative PoC lacks a consistent concrete target crash")
-    target = faults.pop()
-    for case in cases:
-        if case["outcome"] == "crash":
-            case["outcome"] = "target_crash" if case["fault"] == target else "other_crash"
-    return cases, invocation, safe_input_suffix(poc.get("path"))
+    return corpus.cases, invocation, suffix
+
+
+def _sample_cases(cases: list[dict]) -> tuple[list[list[dict]], list[dict]]:
+    groups = [sorted((case for case in cases if case["outcome"] == outcome),
+                     key=lambda case: (not case.get("representative"), int(case["case_id"].split(":")[1])))[:32]
+              for outcome in ("target_crash", "normal")]
+    selected = [group[index] for index in range(max(map(len, groups)))
+                for group in groups if index < len(group)]
+    return groups, selected
+
+
+def _wait_for_snapshot(args, plan: dict, started: float) -> tuple[ConcreteReader, dict] | None:
+    """Pin exactly one committed prefix; waiting does not spend analyzer time."""
+    reader = ConcreteReader(args.concrete_run.absolute())
+    digest = _sha256(args.binary)
+    waiting = plan["planning_wait"] = {
+        "status": "waiting", "timeout_seconds": args.wait_timeout,
+        "target_threshold": 8, "normal_threshold": 8, "trigger_seconds": 300,
+        "subject_timeout_seconds": args.subject_timeout}
+    deadline = started + args.wait_timeout
+    if args.subject_timeout is not None:
+        deadline = min(deadline, started + args.subject_timeout)
+    corpus = None
+    concrete_start = None
+    while True:
+        # Do not ingest a newly due prefix after either waiting deadline.
+        if time.monotonic() < deadline:
+            try:
+                rows = reader.poll()
+            except ConcreteError as error:
+                waiting.update(status="failed", elapsed_seconds=time.monotonic() - started,
+                               targets=corpus.targets if corpus is not None else 0,
+                               normals=corpus.normals if corpus is not None else 0)
+                plan["diagnostics"].append({"code": "concrete_producer_failed", "phase": "planning_wait",
+                                             "detail": str(error)})
+                raise
+            if reader.identity is not None and corpus is None:
+                invocation, suffix = _concrete_identity(reader.identity, digest, args.patch_location)
+                if args.test_cmd is not None and shlex.split(args.test_cmd) != invocation:
+                    raise AnalysisError("command disagrees with concrete producer invocation")
+                corpus = _PlanningCorpus(reader.identity)
+            if corpus is not None:
+                corpus.admit(rows)
+        now = time.monotonic()
+        if concrete_start is None and reader.boundary is not None:
+            # Convert the producer's wall-clock start once. Later clock changes
+            # must neither postpone the timer nor make it fire prematurely.
+            concrete_start = now - reader.elapsed
+        elapsed = max(0.0, now - concrete_start) if concrete_start is not None else 0.0
+        targets, normals = (corpus.targets, corpus.normals) if corpus is not None else (0, 0)
+        waiting.update(elapsed_seconds=now - started, concrete_elapsed_seconds=elapsed,
+                       targets=targets, normals=normals)
+        expired = now >= deadline
+        due = targets >= 8 and normals >= 8 or elapsed >= 300 or reader.closed
+        if not expired and corpus is not None and corpus.target is not None and due:
+            waiting.update(status="ready", trigger="counts" if targets >= 8 and normals >= 8
+                           else "closed" if reader.closed else "timer")
+            groups, selected = _sample_cases(corpus.cases)
+            snapshot = {"identity": copy.deepcopy(reader.identity), "boundary": copy.deepcopy(reader.boundary),
+                        "available_ids": [case["case_id"] for case in corpus.cases],
+                        "sampled_ids": [case["case_id"] for case in selected], "usable_ids": []}
+            plan["concrete_snapshot"] = snapshot
+            plan["concrete_source"] = {**copy.deepcopy(reader.boundary), "kind": "committed-prefix"}
+            return reader, {"cases": corpus.cases, "groups": groups, "selected": selected,
+                            "invocation": invocation, "suffix": suffix,
+                            "digest": digest, "identity": snapshot["identity"]}
+        if expired or reader.closed:
+            waiting["status"] = "timeout" if expired else "missing_target"
+            status = "planning_wait_timeout" if corpus is not None and corpus.target is not None else "missing_target_crash"
+            plan["analysis_status"] = status
+            plan["collection"]["status"] = "not_started"
+            plan["diagnostics"].append({"code": status, "phase": "planning_wait",
+                                         "reason": "wait_timeout" if expired else "concrete_closed"})
+            if corpus is not None:
+                plan["concrete_snapshot"] = {
+                    "identity": copy.deepcopy(reader.identity), "boundary": copy.deepcopy(reader.boundary),
+                    "available_ids": [case["case_id"] for case in corpus.cases],
+                    "sampled_ids": [], "usable_ids": []}
+            return None
+        # Poll both commits and time: a quiet producer must still hit the timer.
+        delay = min(1.0, deadline - time.monotonic())
+        if elapsed < 300:
+            delay = min(delay, 300 - elapsed)
+        if delay > 0:
+            time.sleep(delay)
 
 
 _ENV_BLOCKED_PREFIXES = (
@@ -827,9 +910,17 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
             raise AnalysisError("patch/fault reference must belong to original main executable text")
     if args.concrete_run:
         concrete_run = args.concrete_run.absolute()
-        source_identity = _concrete_source(concrete_run)
-        plan["concrete_source"] = source_identity
-        cases, invocation, input_suffix = _corpus(concrete_run, digest, args.patch_location)
+        if args.stream:
+            snapshot = args._stream_snapshot
+            if digest != snapshot["digest"]:
+                raise AnalysisError("original artifact changed while waiting for planning snapshot")
+            _concrete_identity(snapshot["identity"], digest, args.patch_location)
+            cases, invocation, input_suffix = snapshot["cases"], snapshot["invocation"], snapshot["suffix"]
+            source_identity = plan["concrete_source"]
+        else:
+            source_identity = _concrete_source(concrete_run)
+            plan["concrete_source"] = source_identity
+            cases, invocation, input_suffix = _corpus(concrete_run, digest, args.patch_location)
         if args.test_cmd is not None and shlex.split(args.test_cmd) != invocation:
             raise AnalysisError("command disagrees with concrete producer invocation")
     else:
@@ -839,13 +930,20 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                  for outcome, inputs in (("target_crash", args.crash_input), ("normal", args.normal_input))
                  for index, path in enumerate(inputs)]
     plan["invocation"] = invocation
+    # Stream membership was sealed at the trigger, before preparation began.
     # Alternate outcomes so a slow target tail cannot starve every normal case.
-    groups = [sorted((case for case in cases if case["outcome"] == outcome),
-                     key=lambda case: (not case.get("representative"), int(case["case_id"].split(":")[1])))[:32]
-              for outcome in ("target_crash", "normal")]
-    selected = [group[index] for index in range(max(map(len, groups)))
-                for group in groups if index < len(group)]
-    counts = plan["corpus_counts"] = {"available": len(cases), "selected": len(selected), "completed": 0}
+    groups, selected = ((snapshot["groups"], snapshot["selected"]) if args.stream
+                        else _sample_cases(cases))
+    inventory = plan["corpus_inventory"] = {
+        "available_ids": [case["case_id"] for case in cases],
+        "sampled_ids": [case["case_id"] for case in selected], "usable_ids": []}
+    if args.stream:
+        plan["concrete_snapshot"].update(inventory)
+    counts = plan["corpus_counts"] = {
+        "available": len(cases), "selected": len(selected), "completed": 0,
+        "available_by_outcome": {outcome: sum(case["outcome"] == outcome for case in cases)
+                                 for outcome in ("target_crash", "normal", "other_crash")},
+        "sampled_by_outcome": {outcome: len(group) for outcome, group in zip(("target_crash", "normal"), groups)}}
     states = plan["collection"]["cases"] = [
         {"case_id": case["case_id"], "outcome": case["outcome"], "status": "pending", "attempts": []}
         for case in selected]
@@ -1141,7 +1239,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                 plan["diagnostics"].append({"code": "native_reference_unavailable", **probe})
                 if _sha256(original) != digest:
                     raise AnalysisError("original artifact changed during analysis")
-                if args.concrete_run and _concrete_source(concrete_run) != source_identity:
+                if args.concrete_run and not args.stream and _concrete_source(concrete_run) != source_identity:
                     raise AnalysisError("concrete producer changed during observation planning")
                 return
             reference = probed[1]["pc"]
@@ -1540,7 +1638,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
     budget.phase = "identity"
     if _sha256(original) != digest:
         raise AnalysisError("original artifact changed during analysis")
-    if args.concrete_run and _concrete_source(concrete_run) != source_identity:
+    if args.concrete_run and not args.stream and _concrete_source(concrete_run) != source_identity:
         raise AnalysisError("concrete producer changed during observation planning")
     budget.phase = "analysis"
     if not any(run["outcome"] == "target_crash" for run in runs):
@@ -1597,14 +1695,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--patch-location", type=_address, required=True, help="original ELF hexadecimal PC")
     parser.add_argument("--fault-reference", type=_address, required=True,
                         help="supplied/QASAN main-image fault PC; representative replay freezes native identity")
-    parser.add_argument("--concrete-run", type=Path, help="completed br-gen-con original-only run")
+    parser.add_argument("--concrete-run", type=Path, help="br-gen-con original-only run (completed unless --stream)")
+    parser.add_argument("--stream", action="store_true",
+                        help="wait for one committed planning snapshot without waiting for producer completion")
+    parser.add_argument("--wait-timeout", type=float,
+                        help="stream wait ceiling in seconds, separate from --timeout (default: 7200)")
+    parser.add_argument("--subject-timeout", type=float,
+                        help="remaining subject seconds at entry; stream analysis gets at most 25%% of what remains")
     parser.add_argument("--crash-input", type=Path, action="append", default=[])
     parser.add_argument("--normal-input", type=Path, action="append", default=[])
     parser.add_argument("--test-cmd", help="shell-quoted argv, not a shell command; @@ substitutes the input")
     parser.add_argument("--output-dir", type=Path, default=Path("observation-analysis"), help="new private output directory")
     parser.add_argument("--timeout", type=float, default=1800,
-                        help="total planning wall-time budget in seconds (default: 1800; maximum: 3600); "
-                             "collection reserves min(60, timeout/4) seconds for analysis")
+                        help="planning wall-time budget in seconds (default: 1800; maximum: 3600); "
+                             "collection reserves "
+                             "min(60, timeout/4) seconds for analysis")
     parser.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1),
                         help="parallel replay workers (default: up to 4 CPUs)")
     parser.add_argument("--require-stability", action="store_true",
@@ -1623,6 +1728,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-decompressed-trace-bytes", type=int)
     parser.add_argument("--max-slots", type=int, default=64)
     args = parser.parse_args(argv)
+    started = time.monotonic()
+    if args.stream and not args.concrete_run:
+        parser.error("--stream requires --concrete-run")
+    if not args.stream and (args.subject_timeout is not None or args.wait_timeout is not None):
+        parser.error("--wait-timeout and --subject-timeout require --stream")
+    if args.wait_timeout is None:
+        args.wait_timeout = 7200
+    if (not math.isfinite(args.wait_timeout) or args.wait_timeout <= 0
+            or args.subject_timeout is not None
+            and (not math.isfinite(args.subject_timeout) or args.subject_timeout <= 0)):
+        parser.error("invalid streaming wait/subject budget")
     if args.concrete_run and (args.crash_input or args.normal_input):
         parser.error("use a concrete run or explicit inputs, not both")
     if not args.concrete_run and not args.crash_input:
@@ -1691,9 +1807,29 @@ def main(argv: list[str] | None = None) -> int:
                               first_pass_seconds=args.case_timeout if args.case_timeout is not None else _FIRST_PASS_SECONDS,
                               require_stability=args.require_stability,
                               retry_pass_seconds=_RETRY_PASS_SECONDS if args.require_stability and args.case_timeout is None else None)
+    reader = None
+    analysis_started = None
     try:
-        with budget:
-            _collect(args, output, plan, budget)
+        ready = True
+        if args.stream:
+            pinned = _wait_for_snapshot(args, plan, started)
+            ready = pinned is not None
+            if ready:
+                reader, args._stream_snapshot = pinned
+                seconds = args.timeout
+                if args.subject_timeout is not None:
+                    remaining = args.subject_timeout - (time.monotonic() - started)
+                    if remaining <= 0:
+                        raise PlanningTimeout("subject budget exhausted while waiting for planning snapshot")
+                    seconds = min(seconds, remaining / 4)
+                budget = _Budget(seconds)
+                plan["collection"].update(timeout_seconds=seconds,
+                                          analysis_reserve_seconds=budget.analysis_reserve,
+                                          budget_seconds=seconds - budget.analysis_reserve)
+        if ready:
+            analysis_started = time.monotonic()
+            with budget:
+                _collect(args, output, plan, budget)
     except (PlanningTimeout, subprocess.TimeoutExpired) as error:
         plan["collection"]["status"] = "total_budget_exhausted"
         if budget.phase == "analysis" and plan["analysis_status"] in ("ok", "no_additional_separating_slot"):
@@ -1708,6 +1844,17 @@ def main(argv: list[str] | None = None) -> int:
         plan.update(analysis_status="execution_error", unobservable_reason=None,
                     alloc_hooks=[], slots=[], cooccurrence_groups=[])
         plan["diagnostics"].append({"reason": type(error).__name__, "detail": str(error)})
+    if reader is not None:
+        try:
+            # Appends are allowed; identity replacement/invalidation is not.
+            # Validate continuity without ingesting or hashing any later input.
+            reader.stream_metadata()
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            failed = True
+            plan["collection"]["status"] = "failed"
+            plan.update(analysis_status="execution_error", unobservable_reason=None,
+                        alloc_hooks=[], slots=[], cooccurrence_groups=[])
+            plan["diagnostics"].append({"code": "concrete_source_invalidated", "detail": str(error)})
     for state in plan["collection"]["cases"]:
         if state["status"] in ("running", "pending"):
             reason = ("execution_error" if failed else "collection_budget_exhausted"
@@ -1719,7 +1866,29 @@ def main(argv: list[str] | None = None) -> int:
                     attempt.update(status="interrupted", reason=reason)
     if _collection_partial(plan["collection"]):
         plan.update(analysis_completeness="partial", discovery_complete=False)
-    plan["collection"]["elapsed_seconds"] = time.monotonic() - (budget.expires - budget.seconds)
+    usable = [state["case_id"] for state in plan["collection"]["cases"]
+              if not failed and state["status"] in ("complete", "partial")]
+    if "corpus_inventory" in plan:
+        plan["corpus_inventory"]["usable_ids"] = usable
+        plan["corpus_counts"]["usable_by_outcome"] = {
+            outcome: sum(state["case_id"] in usable and state["outcome"] == outcome
+                         for state in plan["collection"]["cases"])
+            for outcome in ("target_crash", "normal")}
+    if "concrete_snapshot" in plan:
+        plan["concrete_snapshot"]["usable_ids"] = usable
+        plan["concrete_snapshot"]["target_reproduced_at_site"] = (
+            plan["native_fault_reference"] is not None
+            and any(state["case_id"] in usable and state["outcome"] == "target_crash"
+                    for state in plan["collection"]["cases"]))
+        plan["concrete_snapshot"]["target_only"] = (
+            plan["planning_wait"]["status"] == "ready"
+            and plan["planning_wait"]["targets"] > 0
+            and bool(plan["concrete_snapshot"]["sampled_ids"])
+            and plan["planning_wait"]["normals"] == 0)
+    plan["collection"]["elapsed_seconds"] = (time.monotonic() - analysis_started
+                                                if analysis_started is not None else 0.0)
+    if args.stream:
+        plan["elapsed_seconds"] = time.monotonic() - started
     if "analysis_started_seconds" in plan["collection"]:
         plan["collection"]["analysis_elapsed_seconds"] = (plan["collection"]["elapsed_seconds"]
                                                         - plan["collection"]["analysis_started_seconds"])

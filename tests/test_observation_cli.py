@@ -338,8 +338,9 @@ def test_incomplete_trace_cannot_be_normal(tmp_path):
 
 def test_changed_corpus_artifact_is_rejected_before_execution(tmp_path):
     (tmp_path / "original-identity.json").write_text(json.dumps({
-        "schema_version": 1, "kind": "original-only-minimizer", "original_sha256": "a" * 64,
-        "patch_location": "0x401000", "invocation": ["@@"]}))
+        "schema_version": 1, "kind": "original-only-minimizer", "binary": "fixture",
+        "original_sha256": "a" * 64, "patch_location": "0x401000", "invocation": ["@@"],
+        "poc": {"path": "representative", "sha256": "c" * 64}}))
     with pytest.raises(AnalysisError, match="identity mismatch"):
         _corpus(tmp_path, "b" * 64, 0x401000)
 
@@ -350,9 +351,10 @@ def test_current_concrete_corpus_preserves_outcomes_and_input_identity(tmp_path)
 
     minimized = tmp_path / "minimized"
     minimized.mkdir()
-    identity = {"schema_version": 1, "kind": "original-only-minimizer",
+    identity = {"schema_version": 1, "kind": "original-only-minimizer", "binary": "fixture",
                 "original_sha256": "a" * 64, "patch_location": "0x401000",
-                "invocation": ["-x", "@@"], "poc": {"sha256": hashlib.sha256(b"\0").hexdigest()}}
+                "invocation": ["-x", "@@"],
+                "poc": {"path": "representative", "sha256": hashlib.sha256(b"\0").hexdigest()}}
     (tmp_path / "original-identity.json").write_text(json.dumps(identity))
     rows = ["[minimizer] [baseline] [version 1] [baseline original]\n"]
     for index, crash in enumerate((True, False, True)):
@@ -906,7 +908,7 @@ def test_target_only_corpus_still_discovers_fault_values(tmp_path, observation_g
     (corpus / "minimized/0").write_bytes(b"\0")
     digest = hashlib.sha256(b"\0").hexdigest()
     (corpus / "original-identity.json").write_text(json.dumps({
-        "schema_version": 1, "kind": "original-only-minimizer",
+        "schema_version": 1, "kind": "original-only-minimizer", "binary": str(guest),
         "original_sha256": hashlib.sha256(guest.read_bytes()).hexdigest(),
         "patch_location": hex(symbols["patch_site"]), "invocation": ["@@"],
         "poc": {"sha256": digest, "path": "input/poc/1.pdf"}}))
@@ -1689,12 +1691,20 @@ def synthetic_collection(tmp_path, monkeypatch):
     def run(hook, *, workers=2, case_timeout=None, timeout=3, extra=0, probe=None, concrete=False,
             require_stability=True, extra_args=()):
         command = _command(tmp_path, binary, symbols, require_stability=require_stability)[3:]
-        command[-1] = str(timeout)
+        if timeout is None:
+            del command[-2:]
+        else:
+            command[-1] = str(timeout)
         command += ["--workers", str(workers)]
         if case_timeout is not None:
             command += ["--case-timeout", str(case_timeout)]
         command += list(extra_args)
-        if concrete:
+        if isinstance(concrete, _ConcretePlanningProducer):
+            for option in ("--crash-input", "--normal-input"):
+                index = command.index(option)
+                del command[index:index + 2]
+            command += ["--concrete-run", str(concrete.run), "--stream"]
+        elif concrete:
             from binradar import binradar_verifier as verifier
 
             corpus = tmp_path / "corpus"
@@ -1713,9 +1723,10 @@ def synthetic_collection(tmp_path, monkeypatch):
                             f"[input-sha256 {planner._sha256(source)}] {observation.serialize()} [time 0]\n")
             (corpus / "minimizer.sbsv").write_text("".join(rows) + "[minimizer] [done]\n")
             (corpus / "original-identity.json").write_text(json.dumps({
-                "schema_version": 1, "kind": "original-only-minimizer",
+                "schema_version": 1, "kind": "original-only-minimizer", "binary": str(binary),
                 "original_sha256": planner._sha256(binary), "patch_location": hex(entry),
-                "invocation": ["@@"], "poc": {"sha256": planner._sha256(corpus / "minimized/0")}}))
+                "invocation": ["@@"],
+                "poc": {"path": "representative", "sha256": planner._sha256(corpus / "minimized/0")}}))
             for option in ("--crash-input", "--normal-input"):
                 index = command.index(option)
                 del command[index:index + 2]
@@ -1733,7 +1744,7 @@ def synthetic_collection(tmp_path, monkeypatch):
             def publish():
                 records = [{"kind": "header", "schema_version": 2},
                            {"kind": "patch", "pc": symbols["patch_site"], "hit_id": 0}]
-                if (scratch / "input").read_bytes() == b"\0":
+                if (scratch / command[-1]).read_bytes() == b"\0":
                     records.append({"kind": "fault", "pc": symbols["fault_site"], "hit_id": 0,
                                     "fault_kind": "heap-oob", "regs": [], "mem": []})
                 records.append({"kind": "end", "status": "ok"})
@@ -1753,6 +1764,7 @@ def synthetic_collection(tmp_path, monkeypatch):
         return status, plan, admitted
 
     run.budgets, run.analyzed = budgets, analyzed
+    run.binary, run.symbols = binary, symbols
     return run, execute
 
 
@@ -3237,3 +3249,543 @@ def test_retention_copy_eio_removes_partial_destination_and_releases_capacity(tm
         lease.close()
     assert source.read_bytes() == b"complete evidence" and not destination.exists()
     assert budget.reserved == budget.retained == 0
+
+
+class _ConcretePlanningProducer:
+    """Real committed files for planner scheduling and native replay tests."""
+
+    def __init__(self, root, binary, site, fault, *, age=0):
+        import hashlib
+        import time
+        from binradar.concrete_stream import ConcreteWriter, HEADER
+
+        self.run, self.site, self.fault = root, site, fault
+        self.sequence = 0
+        (root / "minimized").mkdir(parents=True)
+        self.identity = {"schema_version": 1, "kind": "original-only-minimizer",
+                         "binary": str(binary), "original_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+                         "patch_location": hex(site), "invocation": ["@@"],
+                         "poc": {"path": "representative.input", "sha256": hashlib.sha256(b"\0").hexdigest()}}
+        (root / "original-identity.json").write_text(json.dumps(self.identity))
+        (root / "minimizer.sbsv").write_bytes(HEADER)
+        self.writer = ConcreteWriter(root, self.identity, started_at=time.time() - age)
+
+    def add(self, data, *, normal=False, fault=None):
+        import hashlib
+        from binradar import binradar_verifier as verifier
+
+        case_id = self.sequence
+        digest = hashlib.sha256(data).hexdigest()
+        (self.run / "minimized" / str(case_id)).write_bytes(data)
+        observation = verifier.BinRadarProbeResult(
+            self.site, self.site, [], "ok" if normal else "crash", 1, 1,
+            0 if normal else self.fault if fault is None else fault, [],
+            concrete_oracle=verifier.CONCRETE_ORACLE, concrete_fault_valid=not normal,
+            concrete_fault_source="unavailable" if normal else "native")
+        raw = (f"[testcase] [original-result] [id {case_id}] [file {case_id}] "
+               f"[input-sha256 {digest}] {observation.serialize()} [time 0]\n").encode()
+        with (self.run / "minimizer.sbsv").open("ab") as stream:
+            stream.write(raw)
+        self.writer.append(raw)
+        self.writer.commit(digest)
+        self.sequence += 1
+
+    def close(self):
+        raw = b"[minimizer] [done]\n"
+        with (self.run / "minimizer.sbsv").open("ab") as stream:
+            stream.write(raw)
+        self.writer.append(raw)
+        self.writer.close("done")
+
+
+def _planning_wait_args(tmp_path, producer):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(binary=tmp_path / "binary", concrete_run=producer.run,
+                           patch_location=producer.site, test_cmd=None,
+                           wait_timeout=30, subject_timeout=None)
+
+
+def _planning_producer(tmp_path, *, age=0):
+    binary = tmp_path / "binary"
+    binary.write_bytes(b"original")
+    return _ConcretePlanningProducer(tmp_path / "concrete", binary, 0x401000, 0x401010, age=age)
+
+
+def test_stream_timer_waits_for_first_reproduced_target(tmp_path, monkeypatch):
+    import time
+    from binradar import plan_observations as planner
+
+    producer = _planning_producer(tmp_path, age=301)
+    plan = {"diagnostics": [], "collection": {"cases": []}}
+    ticks = []
+
+    def arrive(delay):
+        ticks.append(delay)
+        producer.add(b"\0")
+
+    monkeypatch.setattr(planner.time, "sleep", arrive)
+    reader, snapshot = planner._wait_for_snapshot(_planning_wait_args(tmp_path, producer), plan, time.monotonic())
+    assert ticks and not reader.closed
+    assert plan["planning_wait"]["trigger"] == "timer"
+    assert [case["case_id"] for case in snapshot["cases"]] == ["corpus:0"]
+    assert plan["concrete_snapshot"]["boundary"]["sequence"] == 1
+
+
+def test_stream_closed_without_target_reports_missing_not_empty_success(tmp_path):
+    import time
+    from binradar import plan_observations as planner
+
+    producer = _planning_producer(tmp_path, age=301)
+    producer.close()
+    plan = {"diagnostics": [], "collection": {"cases": []}}
+    assert planner._wait_for_snapshot(_planning_wait_args(tmp_path, producer), plan, time.monotonic()) is None
+    assert plan["analysis_status"] == "missing_target_crash"
+    assert plan["planning_wait"]["status"] == "missing_target"
+    assert plan["diagnostics"][-1]["reason"] == "concrete_closed"
+    assert plan["concrete_snapshot"]["sampled_ids"] == []
+
+
+def test_stream_count_trigger_distinct_inputs_and_bounded_sample(tmp_path):
+    import time
+    from binradar import plan_observations as planner
+
+    producer = _planning_producer(tmp_path)
+    for index in range(40):
+        producer.add(b"\0" if index == 0 else b"\0" + bytes([index]))
+        producer.add(b"\1" + bytes([index]), normal=True)
+    producer.add(b"different crash", fault=0x401020)
+    producer.writer.publish()
+    plan = {"diagnostics": [], "collection": {"cases": []}}
+    reader, snapshot = planner._wait_for_snapshot(_planning_wait_args(tmp_path, producer), plan, time.monotonic())
+    assert not reader.closed and plan["planning_wait"]["trigger"] == "counts"
+    assert (plan["planning_wait"]["targets"], plan["planning_wait"]["normals"]) == (40, 40)
+    groups, selected = planner._sample_cases(list(reversed(snapshot["cases"])))
+    assert [case["case_id"] for case in selected] == [f"corpus:{index}" for index in range(64)]
+    assert [len(group) for group in groups] == [32, 32]
+    assert groups[0][0]["representative"]
+    corpus = planner._PlanningCorpus(reader.identity)
+    row = reader.snapshot()["rows"][0]
+    corpus.admit([row, {**row, "id": 100}])
+    assert corpus.targets == 1 and len(corpus.cases) == 1
+    with pytest.raises(AnalysisError, match="consistent concrete target"):
+        corpus.admit([{**row, "original": {**row["original"], "fault-addr": 0x401020,
+                                            "raw-fault-addr": 0x401020}}])
+
+
+def test_stream_closure_starts_target_only_before_timer(tmp_path):
+    import time
+    from binradar import plan_observations as planner
+
+    producer = _planning_producer(tmp_path)
+    producer.add(b"\0")
+    producer.close()
+    plan = {"diagnostics": [], "collection": {"cases": []}}
+    reader, snapshot = planner._wait_for_snapshot(_planning_wait_args(tmp_path, producer), plan, time.monotonic())
+    assert reader.closed and plan["planning_wait"]["trigger"] == "closed"
+    assert plan["planning_wait"]["normals"] == 0
+    assert snapshot["cases"][0]["outcome"] == "target_crash"
+
+
+@pytest.mark.parametrize("has_target", [False, True])
+def test_stream_wait_timeout_does_not_start_analyzer(tmp_path, monkeypatch, has_target):
+    from binradar import plan_observations as planner
+
+    producer = _planning_producer(tmp_path, age=0 if has_target else 301)
+    if has_target:
+        producer.add(b"\0")
+    plan = {"diagnostics": [], "collection": {"cases": []}}
+    args = _planning_wait_args(tmp_path, producer)
+    args.wait_timeout = 0.5
+    clock = [100.0]
+    monkeypatch.setattr(planner.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(planner.time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    assert planner._wait_for_snapshot(args, plan, clock[0]) is None
+    assert plan["planning_wait"]["status"] == "timeout"
+    assert plan["analysis_status"] == ("planning_wait_timeout" if has_target else "missing_target_crash")
+    assert plan["diagnostics"][-1]["reason"] == "wait_timeout"
+    assert plan["collection"]["status"] == "not_started"
+
+
+@pytest.mark.parametrize("invalidate", [None, "invalidated", "identity"])
+def test_stream_native_plan_pins_sample_across_appends(tmp_path, observation_guests, monkeypatch, invalidate):
+    from binradar import plan_observations as planner
+
+    guest, symbols = observation_guests[False]
+    producer = _ConcretePlanningProducer(tmp_path / "concrete", guest, symbols["patch_site"],
+                                         symbols["fault_site"], age=301)
+    producer.add(b"\0")
+    execute = planner._run_worker
+    appended = []
+
+    def worker(command, scratch, environment, timeout, prefix):
+        if not appended:
+            appended.append(True)
+            producer.add(b"\1", normal=True)
+            producer.writer.publish()
+            if invalidate == "invalidated":
+                producer.writer.close("failed", invalidated=True)
+            elif invalidate == "identity":
+                changed = {**producer.identity, "invocation": ["--different", "@@"]}
+                (producer.run / "original-identity.json").write_text(json.dumps(changed))
+        return execute(command, scratch, environment, timeout, prefix)
+
+    monkeypatch.setattr(planner, "_run_worker", worker)
+    result = planner.main(["--binary", str(guest), "--patch-location", hex(symbols["patch_site"]),
+                           "--fault-reference", hex(symbols["fault_site"]), "--concrete-run", str(producer.run),
+                           "--stream", "--timeout", "3600", "--subject-timeout", "40",
+                           "--output-dir", str(tmp_path / "plan")])
+    plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
+    assert 0 < plan["collection"]["timeout_seconds"] <= 10
+    assert plan["concrete_snapshot"]["boundary"]["sequence"] == 1
+    assert plan["concrete_source"]["sequence"] == 1
+    assert "minimizer_sha256" not in plan["concrete_source"]
+    assert plan["concrete_snapshot"]["available_ids"] == ["corpus:0"]
+    assert plan["concrete_snapshot"]["sampled_ids"] == ["corpus:0"]
+    assert plan["concrete_snapshot"]["target_only"]
+    if invalidate:
+        assert result == 1 and plan["analysis_status"] == "execution_error"
+        assert plan["slots"] == [] and plan["concrete_snapshot"]["usable_ids"] == []
+        assert any(item.get("code") == "concrete_source_invalidated" for item in plan["diagnostics"])
+    else:
+        assert result == 0 and plan["analysis_status"] == "ok", plan
+        assert plan["slots"] and plan["native_fault_reference"] == hex(symbols["fault_site"])
+        assert plan["concrete_snapshot"]["usable_ids"] == ["corpus:0"]
+        assert plan["concrete_snapshot"]["target_reproduced_at_site"]
+        assert plan["corpus_counts"]["available"] == plan["corpus_counts"]["completed"] == 1
+
+
+@pytest.mark.parametrize("closed,has_target", [(True, False), (False, False), (False, True)])
+def test_stream_cli_wait_failure_never_claims_target_only(tmp_path, monkeypatch, closed, has_target):
+    from binradar import plan_observations as planner
+
+    producer = _planning_producer(tmp_path)
+    if has_target:
+        producer.add(b"\0")
+    if closed:
+        producer.close()
+    clock = [100.0]
+    monkeypatch.setattr(planner.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(planner.time, "time", lambda: producer.writer.started_at)
+    monkeypatch.setattr(planner.time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+
+    def unexpected_collection(*args):
+        pytest.fail("a failed planning wait must not start collection or analysis")
+
+    monkeypatch.setattr(planner, "_collect", unexpected_collection)
+    result = planner.main([
+        "--binary", str(tmp_path / "binary"), "--patch-location", hex(producer.site),
+        "--fault-reference", hex(producer.fault), "--concrete-run", str(producer.run),
+        "--stream", "--wait-timeout", "1", "--output-dir", str(tmp_path / "plan")])
+    plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
+    assert result == 0
+    assert plan["analysis_status"] == ("planning_wait_timeout" if has_target else "missing_target_crash")
+    assert plan["planning_wait"]["targets"] == int(has_target)
+    assert plan["collection"]["status"] == "not_started"
+    assert plan["collection"]["elapsed_seconds"] == 0 and not plan["collection"]["cases"]
+    assert plan["concrete_snapshot"]["sampled_ids"] == []
+    assert not plan["concrete_snapshot"]["target_only"]
+    assert not plan["concrete_snapshot"]["target_reproduced_at_site"]
+    assert not plan["slots"]
+
+
+@pytest.mark.parametrize("state", ["failed", "cancelled", "done"])
+def test_stream_cli_pre_minimizer_failure_is_prompt_and_has_no_input_evidence(tmp_path, monkeypatch, state):
+    from binradar import plan_observations as planner
+    from binradar.concrete_stream import PRODUCER_STATUS
+
+    binary = tmp_path / "binary"
+    binary.write_bytes(b"original")
+    run = tmp_path / "concrete"
+    run.mkdir()
+    (run / PRODUCER_STATUS).write_text(json.dumps({
+        "schema_version": 1, "state": state, "started_at": 100.0,
+        "reason": "fixture producer stopped before minimizer"}))
+
+    def unexpected_work(*args):
+        pytest.fail("terminal startup status must fail without sleeping or analyzing")
+
+    monkeypatch.setattr(planner.time, "sleep", unexpected_work)
+    monkeypatch.setattr(planner, "_collect", unexpected_work)
+    result = planner.main([
+        "--binary", str(binary), "--patch-location", "0x401000", "--fault-reference", "0x401010",
+        "--concrete-run", str(run), "--stream", "--output-dir", str(tmp_path / "plan")])
+    plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
+    assert result == 1 and plan["analysis_status"] == "execution_error"
+    assert plan["planning_wait"]["status"] == "failed"
+    assert plan["planning_wait"]["targets"] == plan["planning_wait"]["normals"] == 0
+    assert plan["collection"]["status"] == "failed" and plan["collection"]["cases"] == []
+    assert plan["collection"]["elapsed_seconds"] == 0
+    assert not plan["slots"] and plan["native_fault_reference"] is None
+    assert "concrete_snapshot" not in plan and "concrete_source" not in plan
+    assert any(item.get("code") == "concrete_producer_failed" and item["phase"] == "planning_wait"
+               for item in plan["diagnostics"])
+    assert not (run / "original-identity.json").exists() and not (run / "minimizer.sbsv").exists()
+
+
+@pytest.mark.parametrize("changes", [
+    {"schema_version": True}, {"schema_version": 1.0}, {"binary": None},
+    {"invocation": "@@"}, {"invocation": [1]},
+    {"original_sha256": "not-a-digest"}, {"original_sha256": int("1" * 64)},
+    {"poc": {"path": "representative", "sha256": int("1" * 64)}},
+    {"patch_location": "401000"},
+    {"patch_location": "0x0"}, {"patch_location": "0x10000000000000000"},
+    {"poc": {"sha256": "a" * 64}},
+    {"poc": {"path": "representative", "sha256": "not-a-digest"}},
+])
+def test_planner_rejects_shared_identity_shape(tmp_path, changes):
+    from binradar import plan_observations as planner
+
+    producer = _planning_producer(tmp_path)
+    identity = {**producer.identity, **changes}
+    (producer.run / "original-identity.json").write_text(json.dumps(identity))
+    digest = producer.identity["original_sha256"]
+    with pytest.raises(AnalysisError, match="invalid producer original-only execution identity"):
+        planner._concrete_identity(identity, digest, producer.site)
+    with pytest.raises(AnalysisError, match="invalid producer original-only execution identity"):
+        planner._corpus(producer.run, digest, producer.site)
+
+
+@pytest.mark.parametrize("options", [["--stream"], ["--subject-timeout", "100"],
+                                     ["--wait-timeout", "1"], ["--wait-timeout", "7200"]])
+def test_stream_cli_rejects_unbound_or_nonstream_budgets(tmp_path, options):
+    from binradar import plan_observations as planner
+
+    with pytest.raises(SystemExit) as error:
+        planner.main(["--binary", "unused", "--patch-location", "0x401000", "--fault-reference", "0x401010",
+                      "--crash-input", "unused", "--output-dir", str(tmp_path / "plan"), *options])
+    assert error.value.code == 2 and not (tmp_path / "plan").exists()
+
+
+@pytest.mark.parametrize("wall_jump", [-3600, 3600])
+def test_stream_quiet_timer_uses_monotonic_elapsed_after_binding(tmp_path, monkeypatch, wall_jump):
+    from binradar import plan_observations as planner
+
+    producer = _planning_producer(tmp_path)
+    producer.add(b"\0")
+    clock = [100.0]
+    wall = [producer.writer.started_at + 299]
+    sleeps = []
+    monkeypatch.setattr(planner.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(planner.time, "time", lambda: wall[0])
+
+    def advance(delay):
+        sleeps.append(delay)
+        clock[0] += delay
+        wall[0] += delay + wall_jump
+
+    monkeypatch.setattr(planner.time, "sleep", advance)
+    plan = {"diagnostics": [], "collection": {"cases": []}}
+    reader, snapshot = planner._wait_for_snapshot(_planning_wait_args(tmp_path, producer), plan, clock[0])
+    assert sleeps == [1.0] and not reader.closed
+    assert plan["planning_wait"]["trigger"] == "timer"
+    assert plan["planning_wait"]["concrete_elapsed_seconds"] == 300
+    assert plan["concrete_snapshot"]["boundary"]["sequence"] == 1
+    assert plan["concrete_snapshot"]["sampled_ids"] == ["corpus:0"]
+    assert snapshot["selected"][0]["representative"]
+
+
+def test_stream_late_normals_trigger_counts_before_timer(tmp_path, monkeypatch):
+    from binradar import plan_observations as planner
+
+    producer = _planning_producer(tmp_path)
+    for index in range(8):
+        producer.add(b"\0" if index == 0 else b"\0" + bytes([index]))
+    producer.writer.publish()
+    clock = [100.0]
+    monkeypatch.setattr(planner.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(planner.time, "time", lambda: producer.writer.started_at)
+    sleeps = []
+
+    def arrive(delay):
+        sleeps.append(delay)
+        clock[0] += delay
+        for index in range(8):
+            producer.add(b"\1" + bytes([index]), normal=True)
+        producer.writer.publish()
+
+    monkeypatch.setattr(planner.time, "sleep", arrive)
+    plan = {"diagnostics": [], "collection": {"cases": []}}
+    reader, snapshot = planner._wait_for_snapshot(_planning_wait_args(tmp_path, producer), plan, clock[0])
+    assert sleeps == [1.0] and not reader.closed
+    assert plan["planning_wait"]["trigger"] == "counts"
+    assert plan["planning_wait"]["concrete_elapsed_seconds"] == 1
+    assert (plan["planning_wait"]["targets"], plan["planning_wait"]["normals"]) == (8, 8)
+    assert plan["concrete_snapshot"]["sampled_ids"] == [
+        f"corpus:{index + offset}" for index in range(8) for offset in (0, 8)]
+    assert len(snapshot["cases"]) == 16
+
+
+@pytest.mark.parametrize("budget", ["wait", "subject"])
+@pytest.mark.parametrize("trigger", ["timer", "counts", "closed"])
+def test_stream_deadline_precedes_newly_due_evidence(tmp_path, monkeypatch, budget, trigger):
+    from binradar import plan_observations as planner
+
+    producer = _planning_producer(tmp_path)
+    producer.add(b"\0")
+    if trigger == "counts":
+        for index in range(1, 8):
+            producer.add(b"\0" + bytes([index]))
+        for index in range(7):
+            producer.add(b"\1" + bytes([index]), normal=True)
+        producer.writer.publish()
+    args = _planning_wait_args(tmp_path, producer)
+    if budget == "wait":
+        args.wait_timeout = 1
+    else:
+        args.subject_timeout = 1
+    clock = [100.0]
+    monkeypatch.setattr(planner.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(planner.time, "time", lambda: producer.writer.started_at + (299 if trigger == "timer" else 0))
+
+    def arrive(delay):
+        clock[0] += delay
+        if trigger == "counts":
+            producer.add(b"last normal", normal=True)
+            producer.writer.publish()
+        elif trigger == "closed":
+            producer.close()
+
+    monkeypatch.setattr(planner.time, "sleep", arrive)
+    plan = {"diagnostics": [], "collection": {"cases": []}}
+    assert planner._wait_for_snapshot(args, plan, clock[0]) is None
+    assert clock[0] == 101
+    assert plan["analysis_status"] == "planning_wait_timeout"
+    assert plan["planning_wait"]["status"] == "timeout"
+    assert plan["collection"]["status"] == "not_started"
+    assert plan["concrete_snapshot"]["sampled_ids"] == []
+
+
+def test_stream_deadline_also_bounds_prefix_admission(tmp_path, monkeypatch):
+    from binradar import plan_observations as planner
+
+    producer = _planning_producer(tmp_path, age=301)
+    producer.add(b"\0")
+    args = _planning_wait_args(tmp_path, producer)
+    args.wait_timeout = 1
+    clock = [100.0]
+    poll = planner.ConcreteReader.poll
+
+    def delayed(reader):
+        rows = poll(reader)
+        clock[0] += 1
+        return rows
+
+    monkeypatch.setattr(planner.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(planner.ConcreteReader, "poll", delayed)
+    plan = {"diagnostics": [], "collection": {"cases": []}}
+    assert planner._wait_for_snapshot(args, plan, clock[0]) is None
+    assert plan["analysis_status"] == "planning_wait_timeout"
+    assert plan["planning_wait"]["status"] == "timeout"
+    assert plan["collection"]["status"] == "not_started"
+
+
+@pytest.mark.parametrize("invalidate", [None, "invalidated", "identity", "restart"])
+def test_stream_synthetic_plan_ignores_late_inputs_but_not_identity(
+        tmp_path, synthetic_collection, invalidate):
+    from binradar.concrete_stream import WATERMARK
+
+    run, _ = synthetic_collection
+    producer = _ConcretePlanningProducer(tmp_path / "concrete", run.binary,
+                                         run.symbols["patch_site"], run.symbols["fault_site"], age=301)
+    producer.add(b"\0")
+    appended = []
+
+    def worker(scratch, environment, allowance, prefix, publish):
+        if not appended:
+            appended.append(True)
+            producer.add(b"\1", normal=True)
+            producer.writer.publish()
+            # This later committed member is deliberately unavailable. The
+            # sealed planner must not admit or authenticate the unsampled tail.
+            (producer.run / "minimized/1").unlink()
+            if invalidate == "invalidated":
+                producer.writer.close("failed", invalidated=True)
+            elif invalidate == "identity":
+                (producer.run / "original-identity.json").write_text(json.dumps({
+                    **producer.identity, "invocation": ["--different", "@@"]}))
+            elif invalidate == "restart":
+                path = producer.run / WATERMARK
+                boundary = json.loads(path.read_text())
+                boundary["run_id"] = "different-run"
+                path.write_text(json.dumps(boundary))
+        return publish()
+
+    status, plan, admitted = run(worker, concrete=producer, require_stability=False)
+    assert plan["concrete_snapshot"]["boundary"]["sequence"] == 1
+    assert plan["concrete_source"]["sequence"] == 1
+    assert plan["concrete_snapshot"]["available_ids"] == ["corpus:0"]
+    assert plan["concrete_snapshot"]["sampled_ids"] == ["corpus:0"]
+    assert plan["corpus_counts"]["available"] == plan["corpus_counts"]["selected"] == 1
+    assert plan["corpus_counts"]["available_by_outcome"]["normal"] == 0
+    assert plan["concrete_snapshot"]["target_only"]
+    assert admitted == [("corpus:0", 85)]
+    if invalidate is None:
+        assert status == 0 and plan["analysis_status"] == "ok", plan
+        assert plan["concrete_snapshot"]["usable_ids"] == ["corpus:0"]
+        assert plan["concrete_snapshot"]["target_reproduced_at_site"]
+    else:
+        assert status == 1 and plan["analysis_status"] == "execution_error", plan
+        assert plan["concrete_snapshot"]["usable_ids"] == []
+        assert not plan["concrete_snapshot"]["target_reproduced_at_site"]
+        assert any(row.get("code") == "concrete_source_invalidated" for row in plan["diagnostics"])
+
+
+@pytest.mark.parametrize("timeout,subject_timeout,expected", [
+    (3, None, 3), (3600, None, 3600), (None, None, 1800), (3600, 50, 10), (3, 50, 3),
+])
+def test_stream_waiting_does_not_spend_analyzer_or_subject_share(
+        tmp_path, synthetic_collection, monkeypatch, timeout, subject_timeout, expected):
+    from binradar import plan_observations as planner
+
+    run, _ = synthetic_collection
+    producer = _ConcretePlanningProducer(tmp_path / "concrete", run.binary,
+                                         run.symbols["patch_site"], run.symbols["fault_site"])
+    producer.add(b"\0")
+    clock = [100.0]
+    monkeypatch.setattr(planner.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(planner.time, "time", lambda: producer.writer.started_at + 299)
+    monkeypatch.setattr(planner.time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + 10))
+    options = [] if subject_timeout is None else ["--subject-timeout", str(subject_timeout)]
+    status, plan, admitted = run(lambda *args: args[-1](), concrete=producer, timeout=timeout,
+                                 require_stability=False, extra_args=options)
+    assert status == 0 and plan["analysis_status"] == "ok", plan
+    assert plan["planning_wait"]["elapsed_seconds"] == 10
+    assert plan["collection"]["timeout_seconds"] == expected
+    assert plan["collection"]["elapsed_seconds"] == 0
+    assert admitted == [("corpus:0", 85)]
+    assert run.analyzed[0]["deadline"] <= clock[0] + expected
+
+
+def test_stream_concrete_target_does_not_replace_native_reproduction(tmp_path, synthetic_collection):
+    run, _ = synthetic_collection
+    producer = _ConcretePlanningProducer(tmp_path / "concrete", run.binary,
+                                         run.symbols["patch_site"], run.symbols["fault_site"], age=301)
+    producer.add(b"\0")
+
+    def refused(scratch, environment, allowance, prefix, publish):
+        rows = [{"kind": "header", "schema_version": 2},
+                {"kind": "end", "status": "unsupported-process"}]
+        (scratch / "trace.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return 0
+
+    status, plan, admitted = run(lambda *args: args[-1](), concrete=producer,
+                                 require_stability=False, probe=refused)
+    assert status == 0 and plan["analysis_status"] == "unsupported-process", plan
+    assert not admitted and not run.analyzed and not plan["slots"]
+    assert plan["concrete_snapshot"]["sampled_ids"] == ["corpus:0"]
+    assert plan["concrete_snapshot"]["usable_ids"] == []
+    assert not plan["concrete_snapshot"]["target_reproduced_at_site"]
+    assert plan["native_fault_reference"] is None
+
+
+@pytest.mark.parametrize("option", ["--wait-timeout", "--subject-timeout"])
+@pytest.mark.parametrize("seconds", ["0", "-1", "nan", "inf"])
+def test_stream_cli_rejects_invalid_wait_and_subject_budget(tmp_path, option, seconds):
+    from binradar import plan_observations as planner
+
+    with pytest.raises(SystemExit) as error:
+        planner.main(["--binary", "unused", "--patch-location", "0x401000", "--fault-reference", "0x401010",
+                      "--concrete-run", "unused", "--stream", option, seconds,
+                      "--output-dir", str(tmp_path / "plan")])
+    assert error.value.code == 2 and not (tmp_path / "plan").exists()

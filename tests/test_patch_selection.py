@@ -106,6 +106,30 @@ def test_metadata_uses_ordered_upstream_destinations(subject):
     assert metadata["destinations"] == [0x401b59, 0, 0x401a1f]
 
 
+@pytest.mark.parametrize("changes", [
+    {"schema_version": True}, {"schema_version": 1.0}, {"binary": None},
+    {"invocation": "@@"}, {"invocation": [1]},
+    {"original_sha256": "not-a-digest"}, {"original_sha256": int("1" * 64)},
+    {"poc": {"path": "input/poc/poc", "sha256": int("1" * 64)}},
+    {"patch_location": "401a82"},
+    {"patch_location": "0x0"}, {"patch_location": "0x10000000000000000"},
+    {"poc": {"sha256": _sha(b"malicious")}},
+    {"poc": {"path": "input/poc/poc", "sha256": "not-a-digest"}},
+])
+def test_selector_rejects_shared_identity_shape(subject, changes):
+    _, _, run = subject
+    _identity(run, **changes)
+    with pytest.raises(SelectionError, match="invalid producer original-only execution identity"):
+        selector._execution_identity(run)
+
+
+def test_selector_missing_identity_requests_regeneration(subject):
+    _, _, run = subject
+    (run / "original-identity.json").unlink()
+    with pytest.raises(SelectionError, match="original-identity.json; regenerate original-only evidence"):
+        selector._execution_identity(run)
+
+
 def test_producer_identity_rejects_noncurrent_original(subject):
     _, source, run = subject
     _write(source / "fixture.orig", b"rebuilt")
@@ -154,6 +178,51 @@ def test_concrete_corpus_rejects_changed_inputs_and_duplicates(subject):
     _write(run / "minimizer.sbsv", text.replace(row, row + "\n" + row))
     with pytest.raises(SelectionError, match="duplicate concrete case"):
         selector._concrete_rows(run, 0x401a82, check_inputs=True)
+
+
+def test_selector_keeps_completed_admission_separate_from_live_prefix(subject):
+    from binradar.concrete_stream import ConcreteReader, ConcreteWriter, HEADER
+
+    _, source, run = subject
+    metadata = selector._metadata(source)
+    completed = selector._concrete(run, metadata)
+    manifest = run / "minimizer.sbsv"
+    lines = manifest.read_bytes().splitlines(keepends=True)
+    manifest.write_bytes(HEADER)
+    writer = ConcreteWriter(run, json.loads((run / "original-identity.json").read_text()),
+                            started_at=0.0)
+    for raw, row in zip(lines[1:-1], completed["rows"]):
+        with manifest.open("ab") as stream:
+            stream.write(raw)
+        writer.append(raw)
+        writer.commit(row["sha256"])
+    writer.publish()
+    live = ConcreteReader(run)
+    assert live.poll() == completed["rows"] and not live.closed
+    with pytest.raises(SelectionError, match="completed minimizer marker"):
+        selector._concrete(run, metadata)
+
+    with manifest.open("ab") as stream:
+        stream.write(lines[-1])
+    writer.append(lines[-1])
+    with pytest.raises(SelectionError, match="completed committed boundary"):
+        selector._concrete(run, metadata)
+    writer.close("done")
+    assert selector._concrete(run, metadata) == completed
+    assert live.poll() == [] and live.closed
+
+
+@pytest.mark.parametrize("detail", ["missing-representative", "unusable-representative"])
+def test_selector_preserves_representative_failure_diagnosis(subject, detail):
+    from binradar.concrete_stream import ConcreteWriter, HEADER
+
+    _, source, run = subject
+    (run / "minimizer.sbsv").write_bytes(HEADER)
+    identity = json.loads((run / "original-identity.json").read_text())
+    writer = ConcreteWriter(run, identity, started_at=0.0)
+    writer.unavailable(detail)
+    with pytest.raises(SelectionError, match=rf"{detail}: representative PoC"):
+        selector._concrete(run, selector._metadata(source))
 
 
 def test_concrete_identity_changes_with_terminal_kind(subject):

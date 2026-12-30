@@ -45,6 +45,54 @@ The standalone CLI takes an original and a corpus, not a selection workdir.
 The subject recipe `just post-patch plan workdir-patch` resolves the selection
 through the synthesis runner. Use that path for a prepared synthesis run.
 
+### Plan from a live concrete run
+
+New original-only runs publish committed input boundaries while collection is
+active. Start the independent planner against that run in a separate process:
+
+```sh
+uv run binradar-plan-observations \
+  --binary "$ORIGINAL" --patch-location "$SITE" --fault-reference "$FAULT" \
+  --concrete-run "$RUN" --stream --output-dir "$ANALYSIS"
+```
+
+The planner waits for a consistent representative target crash at the site,
+then pins one prefix when **eight distinct targets and eight normals** are
+available, **300 seconds since concrete generation started** have elapsed, or
+collection closes. In `--seq` mode, the 300-second planning window starts when
+minimizer admission begins, not before the sequential producers; a long producer
+phase therefore cannot immediately freeze a PoC-only sample. Counts and closure
+can still trigger earlier. The actual generation start remains recorded.
+The representative counts once. Other crashes do not count.
+A timer can trigger without another commit; if it fires before a target exists,
+the first subsequent usable target can satisfy the prerequisite. Native target
+reproduction remains required during analysis. No normals is allowed for
+**target-only discovery**, not a normal-preservation claim.
+
+`--wait-timeout` bounds waiting (default 7,200 seconds), independently of the
+analysis `--timeout`. `--subject-timeout` optionally supplies the remaining
+subject budget at planner entry. Analysis defaults to 1,800 seconds; an explicit
+`--timeout` is honored up to the existing 3,600-second limit in both modes.
+When `--subject-timeout` is supplied, analysis is additionally bounded by one
+quarter of the remaining subject budget. These two options require `--stream`.
+Closure without a target or an expired wait records the missing prerequisite;
+it does not produce an accepted empty plan or claim `target_only=true`.
+Producer startup failure is reported immediately even before a watermark exists.
+
+`concrete_snapshot` records the pinned identity and boundary and exact
+`available_ids`, `sampled_ids` and `usable_ids`. The same inventories and
+per-class counts are exposed in `corpus_inventory` and `corpus_counts` when
+collection starts. Later inputs, including late normals, do not change this
+sample. Producer identity invalidation still rejects the plan. A subsequent
+producer failure does not turn an already committed prefix into a completed
+run.
+
+This is a standalone planning interface. It does not start a coordinator,
+synthesis, GPE setup or resident replay. Streaming plans bind a prefix rather
+than the entire completed manifest and are **not accepted by the existing
+post-selection synthesis runner**. Use the completed-run invocation above for
+that workflow; historical runs without a watermark remain completed-only.
+
 ### Which cases matter?
 
 The planner authenticates the concrete corpus and takes **up to 32 target
