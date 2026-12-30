@@ -1,0 +1,216 @@
+# Incremental GPE evidence and sealed epochs
+
+This opt-in interface consumes an existing [GPE generation](gpe.md#build-a-native-generation)
+and [committed original cases](observations.md#plan-from-a-live-concrete-run).
+It warms new cases, stores evidence, seals comparison populations and evaluates
+an explicit GPE statement against one population. For fixed-first search and
+candidate publication, use the separate [GPE synthesis commands](gpe-synthesis.md).
+Neither interface launches producers or runs FINAL.
+The ordinary schema-3 [synthesis workflow](synthesis.md) is unchanged.
+
+Use a development checkout with matching BinRadar and `utils/taosc-llm` sources.
+These interfaces are not a claim of package/channel publication. Run commands
+from the repository root with `uv run --project utils/taosc-llm python -m
+taosc_llm.incremental`. Keep generation and producer input trees immutable;
+choose a separate pool and a private candidate-cache directory.
+
+## What is fixed?
+
+| Unit | Bound identity | What may grow |
+|---|---|---|
+| Generation | Original run, artifact, plan, action, providers, execution policy and explicit semantic versions | Evidence cases |
+| Case | Input digest or resident/snapshot/mutation identity, invocation and oracle | Append-only neutral observation revisions |
+| Epoch | Ordered SYSTEM/FUNCTION IDs, exact observation revisions, watermark, residents, oracles, exclusions and policy digest | Nothing |
+| Case execution cache | Generation/context, case, oracle, descriptor bytes, iteration and evaluator version | Results for new cases/candidates |
+| Report cache | Case context plus exact epoch/scope/policy and host/offline mode | Reports for new epochs |
+
+A local candidate ID is not a cache key. New inputs do not rebuild the artifact
+or invalidate already evaluated cases. Native executions and resident replies
+are independent of the epoch. A result inferred from a neutral recording also
+requires the exact pinned observation ID, which includes the recording fingerprint.
+Replacing the pool cannot make an old neutral reference stand for new evidence.
+Equivalent timeouts such as `120` and `120.0` identify the same execution limit.
+New actions or changed plans require a new generation. An epoch can be evaluated while the pool receives more evidence;
+late arrivals and late worker completions cannot enter its membership.
+
+## Warm an initial backlog or follow a live producer
+
+```sh
+uv run --project utils/taosc-llm python -m taosc_llm.incremental warm \
+  --generation "$GENERATION" --concrete-run "$RUN" --pool "$POOL" \
+  --workers 4 --case-timeout 60 --normal-exit 0 --seal
+```
+
+Without `--follow`, this drains one available prefix without waiting for producer
+closure. `--follow --budget 120` also polls for new commits while workers run.
+Worker completion releases a slot immediately, independently of producer polling.
+If the budget expires even during input admission or a queue claim, remaining
+unsubmitted cases become `unstarted-at-cutoff`. Submitted executions drain under
+their finite per-case timeout; the budget is not a hard child-kill deadline.
+`--seal` prints the resulting epoch ID.
+
+The representative is submitted and completed before ordinary cases. At most
+`--workers` executions are in flight. Inputs arriving while other workers run
+are admitted by the next poll. There is no normal-count, completed-collection or
+resident-ready barrier. A worker failure affects its case, not other cases.
+Proven producer identity or committed-prefix drift invalidates dependent pool
+evaluation. A wrong source argument or transient I/O error instead stops the
+operation without poisoning the pool. Correct the path or storage problem and
+resume from the last committed cursor.
+
+The committed reader consumes only new log intervals and hashes newly admitted
+inputs. Resume restores its saved prefix once, without rehashing unchanged input
+payloads. Strict completed legacy runs can supply an initial backlog; interrupted
+legacy runs are not made valid by this interface. Idle polls do not rewrite
+unchanged cursors or rescan captures.
+
+States are `pending`, `started`, `usable`, `truncated`, `unavailable` and
+`unstarted-at-cutoff`. Original observations and labels are immutable. Neutral
+outcomes, completeness and reasons are separate fields. A new `warm` invocation
+recovers interrupted/cutoff work; it does not silently retry completed gaps.
+`--overwrite` explicitly replaces an inactive pool. The CLI checks the current
+concrete run, generation and previously recorded inputs before removing anything,
+even on first use. It cannot take ownership from an active writer. Python callers
+should supply `EvidencePool(..., concrete_run=run, overwrite=True)` so the current
+source is protected before the first admission.
+
+### SYSTEM oracle limits
+
+The current SYSTEM backend is the [native C-stage evaluator](gpe.md#native-case-evaluation).
+`--normal-exit` is the explicit desired native exit oracle for candidate
+comparison, not a claim that this exit proves repair. Original QASAN labels stay
+separate. Warming detects known outcome-category drift and site misses, but a
+native signal matching the original crash category is only
+`crash-outcome-only` alignment: **exact native/QASAN fault equivalence is not
+established**. Other original faults remain diagnostic exclusions, never new
+target labels. A usable warm recording can fail the desired candidate oracle;
+neutral target failures are evidence, not a failed warm operation.
+
+## Add committed FUNCTION evidence
+
+Use the matching [GPE resident](gpe.md#opt-in-resident-command), after its existing
+ready boundary:
+
+```sh
+uv run --project utils/taosc-llm python -m taosc_llm.incremental import-functions \
+  --generation "$GENERATION" --concrete-run "$RUN" --pool "$POOL" \
+  --resident-run "$RESIDENT" --socket "$RESIDENT/replay.sock"
+```
+
+Import joins retained IDs with committed `binradar.br` observations, the actual
+neutral BRGC stream and its mutation sidecar. Attempt 1 supplies the typed native
+fault reference. Generation, resident, execution/model, selector and iteration
+bindings must agree. Files alone are not commits. Missing, truncated or mismatched
+case evidence stays an explicit gap; orphan pairs cannot add cases. Repeating a
+completed import checks the live READY identity and inventory and the committed
+file version, without rereading unchanged frames or all previous pool cases.
+An interrupted join does not count as a completed import. Only retained IDs
+become FUNCTION obligations. `discarded_unretained` counts committed attempts
+outside the retained inventory without adding them to every epoch or report.
+A retained ID missing its commit or capture still produces a case-level gap.
+
+Mutation IDs are namespaced by their owning resident. A new parent cannot inherit
+an old case ID merely because it retains the same mutation number. No parent is
+started or discovered automatically. Already authenticated equal-vector evidence
+and exact cached candidate outcomes can remain usable after shutdown; a new
+divergent FUNCTION evaluation needs that same live parent. No BRGC file restores
+a process snapshot.
+
+## Seal a population
+
+```sh
+uv run --project utils/taosc-llm python -m taosc_llm.incremental seal \
+  --generation "$GENERATION" --concrete-run "$RUN" --pool "$POOL"
+```
+
+The returned object lists exact SYSTEM/FUNCTION IDs and observation revisions,
+not just a high watermark. Pending and unusable obligations appear in exclusions
+with their reasons. Previously admitted cases retain their sealed usable revision.
+A later diagnostic gap remains in the pool, not a second count in exclusions.
+A named `--parent-epoch` does not drop obligations from a later sealed scope.
+With no scope change, sealing returns the latest epoch. Repeating an earlier
+parent/scope pair returns its existing epoch without advancing the latest seal.
+
+`--policy FILE` binds a JSON policy object into the comparison scope. Stage D
+reports use the per-case C oracle; policy metadata is not a plug-in ranking or
+repair-acceptance algorithm. Different policy scopes get different reports while
+reusing unchanged case executions. The subject coordinator's timing and minimum
+target prerequisites are separate; sealing an empty pool does not create a
+successful evaluation.
+
+## Evaluate only the delta
+
+```sh
+uv run --project utils/taosc-llm python -m taosc_llm.incremental evaluate \
+  --generation "$GENERATION" --concrete-run "$RUN" --pool "$POOL" \
+  --epoch "$EPOCH" --cache "$CANDIDATE_CACHE" \
+  --statement 'if (rax == 0) goto error_handling;'
+```
+
+`--offline` forbids execution and resident access; it can use authenticated stored
+observations. `--cold` bypasses existing outcome/report cache reads for a bounded
+comparison, while retaining new observations. SYSTEM divergence executes the same
+admitted artifact privately. FUNCTION misses are submitted in bounded batches
+against their pinned parent. Complete-vector reuse and first-divergence/trap rules
+remain those of [GPE capture/replay](gpe.md#capture-and-replay).
+
+For an incumbent evaluated on 100 cases, an epoch adding 200 requires only those
+200 new case evaluations. A fresh descriptor must account for all 300. Reports
+are recomputed for the new scope; an old aggregate is never compared as if it
+covered the expanded population. Runtime provenance can differ in a cold run,
+so compare outcomes/rejections over identical ordered IDs, not execution counts
+or capture fingerprints.
+
+The command returns `report` and separate cache-work counters. Report schema 2
+keeps original labels, compact neutral summaries, case outcomes/reasons, exclusions,
+denominators and actual representative identities. Each row includes `case_id` and
+`evidence_id`: use `pool.case(case_id, evidence_id)` for the exact producer row,
+FUNCTION groups and sidecar, or `pool.load_recording(evidence_id)` for the capture
+and branch vector. Keep the pool with reports that reference it. Older reports
+are not returned as schema 2; stored trap vetoes remain in effect.
+
+`pass` means agreement with the chosen
+oracles on this scope only. Empty scopes are unavailable; exclusions and unknown
+cases remain visible as partial coverage. No result sets `verified=true`.
+Authenticated trap rejection is sticky for that descriptor/generation, including
+when an older report is revisited. Transient unavailable executions are retried
+as deltas, not cached as passing outcomes or allowed to shrink the scope.
+
+## Ownership, persistence and audit
+
+`pool.sqlite3` holds indexed case metadata, immutable observation revisions and
+epochs. `evaluation.sqlite3` in the candidate cache separates execution results,
+deduplicated actual recordings, trap witnesses and reports. Reused neutral
+recordings reference the pool instead of copying their payload per candidate.
+A bounded in-process cache shares authenticated neutral evidence across different
+descriptors. Cold comparisons, evictions and oversize records may need another
+read. Large compressible BRGC recordings use zlib in both databases; identities
+remain over the raw bytes. Existing raw recordings are still readable. Use
+matching readers for newly written databases.
+SQLite WAL with normal synchronization batches case and activity writes; there
+is no per-case explicit `fsync` or full-corpus audit. Reader handles can coexist
+with the pool's writer. One writer owns each pool/cache; matched search arms
+should use the same sealed pool and private candidate caches.
+
+```sh
+uv run --project utils/taosc-llm python -m taosc_llm.incremental inspect \
+  --generation "$GENERATION" --concrete-run "$RUN" --pool "$POOL" --epoch "$EPOCH"
+uv run --project utils/taosc-llm python -m taosc_llm.incremental verify \
+  --generation "$GENERATION" --concrete-run "$RUN" --pool "$POOL"
+```
+
+`verify` explicitly audits stored evidence and exits 1 when that audit reports
+errors. Normal load, seal and cache lookup do not repeatedly hash owned capture
+payloads. Compatibility keys use explicit
+format/semantic versions and native identities, never Python source hashes.
+The pool and SQLite transaction are trusted local storage, not a sandbox or a
+continuous tamper detector. Keep copied/live data with its original format; BRCH
+and GPH are not imported as BRGC.
+
+The Python interfaces live in `taosc_llm.incremental.store.EvidencePool`,
+`warm.WarmRunner`, `warm.import_functions` and `evaluation.EpochEvaluator`.
+`taosc_llm.warm.bind_epoch` binds an existing consumer handle to a scope digest;
+it does not relax `bind_population` for ordinary prepared datasets. A host
+coordinator can call `pump()`, `seal()` and `evaluate()` between producer events.
+Subject-wide deadline coordination, resident interleaving, campaign default
+changes, held-out checks and independent FINAL remain separate work.

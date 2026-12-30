@@ -80,7 +80,9 @@ QEMU/tracer admission. Historical manifests without this diagnostic field
 remain readable; absence is not a zero-trap certification.
 
 The generation ID binds original/run identity, site, plan, action, actual
-artifact, tools, provider scopes and execution policy.
+artifact, tools, provider scopes and execution policy. A recognized init `weakness`
+is saved as a fixed-template hint, not as a runtime family or permission to use
+an unplanned provider. The Python builder and loader expose the same JSON field types.
 Appending concrete cases does not change it. Changing a plan, action or provider
 requires a new build. Load once and compile selections against that frozen plan:
 
@@ -149,7 +151,7 @@ The opt-in formats are separate from BRCH, GPH and the legacy SBSV manifest:
 | BRGM/1 runtime manifest | 16-byte header (`BRGM`, version, total bytes, candidate count), 256-byte binding, 2200-byte plan, then `(uint32 ID, uint32 length, descriptor)` entries; ID 0 is implicit neutral |
 | BRGC/1 capture | 256-byte binding, then length-delimited pre-action hits; a zero-length marker or partial record makes the capture incomplete |
 | Selector v1 | Four little-endian uint32 fields: ID, publication iteration, descriptor length and capacity, followed by raw bytes; publish the nonzero iteration last |
-| Native negotiation | GPE ordinary `0x41464C0C`, resident `0x41464C0D`; legacy peers fail admission before execution |
+| Native negotiation | GPE ordinary `0x41464C0C`, resident `0x41464C0E`; rebuild the tracer before starting a resident, since earlier resident peers are rejected |
 
 All integers are little-endian. The capture binding records version/header/frame
 sizes, site, action, provider/alignment/capacity/quarantine policy, plan and
@@ -207,7 +209,9 @@ or missing bytes are unavailable rather than a new case under an old identity.
 At first divergence, discard the old suffix; a later predicted trap cannot
 reject the candidate. An authenticated trap at a still-shared hit, or an actual
 observed trap despite a later capture/outcome gap, does reject it. Candidate IDs
-are labels, not cache keys. The evaluator admits artifacts/inputs once and caches
+are labels, not cache keys. SYSTEM and FUNCTION case identities treat equivalent
+integer and floating-point timeouts as the same limit, while preserving fractional
+seconds. The evaluator admits artifacts/inputs once and caches
 programs, decoded captures, comparisons and SYSTEM results under one estimated
 byte budget (`Evaluator(..., cache_bytes=64 * 1024 * 1024)` by default). Set it
 to zero to disable retention. Oversized evidence remains usable for the current
@@ -265,7 +269,11 @@ vector-equivalent request does not change its representative or turn it into an
 exact-descriptor match. A cached same-path trap returns `source=cache`,
 `outcome=unavailable`, `reason=predicate-trap` and no outcome-reusable capture,
 including on repeated requests. An actual trap remains rejection evidence even
-if the capture budget ran out before that hit.
+if the capture budget ran out before that hit. On a failed or timed-out GPE
+execution, `prefix_fired: true` records an independently observed action before
+the gap. The resident does not attach a reusable capture to this response.
+Absence of that field does not prove inactivity. A partial BRGC can likewise
+show positive actual activity, never a complete hit count or a passing outcome.
 
 The shared selector emits a BRGC binding only at the first hit. Clean patch-zero
 site misses do not provide reusable empty captures: a completed baseline can
@@ -294,8 +302,16 @@ needs an actual guest-mapping provider. Artifacts with E9 B0 loader traps also
 remain unsupported. Other scalar/observation/scoped allocator capabilities need
 no such restriction. A missing target oracle, timeout, incomplete capture or
 unretained case never becomes a successful repair. UAF provider coverage,
-incremental scheduling, synthesis publication and independent FINAL remain
-separate gates.
+subject-wide scheduling and independent FINAL remain separate gates.
+
+## Incremental evidence pools
+
+The separate [incremental evidence interface](incremental-evidence.md) warms
+committed cases, imports retained FUNCTION evidence, seals immutable epochs and
+reuses case evaluations across growing scopes. It consumes this generation's
+existing capture/replay contract; it does not switch ordinary synthesis or FINAL.
+[Fixed-first synthesis and publication](gpe-synthesis.md) use the evaluated
+artifact plus its direct selector without rebuilding.
 
 ## Standalone implementation
 

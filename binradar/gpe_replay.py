@@ -140,6 +140,11 @@ class GPEReplayClient:
                 raise ValueError('resident returned an unexpected or duplicate case')
             observed.add(identity)
             outcome, source, capture = row.get('outcome'), row.get('source'), row.get('capture')
+            if 'prefix_fired' in row and (row['prefix_fired'] is not True or source != 'executed'
+                    or outcome not in ('unavailable', 'ignored') or row.get('reason') not in (
+                        'timeout', 'incomplete-observation', 'cancelled', 'unsupported-external-state',
+                        'predicate-trap')):
+                raise ValueError('invalid resident prefix activity')
             if outcome in ('unavailable', 'ignored'):
                 cached_trap = (outcome == 'unavailable' and row.get('reason') == 'predicate-trap'
                                and source == 'cache')

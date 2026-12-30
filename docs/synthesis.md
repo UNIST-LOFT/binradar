@@ -62,6 +62,11 @@ unreached. Missing or truncated evidence is not zero-hit. Once a case is admitte
 a candidate timeout, unknown outcome or lost capture cannot remove it to improve
 the score.
 
+The opt-in [GPE evidence pool](incremental-evidence.md) instead binds each
+comparison to an immutable epoch. Its growing pool is not a schema-3 dataset and
+cannot bypass the completed-inventory checks above. [Unified GPE synthesis](gpe-synthesis.md)
+uses those sealed epochs and failure-polarity statements, not the legacy predicate grammar.
+
 ## Three ways to consume the dataset
 
 Commands below run from the project root against **existing prepared evidence**;

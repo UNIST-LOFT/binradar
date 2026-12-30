@@ -271,6 +271,9 @@ def test_native_executed_trap_survives_later_capture_gap(native_gpe, tmp_path):
 
 @pytest.mark.parametrize('tail,expected', [
     (b'[patch] [id 1] [br 2] [v 7]\n', 'trap'),
+    (b'[patch] [id 1] [br 1] [v 7]\n', 'fired'),
+    (b'[patch] [id 1] [br 1] [v 8]\n', 'gap'),
+    (b'[patch] [id 1] [br 1] [v 7]\n[patch] [id 1] [br 2] [v 7]\n', 'trap'),
     (b'[patch] [id 1] [br 2] [v 8]\n', 'gap'),
     (b'[patch] [id 0] [br 2] [v 7]\n', 'gap'),
     (b'[patch] [id 1] [br 2] [v 7]\0extra\n', 'gap'),
@@ -461,8 +464,8 @@ def test_native_uint32_iteration_and_missing_empty_capture(native_gpe, tmp_path)
     assert result.stdout.splitlines() == ['', 'cache', 'full-vector-equivalent']
 
 
-@pytest.mark.parametrize('misses', [0, 10])
-def test_actual_gpe_resident_eligible_replay_and_equivalence(tmp_path, misses):
+@pytest.mark.parametrize('misses,timeout_after_fire', [(0, False), (10, False), (0, True)])
+def test_actual_gpe_resident_eligible_replay_and_equivalence(tmp_path, misses, timeout_after_fire):
     from binradar import binradar_runtime, paths
     from binradar.binradar_replay import ReplayServer
     from binradar.gpe_evaluation import Evaluator, NATIVE_POLICY, Oracle
@@ -475,11 +478,11 @@ def test_actual_gpe_resident_eligible_replay_and_equivalence(tmp_path, misses):
     if not shutil.which('cc') or not shutil.which('nm'):
         pytest.skip('benign resident fixture requires cc and nm')
     plan = Plan()
-    bound = binding(plan)
+    bound = replace(binding(plan), destination=0x2000 if timeout_after_fire else 0)
     (tmp_path / 'br_general_plan.inc').write_text(render_plan(statement('false'), plan))
     prepare_observation_plan(tmp_path, tmp_path / 'fixture.orig', 0x1000)
     source = tmp_path / 'resident.c'
-    source.write_text('''#define TAOSC_DEST 0
+    source.write_text('''
 #include "br_general_patch.c"
 volatile uint64_t observed_value;
 #if MISSES
@@ -493,7 +496,10 @@ __attribute__((noinline)) void replay_entry(void) {
     /* Baseline plus MISSES mutations complete before reaching dest. */
     if (gpe_selector->iteration > MISSES + 1)
 #endif
-        dest(&s);
+        if (dest(&s)) {
+            /* Only the nonzero recovery action returns after logging br=1. */
+            for (;;) __asm__ volatile("pause");
+        }
     __asm__ volatile("ud2"); /* intentional benign artifact-baseline oracle */
 }
 int main(int argc, char **argv, char **envp) {
@@ -504,7 +510,8 @@ int main(int argc, char **argv, char **envp) {
 ''')
     guest = tmp_path / 'resident'
     result = subprocess.run(['cc', '-std=gnu11', '-O0', '-no-pie', '-fno-builtin',
-        '-DGPE_BRGC', '-DGPE_SELECTABLE', f'-DMISSES={misses}', '-I' + str(tmp_path),
+        '-DGPE_BRGC', '-DGPE_SELECTABLE', f'-DMISSES={misses}', f'-DTAOSC_DEST={bound.destination}',
+        '-I' + str(tmp_path),
         '-I' + str(ROOT / 'resources/patches'), '-I' + str(ROOT / 'utils/e9patch/examples'),
         str(source), '-o', str(guest)], capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr
@@ -519,7 +526,7 @@ int main(int argc, char **argv, char **envp) {
         'brgc_version': 1, 'selector_version': 1, 'policy': NATIVE_POLICY,
         'run': {'identity': {'invocation': []}}, 'files': {guest.name: generation_id},
     }
-    generation = Generation(generation_id, guest, plan, 0, bound, generation_manifest)
+    generation = Generation(generation_id, guest, plan, bound.destination, bound, generation_manifest)
     feedback = tmp_path / 'feedback'
     feedback.mkdir()
     env = {
@@ -556,6 +563,28 @@ int main(int argc, char **argv, char **envp) {
         if misses:
             assert len(ready['mutation_ids']) >= 2 and ready['mutation_ids'][0] > misses + 1
         mutation = ready['mutation_ids'][0]
+        if timeout_after_fire:
+            service = ReplayServer(str(tmp_path / 'service'), 'GPE/1', gpe_generation=generation)
+            service.start()
+            try:
+                service.attach_tracer(executor)
+                with service._lock:
+                    service._mutation_ids = list(ready['mutation_ids'])
+                    service.update_generation(state='ready', generation_stop='attempt-budget',
+                        remaining_plans=ready['remaining_plans'], retained_mutations=len(ready['mutation_ids']))
+                evaluator = Evaluator(generation)
+                case = evaluator.function_case(Path(service.path), mutation,
+                    oracle=Oracle('resident-normal', None), timeout=5)
+                for _ in range(2):
+                    result = evaluator.evaluate(case, evaluator.selection(statement('true')))
+                    assert result.verdict == 'unavailable' and result.reason == 'timeout'
+                    assert result.prefix_fired and result.resident_capture is result.outcome is None
+                neutral = evaluator.evaluate(case, evaluator.selection(statement('false'), id=0))
+                assert not neutral.prefix_fired and neutral.verdict == 'fail'
+            finally:
+                service.close()
+                executor.shutdown_replay()
+            return
         for expression, source_name, expected in (
             ('false', 'cache', binradar_runtime.ReplayOutcome.TARGET_CRASH),
             ('true', 'executed', binradar_runtime.ReplayOutcome.NORMAL),

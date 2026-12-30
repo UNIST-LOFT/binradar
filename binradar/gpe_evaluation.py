@@ -7,7 +7,7 @@ against the independent branch channel. No capture restores a function snapshot.
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass, field, replace
+from dataclasses import InitVar, dataclass, field, replace
 import hashlib
 import json
 import math
@@ -161,8 +161,17 @@ class Recording:
     outcome: Outcome | None
     gap: str | None = None
     fingerprint: str = field(init=False)
+    _trusted_fingerprint: InitVar[str | None] = None
 
-    def __post_init__(self):
+    def __post_init__(self, _trusted_fingerprint):
+        # Persistent host-owned stores bind this at publication. Foreign input
+        # and dataclasses.replace use the default path and recompute it.
+        if _trusted_fingerprint is not None:
+            if (not isinstance(_trusted_fingerprint, str)
+                    or re.fullmatch(r'[0-9a-f]{64}', _trusted_fingerprint) is None):
+                raise ValueError('invalid stored recording fingerprint')
+            object.__setattr__(self, 'fingerprint', _trusted_fingerprint)
+            return
         log = self.branch_log
         object.__setattr__(self, 'fingerprint', _identity([
             self.context, self.case_identity, self.oracle_identity,
@@ -185,6 +194,7 @@ class Evaluation:
     first_divergence: int | None = None  # zero-based, never evaluate the suffix
     recording: Recording | None = None
     resident_capture: dict | None = None
+    prefix_fired: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -321,13 +331,20 @@ class Evaluator:
             raise ValueError('case requires finite positive execution limits')
 
     def system_case(self, input_path: Path, *, oracle: Oracle = Oracle(),
-                    timeout: float = 60, memory_mb: int = 6144) -> Case:
+                    timeout: float = 60, memory_mb: int = 6144,
+                    admitted_sha256: str | None = None) -> Case:
+        """Bind a case; a trusted committed reader may supply its admitted digest."""
         self._limits(timeout, memory_mb)
+        timeout = float(timeout)
         if oracle.kind not in ('normal', 'signal'):
             raise ValueError('SYSTEM cases require a native outcome oracle')
         path = Path(input_path).resolve(strict=True)
+        if admitted_sha256 is not None and (not isinstance(admitted_sha256, str)
+                or re.fullmatch(r'[0-9a-f]{64}', admitted_sha256) is None):
+            raise ValueError('invalid admitted input digest')
         # Independent inputs can be rewritten within one filesystem timestamp.
-        digest = sha256(path)
+        # A committed reader already hashed its row; staging still checks bytes.
+        digest = sha256(path) if admitted_sha256 is None else admitted_sha256
         suffix = safe_input_suffix(input_path)
         identity = _identity([self.context, 'SYSTEM', digest, suffix,
                               oracle.identity, timeout, memory_mb])
@@ -349,6 +366,7 @@ class Evaluator:
                       timeout: float = 120, refresh: bool = False) -> Case:
         """Pin a function case; refresh once after a known same-endpoint restart."""
         self._limits(timeout, 6144)
+        timeout = float(timeout)
         if not oracle.kind.startswith('resident-'):
             raise ValueError('FUNCTION cases require the resident session oracle')
         if type(mutation_id) is not int or not 0 < mutation_id < 2**32:
@@ -380,10 +398,13 @@ class Evaluator:
         return Recording(self.context, case.identity, case.oracle.identity, actual,
                          capture, branch_log, completed, outcome, gap)
 
-    def _authenticate(self, record: Recording) -> _Authenticated:
+    def _authenticated_bytes(self, value: _Authenticated) -> int:
+        return 256 + len(value.frames) * self._frame_bytes + 8 * len(value.branches)
+
+    def _authenticate(self, record: Recording, *, retain=True) -> _Authenticated:
         key = ('authenticated', self.context, record.case_identity, record.oracle_identity,
                record.actual.descriptor, record.fingerprint)
-        value = self._cache.get(key)
+        value = self._cache.get(key) if retain else None
         if value is not None:
             if isinstance(value, str):
                 raise ValueError(value)
@@ -417,11 +438,40 @@ class Evaluator:
             result = _Authenticated(capture.records, log.branches)
         except ValueError as exc:
             reason = str(exc)
-            self._cache.put(key, reason, 256 + 4 * len(reason))
+            if retain:
+                self._cache.put(key, reason, 256 + 4 * len(reason))
             raise
-        self._cache.put(key, result, 256 + len(result.frames) * self._frame_bytes
-                        + 8 * len(result.branches))
+        if retain:
+            self._cache.put(key, result, self._authenticated_bytes(result))
         return result
+
+    def compare_neutral(self, case: Case, candidate: Selection, evidence_id: str, load) -> Evaluation:
+        """Compare a trusted immutable pool revision without rereading its BLOB.
+
+        The evidence ID binds the recording fingerprint. Charge the raw recording
+        and decoded frames together; the caller caches candidate results separately.
+        """
+        self._bound(case)
+        program = self._program(candidate)
+        key = ('neutral', self.context, case.identity, case.oracle.identity, evidence_id)
+        saved = self._cache.get(key)
+        if saved is None:
+            record = load(evidence_id)
+            if record is None:
+                return Evaluation('unavailable', 'unavailable', 'missing-neutral-evidence')
+            self._bound(case, record)
+            if record.actual.descriptor != NEUTRAL:
+                raise ValueError('expected a neutral observation')
+            try:
+                authenticated = self._authenticate(record, retain=False)
+            except ValueError as exc:
+                return Evaluation('unavailable', 'unavailable', str(exc),
+                                  representative=record.actual, recording=record)
+            self._cache.put(key, (record, authenticated),
+                            _recording_bytes(record) + self._authenticated_bytes(authenticated))
+        else:
+            record, authenticated = saved
+        return self._compare_vector(case, candidate, program, record, authenticated)
 
     def compare(self, case: Case, candidate: Selection, record: Recording) -> Evaluation:
         """Offline only: equal complete vectors reuse; divergence is never replay."""
@@ -440,6 +490,17 @@ class Evaluator:
             return cached
         try:
             authenticated = self._authenticate(record)
+        except ValueError as exc:
+            result = Evaluation('unavailable', 'unavailable', str(exc),
+                                representative=record.actual, recording=record)
+        else:
+            result = self._compare_vector(case, candidate, program, record, authenticated)
+        self._cache.put(key, result, _evaluation_bytes(result))
+        return result
+
+    @staticmethod
+    def _compare_vector(case, candidate, program, record, authenticated):
+        try:
             result = None
             # Authentication already evaluated this exact descriptor at every
             # hit. Do not evaluate the actual program a second time.
@@ -468,7 +529,6 @@ class Evaluator:
         except ValueError as exc:
             result = Evaluation('unavailable', 'unavailable', str(exc),
                                 representative=record.actual, recording=record)
-        self._cache.put(key, result, _evaluation_bytes(result))
         return result
 
     def evaluate(self, case: Case, candidate: Selection, *, evidence: Recording | None = None,
@@ -613,11 +673,12 @@ class Evaluator:
     @staticmethod
     def _function_result(case: Case, row: dict) -> Evaluation:
         source = 'reuse' if row['source'] == 'cache' else 'executed'
-        if row.get('reason') == 'predicate-trap':
-            return Evaluation('rejected', source, 'authenticated-semantic-trap')
         name = row['outcome']
         if name not in ('normal', 'target-crash', 'other-crash'):
-            return Evaluation('unavailable', source, row.get('reason') or name)
+            trapped = row.get('reason') == 'predicate-trap'
+            return Evaluation('rejected' if trapped else 'unavailable', source,
+                              'authenticated-semantic-trap' if trapped else row.get('reason') or name,
+                              resident_capture=row.get('capture'), prefix_fired=row.get('prefix_fired', False))
         outcome = Outcome('resident-' + name)
         return Evaluation('pass' if outcome.matches(case.oracle) else 'fail', source,
                           outcome=outcome, resident_capture=row['capture'])

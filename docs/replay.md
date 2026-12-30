@@ -109,7 +109,11 @@ The status concerns queue ownership; the two retained plans define the replay
 population. An outcome row gives the requested patch, mutation, source
 (`cache` or `executed`), outcome and reason. The optional capture identifies
 the **actual** representative. A missing capture cannot prove inactivity.
-`ignored` and `unavailable` both limit coverage. A disconnected response
+`ignored` and `unavailable` both limit coverage. A GPE response may report
+`prefix_fired: true` on an executed gap even when `capture` is null; this is
+positive activity only, not permission to reuse an outcome. Rebuild the tracer
+for the [current GPE handshake](gpe.md#capture-and-replay) before restarting a
+GPE resident. Ordinary resident framing is unchanged. A disconnected response
 without its terminal row is not a completed batch.
 
 The public socket is different from the internal Python/tracer pipe protocol.

@@ -1,5 +1,6 @@
 """Native generation/selection contracts on tiny, non-vulnerable originals."""
 import argparse
+from dataclasses import asdict
 import fcntl
 import hashlib
 import json
@@ -732,3 +733,78 @@ def test_build_records_extracted_native_traps(original, tmp_path, monkeypatch, c
         assert 'QEMU' in stderr and 'seccomp' in stderr and 'native build remains usable' in stderr
     else:
         assert 'Warning:' not in stderr
+
+
+@pytest.mark.parametrize('weakness', [None, '', 'unknown', 'CWE-617', 'CWE-369',
+                                      'CWE-416', 'CWE-805', 'CWE-823'])
+def test_new_generation_manifest_matches_saved_json_without_reread(tmp_path, monkeypatch, weakness):
+    source, run, output = (tmp_path / name for name in ('source', 'run', 'generation'))
+    source.mkdir()
+    run.mkdir()
+    original = source / 'benign.orig'
+    original.write_bytes(b'inert generation identity')
+    if weakness is not None:
+        (source / 'weakness').write_text(f'  {weakness}\n', encoding='utf-8')
+    producer = {'run_id': 'benign', 'identity': {'original_sha256': digest(original.read_bytes())}}
+    site = Site(b'\x90', (), 0, 'memcpy', (('rsi', 'rdx'), ('rdi', 'rdx')), 'call',
+                gaps=('synthetic site',))
+    observation = {'plan_sha256': '0' * 64}
+    providers = {'allocator': 'main-libc-plt', 'quarantine_bytes': 0}
+    execution = 'e' * 64
+    monkeypatch.setattr(gpe, '_run_binding', lambda path: (producer, {}))
+    monkeypatch.setattr(gpe, '_source', lambda *args: (original, 0x1000))
+    monkeypatch.setattr(gpe, '_destinations', lambda path: [0])
+    monkeypatch.setattr(gpe, 'decode_site', lambda *args: site)
+    monkeypatch.setattr(gpe, '_observations', lambda *args: (None, observation))
+    monkeypatch.setattr(gpe.observations, 'emit_observation_plan', lambda *args: None)
+
+    def build(work, original, location, destination, site, plan, inputs, slots, observation, run):
+        artifact = work / 'benign.brgpatched'
+        artifact.write_bytes(b'inert artifact; never executed')
+        binding = gpe._capture_binding(plan, location, destination, observation, providers, execution)
+        runtime = work / 'gpe-runtime.brgm'
+        runtime.write_bytes(gpe.encode_manifest(binding))
+        spec = gpe.InstrumentationSpec(((hex(location), 'hook()'),), o0=True)
+        return {'schema_version': 1, 'gpe_version': 1, 'brgc_version': 1, 'selector_version': 1,
+                'artifact': artifact.name, 'runtime_manifest': runtime.name,
+                'files': {path.name: digest(path.read_bytes()) for path in (artifact, runtime)},
+                'run': run, 'plan': gpe._plan_fields(plan),
+                'site': {**asdict(site), 'encoded': site.encoded.hex(), 'address': location},
+                'destination': destination, 'instrumentation': asdict(spec),
+                'observation': observation, 'providers': providers,
+                'execution_sha256': execution, 'brgc_binding': gpe.encode_binding(binding).hex(),
+                'verified': False}
+
+    monkeypatch.setattr(gpe, '_build', build)
+    read_bytes = Path.read_bytes
+    read_text = Path.read_text
+
+    def forbid_manifest_read(path, *args, **kwargs):
+        assert path.name != 'generation.json', 'new generation must not reread its manifest'
+        return read_bytes(path, *args, **kwargs)
+
+    def forbid_manifest_text(path, *args, **kwargs):
+        assert path.name != 'generation.json', 'new generation must not reread its manifest'
+        return read_text(path, *args, **kwargs)
+
+    with monkeypatch.context() as guard:
+        guard.setattr(Path, 'read_bytes', forbid_manifest_read)
+        guard.setattr(Path, 'read_text', forbid_manifest_text)
+        generation = gpe.build_generation(source, run, output, inputs=gpe.Inputs(lifetime=True))
+    saved = json.loads((output / 'generation.json').read_bytes())
+    assert generation.manifest == saved
+    assert saved['plan']['ranges'] == [['rsi', 'rdx'], ['rdi', 'rdx']]
+    assert saved['site']['ranges'] == [['rsi', 'rdx'], ['rdi', 'rdx']]
+    assert saved['site']['gaps'] == ['synthetic site']
+    assert saved['instrumentation']['entries'] == [['0x1000', 'hook()']]
+    assert generation.plan.ranges == site.ranges
+    assert generation.manifest == gpe.load_generation(output, run).manifest
+    assert generation.generation_id == gpe._digest({key: value for key, value in saved.items()
+                                                    if key != 'generation_id'})
+    assert saved['execution_sha256'] == execution
+    if weakness and weakness.startswith('CWE-'):
+        assert saved['weakness'] == weakness
+        assert generation.generation_id != gpe._digest({key: value for key, value in saved.items()
+                                                        if key not in ('generation_id', 'weakness')})
+    else:
+        assert 'weakness' not in saved

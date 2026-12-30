@@ -26,6 +26,8 @@ For installation and runnable subject recipes, start with the
 | Which execution established the original failure? | [The concrete oracle](concrete-oracle.md) |
 | When can one execution stand in for another candidate? | [BRCH captures and branch equivalence](capture.md) |
 | What survives a snapshot, a timeout or a server restart? | [Mutation execution and resident replay](replay.md) |
+| How can evidence grow while comparisons stay fixed? | [Incremental GPE evidence and epochs](incremental-evidence.md) |
+| How do I try fixed guards first, then synthesize and publish a candidate? | [GPE synthesis over sealed evidence](gpe-synthesis.md) |
 | Which type information is actually used? | [Experimental type inference](type-inference.md) |
 
 ## Reference material
@@ -38,7 +40,9 @@ For installation and runnable subject recipes, start with the
 
 [General Patch Expression (GPE/1)](gpe.md) specifies one Boolean **error**
 guard for fixed and synthesized candidates. It includes a compiler example,
-the grammar, memory-provider contracts and binary test vectors. **It is not the
-input format of the current selector, setup, replay service or verifier.**
+the grammar, memory-provider contracts and binary test vectors. Its opt-in
+generation, replay and evidence-pool commands are separate from ordinary
+workflow entry points. **It is not the input format of the ordinary selector,
+setup, replay service or verifier.**
 In particular, a current generic *safe* predicate and a GPE *error* guard
 have opposite polarity. Do not copy one into the other interface.

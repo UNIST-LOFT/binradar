@@ -182,6 +182,42 @@ def test_changed_case_oracle_plan_action_generation_artifact_rejects(evaluator, 
         Evaluator(evaluator.generation)
 
 
+def test_owned_recording_restore_avoids_hash_but_replace_reauthenticates(evaluator, tmp_path, monkeypatch):
+    from dataclasses import fields
+    from binradar.gpe_evaluation import Recording
+    case = system_case(evaluator, tmp_path)
+    actual = evaluator.selection(statement('false'))
+    saved = recording(evaluator, case, actual)
+    assert evaluator.compare(case, actual, saved).verdict == 'pass'
+    values = {item.name: getattr(saved, item.name) for item in fields(saved) if item.init}
+    with monkeypatch.context() as patch:
+        def unexpected(*args, **kwargs):
+            raise AssertionError('owned capture restore must not hash the payload')
+        patch.setattr(hashlib, 'sha256', unexpected)
+        restored = Recording(**values, _trusted_fingerprint=saved.fingerprint)
+    assert restored == saved
+    changed = replace(restored, capture=saved.capture + b'broken')
+    assert changed.fingerprint != restored.fingerprint
+    assert evaluator.compare(case, actual, changed).verdict == 'unavailable'
+
+
+@pytest.mark.parametrize('digest', ['', 'x' * 64, 17])
+def test_recording_restore_rejects_malformed_stored_digest(evaluator, tmp_path, digest):
+    from binradar.gpe_evaluation import Recording
+    case = system_case(evaluator, tmp_path)
+    actual = evaluator.selection(statement('false'))
+    with pytest.raises(ValueError, match='stored recording fingerprint'):
+        Recording(evaluator.context, case.identity, case.oracle.identity, actual,
+                  None, None, False, None, _trusted_fingerprint=digest)
+
+
+def test_equivalent_native_limits_share_case_identity(evaluator, tmp_path):
+    original = system_case(evaluator, tmp_path)
+    same = evaluator.system_case(original.input_path, oracle=original.oracle, timeout=60.0)
+    changed = evaluator.system_case(original.input_path, oracle=original.oracle, timeout=60.5)
+    assert same.identity == original.identity != changed.identity
+
+
 def test_input_readmission_does_not_alias_shared_stat_versions(evaluator, tmp_path, monkeypatch):
     from binradar import native_exec
     monkeypatch.setattr(native_exec, 'file_version', lambda state: (1, 2, 3))
@@ -301,6 +337,29 @@ def test_disabled_and_oversize_evidence_remains_correct(
     assert reads == 2
     if not cache_bytes:
         assert evaluator._cache.bytes == 0
+
+
+@pytest.mark.parametrize('limit', [0, 32768])
+def test_neutral_comparison_is_revision_pinned_and_bounded(evaluator, tmp_path, limit):
+    engine = Evaluator(evaluator.generation, cache_bytes=limit)
+    case = system_case(engine, tmp_path)
+    neutral = engine.selection(statement('false'), id=0)
+    records = {'old': recording(engine, case, neutral, values=(1,)),
+               'new': recording(engine, case, neutral, values=(0,)),
+               'oversize': recording(engine, case, neutral, values=(0,) * 300)}
+    reads = []
+    def load(revision):
+        reads.append(revision)
+        return records[revision]
+    guard = engine.selection(statement('rax == 0'))
+    assert engine.compare_neutral(case, guard, 'old', load).verdict == 'pass'
+    assert engine.compare_neutral(case, guard, 'new', load).reason == 'branch-divergence'
+    assert engine.compare_neutral(case, neutral, 'oversize', load).verdict == 'pass'
+    trapping = engine.selection(statement('1 / rax == 0'))
+    assert engine.compare_neutral(case, trapping, 'new', load).verdict == 'rejected'
+    assert engine.compare_neutral(case, neutral, 'oversize', load).verdict == 'pass'
+    assert reads.count('new') == (1 if limit else 2)
+    assert reads.count('oversize') == 2 and engine._cache.bytes <= limit
 
 
 def test_oversize_admission_preserves_small_cached_evidence(evaluator, tmp_path, monkeypatch):
@@ -633,6 +692,27 @@ def test_direct_artifact_change_remains_unavailable(native_generation, tmp_path)
         changed.write(b'changed artifact')
     result = evaluator.evaluate(case, evaluator.selection(statement('false')))
     assert result.verdict == 'unavailable' and result.reason == 'artifact-changed-after-admission'
+
+
+@pytest.mark.parametrize('changed', [False, True])
+def test_committed_input_digest_skips_readmission_hash_not_execution_check(native_generation, tmp_path,
+                                                                          monkeypatch, changed):
+    from binradar import gpe_evaluation as module
+    evaluator = Evaluator(native_generation)
+    path = tmp_path / 'committed-input'
+    path.write_bytes(b'3')
+    admitted = hashlib.sha256(b'3').hexdigest()
+    def unexpected(*args):
+        raise AssertionError('committed input admission must not repeat its payload hash')
+    monkeypatch.setattr(module, 'sha256', unexpected)
+    case = evaluator.system_case(path, oracle=Oracle('normal', 17), admitted_sha256=admitted)
+    if changed:
+        path.write_bytes(b'0')
+    result = evaluator.evaluate(case, evaluator.selection(statement('false'), id=0))
+    if changed:
+        assert result.verdict == 'unavailable' and result.reason == 'input-changed-after-admission'
+    else:
+        assert result.verdict == 'pass' and result.recording.branch_log.branches == (0, 0, 0)
 
 
 def test_real_native_zero_hit_and_signal_are_completed(native_generation, tmp_path):

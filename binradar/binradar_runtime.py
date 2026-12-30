@@ -49,7 +49,7 @@ REPLAY_COMMAND_LIST = 4
 REPLAY_COMMAND_VALIDATE = 5
 REPLAY_DESCRIPTOR_MAX = 4095
 GPE_HANDSHAKE_EXPECTED = 0x41464C0C
-GPE_REPLAY_HANDSHAKE_EXPECTED = 0x41464C0D
+GPE_REPLAY_HANDSHAKE_EXPECTED = 0x41464C0E
 GPE_DESCRIPTOR_MAX = 4096
 REPLAY_REPLY_SUMMARY = 1
 REPLAY_REPLY_ACK = 2
@@ -623,6 +623,7 @@ class ReplayCaseResult:
     outcome: ReplayOutcome
     reason: ReplayReason
     capture: dict | None
+    prefix_fired: bool = False
 
 
 @dataclass(frozen=True)
@@ -1376,6 +1377,13 @@ class TracerExecutor:
             metadata = json.loads(text)
         except (ValueError, RecursionError) as exc:
             raise RuntimeError("Resident case metadata is malformed") from exc
+        prefix_fired = isinstance(metadata, dict) and 'prefix_fired' in metadata
+        if prefix_fired and (metadata.pop('prefix_fired') is not True or not getattr(self, 'gpe_mode', False)
+                             or source_name != 'executed' or parsed_reason not in (
+                                 ReplayReason.TIMEOUT, ReplayReason.INCOMPLETE_OBSERVATION,
+                                 ReplayReason.CANCELLED, ReplayReason.UNSUPPORTED_EXTERNAL_STATE,
+                                 ReplayReason.PREDICATE_TRAP)):
+            raise RuntimeError('Invalid resident prefix activity')
         if not isinstance(metadata, dict) or set(metadata) != {"mutation", "capture"} \
                 or type(metadata["mutation"]) is not int or metadata["mutation"] != mutation:
             raise RuntimeError("Resident case metadata has another mutation identity")
@@ -1452,7 +1460,7 @@ class TracerExecutor:
                     not Path(path).resolve().is_relative_to(Path(root).resolve()):
                 raise RuntimeError("Resident capture is outside the owned replay directory")
         return ReplayCaseResult(mutation, source_name, parsed_outcome,
-                                parsed_reason, capture)
+                                parsed_reason, capture, prefix_fired)
 
     @_resident_operation
     def abort_generation(self, timeout: Optional[float] = None) -> Optional[RunSummary]:

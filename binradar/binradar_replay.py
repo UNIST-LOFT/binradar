@@ -664,6 +664,7 @@ class ReplayServer:
                         "source": result.source, "outcome": outcome,
                         "reason": self._reason_name(result),
                         "capture": result.capture,
+                        **({'prefix_fired': True} if self.gpe_generation is not None and result.prefix_fired else {}),
                     })
                     total += 1
                     unavailable += outcome == "unavailable"

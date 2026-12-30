@@ -63,6 +63,9 @@ def test_large_inventory_is_admitted_once_and_each_batch_pins_execution(service,
     cases = [evaluator.function_case(Path(server.path), i, oracle=Oracle('resident-normal', None))
              for i in range(100001, 100201)]
     assert cases[-1].execution_sha256 == server.execution_sha256
+    explicit = evaluator.function_case(Path(server.path), cases[0].mutation_id,
+                                       oracle=cases[0].oracle, timeout=120.0)
+    assert explicit.identity == cases[0].identity
     # A stale cached scope may never be submitted to a different execution,
     # even if all the same mutation numbers still exist at that endpoint.
     server.execution_sha256 = 'd' * 64
@@ -97,6 +100,21 @@ def test_client_rejects_empty_or_unretained_scope(service, mutations):
     with pytest.raises(ValueError, match='distinct retained mutations'):
         client.evaluate([{'id': 1, 'predicate': 'if (false) goto error_handling;'}],
                         mutation_ids=mutations)
+
+
+@pytest.mark.parametrize('source,reason,flag', [
+    ('cache', 'predicate-trap', True), ('executed', 'unknown-mutation', True),
+    ('executed', 'incomplete-observation', 1), ('executed', 'invalid-descriptor', True)])
+def test_only_positive_executed_prefix_can_accompany_gaps(service, monkeypatch, source, reason, flag):
+    server, generation = service
+    client = GPEReplayClient(Path(server.path), generation)
+    client.inventory()
+    row = {'mutation': 100000, 'patch': 1, 'outcome': 'unavailable', 'reason': reason,
+           'source': source, 'prefix_fired': flag, 'capture': None}
+    monkeypatch.setattr(client, '_request', lambda request: [row, {'done': True, 'cases': 1, 'patches': 1,
+                        'mutations': 1, 'unavailable': 1, 'ignored': 0, 'coverage': 'partial'}])
+    with pytest.raises(ValueError, match='prefix activity'):
+        client.evaluate([{'id': 1, 'predicate': 'if (true) goto error_handling;'}], mutation_ids=[100000])
 
 
 def test_legacy_socket_is_not_a_gpe_peer(tmp_path):

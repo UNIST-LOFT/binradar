@@ -405,9 +405,18 @@ def build_generation(source: Path, run: Path, output: Path, *, observation_plan:
                     or _source(source, producer['identity']) != (original, location)
                     or _destinations(source / 'destinations') != admitted):
                 raise ValueError('generation inputs changed during setup')
+            weakness_path = source / 'weakness'
+            if weakness_path.exists():
+                weakness = weakness_path.read_text(encoding='utf-8').strip()
+                if weakness in ('CWE-617', 'CWE-369', 'CWE-416', 'CWE-805', 'CWE-823'):
+                    manifest['weakness'] = weakness
             generation_id = _digest(manifest)
             manifest['generation_id'] = generation_id
-            (work / _MANIFEST).write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
+            serialized = json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + '\n'
+            # Return exactly the JSON representation we publish, including nested
+            # site, range and instrumentation tuples, without reopening the file.
+            manifest = json.loads(serialized)
+            (work / _MANIFEST).write_text(serialized)
             _publish_directory(work, output, overwrite=overwrite)
     return _generation(output, manifest)
 
