@@ -3,6 +3,8 @@
 Binary-only patch verification, test generation, Single-first patch selection,
 and extended observation planning for binary patching tools.
 
+[BinRadar field guide](docs/README.md) · [Reading a verification result](docs/verdicts.md) · [Standalone GPE/1 specification](docs/gpe.md)
+
 > **Evidence boundary:** Candidate generation, Single-first selection, and
 > observation planning are diagnostic or preparation stages—not proof of repair.
 > Only a completed BinRadar `FINAL` verification run evaluates patch candidates
@@ -298,7 +300,7 @@ wrappers with identical behavior. From another directory, use `uv run --project 
 ### Output directories
 - By default, `binradar` writes numbered runs to `<workdir>/out/<run-prefix>-<run-id:05d>` and logs history in `<workdir>/out/progress.sbsv`.
 - Passing `-o DIR` / `--output DIR` writes directly into `DIR` (**replacing** any existing directory at `DIR`; stop processes using it first). Final verdicts are recorded in `<run_dir>/final.sbsv`.
-- Execution options: `--timeout SECONDS` (default `3600`), `--seq` (run producer phases sequentially), `--run-single-phase <phase>`, `--target-patches all`.
+- Execution options: `--timeout SECONDS` (default `7200` per producer; `0` is unlimited), `--seq` (run producer phases sequentially), `--run-single-phase <phase>`, `--target-patches all`.
 - MINIMIZER, VERIFIER and BINRADAR deadlines retain acknowledged observations and mark FINAL `wall-time-reached=true`. FUZZOLIC, DIRECTED and FUZZER search budgets emit phase-local progress markers only; AFL++ normally runs until its budget expires. A cutoff before BINRADAR's first commit preserves concrete verifier results with BINRADAR coverage `unavailable`; shutdown-only frames never count. Concurrent BINRADAR runs finish under their own deadline, not a separate timer after concrete verification finishes.
 
 ---

@@ -226,11 +226,20 @@ void cwe805_alloc_entry(uint64_t entry_addr, uint32_t kind, uint64_t rdi,
 {
 	brobs_lock();
 	if (kind == 3) {
+#ifdef BROBS_PLT_RELEASE
+		/* A second PLT entry for this free may see the retired slot. */
+		const struct brobs_object *old = rdi ? brobs_exact(rdi) : NULL;
+		if (rdi && (!old || old->state == 3)) BROBS_PLT_LOST();
+		if (old && old->state == 1) BROBS_PLT_RELEASE(rdi, old->size);
+#endif
 		brobs_retire(rdi);
 		mutex_unlock(&brobs_mutex);
 		return;
 	}
 	if (stack_pointer > UINT64_MAX - 8) {
+#ifdef BROBS_PLT_LOST
+		BROBS_PLT_LOST();
+#endif
 		if (kind == 2) brobs_forget_realloc(rdi);
 		mutex_unlock(&brobs_mutex);
 		return;
@@ -247,6 +256,11 @@ void cwe805_alloc_entry(uint64_t entry_addr, uint32_t kind, uint64_t rdi,
 		mutex_unlock(&brobs_mutex);
 		return;
 	}
+#ifdef BROBS_PLT_LOST
+	if (cwe805_plt_depth && (cwe805_plt_depth == BROBS_CALL_DEPTH ||
+	    cwe805_plt_calls[cwe805_plt_depth - 1].post_ret_rsp <= post_ret_rsp))
+		BROBS_PLT_LOST();
+#endif
 	while (cwe805_plt_depth > 0
 	       && cwe805_plt_calls[cwe805_plt_depth - 1].post_ret_rsp <= post_ret_rsp)
 		--cwe805_plt_depth;
@@ -295,8 +309,12 @@ void cwe805_alloc_leave(uint32_t site, uint64_t ret_addr, uint64_t rax,
 		return;
 	brobs_lock();
 	while (cwe805_plt_depth > 0
-	       && cwe805_plt_calls[cwe805_plt_depth - 1].post_ret_rsp < stack_pointer)
+	       && cwe805_plt_calls[cwe805_plt_depth - 1].post_ret_rsp < stack_pointer) {
+#ifdef BROBS_PLT_LOST
+		BROBS_PLT_LOST();
+#endif
 		--cwe805_plt_depth;
+	}
 	if (!cwe805_plt_depth
 	    || cwe805_plt_calls[cwe805_plt_depth - 1].post_ret_rsp != stack_pointer
 	    || cwe805_plt_calls[cwe805_plt_depth - 1].ret_addr != ret_addr) {
@@ -304,7 +322,12 @@ void cwe805_alloc_leave(uint32_t site, uint64_t ret_addr, uint64_t rax,
 		return;
 	}
 	const struct cwe805_plt_call call = cwe805_plt_calls[--cwe805_plt_depth];
-	if (call.invalid) goto done;
+	if (call.invalid) {
+#ifdef BROBS_PLT_LOST
+		if (rax || call.kind > 2) BROBS_PLT_LOST();
+#endif
+		goto done;
+	}
 	if (call.kind == 2 && !rax && call.size) {
 		if (call.had_old) {
 			struct brobs_object *old = brobs_object_slot(call.old);
@@ -317,6 +340,14 @@ void cwe805_alloc_leave(uint32_t site, uint64_t ret_addr, uint64_t rax,
 		}
 		goto done;
 	}
+#ifdef BROBS_PLT_RELEASE
+	/* Failed positive-size realloc returned above. Shrink in place is
+	 * an extent change, not proof that the removed tail was freed. */
+	if (call.kind == 2 && call.old && call.old != rax) {
+		if (call.had_old) BROBS_PLT_RELEASE(call.old, call.old_size);
+		else BROBS_PLT_LOST();
+	}
+#endif
 	if (call.kind == 2) brobs_retire(call.old);
 	if (!rax) goto done;
 	if (rax > UINT64_MAX - call.size) goto lost;
@@ -330,12 +361,18 @@ void cwe805_alloc_leave(uint32_t site, uint64_t ret_addr, uint64_t rax,
 	object->site = site;
 	object->state = 1;
 	brobs_note_live_object(object);
+#ifdef BROBS_PLT_ACQUIRE
+	BROBS_PLT_ACQUIRE(rax, call.size);
+#endif
 #if BROBS_COUNT > 0 && BROBS_ALLOC_SITE_COUNT > 0
 	if (site < BROBS_ALLOC_SITE_COUNT)
 		brobs_last[site] = rax;
 #endif
 	goto done;
  lost:
+#ifdef BROBS_PLT_LOST
+	BROBS_PLT_LOST();
+#endif
 #if BROBS_COUNT > 0
 	brobs_tracker_failed = 1;
 #endif
@@ -344,7 +381,7 @@ void cwe805_alloc_leave(uint32_t site, uint64_t ret_addr, uint64_t rax,
 }
 #endif
 
-#if BROBS_COUNT > 0
+#if BROBS_COUNT > 0 || defined(BROBS_REQUIRE_PROBE)
 /* SysV args: nr,rdi,rsi,rdx. Raw Linux result (-errno on failure).
  * The unique legal eight-byte NOP marks the syscall PC at marker+8.
  * No ambient-FD or broad E9 authorization is used. */
@@ -357,15 +394,17 @@ __asm__(".text\n.globl brobs_probe_syscall\n.hidden brobs_probe_syscall\n"
 #define BROBS_F_GETFD 1
 #define BROBS_F_GETFL 3
 #define BROBS_FD_CLOEXEC 1
+static int brobs_pipe[2] = {-1, -1};
+static struct stat brobs_pipe_identity;
+static long brobs_pipe_flags[2];
+static int brobs_channel_live, brobs_init_attempted;
+
+#if BROBS_COUNT > 0
 static struct brobs_call brobs_calls[BROBS_CALL_DEPTH];
 static unsigned brobs_call_depth, brobs_call_overflow, brobs_pending_allocations;
 static uint64_t brobs_overflow_stack_pointer;
 static uint32_t brobs_overflow_site;
 #define BROBS_NOT_ENTERED 4u
-static int brobs_pipe[2] = {-1, -1};
-static struct stat brobs_pipe_identity;
-static long brobs_pipe_flags[2];
-static int brobs_channel_live, brobs_init_attempted;
 
 static int brobs_site_valid(uint32_t site)
 {
@@ -495,6 +534,8 @@ void brobs_alloc_leave(uint32_t site, uint64_t rax, uint64_t stack_pointer)
 	mutex_unlock(&brobs_mutex);
 }
 
+#endif /* BROBS_COUNT > 0 */
+
 static int brobs_validate_channel(void)
 {
 	if (!brobs_channel_live) return 0;
@@ -549,6 +590,7 @@ static void brobs_init(void)
 	brobs_channel_live = 1;
 	(void)brobs_validate_channel();
 }
+#endif /* probe channel */
 
 static uint64_t brobs_register(const struct STATE *state, unsigned index)
 {
@@ -565,6 +607,7 @@ static uint64_t brobs_register(const struct STATE *state, unsigned index)
 	}
 }
 
+#if BROBS_COUNT > 0 || defined(BROBS_REQUIRE_PROBE)
 static int brobs_address(uint64_t address, size_t width)
 {
 	if (address < 0x10000) return BR_OBS_NULL;
@@ -573,7 +616,8 @@ static int brobs_address(uint64_t address, size_t width)
 	return BR_OBS_OK;
 }
 
-static int brobs_add(uint64_t base, int64_t offset, uint64_t *out)
+#if BROBS_COUNT > 0
+static int brobs_add(uint64_t base, int32_t offset, uint64_t *out)
 {
 	if (offset >= 0) {
 		if (base > UINT64_MAX - (uint64_t)offset) return BR_OBS_UNMAPPED;
@@ -647,6 +691,8 @@ static int brobs_global_range(uint64_t bias, uint64_t address, size_t width)
 	return address >= begin && address <= end && width <= end - address;
 }
 
+#endif /* BROBS_COUNT > 0 */
+
 /* All actual loads use the kernel, including ELF globals and stack roots. */
 static int brobs_read(uint64_t address, unsigned width, uint64_t *value)
 {
@@ -655,6 +701,9 @@ static int brobs_read(uint64_t address, unsigned width, uint64_t *value)
 	if (!brobs_validate_channel() || !brobs_drain()) return BR_OBS_UNMAPPED;
 	long sent = brobs_probe_syscall(SYS_write, brobs_pipe[1], (long)address, width);
 	if (sent != (long)width) {
+#ifdef BROBS_REQUIRE_PROBE
+		if (sent != -EFAULT) brobs_channel_live = 0;
+#endif
 		(void)brobs_drain();
 		return BR_OBS_UNMAPPED;
 	}
@@ -669,6 +718,9 @@ static int brobs_read(uint64_t address, unsigned width, uint64_t *value)
 	return BR_OBS_OK;
 }
 
+#endif /* probe channel */
+
+#if BROBS_COUNT > 0
 static int brobs_stack_range(const struct STATE *state, uint64_t address, size_t width)
 {
 	uint64_t begin = (uint64_t)state->rsp;
@@ -832,8 +884,9 @@ static void brobs_capture(const struct STATE *state, struct brobs_capture *captu
 	brobs_capture_mask(state, capture, BROBS_ALL);
 }
 #else
-/* Empty plans compile out even the calls, not just their implementation. */
+#ifndef BROBS_REQUIRE_PROBE
 #define brobs_init() ((void)0)
+#endif
 #define brobs_capture(state, capture) ((void)0)
 #endif
 
