@@ -579,6 +579,7 @@ def native_child_wait(tmp_path_factory):
         "-Wl,--wrap=wait4", "-Wl,--wrap=poll", str(source),
         str(root / "tracer" / "linux-user" / "binradar-forkserver.c"),
         str(root / "tracer" / "linux-user" / "binradar-cache.c"),
+        str(root / "tracer" / "linux-user" / "binradar-gpe.c"),
         str(root / "tracer" / "linux-user" / "sbsv.c"),
         str(root / "tracer" / "linux-user" / "sbsv_parser.c"),
         "-lglib-2.0", "-lm", "-lz", "-o", str(binary),

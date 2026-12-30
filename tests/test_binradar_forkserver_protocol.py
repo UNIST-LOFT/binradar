@@ -574,7 +574,8 @@ def test_real_empty_manifest_executes_patch_zero(tmp_path, reentered_guest, fami
 
 
 @pytest.mark.parametrize("logging", [False, True])
-def test_real_sparse_copy_observes_only_tagged_bytes(tmp_path, logging):
+@pytest.mark.parametrize("suffix", ["", ".brcached", ".brgpatched"])
+def test_real_sparse_copy_observes_only_tagged_bytes(tmp_path, logging, suffix):
     if not Path(paths.TRACER_BIN).is_file():
         pytest.skip("built tracer required")
     source = tmp_path / "sparse-copy.c"
@@ -595,7 +596,7 @@ int main(int argc, char **argv) {
     return trace_entry();
 }
 ''', encoding="ascii")
-    guest = tmp_path / "sparse-copy"
+    guest = tmp_path / ("sparse-copy.orig" if suffix else "sparse-copy")
     subprocess.run(["cc", "-O0", "-fno-builtin", "-fno-pie", "-no-pie", source, "-o", guest],
                    check=True, capture_output=True, timeout=15)
     symbols = {row[2]: int(row[0], 16) for line in subprocess.check_output(
@@ -603,6 +604,16 @@ int main(int argc, char **argv) {
     table = tmp_path / "models.plt"
     subprocess.run(paths.find_models_command(str(guest), str(table)),
                    check=True, capture_output=True, timeout=15)
+    if suffix:
+        # Only the main image may alias the original's PLT layout. Do not
+        # let a libc entry hide a missing main-image model in this fixture.
+        rows = [row for row in table.read_text().splitlines() if row.startswith(guest.name + ',')]
+        assert any(',memmove,' in row for row in rows)
+        table.write_text('\n'.join(rows) + '\n')
+        artifact = guest.with_suffix(suffix)
+        artifact.write_bytes(guest.read_bytes())
+        artifact.chmod(0o700)
+        guest = artifact
     testcase = tmp_path / "input"
     testcase.write_bytes(b"A")
     log = tmp_path / "tracer.log"
@@ -2531,7 +2542,10 @@ def test_resident_completed_finding_stop_preserves_unknown_guest_outcome(
                         FAKE_CASE_OUTCOME=str(outcome), FAKE_CASE_SOURCE=str(source))
     try:
         executor.start()
-        result = executor.request_replay_case(7, "p0", 0.5)
+        # Legacy exact hits memoize the requested key, not necessarily the
+        # descriptor of its vector-equivalent physical representative.
+        requested = "Ap0p1" if reuse == "exact-descriptor" else "p0"
+        result = executor.request_replay_case(7, requested, 0.5)
         assert result.outcome in (binradar_runtime.ReplayOutcome.TARGET_CRASH,
                                   binradar_runtime.ReplayOutcome.OTHER_CRASH)
         assert result.capture["finding_stopped"] is True

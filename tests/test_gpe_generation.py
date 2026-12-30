@@ -180,6 +180,94 @@ def test_historical_generation_without_optional_trap_count(scalar_generation, tm
     assert execute(loaded, selection=loaded.selection(1, TRUE)).returncode == 128
 
 
+@pytest.mark.parametrize('candidate_id,expression,expected_branch', [
+    (0, 'false', 0), (1, 'rax == 7', 1), (2, 'rax / 0 == 0', 2),
+])
+def test_generation_emits_bound_brgc(scalar_generation, tmp_path, candidate_id,
+                                     expression, expected_branch):
+    from binradar.gpe_capture import decode_manifest, decode_program, evaluate_program, read_capture
+    _, _, generation, _ = scalar_generation[:4]
+    manifest = generation.manifest
+    table = decode_manifest((generation.artifact.parent / manifest['runtime_manifest']).read_bytes())
+    assert table['binding'] == generation.binding
+    assert table['plan'] == generation.plan and not table['candidates']
+    selection = generation.selection(candidate_id, f'if ({expression}) goto error_handling;')
+    with (tmp_path / 'capture.brgc').open('w+b') as capture, (tmp_path / 'branch.log').open('w+b') as log:
+        result = subprocess.run([str(generation.artifact), 's'],
+            env={'PATH': os.defpath, **selection, 'PATCH_FD': str(log.fileno()),
+                 'PATCH_CACHED_FD': str(capture.fileno())},
+            pass_fds=(log.fileno(), capture.fileno()), capture_output=True, timeout=5)
+        assert result.returncode == (128 if expected_branch == 1 else 7), result.stderr
+        capture.seek(0)
+        saved = read_capture(capture.read(), generation.binding,
+                             selected_id=candidate_id, iteration=0)
+        log.seek(0)
+        assert f'[id {candidate_id}] [br {expected_branch}]'.encode() in log.read()
+    assert saved.complete and saved.branches == (expected_branch,)
+    program = decode_program(bytes.fromhex(selection['TAOSC_PRED']), generation.plan)
+    assert tuple(evaluate_program(program, frame) for frame in saved.records) == saved.branches
+
+
+@pytest.mark.parametrize('field,value', [('brgc_version', 2), ('selector_version', 2),
+                                         ('execution_sha256', 'f' * 64)])
+def test_generation_rejects_mixed_capture_contract(scalar_generation, tmp_path, field, value):
+    _, run, generation, _ = scalar_generation[:4]
+    output = tmp_path / 'generation'
+    shutil.copytree(generation.artifact.parent, output)
+    path = output / 'generation.json'
+    manifest = json.loads(path.read_bytes())
+    manifest.pop('generation_id')
+    manifest[field] = value
+    manifest['generation_id'] = gpe._digest(manifest)
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match='incompatible|binding'):
+        gpe.load_generation(output, run)
+
+
+@pytest.mark.parametrize('audit', [False, True])
+def test_native_generation_resident_zero_inventory(original, e9_tools, tmp_path, monkeypatch, audit):
+    from binradar.gpe_replay import GPEReplayClient, resident
+    if not os.access(paths.TRACER_BIN, os.X_OK):
+        pytest.skip('rebuilt native tracer required')
+    source, concrete_run, _ = prepared(tmp_path, original, streamed=False)
+    env_path = source / 'generate-concrete.env'
+    setup.save_env({**setup.load_env(env_path), 'TEST_CMD': 's @@'}, env_path)
+    identity_path = concrete_run / 'original-identity.json'
+    identity = json.loads(identity_path.read_bytes())
+    identity['invocation'] = ['s', '@@']
+    identity_path.write_text(json.dumps(identity))
+    generation = gpe.build_generation(source, concrete_run, tmp_path / 'generation',
+                                      inputs=gpe.Inputs(registers_only=True))
+    output = tmp_path / 'resident'
+    monkeypatch.setenv('BINRADAR_REPLAY_STRICT_AUDIT', '1' if audit else '0')
+    with resident(generation, source, concrete_run, output, timeout=180,
+                  child_timeout=120, attempts=1, entrypoint=original[1]['scalar']) as active:
+        assert active.inventory['mutation_ids'] == []
+        assert (active.tracer.env.get('BINRADAR_REPLAY_STRICT_AUDIT') == '1') is audit
+        assert active.tracer.env['BINRADAR_FORKSERVER_CHILD_TIMEOUT'] == '120'
+        assert active.tracer.env['BINRADAR_REPLAY_CHILD_TIMEOUT'] == '120'
+        table = Path(active.tracer.env['PLT_INFO_FILE'])
+        assert 'fixture.orig,malloc,' in table.read_text()
+        assert active.service.model_sha256 == digest(table.read_bytes())
+        with pytest.raises(ValueError, match='active writer'):
+            gpe.build_generation(source, concrete_run, output, overwrite=True)
+        assert active.inventory['retained_mutations'] == 0
+        # This benign original supplies no target oracle. No capture or baseline
+        # can be relabelled as a useful retained mutation.
+        assert active.stop_reason in ('missing-artifact-oracle', 'exhausted')
+        client = GPEReplayClient(output / 'replay.sock', generation)
+        assert client.status()['state'] == 'generating'
+        metadata = json.loads((output / 'gpe-run.json').read_bytes())
+        assert metadata['verified'] is False
+        assert metadata['generation_id'] == generation.generation_id
+        assert metadata['retained_mutations'] == 0
+        assert metadata['strict_audit'] is audit
+        assert metadata['model_sha256'] == active.service.model_sha256
+        assert metadata['execution_sha256'] == client.status()['execution_sha256']
+    assert not (output / 'replay.sock').exists()
+    assert generation.artifact.exists() and (source / 'poc').read_bytes() == POC
+
+
 def test_neutral_missing_positive_descriptor_and_trap(scalar_generation):
     _, _, generation, _ = scalar_generation[:4]
     assert execute(generation).returncode == 7
@@ -341,6 +429,19 @@ def test_explicit_overwrite_public_cli_and_active_writer(original, e9_tools, tmp
         assert execute(generation, selection=generation.selection(1, TRUE)).returncode == 128
     finally:
         writer.close('cancelled')
+
+
+def test_resident_cannot_replace_active_generation(scalar_generation, tmp_path):
+    from binradar.gpe_replay import resident
+    source, run, generation, _ = scalar_generation[:4]
+    output = tmp_path / 'publishing'
+    output.mkdir()
+    saved = output / 'keep'
+    saved.write_text('in progress')
+    with gpe._output_lock(output), pytest.raises(ValueError, match='active writer'):
+        with resident(generation, source, run, output, overwrite=True):
+            pytest.fail('an active generation must not be replaced')
+    assert saved.read_text() == 'in progress'
 
 
 def test_source_output_overlap_preserves_inputs(original, tmp_path):

@@ -4,13 +4,14 @@ A guard answers one question at each execution of a patch site: **should the
 program take the error edge now?** The answer is Boolean. The host, not the
 expression, decides where that edge leads.
 
-**Status: opt-in native generation builder, not a workflow cutover.**
+**Status: opt-in native generation and capture/replay, not a workflow cutover.**
 `binradar-setup --generate-gpe` builds a selectable `.brgpatched` for one frozen
-site plan and action. [Ordinary setup](patch-formats.md), [selection](workflow.md),
-[BRCH](capture.md), [resident replay](replay.md) and [synthesis](synthesis.md)
-still use their existing interfaces. Do not put GPE bytes into those artifacts.
-The [integration requirements](#6-cutover-and-acceptance) remain separate gates;
-a successful native build is not verification.
+site plan and action. The separate [capture/replay interface](#capture-and-replay)
+uses BRGC/1 and matched GPE peers. [Ordinary setup](patch-formats.md),
+[selection](workflow.md), [BRCH](capture.md), [resident replay](replay.md) and
+[synthesis](synthesis.md) keep their existing interfaces. Do not put GPE bytes
+into legacy artifacts. The [integration requirements](#6-cutover-and-acceptance)
+remain separate gates; execution and vector agreement are not verification.
 
 ## Compile a guard
 
@@ -131,10 +132,170 @@ padding/quarantine parity. Neutral and active candidates use the same hooks and
 allocator policy. GPR-only plans need no allocator hooks, projection or guest
 memory probes. Provider reads occur only when demanded unless capture is enabled.
 
-No legacy `binradar.env` or BRCH manifest is produced. Existing GPH capture stays
-GPH; BRGC, tracer/resident admission, outcome reuse, synthesis and FINAL support
-are not enabled by this command. Do not run a native generation through a legacy
-verifier merely because it contains E9 or observation sidecars.
+No legacy `binradar.env` or BRCH manifest is produced. New generations include
+`gpe-runtime.brgm` and a BRGC execution binding. Historical native-only generations
+remain loadable for native selection; rebuild them before using BRGC/replay.
+Do not run a GPE generation through the ordinary verifier merely because it
+contains E9 or observation sidecars. Synthesis and FINAL are separate integrations.
+
+## Capture and replay
+
+Use the same generation for the guest, Python and a rebuilt native tracer.
+The opt-in formats are separate from BRCH, GPH and the legacy SBSV manifest:
+
+| Format | Contract |
+|---|---|
+| GPE/1 program | 5–4096 raw bytes; the descriptor contains NUL bytes and is never a C string |
+| BRGM/1 runtime manifest | 16-byte header (`BRGM`, version, total bytes, candidate count), 256-byte binding, 2200-byte plan, then `(uint32 ID, uint32 length, descriptor)` entries; ID 0 is implicit neutral |
+| BRGC/1 capture | 256-byte binding, then length-delimited pre-action hits; a zero-length marker or partial record makes the capture incomplete |
+| Selector v1 | Four little-endian uint32 fields: ID, publication iteration, descriptor length and capacity, followed by raw bytes; publish the nonzero iteration last |
+| Native negotiation | GPE ordinary `0x41464C0C`, resident `0x41464C0D`; legacy peers fail admission before execution |
+
+All integers are little-endian. The capture binding records version/header/frame
+sizes, site, action, provider/alignment/capacity/quarantine policy, plan and
+observation digests, and execution-build identity. The generation manifest binds
+the resulting artifact separately; an executable cannot contain its own digest.
+Each hit starts with six uint32 fields: total record bytes, actual selected ID,
+iteration, branch, sparse projection count and reserved zero. The plan-sized
+frame is followed by ordered `(uint32 index, uint64 begin, uint64 end)` entries.
+Restore omitted projection slots at their original indices and visit 255 down
+to 0. Lifetime facts use two bits per approved query, low bits first: clear,
+freed, visited semantic trap, or unavailable. Neutral capture collects the same
+planned facts as a candidate. Decision-only execution remains demand-driven.
+
+`binradar.gpe_capture` provides `decode_manifest`, `read_capture`,
+`decode_program` and `evaluate_program`. Readers reject foreign bindings and
+malformed descriptors; they never reinterpret GPH/BRCH as BRGC. Structural EOF
+is not execution completion. Outcome reuse also requires an independent complete
+branch channel, exact recorded-program reproduction, and an equal **entire
+ordered vector**. Zero-hit reuse needs the binding plus independent no-hit
+completion. Capture failures remain gaps even when guest execution completes.
+`[gpe-error]` and `[gpe-capture-error]` invalidate evidence; exit 125 by itself
+does not, because a program may legitimately return that value.
+
+### Native case evaluation
+
+The host API evaluates an explicit input against an explicit native exit/signal
+oracle; it is not a QASAN fault classifier, candidate search or repair verifier.
+A `pass` means agreement with that oracle only. For example:
+
+```python
+from pathlib import Path
+from binradar.gpe_evaluation import Evaluator, Oracle
+from binradar.gpe_generation import load_generation
+
+engine = Evaluator(load_generation(Path("generation"), Path("concrete-run")))
+case = engine.system_case(Path("input"), oracle=Oracle("normal", 0), timeout=60)
+neutral = engine.selection("if (false) goto error_handling;", id=0)
+recorded = engine.evaluate(case, neutral)
+proposal = engine.selection("if (rax == 0) goto error_handling;")
+result = engine.evaluate(case, proposal, evidence=recorded.recording)
+```
+
+A divergent system case executes the **same admitted artifact directly**, with
+its frozen invocation and a private working directory/input copy. Keep the
+generation immutable while an evaluator uses it; do not concurrently overwrite
+it. Execution checks its admitted file version without copying or rehashing the
+binary per case. `Case` retains an input path and digest, not the payload.
+Admission hashes that input once; execution checks the bytes while streaming
+them into its private input, without a second file read. Same-size writes can
+share a filesystem timestamp, so input identity cannot rely on `stat` alone.
+This trades per-execution input hashing for bounded memory; cached/offline
+comparisons do not reread inputs. Identical restored bytes remain usable, changed
+or missing bytes are unavailable rather than a new case under an old identity.
+`execute=False` forbids fallback.
+At first divergence, discard the old suffix; a later predicted trap cannot
+reject the candidate. An authenticated trap at a still-shared hit, or an actual
+observed trap despite a later capture/outcome gap, does reject it. Candidate IDs
+are labels, not cache keys. The evaluator admits artifacts/inputs once and caches
+programs, decoded captures, comparisons and SYSTEM results under one estimated
+byte budget (`Evaluator(..., cache_bytes=64 * 1024 * 1024)` by default). Set it
+to zero to disable retention. Oversized evidence remains usable for the current
+comparison; eviction can cost another decode or execution. The budget is not a
+process RSS limit and does not cover results kept by the caller. Execution gaps
+remain retryable. No Python source hashing or corpus scan is needed.
+Private directories and process cleanup are not a sandbox.
+
+### Opt-in resident command
+
+Build the checkout's `tracer/build/x86_64-linux-user/qemu-x86_64` with the matching
+GPE peer, then run the separate resident entry point:
+
+```sh
+uv run python -m binradar.gpe_replay \
+  --generation "$GENERATION" --source "$INIT" --concrete-run "$RUN" \
+  --output "$RESIDENT" --timeout 7200 --child-timeout 60
+```
+
+The matching concrete probe supplies the containing-function entrypoint.
+`--entrypoint HEX` can instead supply a known original executable boundary.
+`--attempts N` bounds generation attempts (0 uses the finite queue/deadline).
+`--timeout` must be finite and nonnegative; 0 disables the overall deadline.
+A failed baseline and a later resource failure have distinct diagnostics; the
+latter names the failed attempt and native stop reason.
+`--child-timeout` sets the mutation child budget and replay cap. The separate
+baseline allowance, adaptive mutation scaling and native phase limits still
+apply. Set `BINRADAR_REPLAY_STRICT_AUDIT=1` to opt into the stricter external-state
+checks. The resident generates `plt_info.txt` from the matching original using
+BinRadar's model tools (`objdump`, `nm`, `ldd`); failure stops startup. These
+tracer models are independent of any allocator facts offered to GPE guards.
+
+`--overwrite` replaces an inactive output, not input trees or an active GPE
+generation or resident writer. This path owns its scratch input/output, native
+parent and `replay.sock`; `gpe-run.json` records the model digest, effective
+limits, audit setting, execution identity and `verified=false`. It retains the
+existing ready barrier and single execution owner. There is no interleaved
+generation/replay scheduler.
+
+Use `binradar.gpe_replay.GPEReplayClient(endpoint, generation)` for status and
+evaluation. The socket has the ordinary request shape, but its `predicate` is
+a **full GPE statement**, never an inverted legacy safe predicate:
+
+```json
+{"op":"evaluate","patches":[{"id":1,"predicate":"if (rax == 0) goto error_handling;"}],"mutation_ids":[2]}
+```
+
+Status binds the generation, BRGC/selector versions, resident instance and
+native execution identity. Evaluation requires distinct retained cases; zero
+retained mutations are zero coverage. The tracer first authenticates the actual
+recorded program and independent vector, then either reuses it or executes the
+candidate on that same retained parent. Returned capture metadata preserves the
+actual descriptor/selector, including neutral representatives. Repeating a
+vector-equivalent request does not change its representative or turn it into an
+exact-descriptor match. A cached same-path trap returns `source=cache`,
+`outcome=unavailable`, `reason=predicate-trap` and no outcome-reusable capture,
+including on repeated requests. An actual trap remains rejection evidence even
+if the capture budget ran out before that hit.
+
+The shared selector emits a BRGC binding only at the first hit. Clean patch-zero
+site misses do not provide reusable empty captures: a completed baseline can
+still supply its own outcome, and a missed mutation counts as `no-observation`,
+not a bad child exit. Malformed or truncated evidence is not a clean miss.
+
+`Evaluator.function_case(endpoint, mutation_id, oracle=Oracle("resident-normal",
+None))` pins that resident and mutation. Function results expose actual
+representative metadata in `resident_capture`; they never invent a selector
+iteration or restore a process from BRGC. Divergence without the matching live
+parent remains unavailable. For many cases, use
+`engine.evaluate_functions(cases, proposal)` to submit bounded batches and get
+results in the original case order. Repeated mutation IDs can have distinct
+oracles. An empty scope is not an evaluation. The client admits a ready inventory
+once, pins `execution_sha256` on each batch and requires a matching complete
+terminal. An explicit `status()` still fetches the live state. Failed requests
+invalidate the evaluator's client admission, so subsequent new cases can bind
+a restarted resident. After a known restart at the same endpoint, use
+`function_case(..., refresh=True)` once to re-admit without waiting for a failed
+batch; later cases reuse that inventory. Socket inode/timestamps alone cannot
+identify a new parent. Existing cases retain their original resident/execution
+identities and cannot silently move to the new parent.
+
+Native `/proc/self/maps` permission plans are not admitted by this tracer: it
+needs an actual guest-mapping provider. Artifacts with E9 B0 loader traps also
+remain unsupported. Other scalar/observation/scoped allocator capabilities need
+no such restriction. A missing target oracle, timeout, incomplete capture or
+unretained case never becomes a successful repair. UAF provider coverage,
+incremental scheduling, synthesis publication and independent FINAL remain
+separate gates.
 
 ## Standalone implementation
 
@@ -161,7 +322,7 @@ prerequisites for using the ordinary CLI.
 - A single guest thread owns the hit, provider caches and PLT frame stack. Use the main-image PLT entry/return hooks for full live-table checks and projection. `GPE_TRACE_RING` plus the actual `BRPATCH_ALLOC_*` define selects trace-only spatial bounds instead; it cannot supply UAF queries. `access_denied` reads current Linux `/proc/self/maps` on demand without writing guest bytes. Do not enable it on engines that cannot supply the actual guest mapping or authorize this operation. A memory operand value or stack scalar uses the private probe, not a load from an unchecked guest pointer.
 - The PLT provider observes known `malloc`/`calloc`/`realloc` returns and `free` entries, assumes Linux/glibc zero-size realloc semantics, and maintains a separate ordered index of marked byte ranges. `GPE_FREE_ALIGNMENT=1` uses requested bytes; only set e.g. `16` with allocator backing and alignment evidence. `gpe_release(base,n)` and `gpe_replace(base,n)` accept exact provider extents, including backing/redzone replacements. `gpe_lost()` invalidates missing history. The index holds up to 65,536 disjoint runs by default; capacity loss is sticky, never eviction. Main PLT monitoring is not automatic process-wide interposition. The host must establish hook coverage; missing DSO-internal events cannot be detected from a table lookup.
 - Optional `GPE_QUARANTINE_BYTES` uses `gpe_quarantine(&rdi)` **instead of** the kind-3 callback at one proved `free` entry. It retires the original block, passing NULL or the oldest delayed block to that call. The FIFO has `GPE_QUARANTINE_SLOTS` entries (default 4096); zero-size, oversized and multiple-eviction requests bypass delay. No forced drain at shutdown. This changes allocator reuse and memory cost, does not intercept `realloc`'s internal physical release, and is **not** a claim of matching QASAN's quarantine. Keep it identical for neutral and candidate trials.
-- `PATCH_CACHED_FD` writes a distinct **GPH/1** stream, never BRCH. The fixed binding includes input-plan and observation digests, site, action, provider and capacity policy. Each record has byte length, actual ID/iteration/branch, count, reserved zero, a plan-sized frame and sparse ordered clamp entries. Zero record length invalidates the prefix. `gpe_replay` is the C frozen-input evaluator in the same translation unit; it does not restore a process, authenticate artifacts or transfer outcomes. The caller must bind actual program, artifact, execution and case independently. No existing verifier or resident peer is a GPH consumer.
+- Without `GPE_BRGC`, standalone `PATCH_CACHED_FD` writes **GPH/1**, never BRCH or BRGC. The native generation builder explicitly enables `GPE_BRGC`. The fixed binding includes input-plan and observation digests, site, action, provider and capacity policy. Each record has byte length, actual ID/iteration/branch, count, reserved zero, a plan-sized frame and sparse ordered clamp entries. Zero record length invalidates the prefix. `gpe_replay` is the C frozen-input evaluator in the same translation unit; it does not restore a process, authenticate artifacts or transfer outcomes. The caller must bind actual program, artifact, execution and case independently. No existing verifier or resident peer is a GPH consumer.
 - The standalone tests in `tests/test_general_patch_runtime.py` build the plugin directly and exercise synthetic lifetime histories, replay and a controlled native/QASAN fixture. They are not general UAF parity, functional repair or FINAL evidence.
 
 ## One site, one guard, one action

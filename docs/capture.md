@@ -5,6 +5,10 @@ predicate on one execution. Neither a BRCH stream nor a list of changed memory
 cells is a restorable process image. Actual re-execution from a snapshot needs
 a [live replay server](replay.md).
 
+The opt-in [GPE capture/replay interface](gpe.md#capture-and-replay) uses BRGC/1
+and a binary BRGM/1 manifest, not these BRCH layouts. Its readers never reinterpret
+historical BRCH or standalone GPH bytes as BRGC.
+
 ## When can a candidate reuse an outcome?
 
 The representative runs for real. At each hit, the guest logs the selected ID,

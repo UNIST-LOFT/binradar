@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 
 _REGISTERS = ("rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rsp", "rbp",
@@ -84,8 +85,8 @@ class Plan:
     denied_mask: int = 0
     freed_mask: int = 0
     projection: bool = False
-    ranges: tuple[tuple[str, str], ...] = ()
-    _range_refs: tuple = field(init=False, repr=False, compare=False)
+    ranges: tuple[tuple[str, str], ...] = field(default=(), compare=False)
+    _range_refs: tuple = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         _integer(self.stack_size, 0, 1024 * 1024)
@@ -433,6 +434,13 @@ def compile_patch(source: str, plan: Plan) -> bytes:
     """Return the canonical GPE/1 descriptor, without simplifying dead paths."""
     if not isinstance(plan, Plan):
         raise ValueError("a host-owned Plan is required")
+    if not isinstance(source, str):
+        raise ValueError("GPE source must be text")
+    return _compile_patch(source, plan)
+
+
+@lru_cache(maxsize=256)
+def _compile_patch(source: str, plan: Plan) -> bytes:
     tokens = _tokens(source)
     if tokens[:2] != ["if", "("] or tokens[-4:] != [")", "goto", "error_handling", ";"]:
         raise ValueError("expected one if (...) goto error_handling; statement")
@@ -459,9 +467,7 @@ def compile_patch(source: str, plan: Plan) -> bytes:
     return bytes(output)
 
 
-def render_plan(source: str, plan: Plan) -> str:
-    """Emit relocation-free C plan tables and the candidate-1 descriptor."""
-    descriptor = compile_patch(source, plan)
+def _plan_initializer(plan: Plan) -> str:
     lines = ["static const struct gpe_plan gpe_plan = {",
              f"    .signed_observations = 0x{plan.signed_observations:016x}ULL,",
              f"    .stack_size = {plan.stack_size},",
@@ -486,7 +492,13 @@ def render_plan(source: str, plan: Plan) -> str:
     if not plan.ranges:
         lines.append("        {{0}, {0}},")
     lines.extend(("    },", "};"))
-    initializer = "\n".join(lines) + "\n"
+    return "\n".join(lines) + "\n"
+
+
+def render_plan(source: str, plan: Plan) -> str:
+    """Emit relocation-free C plan tables and the candidate-1 descriptor."""
+    descriptor = compile_patch(source, plan)
+    initializer = _plan_initializer(plan)
     lifetime = bool(plan.freed_mask or plan.ranges)
     macros = [f"#define GPE_NEEDS_LIFETIME {int(lifetime)}",
               f"#define GPE_NEEDS_HEAP {int(bool(plan.heap_mask or plan.projection or lifetime))}",

@@ -80,7 +80,12 @@ Each patch has exactly `id` and `predicate`. IDs must be positive and unique
 within the request. An optional top-level `mutation_ids` array restricts the
 request to distinct retained IDs. The source grammar is that of the running
 family. Generic replay takes a **safe** predicate, unlike a generic jump
-expression passed to the synthesis API. GPE statements are not accepted.
+expression passed to the synthesis API. These ordinary endpoints do not accept
+GPE statements. The separate [GPE resident command](gpe.md#opt-in-resident-command)
+uses full GPE statements, BRGC captures and distinct native handshakes; it does
+not migrate or relabel an existing resident snapshot. Its client can pin a
+ready execution across batches. Ordinary requests have no extra identity field
+and retain their existing descriptor-alias semantics.
 The service validates the whole batch before running any case. Only one
 evaluation owns execution; a competing evaluation receives `busy`.
 

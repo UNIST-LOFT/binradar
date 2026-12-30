@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import redirect_stdout
-from dataclasses import asdict, dataclass, fields, replace
+from contextlib import contextmanager, redirect_stdout
+from dataclasses import asdict, dataclass, field, fields, replace
 import fcntl
 import hashlib
 import json
@@ -20,6 +20,9 @@ from .binradar_taosc_predicates import (
     InstrumentationSpec, build_instrumentation_spec, parse_allocator_trace,
 )
 from .general_patch import Operand, Plan, compile_patch, render_plan
+from .gpe_capture import (
+    Binding, decode_binding, decode_manifest, encode_binding, encode_manifest, plan_digest,
+)
 from .gpe_site import Site, decode_site, libc_plt_symbols
 from .native_exec import cached_sha256, sha256
 from .patch_selection import SelectionError, _destinations, _parse_hex, _publish_directory, _read_hex
@@ -40,6 +43,8 @@ class Generation:
     artifact: Path
     plan: Plan
     destination: int
+    binding: Binding | None = None
+    manifest: dict | None = field(default=None, compare=False, repr=False)
 
     def selection(self, candidate_id: int, statement: str) -> dict[str, str]:
         """Compile against the built plan, not a newly discovered set of inputs."""
@@ -273,14 +278,46 @@ def _check_hooks(work: Path, metadata: Path, spec: InstrumentationSpec, location
         raise ValueError('E9 hook set or decoded site disagrees with the frozen plan')
 
 
+def _capture_binding(plan: Plan, location: int, destination: int, observation: dict,
+                     providers: dict, execution_id: str) -> Binding:
+    lifetime = bool(plan.freed_mask or plan.ranges)
+    return Binding(
+        plan=plan, location=location, destination=destination,
+        plan_sha256=plan_digest(plan), observation_sha256=observation['plan_sha256'],
+        execution_sha256=execution_id,
+        provider={None: 0, 'main-libc-plt': 1, 'trace-ring': 2}[providers['allocator']],
+        alignment=providers.get('free_alignment', 1) if lifetime else 0,
+        lifetime_capacity=65536 if lifetime else 0,
+        quarantine_bytes=providers['quarantine_bytes'] if lifetime else 0,
+        quarantine_slots=providers.get('quarantine_slots', 0) if lifetime else 0,
+    )
+
+
 def _build(work: Path, original: Path, location: int, destination: int, site: Site,
            plan: Plan, inputs: Inputs, slots: list[dict], observation: dict, run: dict) -> dict:
     for path in (paths.BR_GENERAL_SOURCE, paths.BRPATCH_SOURCE, paths.BR_LIFETIME_SOURCE):
         shutil.copyfile(path, work / path.name)
     plan, spec, defines, providers = _instrument(work, original, location, plan, inputs, slots)
-    (work / 'br_general_plan.inc').write_text(render_plan(_NEUTRAL, plan), encoding='ascii')
     tools = {'e9compile': paths.e9compile(), 'e9tool': paths.e9tool(), 'e9patch': paths.e9patch()}
-    subprocess.run([tools['e9compile'], f'{_PLUGIN}.c', '-DGPE_SELECTABLE',
+    tool_ids = {name: cached_sha256(Path(path)) for name, path in tools.items()}
+    site_identity = {**asdict(site), 'encoded': site.encoded.hex(), 'address': location}
+    policy = 'native-linux-x86-64-single-thread-v1'
+    # The guest cannot contain its own artifact hash. Bind the complete build
+    # contract here; generation.json separately binds the resulting executable.
+    execution_id = _digest({
+        'gpe_version': 1, 'brgc_version': 1, 'selector_version': 1,
+        'run': run, 'site': site_identity, 'destination': destination,
+        'plan': _plan_fields(plan), 'observation': observation, 'providers': providers,
+        'instrumentation': asdict(spec), 'policy': policy, 'tools': tool_ids,
+    })
+    capture_binding = _capture_binding(plan, location, destination, observation,
+                                       providers, execution_id)
+    (work / 'br_general_plan.inc').write_text(
+        render_plan(_NEUTRAL, plan) + f'#define GPE_EXECUTION_SHA256 "{execution_id}"\n',
+        encoding='ascii')
+    runtime_manifest = work / 'gpe-runtime.brgm'
+    runtime_manifest.write_bytes(encode_manifest(capture_binding, {}))
+    subprocess.run([tools['e9compile'], f'{_PLUGIN}.c', '-DGPE_SELECTABLE', '-DGPE_BRGC',
                     f'-DTAOSC_DEST={destination:#x}', *defines], cwd=work, check=True,
                    stdout=2)
     artifact = work / original.with_suffix('.brgpatched').name
@@ -304,17 +341,31 @@ def _build(work: Path, original: Path, location: int, destination: int, site: Si
         providers['scalar_probe_pc'] = observations._probe_pc(artifact)
     files = {artifact.name: digests['artifact-sha256']}
     for path in (instruction_map, metadata, work / f'{artifact.name}.brobs.json',
-                 work / 'observation-plan.json', work / 'cwe805_rets.csv'):
+                 work / 'observation-plan.json', work / 'cwe805_rets.csv', runtime_manifest):
         if path.exists():
             files[path.name] = sha256(path)
-    return {'schema_version': 1, 'gpe_version': 1, 'run': run, 'destination': destination,
-            'site': {**asdict(site), 'encoded': site.encoded.hex(), 'address': location},
+    return {'schema_version': 1, 'gpe_version': 1, 'brgc_version': 1, 'selector_version': 1,
+            'execution_sha256': execution_id, 'brgc_binding': encode_binding(capture_binding).hex(),
+            'runtime_manifest': runtime_manifest.name, 'run': run, 'destination': destination,
+            'site': site_identity,
             'plan': _plan_fields(plan), 'observation': observation, 'providers': providers,
-            'policy': 'native-linux-x86-64-single-thread-v1', 'instrumentation': asdict(spec),
-            'e9': {'tools': {name: cached_sha256(Path(path)) for name, path in tools.items()},
+            'policy': policy, 'instrumentation': asdict(spec),
+            'e9': {'tools': tool_ids,
                    'exclude_ranges': e9.exclude_ranges_str(), 'relocated_calls': e9.relocated_calls_str(),
                    'num_traps': e9.num_traps},
             'artifact': artifact.name, 'files': files, 'verified': False}
+
+
+@contextmanager
+def _output_lock(output: Path):
+    """Both GPE roles replace the directory, so lock its stable sibling."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.with_name(f'.{output.name}.gpe.lock').open('a') as writer:
+        try:
+            fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError('GPE output has an active writer') from error
+        yield
 
 
 def build_generation(source: Path, run: Path, output: Path, *, observation_plan: Path | None = None,
@@ -326,13 +377,7 @@ def build_generation(source: Path, run: Path, output: Path, *, observation_plan:
     if (any(output.is_relative_to(p) or p.is_relative_to(output) for p in (source, run))
             or (observation_plan and observation_plan.resolve().is_relative_to(output))):
         raise ValueError('generation output overlaps an input tree')
-    output.parent.mkdir(parents=True, exist_ok=True)
-    lock = output.with_name(f'.{output.name}.gpe.lock')
-    with lock.open('a') as writer:
-        try:
-            fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise ValueError('generation output has an active writer') from error
+    with _output_lock(output):
         if output.exists() and (not overwrite or not output.is_dir()):
             raise ValueError(f'output already exists: {output}; use --overwrite for a directory')
         producer, boundary = _run_binding(run)
@@ -364,8 +409,29 @@ def build_generation(source: Path, run: Path, output: Path, *, observation_plan:
             manifest['generation_id'] = generation_id
             (work / _MANIFEST).write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
             _publish_directory(work, output, overwrite=overwrite)
-    return Generation(generation_id, output / manifest['artifact'],
-                      _manifest_plan(manifest['plan']), destination)
+    return _generation(output, manifest)
+
+
+def _generation(output: Path, manifest: dict) -> Generation:
+    plan = _manifest_plan(manifest['plan'])
+    binding = None
+    if 'brgc_version' in manifest:
+        if manifest['brgc_version'] != 1 or manifest.get('selector_version') != 1:
+            raise ValueError('incompatible GPE capture or selector version')
+        binding = decode_binding(bytes.fromhex(manifest['brgc_binding']), plan)
+        expected = _capture_binding(plan, manifest['site']['address'], manifest['destination'],
+                                    manifest['observation'], manifest['providers'],
+                                    manifest['execution_sha256'])
+        if binding != expected:
+            raise ValueError('GPE capture binding disagrees with generation')
+        runtime = manifest['runtime_manifest']
+        if runtime not in manifest['files']:
+            raise ValueError('GPE runtime manifest is not artifact-bound')
+        table = decode_manifest((output / runtime).read_bytes())
+        if table['binding'] != binding or table['candidates']:
+            raise ValueError('GPE generation requires its bound neutral runtime manifest')
+    return Generation(manifest['generation_id'], output / manifest['artifact'], plan,
+                      manifest['destination'], binding, manifest)
 
 
 def load_generation(output: Path, run: Path) -> Generation:
@@ -380,8 +446,8 @@ def load_generation(output: Path, run: Path) -> Generation:
     for name, expected in manifest['files'].items():
         if cached_sha256(output / name) != expected:
             raise ValueError(f'GPE artifact changed: {name}')
-    return Generation(generation_id, output / manifest['artifact'],
-                      _manifest_plan(manifest['plan']), manifest['destination'])
+    manifest['generation_id'] = generation_id
+    return _generation(output, manifest)
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:

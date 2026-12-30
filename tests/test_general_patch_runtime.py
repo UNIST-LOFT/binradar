@@ -189,6 +189,145 @@ int main(int argc, char **argv, char **envp) {{
         assert result.returncode == 125 and b'site operand mismatch' in result.stderr
 
 
+@pytest.fixture(scope='module', params=['scalar', 'facts'])
+def brgc_abi(request, tmp_path_factory):
+    work = tmp_path_factory.mktemp('gpe-brgc-abi')
+    plan = (Plan() if request.param == 'scalar' else
+            Plan(memory_count=1, operands=(Operand('reg', 1),), freed_mask=1, stack_size=1))
+    (work / 'br_general_plan.inc').write_text(render_plan(statement('false'), plan))
+    prepare_observation_plan(work, work / 'synthetic.orig', 0x1000)
+    source = work / 'abi.c'
+    source.write_text('''#define TAOSC_DEST 0x1120
+#define GPE_SELECTABLE
+#define GPE_BRGC
+#include "br_general_patch.c"
+int main(int argc, char **argv, char **envp) {
+    if (argc > 1 && !strcmp(argv[1], "replay")) {
+        struct gpe_record rec;
+        memset(&rec,0,sizeof(rec));
+        rec.bytes = GPE_RECORD_BASE;
+        rec.id = 1;
+        if (gpe_compile(&gpe_selected, (const uint8_t *)"GPE\\1\\0", 5)) return 3;
+        if (argc > 2) ((uint8_t *)&rec.frame)[strtoul(argv[2],NULL,10)] =
+                          argc > 3 ? strtoul(argv[3],NULL,10) : 1;
+        printf("%d\\n", gpe_replay(&gpe_selected,&gpe_binding,&rec,rec.bytes));
+        return 0;
+    }
+    init(argc, (const char *const *)argv, envp);
+    if (argc != 7) return 4;
+    static struct { uint32_t id,iteration,length,capacity; uint8_t bytes[16]; } wire;
+    wire.id = strtoul(argv[1],NULL,10);
+    wire.iteration = strtoul(argv[2],NULL,10);
+    wire.length = strtoul(argv[3],NULL,10);
+    wire.capacity = strtoul(argv[4],NULL,10);
+    for (unsigned i=0; argv[5][i]; i+=2) {
+        unsigned byte;
+        if (i >= 32 || sscanf(argv[5]+i,"%2x",&byte) != 1) return 5;
+        wire.bytes[i/2] = byte;
+    }
+    gpe_selector = (const struct gpe_selector *)&wire;
+    gpe_capacity = sizeof(wire.bytes);
+    uint64_t word = 0;
+    struct STATE state = {.rip=0x1000,.rsp=(uintptr_t)&word};
+    const struct gpe_memory memory = {0,0,0};
+#if GPE_NEEDS_PROBE
+    if (argv[6][0] == '2') { brobs_channel_live = 0; state.rsp = 0; }
+#endif
+#if GPE_NEEDS_LIFETIME
+    if (argv[6][0] == '2') gpe_lost();
+#endif
+    for (unsigned i=0; i<2; ++i) {
+        const void *edge = gpe_dispatch(&state,&memory,gpe_plan.memory_count);
+        printf("%d\\n", edge != NULL);
+        if (argv[6][0] == '1') { ++wire.iteration; wire.bytes[4] = GP_FALSE; }
+    }
+    return 0;
+}
+''')
+    binary = work / 'abi'
+    build(['cc', *FLAGS, '-I' + str(work), '-I' + str(PLUGIN.parent),
+           str(source), '-o', binary], work)
+    return binary, plan
+
+
+def test_brgc_guest_replay_rejects_unused_fields_and_padding(brgc_abi):
+    from binradar.gpe_capture import frame_layout
+    binary, plan = brgc_abi
+    assert run(binary, 'replay').stdout == b'0\n'
+    layout = frame_layout(plan)
+    offsets = [(layout['size'] - 1, 1)]
+    if not plan.memory_count:
+        offsets.extend((layout[name], 1) for name in ('mem', 'operands', 'status', 'life'))
+    else:
+        # Two-bit lifetime fact padding is not another approved query.
+        offsets.append((layout['life'], 4))
+    for offset, value in offsets:
+        result = run(binary, 'replay', str(offset), str(value))
+        assert result.returncode == 0 and result.stdout == b'3\n', (offset, result.stderr)
+
+
+@pytest.mark.parametrize(('identity', 'iteration', 'length', 'capacity', 'raw', 'expected'), [
+    (7, 1, 5, 16, b'GPE\1\0', 0),
+    (0, 1, 5, 16, b'GPE\1\0', 0),
+    (7, 1, 5, 16, b'GPE\1\1', 1),
+    (0xffffffff, 1, 5, 16, b'GPE\1\1', 1),
+    (7, 1, 12, 16, bytes.fromhex('47504501202b020102000200'), 2),
+    (7, 0, 99, 0, b'p0', None),
+    (7, 1, 2, 16, b'p0', 'invalid'),
+    (7, 1, 5, 16, b'GPH\1\0', 'invalid'),
+    (7, 1, 5, 17, b'GPE\1\1', 'invalid'),
+    (7, 1, 17, 16, b'GPE\1\1', 'invalid'),
+    (7, 1, 5, 4, b'GPE\1\1', 'invalid'),
+    (0, 1, 5, 16, b'GPE\1\1', 'invalid'),
+    (7, 1, 8, 16, bytes.fromhex('4750450127010500'), 'invalid'),
+])
+def test_guest_binary_selector_bounds_types_and_publication(
+        brgc_abi, tmp_path, identity, iteration, length, capacity, raw, expected):
+    from binradar.gpe_capture import Binding, plan_digest, read_capture
+    binary, plan = brgc_abi
+    capture_path, branch_path = tmp_path / 'capture', tmp_path / 'branches'
+    with capture_path.open('wb') as captured, branch_path.open('wb') as logged:
+        result = run(binary, str(identity), str(iteration), str(length), str(capacity),
+                     raw.hex(), '0', env={'PATCH_ID': '0', 'PATCH_FD': str(logged.fileno()),
+                     'PATCH_CACHED_FD': str(captured.fileno())},
+                     fds=(captured.fileno(), logged.fileno()))
+    bound = Binding(plan, 0x1000, 0x1120, plan_digest(plan), '0'*64, '0'*64,
+                    provider=int(bool(plan.freed_mask)), alignment=int(bool(plan.freed_mask)),
+                    lifetime_capacity=65536 if plan.freed_mask else 0)
+    capture = read_capture(capture_path.read_bytes(), bound)
+    if expected == 'invalid':
+        assert result.returncode == 125
+        assert not capture.complete and capture.branches == ()
+        assert '[gpe-error] invalid published selector\n' in branch_path.read_text()
+    elif expected is None:
+        assert result.returncode == 0 and result.stdout.splitlines() == [b'0', b'0']
+        assert capture.complete and capture.branches == () and branch_path.read_text() == ''
+    else:
+        assert result.returncode == 0
+        assert result.stdout.splitlines() == [str(int(expected == 1)).encode()] * 2
+        assert capture.complete and capture.branches == (expected, expected)
+        assert all(frame.id == identity and frame.iteration == iteration for frame in capture.records)
+
+
+def test_guest_binary_selector_reloads_new_iteration(brgc_abi, tmp_path):
+    binary, _ = brgc_abi
+    with (tmp_path / 'branches').open('wb') as logged:
+        result = run(binary, '7', '1', '5', '16', '4750450101', '1',
+                     env={'PATCH_ID': '0', 'PATCH_FD': str(logged.fileno())}, fds=(logged.fileno(),))
+    assert result.returncode == 0 and result.stdout.splitlines() == [b'1', b'0']
+    assert (tmp_path / 'branches').read_text().splitlines() == [
+        '[patch] [id 7] [br 1] [v 1]', '[patch] [id 7] [br 0] [v 2]']
+
+
+def test_decision_only_skips_unvisited_plan_providers(brgc_abi):
+    binary, plan = brgc_abi
+    expression = 'true || freed(mem[0])' if plan.freed_mask else 'true'
+    descriptor = compile_patch(statement(expression), plan)
+    result = run(binary, '7', '1', str(len(descriptor)), '16', descriptor.hex(), '2',
+                 env={'PATCH_ID': '0'})
+    assert result.returncode == 0 and result.stdout.splitlines() == [b'1', b'1'], result.stderr
+
+
 @pytest.fixture(scope='module', params=['byte', 'copy'])
 def e9_binary(request, tmp_path_factory):
     if not all(shutil.which(os.environ.get(k, '')) for k in ('E9TOOL', 'E9COMPILE')):

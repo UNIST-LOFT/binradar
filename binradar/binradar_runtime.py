@@ -16,7 +16,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from functools import wraps
+from functools import lru_cache, wraps
 from pathlib import Path
 from typing import BinaryIO, Callable, Dict, List, NoReturn, Optional, Tuple
 
@@ -48,6 +48,9 @@ REPLAY_COMMAND_SHUTDOWN = 3
 REPLAY_COMMAND_LIST = 4
 REPLAY_COMMAND_VALIDATE = 5
 REPLAY_DESCRIPTOR_MAX = 4095
+GPE_HANDSHAKE_EXPECTED = 0x41464C0C
+GPE_REPLAY_HANDSHAKE_EXPECTED = 0x41464C0D
+GPE_DESCRIPTOR_MAX = 4096
 REPLAY_REPLY_SUMMARY = 1
 REPLAY_REPLY_ACK = 2
 REPLAY_REPLY_CASE = 3
@@ -371,6 +374,9 @@ class ForkserverTransport:
 
     @property
     def handshake_expected(self) -> int:
+        if self.env.get("BINRADAR_GPE_ENABLE") == "1":
+            return (GPE_REPLAY_HANDSHAKE_EXPECTED if self.replay_mode
+                    else GPE_HANDSHAKE_EXPECTED)
         return (REPLAY_HANDSHAKE_EXPECTED if self.replay_mode
                 else HANDSHAKE_EXPECTED)
 
@@ -828,6 +834,13 @@ def tracer_arguments(test_cmd: str, testcase: str):
         yield argument.replace("@@", testcase)
 
 
+@lru_cache(maxsize=256)
+def _validate_gpe_descriptor(descriptor: bytes, plan) -> None:
+    """Cache valid wire/plan pairs, not decoded trees or case outcomes."""
+    from .gpe_capture import decode_program
+    decode_program(descriptor, plan)
+
+
 class TracerExecutor:
     forkserver_init_timeout = 1800.0
     forkserver_timeout = 1800.0
@@ -845,7 +858,19 @@ class TracerExecutor:
             self, mode: str, env: Dict[str, str], workdir: str, rundir: str,
             binary: str, test_cmd: str, testcase: str, deadline: Deadline,
             registry: ProcessRegistry = PROCESS_REGISTRY,
-            replay_mode: bool = False):
+            replay_mode: bool = False, gpe_generation=None):
+        self.gpe_generation = gpe_generation
+        self.gpe_mode = env.get("BINRADAR_GPE_ENABLE") == "1"
+        if self.gpe_mode:
+            from .gpe_capture import encode_binding
+            if gpe_generation is None or gpe_generation.binding is None:
+                raise ValueError("GPE execution requires an admitted BRGC generation")
+            self._gpe_binding = encode_binding(gpe_generation.binding).hex()
+            if (env.get("BINRADAR_GPE_BINDING") != self._gpe_binding
+                    or env.get("BINRADAR_GPE_GENERATION_ID") != gpe_generation.generation_id):
+                raise ValueError("GPE execution binding differs from generation")
+        elif gpe_generation is not None:
+            raise ValueError("GPE generation requires BINRADAR_GPE_ENABLE=1")
         self.command = [paths.TRACER_BIN, "-symbolic", "-d", "page", binary,
                         *tracer_arguments(test_cmd, testcase)]
         self.mode = mode
@@ -1283,9 +1308,24 @@ class TracerExecutor:
     def last_remaining_plans(self) -> Optional[int]:
         return self._last_remaining_plans
 
+    def _encode_replay_descriptor(self, descriptor: str | bytes) -> bytes:
+        if getattr(self, "gpe_mode", False):
+            if not isinstance(descriptor, bytes):
+                raise ValueError("GPE replay requires raw descriptor bytes")
+            if not 5 <= len(descriptor) <= GPE_DESCRIPTOR_MAX:
+                raise ValueError("GPE descriptor exceeds native byte limit")
+            _validate_gpe_descriptor(descriptor, self.gpe_generation.plan)
+            return descriptor
+        if not isinstance(descriptor, str):
+            raise ValueError("Legacy replay requires a text descriptor")
+        encoded = descriptor.encode("utf-8")
+        if not encoded or b"\0" in encoded or len(encoded) > REPLAY_DESCRIPTOR_MAX:
+            raise ValueError("Replay descriptor exceeds native byte limit or contains NUL")
+        return encoded
+
     @_resident_operation
     def request_replay_case(
-            self, mutation: int, descriptor: str,
+            self, mutation: int, descriptor: str | bytes,
             timeout: Optional[float], *,
             cancel_event: Optional[threading.Event] = None) -> ReplayCaseResult:
         """Run one predicate against one retained mutation.
@@ -1297,9 +1337,7 @@ class TracerExecutor:
         if not self.replay_mode:
             raise RuntimeError("Replay cases require a resident session")
         assert self.transport is not None
-        encoded = descriptor.encode("utf-8")
-        if len(encoded) > REPLAY_DESCRIPTOR_MAX:
-            raise ValueError("Replay descriptor exceeds native byte limit")
+        encoded = self._encode_replay_descriptor(descriptor)
         if cancel_event is not None and cancel_event.is_set():
             raise InterruptedError("Resident replay cancelled before admission")
         self.transport.send_command(REPLAY_COMMAND_CASE)
@@ -1343,10 +1381,15 @@ class TracerExecutor:
             raise RuntimeError("Resident case metadata has another mutation identity")
         capture = metadata["capture"]
         if parsed_outcome in (ReplayOutcome.UNAVAILABLE, ReplayOutcome.IGNORED):
-            if capture is not None or source_name != "executed":
+            cached_trap = (getattr(self, "gpe_mode", False)
+                           and parsed_outcome == ReplayOutcome.UNAVAILABLE
+                           and parsed_reason == ReplayReason.PREDICATE_TRAP)
+            if capture is not None or (source_name != "executed" and not cached_trap):
                 raise RuntimeError("Unobserved resident case carries a capture or cache source")
         else:
             fields = {"mutation", "path", "sha256", "descriptor", "patch_id", "reuse", "observation", "finding_stopped"}
+            if getattr(self, "gpe_mode", False):
+                fields.add("gpe_binding")
             if not isinstance(capture, dict) or set(capture) != fields:
                 raise RuntimeError("Resident capture identity is missing or malformed")
             if (type(capture["finding_stopped"]) is not bool
@@ -1374,13 +1417,33 @@ class TracerExecutor:
             if not isinstance(digest, str) or len(digest) != 64 or \
                     any(c not in "0123456789abcdef" for c in digest):
                 raise RuntimeError("Resident capture has an invalid digest")
-            if not isinstance(representative, str) or not representative or \
-                    len(representative.encode("utf-8")) > REPLAY_DESCRIPTOR_MAX:
-                raise RuntimeError("Resident capture has an invalid descriptor")
+            if getattr(self, "gpe_mode", False):
+                try:
+                    if capture["gpe_binding"] != self._gpe_binding:
+                        raise ValueError("capture GPE binding mismatch")
+                    if not isinstance(representative, str):
+                        raise ValueError("descriptor is not hex text")
+                    raw = bytes.fromhex(representative)
+                    if raw.hex() != representative or not 5 <= len(raw) <= GPE_DESCRIPTOR_MAX:
+                        raise ValueError("descriptor is not canonical bounded hex")
+                    _validate_gpe_descriptor(raw, self.gpe_generation.plan)
+                    if capture["patch_id"] == 0 and raw != b"GPE\x01\x00":
+                        raise ValueError("neutral selector has an active descriptor")
+                except (ValueError, TypeError) as exc:
+                    raise RuntimeError("Resident capture has invalid GPE binding or descriptor") from exc
+                requested = encoded.hex()
+            else:
+                if not isinstance(representative, str) or not representative or \
+                        len(representative.encode("utf-8")) > REPLAY_DESCRIPTOR_MAX:
+                    raise RuntimeError("Resident capture has an invalid descriptor")
+                requested = descriptor
             if capture["reuse"] not in ("fresh", "exact-descriptor", "full-vector-equivalent") or \
                     (source_name == "executed") != (capture["reuse"] == "fresh"):
                 raise RuntimeError("Resident capture has inconsistent reuse provenance")
-            if source_name == "executed" and (capture["patch_id"] != 1 or representative != descriptor):
+            if (getattr(self, "gpe_mode", False) and capture["reuse"] == "exact-descriptor"
+                    and representative != requested):
+                raise RuntimeError("Resident exact-descriptor capture identifies another predicate")
+            if source_name == "executed" and (capture["patch_id"] != 1 or representative != requested):
                 raise RuntimeError("Resident fresh capture does not identify the executed predicate")
             path = capture["path"]
             root = self.env.get("BINRADAR_REPLAY_DIR")
@@ -1439,12 +1502,13 @@ class TracerExecutor:
 
     @_resident_operation
     def validate_replay_descriptor(
-            self, descriptor: str, timeout: Optional[float]) -> bool:
+            self, descriptor: str | bytes, timeout: Optional[float]) -> bool:
         """Validate against the live native grammar/capture bounds without a child."""
         if not self.replay_mode:
             raise RuntimeError("Descriptor validation requires a resident session")
-        encoded = descriptor.encode("utf-8")
-        if len(encoded) > REPLAY_DESCRIPTOR_MAX:
+        try:
+            encoded = self._encode_replay_descriptor(descriptor)
+        except ValueError:
             return False
         assert self.transport is not None
         self.transport.send_command(REPLAY_COMMAND_VALIDATE)

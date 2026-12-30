@@ -8,10 +8,9 @@ Requests are newline-delimited JSON, one per connection:
     {"op":"evaluate","patches":[{"id":1,"predicate":"rax <= 0"}]}
     {"op":"shutdown"}
 
-A patch entry carries exactly ``id`` and ``predicate``.  There is deliberately
-no protocol version, hash, digest, manifest or session token: the endpoint
-already selects the resident run, and the native tracer performs the
-authoritative parsing and lowering of the running family's grammar.  The
+A patch entry carries exactly ``id`` and ``predicate``. The endpoint selects
+the resident run. GPE clients can additionally pin ``execution_sha256`` when
+reusing a ready inventory. The native tracer checks the running grammar. The
 service maps caller IDs to request-local work and never lets a caller ID become
 a native index. Ready status reports ``mutation_ids``. An optional array of
 those IDs in ``evaluate`` restricts work to their intersection with the retained
@@ -35,6 +34,7 @@ import tempfile
 import threading
 from collections.abc import Iterable
 from dataclasses import dataclass
+from pathlib import Path
 
 from . import binradar_runtime
 from . import binradar_taosc_predicates
@@ -102,7 +102,7 @@ class _CaseFailure:
     reason: str
 
 
-def parse_request(data: bytes) -> dict[str, object]:
+def parse_request(data: bytes, *, gpe: bool = False) -> dict[str, object]:
     """Parse exactly one request object, rejecting unknown/malformed fields."""
     try:
         text = data.decode("utf-8")
@@ -126,7 +126,12 @@ def parse_request(data: bytes) -> dict[str, object]:
         _reject_extra_keys(request, {"op"})
         return {"op": "shutdown"}
     if op == "evaluate":
-        _reject_extra_keys(request, {"op", "patches", "mutation_ids"})
+        allowed = {"op", "patches", "mutation_ids"}
+        if gpe:
+            allowed.add("execution_sha256")
+            if "execution_sha256" in request and not isinstance(request["execution_sha256"], str):
+                raise ReplayProtocolError("invalid resident execution identity")
+        _reject_extra_keys(request, allowed)
         request["patches"] = parse_patches(request.get("patches"))
         if "mutation_ids" in request:
             ids = request["mutation_ids"]
@@ -217,10 +222,21 @@ class ReplayServer:
 
     control_timeout = 10.0
 
-    def __init__(self, run_dir: str, family: str, stack_size: int = 0):
+    def __init__(self, run_dir: str, family: str, stack_size: int = 0, *,
+                 gpe_generation=None):
         self.run_dir = str(run_dir)
         self.path = os.path.join(self.run_dir, SOCKET_NAME)
-        self.family = parse_family(family)
+        self.gpe_generation = gpe_generation
+        self.resident_id = secrets.token_hex(32)
+        self.execution_sha256: str | None = None
+        self.model_sha256: str | None = None
+        self._mutation_order: dict[int, int] | None = None
+        if gpe_generation is not None:
+            if family != "GPE/1" or gpe_generation.binding is None:
+                raise ValueError("GPE replay requires an admitted BRGC generation")
+            self.family = None
+        else:
+            self.family = parse_family(family)
         self.stack_size = stack_size
         self.progress = GenerationProgress()
         self.shutdown_requested = threading.Event()
@@ -393,6 +409,28 @@ class ReplayServer:
                 setattr(self.progress, name, value)
 
     def attach_tracer(self, tracer: binradar_runtime.TracerExecutor) -> None:
+        if self.gpe_generation is not None:
+            import hashlib
+            from .native_exec import cached_sha256
+            generation = getattr(tracer, "gpe_generation", None)
+            if (generation is None or not getattr(tracer, "gpe_mode", False)
+                    or generation.generation_id != self.gpe_generation.generation_id
+                    or generation.binding != self.gpe_generation.binding):
+                raise ValueError("Resident tracer belongs to another GPE generation")
+            models = tracer.env.get("PLT_INFO_FILE")
+            self.model_sha256 = cached_sha256(Path(models)) if models else None
+            self.execution_sha256 = hashlib.sha256(json.dumps({
+                "generation_id": generation.generation_id,
+                "tracer_sha256": cached_sha256(Path(tracer.command[0])),
+                "model_sha256": self.model_sha256,
+                "strict_audit": tracer.env.get("BINRADAR_REPLAY_STRICT_AUDIT") == "1",
+                "replay_timeout": tracer.env.get("BINRADAR_REPLAY_CHILD_TIMEOUT"),
+                "child_timeout": tracer.env.get("BINRADAR_FORKSERVER_CHILD_TIMEOUT"),
+                "invocation": tracer.command,
+                "resident_id": self.resident_id,
+            }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        elif getattr(tracer, "gpe_mode", False):
+            raise ValueError("Legacy replay cannot attach a GPE tracer")
         with self._lock:
             self._tracer = tracer
             tracer.replay_cancel_event = self.shutdown_requested
@@ -405,6 +443,16 @@ class ReplayServer:
     def _status(self) -> dict[str, object]:
         with self._lock:
             status = self.progress.snapshot()
+            if self.gpe_generation is not None:
+                from .gpe_capture import encode_binding
+                status.update({
+                    "generation_id": self.gpe_generation.generation_id,
+                    "gpe_version": 1, "brgc_version": 1, "selector_version": 1,
+                    "gpe_binding": encode_binding(self.gpe_generation.binding).hex(),
+                    "resident_id": self.resident_id,
+                    "execution_sha256": self.execution_sha256,
+                    "model_sha256": self.model_sha256,
+                })
             if self.progress.state in ("ready", "evaluating"):
                 status["mutation_ids"] = self._mutation_ids
             return status
@@ -460,7 +508,9 @@ class ReplayServer:
         line, _, trailing = bytes(data).partition(b"\n")
         if trailing.strip():
             raise ReplayProtocolError("one request per connection is allowed")
-        request = parse_request(line)
+        request = parse_request(line, gpe=self.gpe_generation is not None)
+        if "execution_sha256" in request and request["execution_sha256"] != self.execution_sha256:
+            raise ReplayProtocolError("resident execution changed")
         operation = request["op"]
         if operation == "status":
             self._send(connection, self._status())
@@ -503,8 +553,10 @@ class ReplayServer:
                 self._evaluation_connection = connection
                 mutation_ids = self._mutation_ids
                 if selected is not None:
-                    requested = set(selected)
-                    mutation_ids = [item for item in mutation_ids if item in requested]
+                    if self._mutation_order is None:
+                        self._mutation_order = {item: i for i, item in enumerate(mutation_ids)}
+                    order = self._mutation_order
+                    mutation_ids = sorted((item for item in selected if item in order), key=order.__getitem__)
         if error is not None:
             self._send(connection, {"error": error})
             return
@@ -515,28 +567,31 @@ class ReplayServer:
             poller = select.poll()
             poller.register(connection, select.POLLIN | select.POLLHUP |
                             select.POLLERR | select.POLLRDHUP)
-            while not stopped.is_set():
-                if not poller.poll(100):
-                    continue
-                # After the newline there is no more legal client input.
-                # Poll also observes EOF without a timeout-mode recv() which
-                # could keep the old watcher alive after batch completion.
-                with self._lock:
-                    if stopped.is_set() or self._batch_cancel is not cancelled:
-                        return
-                    cancelled.set()
-                    try:
-                        tracer.cancel_replay_child()
-                    except (OSError, RuntimeError):
-                        pass
-                return
+            poller.poll()
+            # After the newline there is no more legal client input. A local
+            # read shutdown also wakes poll, but must never cancel another owner.
+            with self._lock:
+                if stopped.is_set() or self._batch_cancel is not cancelled:
+                    return
+                cancelled.set()
+                try:
+                    tracer.cancel_replay_child()
+                except (OSError, RuntimeError):
+                    pass
 
         monitor = threading.Thread(
             target=watch_disconnect, name="replay-disconnect", daemon=True)
         monitor.start()
 
         def release() -> None:
+            if stopped.is_set():
+                return
             stopped.set()
+            # Wake the watcher immediately, leaving the terminal write open.
+            try:
+                connection.shutdown(socket.SHUT_RD)
+            except OSError:
+                pass  # Already disconnected.
             monitor.join()
             with self._lock:
                 if self._batch_cancel is cancelled:
@@ -554,9 +609,15 @@ class ReplayServer:
 
         try:
             try:
-                lowered = [(patch, lower_predicate(self.family.value,
-                                                   patch.predicate))
-                           for patch in patches]
+                if self.gpe_generation is not None:
+                    from .general_patch import compile_patch
+                    lowered = [(patch, compile_patch(patch.predicate,
+                                                     self.gpe_generation.plan))
+                               for patch in patches]
+                else:
+                    lowered = [(patch, lower_predicate(self.family.value,
+                                                       patch.predicate))
+                               for patch in patches]
             except (ValueError, RecursionError) as exc:
                 terminal({"error": str(exc)})
                 return
@@ -646,9 +707,11 @@ class ReplayServer:
     def serve(self, tracer: binradar_runtime.TracerExecutor,
               mutation_ids: Iterable[int], generation_stop: str,
               remaining_plans: int | None) -> None:
-        self.attach_tracer(tracer)
+        if tracer is not self._tracer:
+            self.attach_tracer(tracer)
         with self._lock:
             self._mutation_ids = [int(value) for value in mutation_ids]
+            self._mutation_order = None
             if not self.shutdown_requested.is_set():
                 self.update_generation(
                     state="ready", generation_stop=generation_stop,

@@ -32,6 +32,10 @@ struct gpe_plan {
 	struct gpe_operand operands[8];
 	struct gpe_range ranges[64];
 };
+_Static_assert(sizeof(struct gpe_operand) == 16 && sizeof(struct gpe_ref) == 16 &&
+               offsetof(struct gpe_plan, operands) == 24 &&
+               offsetof(struct gpe_plan, ranges) == 152 && sizeof(struct gpe_plan) == 2200,
+               "BRGM plan layout");
 #include "br_general_plan.inc"
 
 #if GPE_NEEDS_PROBE
@@ -793,15 +797,33 @@ static int gpe_evaluate(const struct gpe_program *program, struct gpe_hit *h)
  * Bind the plan and observation recipes once. Each record ends with just the
  * nonzero projected slots. Offline callers must separately bind the original,
  * artifact, input and actual selector; equal bits alone never prove a repair. */
+#ifndef GPE_EXECUTION_SHA256
+#define GPE_EXECUTION_SHA256 "0000000000000000000000000000000000000000000000000000000000000000"
+#endif
 struct gpe_binding {
 	uint8_t magic[4];
+#ifdef GPE_BRGC
+	uint32_t version, header_bytes;
+#endif
 	uint32_t frame_size;
 	uint64_t location, destination, alignment, quarantine_bytes;
 	uint32_t provider, lifetime_capacity, quarantine_slots, reserved;
 	char plan[64], observations[64];
+#ifdef GPE_BRGC
+	char execution[64];
+#endif
 };
+#ifdef GPE_BRGC
+_Static_assert(sizeof(struct gpe_binding) == 256, "BRGC binding layout");
+#endif
 static const struct gpe_binding gpe_binding = {
-	.magic = {'G','P','H',1}, .frame_size = sizeof(struct gpe_frame),
+#ifdef GPE_BRGC
+	.magic = {'B','R','G','C'}, .version = 1, .header_bytes = 256,
+	.execution = GPE_EXECUTION_SHA256,
+#else
+	.magic = {'G','P','H',1},
+#endif
+	.frame_size = sizeof(struct gpe_frame),
 	.location = BROBS_PATCH_LOCATION, .destination = TAOSC_DEST,
 #ifdef BRPATCH_CWE805_PLT
 	.provider = 1,
@@ -885,6 +907,34 @@ static int gpe_check_memory(const struct gpe_memory *mem, unsigned count)
 	return 0;
 }
 
+#ifdef GPE_BRGC
+static int gpe_zero(const void *data, size_t length)
+{
+	const uint8_t *bytes = data;
+	for (size_t i = 0; i < length; ++i)
+		if (bytes[i]) return 0;
+	return 1;
+}
+
+static int gpe_frame_canonical(const struct gpe_frame *f)
+{
+#if GPE_MEMORY_COUNT == 0
+	if (!gpe_zero(f->mem, sizeof(f->mem))) return 0;
+#endif
+#if GPE_OPERAND_COUNT == 0
+	if (!gpe_zero(f->operands, sizeof(f->operands)) || f->status[0]) return 0;
+#endif
+#if BROBS_COUNT > 0
+	if (!gpe_zero(f->obs.status + BROBS_COUNT, BROBS_STATUS_BYTES - BROBS_COUNT)) return 0;
+#endif
+#if GPE_LIFETIME_COUNT == 0
+	if (f->life[0]) return 0;
+#endif
+	size_t end = offsetof(struct gpe_frame, life) + sizeof(f->life) + GPE_STACK_BYTES;
+	return gpe_zero((const uint8_t *)f + end, sizeof(*f) - end);
+}
+#endif
+
 static int gpe_replay(const struct gpe_program *program, const struct gpe_binding *binding,
                       struct gpe_record *rec, size_t length)
 {
@@ -893,6 +943,9 @@ static int gpe_replay(const struct gpe_program *program, const struct gpe_bindin
 	    (!rec->id && rec->branch) || rec->count > (gpe_plan.projection ? 256u : 0u) ||
 	    length != GPE_RECORD_BASE + rec->count * sizeof(struct gpe_sparse)) return GP_UNAVAILABLE;
 	struct gpe_frame *f = &rec->frame;
+#ifdef GPE_BRGC
+	if (!gpe_frame_canonical(f)) return GP_UNAVAILABLE;
+#endif
 	if (gpe_check_memory(f->mem, gpe_plan.memory_count) ||
 	    (f->heap & ~gpe_plan.heap_mask) || (f->denied & ~gpe_plan.denied_mask))
 		return GP_UNAVAILABLE;
@@ -931,6 +984,7 @@ struct gpe_selector {
 	uint32_t id, iteration, length, capacity;
 	uint8_t bytes[];
 };
+_Static_assert(sizeof(struct gpe_selector) == 16, "binary selector layout");
 struct shmid_ds {
 	uint8_t permission[48];
 	size_t shm_segsz;
@@ -946,8 +1000,23 @@ static uint32_t gpe_id, gpe_iteration;
 static int gpe_fd = -1, gpe_started;
 static uint64_t gpe_budget = 8 * 1024 * 1024, gpe_hits = 65536;
 
+static void gpe_stop_capture(void)
+{
+	/* A zero record length invalidates the prefix, never an empty vector.
+	 * If the capture channel itself broke, report that independently: a
+	 * binding-only prefix must not masquerade as complete zero-hit evidence. */
+	const uint32_t marker = 0;
+	if (write_patch_all(gpe_fd, (const char *)&marker, sizeof(marker))) {
+		static const char error[] = "[gpe-capture-error] incomplete capture\n";
+		if (patch_fd < 0 || write_patch_all(patch_fd, error, sizeof(error) - 1))
+			(void)write_patch_all(2, error, sizeof(error) - 1);
+	}
+	gpe_fd = -1;
+}
+
 static __attribute__((noreturn)) void gpe_fail(const char *reason)
 {
+	if (gpe_fd >= 0) gpe_stop_capture();
 	char line[160];
 	int n = snprintf(line, sizeof(line), "[gpe-error] %s\n", reason);
 	if (n > 0 && (size_t)n < sizeof(line))
@@ -986,6 +1055,16 @@ void init(int argc, const char *const *argv, char **envp)
 	uint32_t fd = getenvul("PATCH_CACHED_FD");
 	if (fd > 2) gpe_fd = (int)fd;
 	if (gpe_fd >= 0 && gpe_fd == patch_fd) gpe_fail("shared capture and log channels");
+#ifdef GPE_BRGC
+	/* Standalone zero-hit evidence can carry its binding immediately. Shared
+	 * selectors initialize before a forkserver snapshot: each child must emit
+	 * its own first-hit header, never inherit an already-started stream. */
+	if (gpe_fd >= 0 && env_patch_id != MAGIC_VALUE_PATCH) {
+		if (write_patch_all(gpe_fd, (const char *)&gpe_binding, sizeof(gpe_binding)))
+			gpe_stop_capture();
+		gpe_started = 1;
+	}
+#endif
 	uint64_t limit = getenvull("BRCACHE_MAX_BYTES");
 	if (limit) gpe_budget = limit;
 	limit = getenvull("BRCACHE_MAX_HITS");
@@ -1035,15 +1114,6 @@ static int gpe_select(void)
 	return 1;
 }
 
-static void gpe_stop_capture(void)
-{
-	/* A zero record length invalidates the prefix, never an empty vector. */
-	const uint32_t marker = 0;
-	if (write_patch_all(gpe_fd, (const char *)&marker, sizeof(marker)))
-		gpe_fail("capture channel failed");
-	gpe_fd = -1;
-}
-
 static const void *gpe_dispatch(const struct STATE *state, const struct gpe_memory *mem,
                                 unsigned count)
 {
@@ -1053,11 +1123,11 @@ static const void *gpe_dispatch(const struct STATE *state, const struct gpe_memo
 	if (gpe_fd >= 0) {
 		if (!gpe_started) {
 			if (write_patch_all(gpe_fd, (const char *)&gpe_binding, sizeof(gpe_binding)))
-				gpe_fail("capture header failed");
+				gpe_stop_capture();
 			gpe_started = 1;
 		}
-		if (!gpe_hits || gpe_budget < GPE_RECORD_BASE || gpe_collect(&hit, &gpe_record) ||
-		    gpe_record.bytes > gpe_budget) {
+		if (gpe_fd >= 0 && (!gpe_hits || gpe_budget < GPE_RECORD_BASE ||
+		    gpe_collect(&hit, &gpe_record) || gpe_record.bytes > gpe_budget)) {
 			gpe_stop_capture();
 			hit.fault = 0; /* Only a visited input failure affects the actual decision. */
 		}
@@ -1070,7 +1140,7 @@ static const void *gpe_dispatch(const struct STATE *state, const struct gpe_memo
 		gpe_record.iteration = gpe_iteration;
 		gpe_record.branch = branch;
 		if (write_patch_all(gpe_fd, (const char *)&gpe_record, gpe_record.bytes))
-			gpe_fail("capture record failed");
+			gpe_stop_capture();
 		--gpe_hits;
 		gpe_budget -= gpe_record.bytes;
 	}
