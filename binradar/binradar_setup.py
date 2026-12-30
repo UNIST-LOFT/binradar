@@ -394,6 +394,8 @@ class E9RuntimeMetadata:
     relocated_calls: Tuple[Tuple[int, int, int], ...]
     # The original selected instruction, not an E9 entry or copied exit.
     patch_is_direct_jump: bool = False
+    # Parsed with the mappings; nonzero requires B0 loader seccomp support.
+    num_traps: int = 0
 
     def exclude_ranges_str(self) -> str:
         return serialize_exclude_ranges(self.exclude_ranges)
@@ -1424,8 +1426,13 @@ def _build_e9_and_extract_metadata(
     patch_action: Optional[str] = None,
     plugin_name: Optional[str] = None,
     raise_on_cmd_fail: bool = False,
+    require_qemu_compatible: bool = True,
 ) -> E9RuntimeMetadata:
-    """Build an E9 artifact pair, pruning optional CWE-805 B0 traps if needed."""
+    """Build one artifact/metadata pair under the caller's execution policy.
+
+    Existing verifier builds require QEMU compatibility and may prune optional
+    CWE-805 return hooks. Native-only generations retain their exact hook set.
+    """
     excluded: Set[int] = set()
     current_spec = spec
     for _ in range(4):
@@ -1453,7 +1460,7 @@ def _build_e9_and_extract_metadata(
                 metadata_path,
                 original_binary,
                 int(patch_addr, 0),
-                require_qemu_compatible=True,
+                require_qemu_compatible=require_qemu_compatible,
             )
         except QEMUIncompatibleE9ArtifactError as error:
             if not (use_plt and allocator is not None and patch_action and plugin_name):
@@ -1554,7 +1561,8 @@ def extract_e9_runtime_metadata(
 
     if original_binary is not None:
         _persist_instruction_map(patched_binary, original_binary, instruction_pairs)
-    return E9RuntimeMetadata(exclude_ranges, relocated_calls, patch_is_direct_jump)
+    return E9RuntimeMetadata(exclude_ranges, relocated_calls, patch_is_direct_jump,
+                             num_traps=cfg["num_traps"])
 
 
 def prepare_patch(
@@ -2311,19 +2319,25 @@ def cmd_setup(configdir: Path, workdir: Path):
 
 
 def main():
+    from . import gpe_generation
+
     parser = argparse.ArgumentParser(
-        description="binradar-setup: prepare original-only execution inputs or "
-                    "build and filter patched artifacts")
+        description="binradar-setup: prepare original-only execution inputs, "
+                    "build native GPE generations, or build and filter legacy artifacts")
     generation = parser.add_mutually_exclusive_group()
     generation.add_argument("--generate-concrete", action="store_true",
                             help="prepare generate-concrete.env for original execution only")
     generation.add_argument("--generate-binradar", action="store_true",
                             help="prepare generate-binradar.env and a neutral ERM cache")
+    generation.add_argument("--generate-gpe", action="store_true",
+                            help="build a native selectable .brgpatched generation (not verification)")
     parser.add_argument("-c", "--configdir", type=Path, default=Path.cwd(),
                         help="Config directory (default: current directory)")
     parser.add_argument("-w", "--workdir", type=Path,
                         default=Path.cwd() / "workdir",
                         help="Working directory (default: ./workdir)")
+    gpe_options = parser.add_argument_group("GPE generation")
+    gpe_generation.add_arguments(gpe_options)
     subparsers = parser.add_subparsers(dest="command", metavar="setup")
 
     setup_parser = subparsers.add_parser(
@@ -2337,7 +2351,21 @@ def main():
                               help="Working directory (default: ./workdir)")
 
     args = parser.parse_args()
-    if args.generate_concrete or args.generate_binradar:
+    if not args.generate_gpe:
+        supplied = [action.option_strings[0] for action in gpe_options._group_actions
+                    if getattr(args, action.dest) is not None]
+        if supplied:
+            parser.error(f"{', '.join(supplied)} require --generate-gpe")
+    if args.generate_gpe:
+        if args.command is not None:
+            parser.error("--generate-gpe cannot be combined with setup")
+        if args.concrete_run is None or args.output is None:
+            parser.error("--generate-gpe requires --concrete-run and --output")
+        try:
+            gpe_generation.prepare(args)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            parser.exit(1, f"Error: {exc}\n")
+    elif args.generate_concrete or args.generate_binradar:
         mode = "--generate-binradar" if args.generate_binradar else "--generate-concrete"
         if args.command is not None:
             parser.error(f"{mode} cannot be combined with setup")
@@ -2349,7 +2377,7 @@ def main():
     elif args.command == "setup":
         cmd_setup(args.configdir, args.workdir)
     else:
-        parser.error("choose setup, --generate-concrete, or --generate-binradar")
+        parser.error("choose setup, --generate-concrete, --generate-binradar, or --generate-gpe")
 
 
 if __name__ == "__main__":

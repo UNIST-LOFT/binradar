@@ -14,6 +14,7 @@ static uint64_t frame_pc = 0x404040, words[2];
 static struct STATE state;
 static struct gpe_memory mem[2];
 static struct gpe_record saved;
+static struct gpe_frame live_frame;
 
 static void entry(unsigned kind, uint64_t a, uint64_t b)
 {
@@ -33,7 +34,7 @@ static void allocate(uint64_t base, uint64_t size)
 
 static struct gpe_hit hit(void)
 {
-	return (struct gpe_hit){.state=&state, .mem=mem, .frame=&saved.frame};
+	return (struct gpe_hit){.state=&state, .mem=mem, .frame=&live_frame};
 }
 
 static int live(void)
@@ -45,6 +46,7 @@ static int live(void)
 static int capture(void)
 {
 	struct gpe_hit h = hit();
+	h.frame = &saved.frame;
 	if (gpe_collect(&h, &saved)) return -1;
 	saved.id = 1;
 	saved.branch = gpe_evaluate(&gpe_selected, &h);
@@ -116,6 +118,115 @@ static int check_quarantine(void)
 	allocate(huge, 64);
 	gpe_quarantine(&huge);
 	CHECK(huge == base + 256 && gpe_query_freed(huge, 64) == 1);
+	return 0;
+}
+
+static int check_spatial(int unavailable)
+{
+	CHECK(gpe_hex("475045010b00") == 0); /* heap_oob(mem[0]) */
+	CHECK(live() == (unavailable ? GP_UNAVAILABLE : GP_CONTINUE));
+	CHECK(gpe_hex("475045010b01") == 0); /* heap_oob(mem[1]) */
+	CHECK(live() == (unavailable ? GP_UNAVAILABLE : GP_REPAIR));
+	CHECK(gpe_hex("47504501380f04050220") == 0); /* any(c, fits(c,rdi,32)) */
+	CHECK(live() == (unavailable ? GP_UNAVAILABLE : GP_REPAIR));
+	CHECK(gpe_hex("47504501390f04050221") == 0); /* none(c, fits(c,rdi,33)) */
+	CHECK(live() == (unavailable ? GP_UNAVAILABLE : GP_REPAIR));
+	return 0;
+}
+
+static int check_duplicate_release(int quarantine)
+{
+	const uint64_t base = (uintptr_t)arena + 1024;
+	allocate(base, 17);
+	uint64_t arg = base;
+	if (quarantine) {
+		gpe_quarantine(&arg);
+		CHECK(arg == 0);
+	} else entry(3, base, 0);
+	CHECK(gpe_query_freed(base, 32) == 1 && gpe_query_freed(base + 32, 1) == 0);
+	/* A later exact replacement must survive a duplicate release too. */
+	gpe_replace(base + 16, 16);
+	arg = base;
+	if (quarantine) gpe_quarantine(&arg);
+	else entry(3, base, 0);
+	CHECK(arg == base); /* Do not suppress the allocator's duplicate free. */
+	CHECK(gpe_query_freed(base, 16) == 1 && gpe_query_freed(base + 16, 16) == 0);
+	CHECK(brobs_exact(base)->size == 17 && brobs_exact(base)->extent == 17);
+	CHECK(gpe_hex("475045011700") == 0 && live() == GP_CONTINUE);
+	if (quarantine) {
+		/* The duplicate neither consumes a FIFO slot nor changes its bytes. */
+		arg = base + 64;
+		allocate(arg, 32);
+		gpe_quarantine(&arg);
+		CHECK(arg == 0);
+		arg = base + 128;
+		allocate(arg, 16);
+		gpe_quarantine(&arg);
+		CHECK(arg == base && gpe_query_freed(base + 64, 32) == 1);
+	}
+	CHECK(check_spatial(0) == 0);
+	entry(3, base + 512, 0); /* Unknown extent makes lifetime loss sticky. */
+	arg = base;
+	if (quarantine) gpe_quarantine(&arg);
+	else entry(3, base, 0);
+	CHECK(arg == base && gpe_query_freed(base, 1) == GP_UNAVAILABLE);
+	return 0;
+}
+
+static int check_history(const char *history)
+{
+	/* Each caller is a fresh process: no sticky loss is reset for a test. */
+	CHECK(gpe_hex("475045011700") == 0 && capture() == GP_CONTINUE);
+	CHECK(replay() == GP_CONTINUE);
+	uint8_t frozen[sizeof(saved.frame)];
+	memcpy(frozen, &saved.frame, sizeof(frozen));
+	const uint64_t base = (uintptr_t)arena + 2048, moved = base + 64;
+	const int global_loss = !strncmp(history, "global-", 7);
+	if (!strcmp(history, "duplicate-free") || !strcmp(history, "duplicate-quarantine")) {
+		CHECK(check_duplicate_release(!strcmp(history, "duplicate-quarantine")) == 0);
+	} else if (!strcmp(history, "global-frame-loss")) {
+		cwe805_alloc_entry(0x400000, 0, 16, 0, UINT64_MAX);
+	} else if (!strcmp(history, "global-history-loss")) {
+		entry(0, 16, 0);
+		entry(0, 16, 0); /* Unwinding a pending frame loses allocation history. */
+		leave(base);
+	} else if (!strcmp(history, "global-capacity-loss")) {
+		/* Two objects are already live; the final allocation exceeds capacity. */
+		for (unsigned i = 2; i <= BROBS_OBJECT_CAPACITY; ++i)
+			allocate(UINT64_C(0x100000000) + (uint64_t)i * 64, 32);
+	} else {
+		if (!strncmp(history, "state3-", 7) || !strcmp(history, "quarantine-state3")) {
+			allocate(base, 32);
+			/* The shared unarmed entry makes only this old object unknown. */
+			brobs_alloc_entry(2, base, 48, 0);
+			CHECK(brobs_exact(base)->state == 3);
+		}
+		if (!strcmp(history, "unknown-free") || !strcmp(history, "state3-free")) {
+			entry(3, base, 0);
+		} else if (!strcmp(history, "quarantine-unknown") || !strcmp(history, "quarantine-state3")) {
+			uint64_t arg = base;
+			gpe_quarantine(&arg);
+			CHECK(arg == base); /* Unknown extents cannot be delayed or guessed. */
+		} else if (!strcmp(history, "unknown-moved-realloc") || !strcmp(history, "state3-moved-realloc")) {
+			entry(2, base, 48);
+			leave(moved);
+			CHECK(cwe805_plt_access_in_bounds(moved, 48));
+		} else if (!strcmp(history, "unknown-zero-realloc") || !strcmp(history, "state3-zero-realloc")) {
+			entry(2, base, 0);
+			leave(0);
+		} else CHECK(0);
+	}
+	CHECK(check_spatial(global_loss) == 0);
+	CHECK(gpe_hex("4750450126001700") == 0 && live() == GP_CONTINUE);
+	CHECK(gpe_hex("4750450127011700") == 0 && live() == GP_REPAIR);
+	CHECK(gpe_hex("475045011700") == 0 && live() == GP_UNAVAILABLE);
+	CHECK(replay() == GP_CONTINUE && !memcmp(frozen, &saved.frame, sizeof(frozen)));
+	/* Subsequent known lifetimes must not clear either kind of prior loss. */
+	allocate((uintptr_t)arena + 3504, 16);
+	entry(3, (uintptr_t)arena + 3504, 0);
+	CHECK(check_spatial(global_loss) == 0);
+	CHECK(gpe_hex("475045011700") == 0 && live() == GP_UNAVAILABLE);
+	CHECK(replay() == GP_CONTINUE && !memcmp(frozen, &saved.frame, sizeof(frozen)));
 	return 0;
 }
 
@@ -205,6 +316,7 @@ int main(int argc, char **argv, char **envp)
 	mem[1] = (struct gpe_memory){state.rsi + 31, 2, 3};
 	allocate(state.rdi, 32);
 	allocate(state.rsi, 32);
+	if (argc == 3 && !strcmp(argv[1], "--history")) return check_history(argv[2]);
 	if (argc > 1) {
 		for (int i = 1; i < argc; ++i) {
 			if (gpe_hex(argv[i])) { printf("invalid\n"); continue; }

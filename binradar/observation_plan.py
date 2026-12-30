@@ -402,6 +402,12 @@ def prepare_observation_plan(workdir: Path, original: Path, patch_location: int,
                                               patch_location=patch_location)
     else:
         plan, binding = None, zero_observation_binding()
+    return emit_observation_plan(workdir, original, patch_location, plan, binding)
+
+
+def emit_observation_plan(workdir: Path, original: Path, patch_location: int,
+                          plan: dict | None, binding: dict) -> dict:
+    """Emit the exact validated plan and binding returned by load_observation_plan."""
     slots = plan["slots"] if plan is not None else []
     stack_path = workdir / "stack-size"
     stack_size = int(stack_path.read_text().strip(), 0) if stack_path.exists() else 0
@@ -559,7 +565,7 @@ def cwe805_instrumentation(
     trap) are omitted; required direct, trace, and observation returns are
     never excluded.
     """
-    from .binradar_taosc_predicates import InstrumentationSpec, build_instrumentation_spec
+    from .binradar_taosc_predicates import build_instrumentation_spec
 
     workdir, original = Path(workdir), Path(original)
     resolved = _cwe805_plt_plan(workdir, original, allocator)
@@ -571,9 +577,21 @@ def cwe805_instrumentation(
     cwe_allocators, cwe_calls, sites, _required, optional_indirect = resolved
     drop = set(exclude_optional_returns) & optional_indirect
 
-    entries = [(hex(pc), f"cwe805_alloc_entry(addr,{kind},rdi,rsi,rsp)@{plugin_name}")
-               for pc, kind in cwe_allocators]
     rets = sorted({ret for _, ret, _ in cwe_calls} - drop)
+    return plt_instrumentation(workdir, cwe_allocators, rets, sites, patch_loc,
+                               patch_action, plugin_name), True
+
+
+def plt_instrumentation(workdir, allocators, rets, sites, patch_loc, patch_action,
+                        plugin_name, *, quarantine=False):
+    """Share the live table and observation-site indices across PLT consumers."""
+    from .binradar_taosc_predicates import InstrumentationSpec
+
+    entries = []
+    for pc, kind in allocators:
+        hook = ("gpe_quarantine(&rdi)" if quarantine and kind == 3 else
+                f"cwe805_alloc_entry(addr,{kind},rdi,rsi,rsp)")
+        entries.append((hex(pc), f"{hook}@{plugin_name}"))
     if len(rets) > 32:
         (workdir / "cwe805_rets.csv").write_text(
             "\n".join(f"{hex(ret)},{sites.get(ret, 0xffffffff)}" for ret in rets) + "\n",
@@ -585,7 +603,7 @@ def cwe805_instrumentation(
             entries.append((hex(ret),
                             f"cwe805_alloc_leave({sites.get(ret, 0xffffffff)},addr,rax,rsp)@{plugin_name}"))
     entries.append((patch_loc, patch_action))
-    return InstrumentationSpec(tuple(entries), o0=True, plt=True), True
+    return InstrumentationSpec(tuple(entries), o0=True, plt=True)
 
 
 def _probe_pc(artifact: Path) -> int:
@@ -619,10 +637,16 @@ def publish_artifact_observations(artifact: Path, original: Path) -> None:
     """Bind runtime authority only after the real E9 artifact has been built."""
     artifact, original = Path(artifact), Path(original)
     binding = load_observation_binding(artifact.parent)
+    write_observation_sidecar(artifact, binding, _sha256(artifact), _sha256(original))
+
+
+def write_observation_sidecar(artifact: Path, binding: dict, artifact_sha256: str,
+                              original_sha256: str) -> None:
+    """Publish using the admitted binary digests, e.g. from this build's E9 map."""
     sidecar = Path(str(artifact) + ".brobs.json")
     sidecar.unlink(missing_ok=True)
-    payload = {"schema_version": 1, "artifact_sha256": _sha256(artifact),
-               "original_sha256": _sha256(original),
+    payload = {"schema_version": 1, "artifact_sha256": artifact_sha256,
+               "original_sha256": original_sha256,
                "count": binding["count"], "plan_sha256": binding["plan_sha256"],
                "plan_crc32": binding["plan_crc32"],
                "probe_pc": _probe_pc(artifact) if binding["count"] else 0}

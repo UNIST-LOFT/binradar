@@ -893,6 +893,58 @@ def test_generate_binradar_empty_workdir_format_is_not_unsupported(
     assert output.read_bytes() == b"previous complete environment"
 
 
+@pytest.mark.parametrize("options", [
+    ["--generate-gpe"],
+    ["--generate-gpe", "--concrete-run", "absent"],
+    ["--generate-gpe", "--output", "absent"],
+    ["--generate-gpe", "--generate-concrete"],
+    ["--generate-gpe", "--generate-binradar"],
+    ["--generate-gpe", "setup"],
+])
+def test_gpe_setup_requires_bound_inputs_and_separate_mode(tmp_path, monkeypatch, options):
+    import sys
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["binradar-setup", *options])
+    with pytest.raises(SystemExit) as error:
+        binradar_setup.main()
+    assert error.value.code == 2
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("mode", ["--generate-concrete", "--generate-binradar", "setup"])
+@pytest.mark.parametrize("options", [
+    ["--heap", "plt"], ["--destination", "0x401000"], ["--lifetime"],
+    ["--permissions"], ["--stack-size", "0"], ["--registers-only"],
+    ["--observation-plan", "plan.json"], ["--concrete-run", "run"],
+    ["--output", "generation"], ["--overwrite"], ["--projection"],
+    ["--quarantine-bytes=0"], ["--stack-size=0"], ["--life"],
+])
+def test_gpe_options_in_legacy_modes_fail_before_side_effects(
+        tmp_path, monkeypatch, capsys, mode, options):
+    import sys
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["binradar-setup", *options, mode])
+    with pytest.raises(SystemExit) as error:
+        binradar_setup.main()
+    assert error.value.code == 2
+    assert "require --generate-gpe" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("options", [["--destination", "0x401000"], ["--stack-size=0"]])
+def test_gpe_options_after_setup_subcommand_are_not_ignored(tmp_path, monkeypatch, options):
+    import sys
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["binradar-setup", "setup", *options])
+    with pytest.raises(SystemExit) as error:
+        binradar_setup.main()
+    assert error.value.code == 2
+    assert not list(tmp_path.iterdir())
+
+
 def test_generate_binradar_cwe805_missing_trace_is_error(tmp_path, monkeypatch):
     configdir, workdir = _concrete_subject(tmp_path)
     (configdir / "patch-format").write_text("ERM CWE-805")

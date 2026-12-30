@@ -79,6 +79,7 @@ static void gpe_extent(uint64_t address, uint64_t size, int released)
 }
 #define BROBS_PLT_RELEASE(p,n) gpe_extent(p, n, 1)
 #define BROBS_PLT_ACQUIRE(p,n) gpe_extent(p, n, 0)
+#define BROBS_PLT_LIFETIME_LOST() gpe_lifetime_lost()
 #endif
 
 /* Share the existing selection, text/RLE logging, action and input providers.
@@ -134,7 +135,10 @@ void gpe_quarantine(uint64_t *arg)
 	brobs_lock();
 	const struct brobs_object *obj = brobs_exact(address);
 	if (!obj || obj->state != 1) {
-		gpe_lifetime_lost();
+		/* A known retired block already has its lifetime mark and may be
+		 * queued. Pass the duplicate through unchanged: neither hide the
+		 * allocator's double free nor delay/enqueue the block again. */
+		if (!obj || obj->state != 2) gpe_lifetime_lost();
 		goto done;
 	}
 	uint64_t size = obj->size;
@@ -243,8 +247,8 @@ static int gpe_validate_plan(void)
 	    p->stack_size != GPE_STACK_BYTES || p->stack_size > 1024 * 1024 ||
 	    (p->heap_mask | p->denied_mask | p->freed_mask) >> p->memory_count ||
 	    p->range_count + gpe_memory_facts() != GPE_LIFETIME_COUNT ||
-	    !!GPE_LIFETIME_COUNT != GPE_NEEDS_LIFETIME || p->projection > 1 ||
-	    !!(p->projection || p->heap_mask || GPE_LIFETIME_COUNT) != GPE_NEEDS_HEAP)
+	    (!!GPE_LIFETIME_COUNT) != GPE_NEEDS_LIFETIME || p->projection > 1 ||
+	    (!!(p->projection || p->heap_mask || GPE_LIFETIME_COUNT)) != GPE_NEEDS_HEAP)
 		return -1;
 	uint64_t signed_slots = 0;
 	for (unsigned i = 0; i < p->observation_count; ++i)
@@ -684,21 +688,22 @@ static uint64_t gpe_arithmetic(struct gpe_hit *h, unsigned tag, int sign, uint64
 	case GP_XOR: return a ^ b;
 	}
 	int overflow;
-	uint64_t u;
-	int64_t s;
+	/* Both typed operations write the same complete 64-bit result. GNU C
+	 * union access preserves signed result bits without an uninitialized arm. */
+	union { uint64_t u; int64_t s; } result;
 	switch (tag) {
 	case GP_CADD: case GP_OADD:
-		overflow = sign ? __builtin_add_overflow(x, y, &s) : __builtin_add_overflow(a, b, &u);
+		overflow = sign ? __builtin_add_overflow(x, y, &result.s) : __builtin_add_overflow(a, b, &result.u);
 		break;
 	case GP_CSUB: case GP_OSUB:
-		overflow = sign ? __builtin_sub_overflow(x, y, &s) : __builtin_sub_overflow(a, b, &u);
+		overflow = sign ? __builtin_sub_overflow(x, y, &result.s) : __builtin_sub_overflow(a, b, &result.u);
 		break;
 	default:
-		overflow = sign ? __builtin_mul_overflow(x, y, &s) : __builtin_mul_overflow(a, b, &u);
+		overflow = sign ? __builtin_mul_overflow(x, y, &result.s) : __builtin_mul_overflow(a, b, &result.u);
 	}
 	if (tag >= GP_OADD) return overflow;
 	if (overflow) h->fault = GP_TRAP;
-	return sign ? (uint64_t)s : u;
+	return result.u;
 }
 
 /* Only clamp-invariant subtrees need memoization. Epochs make the cost of
@@ -995,13 +1000,23 @@ void init(int argc, const char *const *argv, char **envp)
 		gpe_capacity = info.shm_segsz - sizeof(struct gpe_selector);
 		return;
 	}
+#ifdef GPE_SELECTABLE
+	/* A generation embeds no positive candidate. Never substitute its
+	 * neutral descriptor for a missing selection, even for ID 1. */
+	gpe_id = id_text ? env_patch_id : 0;
+#else
 	gpe_id = id_text ? env_patch_id : 1;
+#endif
 	const char *hex = getenv("TAOSC_PRED");
 	if (!gpe_id) {
 		if (hex && strcmp(hex, "4750450100")) gpe_fail("nonneutral id zero");
-	} else if (hex ? gpe_hex(hex) : gpe_id != 1 ||
-	           gpe_compile(&gpe_selected, gpe_default, sizeof(gpe_default)))
-		gpe_fail("invalid GPE/1 descriptor");
+		return;
+	}
+#ifndef GPE_SELECTABLE
+	if (!hex && gpe_id == 1 &&
+	    !gpe_compile(&gpe_selected, gpe_default, sizeof(gpe_default))) return;
+#endif
+	if (!hex || gpe_hex(hex)) gpe_fail("invalid GPE/1 descriptor");
 }
 
 static int gpe_select(void)
@@ -1070,13 +1085,15 @@ const void *dest(const struct STATE *state)
 
 const void *dest_mem(const struct STATE *state, const void *addr, uint64_t size, uint8_t access)
 {
-	const struct gpe_memory mem = {(uintptr_t)addr, size, access};
+	/* E9 adds 0x80 to distinguish a present operand from an absent one.
+	 * Strip only that marker; other invalid bits still fail plan validation. */
+	const struct gpe_memory mem = {(uintptr_t)addr, size, access & 0x7fu};
 	return gpe_dispatch(state, &mem, 1);
 }
 
 const void *dest_mem2(const struct STATE *state, const void *a, uint64_t an, uint8_t af,
                       const void *b, uint64_t bn, uint8_t bf)
 {
-	const struct gpe_memory mem[] = {{(uintptr_t)a, an, af}, {(uintptr_t)b, bn, bf}};
+	const struct gpe_memory mem[] = {{(uintptr_t)a, an, af & 0x7fu}, {(uintptr_t)b, bn, bf & 0x7fu}};
 	return gpe_dispatch(state, mem, 2);
 }

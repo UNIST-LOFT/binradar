@@ -1,0 +1,633 @@
+"""Native generation/selection contracts on tiny, non-vulnerable originals."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+from binradar import binradar_setup as setup, concrete_stream as concrete, gpe_generation as gpe, paths
+from binradar.general_patch import compile_patch
+from binradar.gpe_site import Site
+
+
+NEUTRAL = 'if (false) goto error_handling;'
+TRUE = 'if (true) goto error_handling;'
+POC = b'benign input'
+SOURCE = r'''
+#include <stdlib.h>
+extern int scalar(void), memory(unsigned char *, unsigned long);
+extern void *allocate(unsigned long);
+extern int stack_observe(void);
+unsigned long stack_value = 7;
+__asm__(
+".text\n"
+".globl scalar\n.type scalar,@function\nscalar:\nmov $7,%eax\n"
+".globl scalar_site\nscalar_site:\nadd $0,%eax\nret\n.size scalar,.-scalar\n"
+".globl scalar_error\n.type scalar_error,@function\nscalar_error:\nmov $42,%eax\nret\n"
+".globl memory\n.type memory,@function\nmemory:\n"
+".globl memory_site\nmemory_site:\nmovzbl 3(%rdi,%rsi,2),%eax\nret\n.size memory,.-memory\n"
+".globl memory_error\n.type memory_error,@function\nmemory_error:\nmov $42,%eax\nret\n"
+".globl allocate\n.type allocate,@function\nallocate:\nsub $8,%rsp\n"
+".globl allocation_outer\nallocation_outer:\ncall allocation_inner\nadd $8,%rsp\nret\n"
+".type allocation_inner,@function\nallocation_inner:\nsub $8,%rsp\n"
+".globl allocation_call\nallocation_call:\ncall malloc@PLT\n"
+".globl allocation_return\nallocation_return:\nadd $8,%rsp\nret\n.size allocate,.-allocate\n"
+".globl stack_observe\n.type stack_observe,@function\nstack_observe:\n"
+"sub $4120,%rsp\nlea stack_value(%rip),%rax\n"
+"mov %rax,4088(%rsp)\nmov %rax,4096(%rsp)\nmov $7,%eax\n"
+".globl stack_site\nstack_site:\nadd $0,%eax\nadd $4120,%rsp\nret\n"
+".size stack_observe,.-stack_observe\n");
+int main(int argc, char **argv) {
+    if (argc < 2 || argv[1][0] == 's') return scalar();
+    if (argv[1][0] == 't') return stack_observe();
+    unsigned char *p = allocate(32);
+    if (!p) return 90;
+    if (argv[1][0] != 'r') {
+        unsigned char *q = realloc(p, 64);
+        if (!q) { free(p); return 91; }
+        p = q;
+    }
+    p[7] = 7;
+    int result = memory(p, 2);
+    free(p);
+    return result;
+}
+'''
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def command(argv, work):
+    result = subprocess.run(list(map(str, argv)), cwd=work, capture_output=True, timeout=20)
+    assert result.returncode == 0, (argv, result.stdout, result.stderr)
+    return result
+
+
+@pytest.fixture(scope='module')
+def original(tmp_path_factory):
+    if shutil.which('cc') is None:
+        pytest.skip('host C compiler required')
+    work = tmp_path_factory.mktemp('generation-original')
+    source = work / 'fixture.c'
+    source.write_text(SOURCE)
+    binary = work / 'fixture.orig'
+    command(['cc', '-O0', '-fno-builtin', '-fPIE', '-pie', source, '-o', binary], work)
+    symbols = {parts[2]: int(parts[0], 16)
+               for row in command(['nm', binary], work).stdout.decode().splitlines()
+               if len(parts := row.split()) == 3}
+    return binary, symbols
+
+
+@pytest.fixture(scope='module')
+def e9_tools():
+    try:
+        tools = [paths.e9tool(), paths.e9compile(), paths.e9patch()]
+    except (OSError, subprocess.SubprocessError) as error:
+        pytest.skip(f'E9 tools unavailable: {error}')
+    if not all(os.access(tool, os.X_OK) for tool in tools):
+        pytest.skip('executable E9 tools required')
+    return tools
+
+
+def prepared(work, original, *, site='scalar_site', streamed=True, execution=None):
+    binary, symbols = original
+    source, run = work / 'init', work / 'concrete'
+    source.mkdir(parents=True)
+    run.mkdir()
+    shutil.copyfile(binary, source / 'fixture.orig')
+    (source / 'poc').write_bytes(POC)
+    location = hex(symbols[site])
+    (source / 'patch-location').write_text(location + '\n')
+    error = symbols['scalar_error' if site == 'scalar_site' else 'memory_error']
+    (source / 'destinations').write_text(f'0\n{error:x}\n')
+    setup.save_env({'BINARY': 'fixture', 'PATCH_LOC': location,
+                    'TEST_CMD': '@@', 'POC_INPUT': 'poc'}, source / 'generate-concrete.env')
+    identity = {'schema_version': 1, 'kind': 'original-only-minimizer', 'binary': 'fixture',
+                'original_sha256': digest(binary.read_bytes()), 'invocation': ['@@'],
+                'patch_location': location, 'poc': {'path': 'poc', 'sha256': digest(POC)}}
+    (run / 'original-identity.json').write_text(json.dumps(identity))
+    (run / 'minimizer.sbsv').write_bytes(concrete.HEADER)
+    writer = None
+    if streamed:
+        writer = concrete.ConcreteWriter(run, identity, started_at=1000, execution=execution)
+    else:
+        with (run / 'minimizer.sbsv').open('ab') as stream:
+            stream.write(b'[minimizer] [done]\n')
+    return source, run, writer
+
+
+@pytest.fixture(scope='module')
+def scalar_generation(tmp_path_factory, original, e9_tools):
+    work = tmp_path_factory.mktemp('scalar-generation')
+    source, run, writer = prepared(work, original, execution={
+        'engine': {'sha256': 'e' * 64}, 'settings': {'timeout': 3}})
+    try:
+        generation = gpe.build_generation(source, run, work / 'generation',
+                                          inputs=gpe.Inputs(registers_only=True))
+        yield source, run, generation, original[1], writer
+    finally:
+        writer.close('cancelled')
+
+
+def execute(generation, mode='s', selection=None):
+    return subprocess.run([str(generation.artifact), mode],
+                          env={'PATH': os.defpath, **(selection or {})},
+                          capture_output=True, timeout=5)
+
+
+def test_scalar_selections_reuse_exact_artifact(scalar_generation, monkeypatch):
+    _, _, generation, _ = scalar_generation[:4]
+    state = generation.artifact.stat()
+    def unexpected(*args, **kwargs):
+        raise AssertionError('selection must not invoke tools or hash artifacts')
+    monkeypatch.setattr(gpe, 'cached_sha256', unexpected)
+    monkeypatch.setattr(gpe.subprocess, 'run', unexpected)
+    neutral = generation.selection(0, NEUTRAL)
+    first = generation.selection(1, 'if (rax == 7) goto error_handling;')
+    second = generation.selection(2, 'if (rax == 8) goto error_handling;')
+    monkeypatch.undo()
+    assert execute(generation, selection=neutral).returncode == 7
+    assert execute(generation, selection=first).returncode == 128
+    assert execute(generation, selection=second).returncode == 7
+    assert generation.artifact.stat() == state
+    manifest = json.loads((generation.artifact.parent / 'generation.json').read_text())
+    assert manifest['providers']['allocator'] is None
+    assert 'scalar_probe_pc' not in manifest['providers']
+    assert len(manifest['instrumentation']['entries']) == 1
+    assert manifest['e9']['num_traps'] == setup.parse_e9patch_config(generation.artifact)['num_traps']
+    assert 'qemu_compatible' not in manifest['e9']
+
+
+def test_historical_generation_without_optional_trap_count(scalar_generation, tmp_path):
+    _, run, generation, _ = scalar_generation[:4]
+    output = tmp_path / 'historical'
+    shutil.copytree(generation.artifact.parent, output)
+    manifest_path = output / 'generation.json'
+    manifest = json.loads(manifest_path.read_text())
+    manifest.pop('generation_id')
+    manifest['e9'].pop('num_traps')
+    manifest['generation_id'] = gpe._digest(manifest)
+    manifest_path.write_text(json.dumps(manifest))
+    loaded = gpe.load_generation(output, run)
+    assert execute(loaded, selection=loaded.selection(1, TRUE)).returncode == 128
+
+
+def test_neutral_missing_positive_descriptor_and_trap(scalar_generation):
+    _, _, generation, _ = scalar_generation[:4]
+    assert execute(generation).returncode == 7
+    assert execute(generation, selection={'PATCH_ID': '0'}).returncode == 7
+    missing = execute(generation, selection={'PATCH_ID': '1'})
+    assert missing.returncode == 125 and b'[gpe-error]' in missing.stderr
+    assert execute(generation, selection=generation.selection(1, TRUE)).returncode == 128
+    trap = generation.selection(3, 'if (1 / 0 == 0) goto error_handling;')
+    assert execute(generation, selection=trap).returncode == 7
+    with pytest.raises(ValueError, match='neutral'):
+        generation.selection(0, TRUE)
+    for candidate_id in (-1, 123456, 2**32, True):
+        with pytest.raises(ValueError, match='ID'):
+            generation.selection(candidate_id, TRUE)
+
+
+def test_changed_action_builds_pie_recovery_generation(scalar_generation):
+    source, run, old, symbols = scalar_generation[:4]
+    generation = gpe.build_generation(source, run, old.artifact.parent.with_name('recovery'),
+                                      inputs=gpe.Inputs(registers_only=True),
+                                      destination=symbols['scalar_error'])
+    assert generation.generation_id != old.generation_id
+    assert execute(generation, selection=generation.selection(1, TRUE)).returncode == 42
+    assert execute(generation, selection=generation.selection(0, NEUTRAL)).returncode == 7
+
+
+def test_appended_cases_do_not_rebuild_and_execution_drift_rejects(scalar_generation, monkeypatch):
+    _, run, generation, _ = scalar_generation[:4]
+    watermark = run / concrete.WATERMARK
+    writer = scalar_generation[4]
+    payload = POC
+    (run / 'minimized').mkdir(exist_ok=True)
+    (run / 'minimized' / '0_input').write_bytes(payload)
+    location = writer.identity['patch_location'].removeprefix('0x')
+    row = (f'[testcase] [original-result] [id 0] [file 0_input] '
+           f'[input-sha256 {digest(payload)}] [version 4] [exit ok] '
+           f'[patch-loc {location}] [func-entry {location}] [patch-hit 1] [func-hit 1] '
+           '[fault-addr 0] [tracer-fault-valid false] [tracer-fault-source unavailable] '
+           '[tracer-fault-addr 0] [tracer-fault-image none] [tracer-fault-image-offset 0] '
+           '[memcheck-policy unavailable] [patch-func-candidates []] [stacktrace []] '
+           '[concrete-oracle qasan-main-v2] [concrete-fault-valid false] '
+           '[raw-fault-addr 0] [concrete-fault-source unavailable] [time 1]\n').encode()
+    with (run / 'minimizer.sbsv').open('ab') as stream:
+        stream.write(row)
+    writer.append(row)
+    writer.commit(digest(payload))
+    writer.publish()
+    saved = watermark.read_bytes()
+    boundary = json.loads(saved)
+    def unexpected(*args, **kwargs):
+        raise AssertionError('loading must not build or scan corpus inputs')
+    monkeypatch.setattr(gpe, '_build', unexpected)
+    try:
+        loaded = gpe.load_generation(generation.artifact.parent, run)
+        assert loaded.generation_id == generation.generation_id
+        assert execute(loaded, selection=loaded.selection(1, TRUE)).returncode == 128
+        boundary['execution']['settings']['timeout'] = 4
+        watermark.write_text(json.dumps(boundary))
+        with pytest.raises(ValueError, match='stale'):
+            gpe.load_generation(generation.artifact.parent, run)
+    finally:
+        watermark.write_bytes(saved)
+
+
+def test_readmission_reuses_cached_native_hashes(scalar_generation, monkeypatch):
+    from binradar import native_exec
+    _, run, generation, _ = scalar_generation[:4]
+    assert gpe.load_generation(generation.artifact.parent, run) == generation
+    def unexpected(*args, **kwargs):
+        raise AssertionError('unchanged generation readmission must not rehash native files')
+    monkeypatch.setattr(native_exec, 'sha256', unexpected)
+    assert gpe.load_generation(generation.artifact.parent, run) == generation
+
+
+def test_artifact_mismatch_is_rejected(scalar_generation, tmp_path):
+    _, run, generation, _ = scalar_generation[:4]
+    output = tmp_path / 'generation'
+    shutil.copytree(generation.artifact.parent, output)
+    with (output / generation.artifact.name).open('ab') as stream:
+        stream.write(b'changed')
+    with pytest.raises(ValueError, match='artifact changed'):
+        gpe.load_generation(output, run)
+
+
+def test_input_identity_mismatches_are_rejected(original, tmp_path):
+    source, run, writer = prepared(tmp_path, original)
+    try:
+        producer, _ = gpe._run_binding(run)
+        expected_source = gpe._source(source, producer['identity'])
+        original_file = source / 'fixture.orig'
+        original_file.chmod(original_file.stat().st_mode ^ 0o100)
+        assert gpe._source(source, producer['identity']) == expected_source
+        (source / 'poc').write_bytes(b'different input')
+        with pytest.raises(ValueError, match='PoC'):
+            gpe._source(source, producer['identity'])
+        (source / 'poc').write_bytes(POC)
+        with (source / 'fixture.orig').open('ab') as stream:
+            stream.write(b'different original')
+        with pytest.raises(ValueError, match='original differs'):
+            gpe._source(source, producer['identity'])
+    finally:
+        writer.close('cancelled')
+
+
+@pytest.mark.parametrize('field', ['PATCH_LOC', 'patch_location'])
+@pytest.mark.parametrize('spelling', ['uppercase', 'padded', 'bare'])
+def test_equivalent_source_site_spellings(original, tmp_path, field, spelling):
+    source, run, _ = prepared(tmp_path, original, streamed=False)
+    identity = gpe._run_binding(run)[0]['identity']
+    location = original[1]['scalar_site']
+    value = {'uppercase': f'0X{location:X}', 'padded': f'0x{location:016x}',
+             'bare': f'{location:X}'}[spelling]
+    if field == 'PATCH_LOC':
+        env_path = source / 'generate-concrete.env'
+        setup.save_env({**setup.load_env(env_path), field: value}, env_path)
+    else:
+        identity[field] = value
+    assert gpe._source(source, identity) == (source / 'fixture.orig', location)
+
+
+@pytest.mark.parametrize('field', ['PATCH_LOC', 'patch_location'])
+@pytest.mark.parametrize('value', ['different', 'not-hex'])
+def test_source_site_changes_have_named_errors(original, tmp_path, field, value):
+    source, run, _ = prepared(tmp_path, original, streamed=False)
+    identity = gpe._run_binding(run)[0]['identity']
+    value = hex(original[1]['scalar_site'] + 1) if value == 'different' else value
+    if field == 'PATCH_LOC':
+        env_path = source / 'generate-concrete.env'
+        setup.save_env({**setup.load_env(env_path), field: value}, env_path)
+    else:
+        identity[field] = value
+    with pytest.raises(ValueError, match=f'{field}.*{value}.*(patch-location|hexadecimal site)'):
+        gpe._source(source, identity)
+
+
+def test_explicit_overwrite_public_cli_and_active_writer(original, e9_tools, tmp_path,
+                                                         monkeypatch, capsys):
+    source, run, writer = prepared(tmp_path, original)
+    output = tmp_path / 'generation'
+    output.mkdir()
+    (output / 'unrelated-name').write_text('explicitly replace this safe output')
+    try:
+        with (tmp_path / '.generation.gpe.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with pytest.raises(ValueError, match='active writer'):
+                gpe.build_generation(source, run, output, overwrite=True)
+        with pytest.raises(ValueError, match='already exists'):
+            gpe.build_generation(source, run, output)
+        monkeypatch.setattr(sys, 'argv', ['binradar-setup', '--generate-gpe', '-w', str(source),
+                                        '--concrete-run', str(run), '--output', str(output),
+                                        '--registers-only', '--overwrite'])
+        setup.main()
+        summary = json.loads(capsys.readouterr().out)
+        assert summary['verified'] is False
+        assert not (output / 'unrelated-name').exists()
+        generation = gpe.load_generation(output, run)
+        assert summary['generation_id'] == generation.generation_id
+        assert Path(summary['artifact']) == generation.artifact
+        assert execute(generation, selection=generation.selection(1, TRUE)).returncode == 128
+    finally:
+        writer.close('cancelled')
+
+
+def test_source_output_overlap_preserves_inputs(original, tmp_path):
+    source, run, writer = prepared(tmp_path, original)
+    try:
+        for output in (source, source / 'generation', run, tmp_path):
+            with pytest.raises(ValueError, match='overlaps'):
+                gpe.build_generation(source, run, output, overwrite=True)
+        assert (source / 'poc').read_bytes() == POC
+    finally:
+        writer.close('cancelled')
+
+
+def test_completed_run_without_watermark_is_usable(original, e9_tools, tmp_path):
+    source, run, _ = prepared(tmp_path, original, streamed=False)
+    path = tmp_path / 'plan.json'
+    path.write_text(json.dumps(observation(digest((source / 'fixture.orig').read_bytes()),
+                                          original[1]['scalar_site'], concrete_source={
+        'identity_sha256': digest((run / 'original-identity.json').read_bytes()),
+        'minimizer_sha256': digest((run / 'minimizer.sbsv').read_bytes())})))
+    generation = gpe.build_generation(source, run, tmp_path / 'generation', observation_plan=path)
+    assert gpe.load_generation(generation.artifact.parent, run) == generation
+    assert execute(generation, selection=generation.selection(1,
+        'if (obs[0] == 7) goto error_handling;')).returncode == 128
+
+
+@pytest.mark.parametrize('provider', ['plt', 'ring'])
+def test_actual_memory_inputs_and_bound_providers(original, e9_tools, tmp_path, provider):
+    source, run, writer = prepared(tmp_path, original, site='memory_site')
+    symbols = original[1]
+    if provider == 'ring':
+        trace = source / 'trace'
+        trace.mkdir()
+        (trace / 'malloc.calls').write_text(
+            f"0 {symbols['allocation_call']:x}\n1 {symbols['allocation_outer']:x}\n")
+        (trace / 'malloc.returns').write_text(f"{symbols['allocation_return']:x}\n")
+    try:
+        generation = gpe.build_generation(source, run, tmp_path / 'generation', inputs=gpe.Inputs(
+            heap=provider, projection=True, lifetime=provider == 'plt', permissions=True,
+            quarantine_bytes=32 if provider == 'plt' else 0))
+        assert generation.plan.memory_count == 1
+        assert generation.plan.heap_mask == generation.plan.denied_mask == 1
+        assert generation.plan.freed_mask == (1 if provider == 'plt' else 0)
+        mode = 'm' if provider == 'plt' else 'r'
+        assert execute(generation, mode).returncode == 7
+        expr = ('mem[0].addr == rdi + 2 * rsi + 3 && mem[0].size == 1 '
+                '&& mem[0].access == READ')
+        assert execute(generation, mode, generation.selection(1,
+            f'if ({expr}) goto error_handling;')).returncode == 128
+        assert execute(generation, mode, generation.selection(2,
+            'if (heap_oob(mem[0]) || access_denied(mem[0])) goto error_handling;')).returncode == 7
+        assert execute(generation, mode, generation.selection(3,
+            'if (none(c, fits(c, mem[0].addr, 1))) goto error_handling;')).returncode == 7
+        if provider == 'plt':
+            assert execute(generation, mode, generation.selection(4,
+                'if (freed(mem[0])) goto error_handling;')).returncode == 7
+        manifest = json.loads((generation.artifact.parent / 'generation.json').read_text())
+        assert manifest['site']['memory_widths'] == [1]
+        assert manifest['providers']['permissions'] == 'native-linux-proc-self-maps'
+        assert manifest['providers']['quarantine_bytes'] == (32 if provider == 'plt' else 0)
+        assert manifest['providers']['allocator'] == ('main-libc-plt' if provider == 'plt' else 'trace-ring')
+        assert 'not process-wide' in manifest['providers']['scope']
+    finally:
+        writer.close('cancelled')
+
+
+def observation(original, location, **extra):
+    return {'schema_version': 1, 'artifact_orig_sha256': original,
+            'patch_location': hex(location), 'analysis_status': 'ok',
+            'slots': [{'id': 0, 'kind': 'reg', 'width': 8, 'signed': False,
+                       'root': {'kind': 'reg', 'reg': 'rax'}}], **extra}
+
+
+def test_frozen_observations_accept_committed_source_without_certification(original, tmp_path):
+    source, run, writer = prepared(tmp_path, original)
+    work = tmp_path / 'work'
+    work.mkdir()
+    path = tmp_path / 'plan.json'
+    try:
+        bound, boundary = gpe._run_binding(run)
+        # A planning prefix is nonempty; its identity/source is independent of
+        # any optional target-reproduction certification annotation.
+        boundary.update(sequence=1, offset=boundary['offset'] + 1, prefix_sha256='b' * 64)
+        plan = observation(bound['identity']['original_sha256'], original[1]['scalar_site'],
+                           concrete_snapshot={'identity': bound['identity'], 'boundary': boundary},
+                           concrete_source={**boundary, 'kind': 'committed-prefix'})
+        path.write_text(json.dumps(plan))
+        admitted, binding = gpe._observations(work, path, bound, boundary, original[1]['scalar_site'])
+        assert admitted == plan and binding['count'] == 1
+        plan['concrete_source']['run_id'] = 'another-run'
+        path.write_text(json.dumps(plan))
+        with pytest.raises(ValueError, match='different concrete snapshot'):
+            gpe._observations(work, path, bound, boundary, original[1]['scalar_site'])
+        path.write_text(json.dumps(observation('f' * 64, original[1]['scalar_site'])))
+        with pytest.raises(ValueError, match='binding mismatch'):
+            gpe._observations(work, path, bound, boundary, original[1]['scalar_site'])
+    finally:
+        writer.close('cancelled')
+
+
+def test_completed_source_observation_binding(original, tmp_path):
+    _, run, _ = prepared(tmp_path, original, streamed=False)
+    work = tmp_path / 'work'
+    work.mkdir()
+    bound, boundary = gpe._run_binding(run)
+    plan = observation(bound['identity']['original_sha256'], original[1]['scalar_site'],
+                       concrete_source={'identity_sha256': digest((run / 'original-identity.json').read_bytes()),
+                                        'minimizer_sha256': digest((run / 'minimizer.sbsv').read_bytes())})
+    path = tmp_path / 'plan.json'
+    path.write_text(json.dumps(plan))
+    assert gpe._observations(work, path, bound, boundary, original[1]['scalar_site'])[1]['count'] == 1
+
+
+@pytest.mark.parametrize('offset', [4088, 4096], ids=['collector-minimum', 'explicit-extent'])
+def test_stack_observation_plan_boundary(original, e9_tools, tmp_path, offset):
+    source, run, _ = prepared(tmp_path, original, site='stack_site', streamed=False)
+    # Init's extent is deliberately sufficient but must never be imported.
+    (source / 'stack-size').write_text('8192\n')
+    path = tmp_path / 'plan.json'
+    path.write_text(json.dumps(observation(digest((source / 'fixture.orig').read_bytes()),
+        original[1]['stack_site'], slots=[{'id': 0, 'kind': 'deref_chain', 'width': 8,
+            'signed': False, 'root': {'kind': 'stack', 'offset': offset}, 'offsets': [0]}])))
+    inputs = gpe.Inputs()
+    output = tmp_path / 'generation'
+    if offset == 4096:
+        with pytest.raises(ValueError, match='stack root exceeds observation stack extent'):
+            gpe.build_generation(source, run, output, observation_plan=path)
+        assert not output.exists()
+        inputs = gpe.Inputs(stack_size=offset + 8)
+    generation = gpe.build_generation(source, run, output, observation_plan=path, inputs=inputs)
+    assert generation.plan.stack_size == inputs.stack_size
+    assert execute(generation, 't').returncode == 7
+    assert execute(generation, 't', generation.selection(1,
+        'if (valid(obs[0]) && obs[0] == 7) goto error_handling;')).returncode == 128
+    if offset == 4088:
+        with pytest.raises(ValueError, match='stack'):
+            generation.selection(2, 'if (stack(0, 8) == 0) goto error_handling;')
+
+
+def test_capability_gaps_leave_scalar_guards_eligible(tmp_path, monkeypatch):
+    site = Site(b'\x90', (), 0, None, (), 'nop')
+    inputs = gpe.Inputs(heap='plt', lifetime=True, permissions=True)
+    plan = inputs.resolve(site, [])
+    def unexpected(*args, **kwargs):
+        raise AssertionError('absent memory queries must not install provider dependencies')
+    monkeypatch.setattr(gpe.observations, '_allocator_routes', unexpected)
+    plan, spec, defines, providers = gpe._instrument(tmp_path, tmp_path / 'unused', 0x1000,
+                                                   plan, inputs, [])
+    assert compile_patch('if (rax == 0) goto error_handling;', plan)
+    for expr in ('heap_oob(mem[0])', 'freed(mem[0])', 'access_denied(mem[0])'):
+        with pytest.raises(ValueError):
+            compile_patch(f'if ({expr}) goto error_handling;', plan)
+    assert providers['capability_gaps'] and providers['allocator'] is None
+    assert len(spec.entries) == 1 and defines == []
+
+
+def test_unavailable_allocator_preserves_memory_and_scalar_inputs(tmp_path, monkeypatch):
+    site = Site(b'\x8b\x07', (), 1, None, (), 'mov', memory_widths=(4,), memory_access=(1,))
+    inputs = gpe.Inputs(heap='plt', lifetime=True, projection=True, permissions=True)
+    monkeypatch.setattr(gpe.observations, '_allocator_routes', lambda *args, **kwargs: ([], []))
+    monkeypatch.setattr(gpe, 'libc_plt_symbols', lambda *args: {})
+    plan, spec, _, providers = gpe._instrument(tmp_path, tmp_path / 'unused', 0x1000,
+                                              inputs.resolve(site, []), inputs, [])
+    assert plan.memory_count == plan.denied_mask == 1
+    assert not (plan.heap_mask or plan.freed_mask or plan.projection)
+    assert compile_patch('if (mem[0].size == 4 && rax == 0) goto error_handling;', plan)
+    with pytest.raises(ValueError):
+        compile_patch('if (none(c, true)) goto error_handling;', plan)
+    assert providers['capability_gaps'] and len(spec.entries) == 1
+
+
+@pytest.mark.parametrize('proved_free', [False, True])
+def test_mixed_allocator_entries_preserve_proved_capabilities(tmp_path, monkeypatch, proved_free):
+    site = Site(b'\x8b\x07', (), 1, None, (), 'mov', memory_widths=(4,), memory_access=(1,))
+    inputs = gpe.Inputs(heap='plt', lifetime=True, projection=True)
+    entries = [(0x1100, 0), (0x1120, 2), (0x1130, 3), (0x1140, 1)]
+    if proved_free:
+        entries.append((0x1150, 3))
+    calls = [(0x2000, 0x2005, 1), (0x2010, 0x2015, 0), (0x2020, 0x2023, -1)]
+    names = {0x1100: 'malloc', 0x1140: 'custom_calloc', 0x1150: 'free'}
+    monkeypatch.setattr(gpe.observations, '_allocator_routes', lambda *args, **kwargs: (entries, calls))
+    monkeypatch.setattr(gpe, 'libc_plt_symbols', lambda *args: names)
+    monkeypatch.setattr(gpe.observations, '_runtime_allocator_routes',
+                        lambda *args: (entries, calls[:2]))
+    slots = [{'id': 0, 'kind': 'heap_meta', 'signed': False,
+              'root': {'kind': 'alloc_site', 'site_pc': '0x2015'}}]
+    plan, spec, _, providers = gpe._instrument(tmp_path, tmp_path / 'unused', 0x1000,
+                                              inputs.resolve(site, slots), inputs, slots)
+    hooks = dict(spec.entries)
+    assert plan.heap_mask == 1 and plan.projection
+    assert plan.freed_mask == int(proved_free)
+    assert providers['allocator'] == 'main-libc-plt'
+    assert 'not process-wide' in providers['scope']
+    assert hooks['0x1100'].startswith('cwe805_alloc_entry(addr,0,')
+    assert ('0x1150' in hooks) == proved_free
+    for excluded in (0x1120, 0x1130, 0x1140):
+        assert hex(excluded) not in hooks
+        assert any(hex(excluded) in gap for gap in providers['capability_gaps'])
+    # Preserve the original observation-site index, including gaps before it;
+    # all direct, wrapper and indirect return candidates remain available.
+    assert hooks['0x2015'].startswith('cwe805_alloc_leave(1,')
+    assert hooks['0x2005'].startswith('cwe805_alloc_leave(0,')
+    assert hooks['0x2023'].startswith('cwe805_alloc_leave(4294967295,')
+    assert compile_patch('if (heap_oob(mem[0])) goto error_handling;', plan)
+    if proved_free:
+        assert compile_patch('if (freed(mem[0])) goto error_handling;', plan)
+        assert providers['lifetime'] == 'requested-bytes'
+    else:
+        with pytest.raises(ValueError):
+            compile_patch('if (freed(mem[0])) goto error_handling;', plan)
+        assert providers['lifetime'] is None
+        assert any('no proved free or realloc' in gap for gap in providers['capability_gaps'])
+
+
+def test_contradictory_provider_policy_is_explicit():
+    site = Site(b'\x90', (), 0, None, (), 'nop')
+    with pytest.raises(ValueError, match='ring cannot supply lifetime'):
+        gpe.Inputs(heap='ring', lifetime=True).resolve(site, [])
+    with pytest.raises(ValueError, match='quarantine requires'):
+        gpe.Inputs(quarantine_bytes=32).resolve(site, [])
+
+
+def test_standalone_cli_uses_input_defaults(original, e9_tools, tmp_path, capsys):
+    source, run, _ = prepared(tmp_path, original, streamed=False)
+    (source / 'stack-size').write_text('8192\n')
+    output = tmp_path / 'generation'
+    parser = argparse.ArgumentParser()
+    parser.add_argument('-w', '--workdir', type=Path)
+    gpe.add_arguments(parser)
+    args = parser.parse_args(['-w', str(source), '--concrete-run', str(run),
+                              '--output', str(output)])
+    gpe.prepare(args)
+    summary = json.loads(capsys.readouterr().out)
+    generation = gpe.load_generation(output, run)
+    assert Path(summary['artifact']) == generation.artifact
+    assert generation.plan == gpe.Inputs().resolve(gpe.decode_site(
+        source / 'fixture.orig', original[1]['scalar_site']), [])
+    assert execute(generation, selection=generation.selection(1,
+        'if (op[0] == 0) goto error_handling;')).returncode == 128
+
+
+@pytest.mark.parametrize('trap_count', [0, 3])
+def test_build_records_extracted_native_traps(original, tmp_path, monkeypatch, capsys, trap_count):
+    binary, symbols = original
+    work = tmp_path / 'work'
+    work.mkdir()
+    site = gpe.decode_site(binary, symbols['scalar_site'])
+    inputs = gpe.Inputs(registers_only=True)
+    parser_calls = []
+    parse_config = setup.parse_e9patch_config
+
+    def parse_once(artifact):
+        parser_calls.append(artifact)
+        return parse_config(artifact)
+
+    def synthetic_backend(workdir, original_binary, metadata, artifact, *args, **kwargs):
+        assert kwargs['require_qemu_compatible'] is False
+        # Exercise the actual config parser and metadata extraction once at
+        # the E9 boundary; no compiler/backend or vulnerable subject is run.
+        config = setup.E9_CONFIG_STRUCT
+        values = list(config.unpack(bytes(config.size)))
+        values[0] = b'E9PATCH\0'
+        values[3] = setup.PAGE_SIZE
+        values[4] = 0x70000000
+        values[20] = trap_count
+        artifact.write_bytes(config.pack(*values))
+        metadata.write_text('{}\n')
+        return setup.extract_e9_runtime_metadata(artifact, original_binary=original_binary,
+                                                  require_qemu_compatible=False)
+
+    for name in ('e9tool', 'e9compile', 'e9patch'):
+        monkeypatch.setattr(gpe.paths, name, lambda: sys.executable)
+    monkeypatch.setattr(gpe.subprocess, 'run', lambda *args, **kwargs:
+                        subprocess.CompletedProcess(args[0], 0))
+    monkeypatch.setattr(setup, 'parse_e9patch_config', parse_once)
+    monkeypatch.setattr(setup, '_build_e9_and_extract_metadata', synthetic_backend)
+    monkeypatch.setattr(gpe, '_check_hooks', lambda *args: None)
+    manifest = gpe._build(work, binary, symbols['scalar_site'], 0, site,
+                          inputs.resolve(site, []), inputs, [],
+                          gpe.observations.zero_observation_binding(),
+                          {'identity': {'original_sha256': digest(binary.read_bytes())}})
+    assert len(parser_calls) == 1
+    assert manifest['e9']['num_traps'] == trap_count
+    assert 'qemu_compatible' not in manifest['e9']
+    stderr = capsys.readouterr().err
+    if trap_count:
+        assert f'{trap_count} E9 B0 trap(s)' in stderr
+        assert 'QEMU' in stderr and 'seccomp' in stderr and 'native build remains usable' in stderr
+    else:
+        assert 'Warning:' not in stderr

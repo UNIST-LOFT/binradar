@@ -213,6 +213,11 @@ static void brobs_note_live_object(struct brobs_object *object)
 #endif
 
 #ifdef BRPATCH_CWE805_PLT
+/* An unknown released extent loses freed-range history, not other live bounds.
+ * Callers without a separate lifetime provider retain their loss policy. */
+#ifndef BROBS_PLT_LIFETIME_LOST
+#define BROBS_PLT_LIFETIME_LOST() BROBS_PLT_LOST()
+#endif
 struct cwe805_plt_call {
 	uint64_t entry_addr, ret_addr, post_ret_rsp, old, size, old_size, old_extent;
 	uint32_t kind, old_site;
@@ -229,7 +234,7 @@ void cwe805_alloc_entry(uint64_t entry_addr, uint32_t kind, uint64_t rdi,
 #ifdef BROBS_PLT_RELEASE
 		/* A second PLT entry for this free may see the retired slot. */
 		const struct brobs_object *old = rdi ? brobs_exact(rdi) : NULL;
-		if (rdi && (!old || old->state == 3)) BROBS_PLT_LOST();
+		if (rdi && (!old || old->state == 3)) BROBS_PLT_LIFETIME_LOST();
 		if (old && old->state == 1) BROBS_PLT_RELEASE(rdi, old->size);
 #endif
 		brobs_retire(rdi);
@@ -345,7 +350,7 @@ void cwe805_alloc_leave(uint32_t site, uint64_t ret_addr, uint64_t rax,
 	 * an extent change, not proof that the removed tail was freed. */
 	if (call.kind == 2 && call.old && call.old != rax) {
 		if (call.had_old) BROBS_PLT_RELEASE(call.old, call.old_size);
-		else BROBS_PLT_LOST();
+		else BROBS_PLT_LIFETIME_LOST();
 	}
 #endif
 	if (call.kind == 2) brobs_retire(call.old);

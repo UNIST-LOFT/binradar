@@ -9,7 +9,7 @@ value can mean either “continue” or “repair”. The current runtime execut
 | Generic Taosc `predicates` file or generic public replay request | The source predicate evaluates to zero. |
 | Generic BinRadar branch descriptor | The encoded expression evaluates to nonzero. Setup already inserted the inversion. |
 | CWE-805 ERM source | No single tracked allocation slot satisfies the complete safe condition. |
-| [Standalone GPE/1](gpe.md) | The typed Boolean guard is true. There is no implicit inversion. |
+| [GPE/1 native generation](gpe.md#build-a-native-generation) | The typed Boolean guard is true. There is no implicit inversion. |
 
 For rebuilt ERM and direct CWE-805 patches, branch `0` preserves original flow,
 `1` takes the selected action, and `2` records an evaluation trap without
@@ -25,6 +25,9 @@ Ordinary `binradar-setup setup` prefers a recognized `patch-format` and checks
 its supporting artifacts. For older workdirs without a recognized format it
 uses the allocator traces, site/fault relationship and predicate grammar.
 `BINRADAR_PATCH_KIND` in the resulting `binradar.env` tells you what was built.
+GPE-only options such as `--heap`, `--destination`, `--observation-plan` and
+`--stack-size` require `--generate-gpe`; they are errors in ordinary or other
+generation modes, not settings silently ignored by those modes.
 
 | Input format | Kind | Source and artifact |
 |---|---|---|

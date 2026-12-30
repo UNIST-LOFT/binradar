@@ -62,6 +62,19 @@ def test_lifecycle_order_permissions_and_replay(native):
     assert result.returncode == 0, (result.stdout, result.stderr)
 
 
+@pytest.mark.parametrize('history', [
+    'unknown-free', 'unknown-moved-realloc', 'unknown-zero-realloc',
+    'state3-free', 'state3-moved-realloc', 'state3-zero-realloc',
+    'quarantine-unknown', 'quarantine-state3',
+    'duplicate-free', 'duplicate-quarantine',
+    'global-frame-loss', 'global-history-loss', 'global-capacity-loss',
+])
+def test_provider_loss_isolation(native, history):
+    # Each history starts in a fresh process; provider failures stay sticky.
+    result = run(native, '--history', history)
+    assert result.returncode == 0, (history, result.stdout, result.stderr)
+
+
 def test_guest_and_replay_use_direct_boolean_polarity(native):
     cases = {
         'true': 1, 'false': 0, 'false && rax / 0 == 0': 0, 'true || rax / 0 == 0': 1,
@@ -121,15 +134,20 @@ def test_binary_admission_rejects_malformed_and_dead_operands(native):
     assert result.stdout.decode().splitlines() == ['invalid'] * len(bad)
 
 
-@pytest.mark.parametrize('mode', ['scalar', 'probe', 'ring'])
+@pytest.mark.parametrize('mode', ['scalar', 'probe', 'ring', 'selectable', 'access'])
 def test_standalone_small_plans(tmp_path, mode):
-    if mode == 'scalar':
+    if mode in ('scalar', 'selectable'):
         plan, expr = Plan(), 'i64(rax) < 0'
         init, action = '', 'dest(&s)'
     elif mode == 'probe':
         plan = Plan(memory_count=1, operands=(Operand('mem', 1),))
         expr = 'invalid(op[0]) || op[0] == 0'
-        init, action = '', 'dest_mem(&s, NULL, 1, 1)'
+        init, action = '', 'dest_mem(&s, NULL, 1, 0x81)'
+    elif mode == 'access':
+        plan = Plan(memory_count=2)
+        expr = 'mem[0].access == WRITE && mem[1].access == (READ | WRITE)'
+        init = ''
+        action = 'dest_mem2(&s, (void *)256, 4, 0x82, (void *)512, 8, argc > 1 ? 0x84 : 0x83)'
     else:
         plan, expr = Plan(memory_count=1, heap_mask=1, projection=True), 'heap_oob(mem[0])'
         init = 'mark(1); set_size(8,0); set_base(256); if (dest_mem(&s,(void *)256,8,1)) return 10;'
@@ -148,15 +166,27 @@ int main(int argc, char **argv, char **envp) {{
 }}
 ''')
     binary = tmp_path / 'test'
-    flags = ['-DGPE_TRACE_RING', '-DBRPATCH_ALLOC_MALLOC'] if mode == 'ring' else []
+    flags = (['-DGPE_TRACE_RING', '-DBRPATCH_ALLOC_MALLOC'] if mode == 'ring' else
+             ['-DGPE_SELECTABLE'] if mode == 'selectable' else [])
     build(['cc', *FLAGS, *flags, '-I' + str(tmp_path), '-I' + str(PLUGIN.parent),
            str(src), '-o', binary], tmp_path)
-    for env, expected in [({}, 128), ({'PATCH_ID': '0'}, 17),
-                          ({'PATCH_ID': 'invalid'}, 125), ({'PATCH_ID': '42'}, 125),
-                          ({'TAOSC_PRED': 'p0'}, 125), ({'PATCH_ID': '0', 'TAOSC_PRED': '4750450101'}, 125),
-                          ({'TAOSC_PRED': compile_patch(statement('1 / 0 == 1'), plan).hex()}, 17)]:
+    cases = [({}, 17 if mode == 'selectable' else 128), ({'PATCH_ID': '0'}, 17),
+             ({'PATCH_ID': 'invalid'}, 125), ({'PATCH_ID': '42'}, 125),
+             ({'TAOSC_PRED': 'p0'}, 125), ({'PATCH_ID': '0', 'TAOSC_PRED': '4750450101'}, 125)]
+    if mode == 'selectable':
+        cases.extend([({'PATCH_ID': '1'}, 125),
+                      ({'TAOSC_PRED': '4750450101'}, 125),
+                      ({'PATCH_ID': '0', 'TAOSC_PRED': '4750450100'}, 17)])
+    else:
+        cases.append(({'TAOSC_PRED': compile_patch(statement('1 / 0 == 1'), plan).hex()}, 17))
+    for expr, expected in [('false', 17), ('true', 128), ('1 / 0 == 1', 17)]:
+        cases.append(({'PATCH_ID': '7', 'TAOSC_PRED': compile_patch(statement(expr), plan).hex()}, expected))
+    for env, expected in cases:
         result = run(binary, env=env)
         assert result.returncode == expected, (env, result.stderr)
+    if mode == 'access':
+        result = run(binary, 'invalid-access')
+        assert result.returncode == 125 and b'site operand mismatch' in result.stderr
 
 
 @pytest.fixture(scope='module', params=['byte', 'copy'])

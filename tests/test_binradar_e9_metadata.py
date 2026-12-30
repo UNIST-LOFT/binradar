@@ -122,6 +122,10 @@ def test_qemu_artifacts_reject_b0_before_publishing_authority(tmp_path, suffix, 
     else:
         metadata = binradar_setup.extract_e9_runtime_metadata(artifact, require_qemu_compatible=True)
         assert metadata.exclude_ranges == (binradar_setup.AddressRange(0x70000000, 0x70001000),)
+    # Native consumers can retain the artifact, but must see the actual loader
+    # requirement rather than interpreting successful extraction as QEMU admission.
+    native = binradar_setup.extract_e9_runtime_metadata(artifact, require_qemu_compatible=False)
+    assert native.num_traps == trap_count
 
 
 def test_disjoint_trampoline_maps_are_not_enveloped(tmp_path):

@@ -4,13 +4,13 @@ A guard answers one question at each execution of a patch site: **should the
 program take the error edge now?** The answer is Boolean. The host, not the
 expression, decides where that edge leads.
 
-**Status: standalone compiler and E9 plugin, not a released workflow.** This
-specification describes both the standalone implementation and the contract
-for integrating it. [Ordinary setup](patch-formats.md), [selection](workflow.md),
+**Status: opt-in native generation builder, not a workflow cutover.**
+`binradar-setup --generate-gpe` builds a selectable `.brgpatched` for one frozen
+site plan and action. [Ordinary setup](patch-formats.md), [selection](workflow.md),
 [BRCH](capture.md), [resident replay](replay.md) and [synthesis](synthesis.md)
 still use their existing interfaces. Do not put GPE bytes into those artifacts.
-The [integration requirements](#6-cutover-and-acceptance) describe work still
-needed, not results.
+The [integration requirements](#6-cutover-and-acceptance) remain separate gates;
+a successful native build is not verification.
 
 ## Compile a guard
 
@@ -37,6 +37,104 @@ Read the [candidate examples](#candidate-cookbook) for source-level usage,
 the [grammar](#2-source-language) for types, the [site inputs](#3-frozen-site-inputs)
 for memory semantics, and the [binary form](#4-canonical-executable-expression)
 for interoperability.
+
+## Build a native generation
+
+Use an existing init workdir and its matching original-only concrete run. Keep
+source/input trees unchanged and choose a separate generation output directory.
+This requires the checkout's runtime sources and E9 toolchain. Existing
+`E9TOOL`, `E9COMPILE` and `E9PATCH` overrides apply; otherwise setup uses its
+usual Guix resolution. Native sources are not bundled in the Python wheel.
+
+```sh
+uv run binradar-setup --generate-gpe \
+  -w "$INIT" --concrete-run "$RUN" --output "$GENERATION"
+```
+
+The default plan offers supported instruction inputs and no additional `obs[]`
+slots. `--observation-plan PLAN` imports frozen observations; `--stack-size N`
+declares the `stack(off,n)` byte extent (default 0). The init workdir's
+`stack-size` file is not imported. Observation stack-root probes keep their
+existing `max(N, 4096)` extent, independently of `stack(off,n)`; a root needing
+more than 4 KiB requires an explicit sufficient `--stack-size`. An imported
+observation plan does not automatically enlarge it.
+
+`--registers-only` requests only raw GPRs. All options in the GPE argument group
+require `--generate-gpe`; other setup modes reject them instead of ignoring
+them, including explicitly supplied zero-valued options. No candidate search,
+producer replay or whole-corpus audit runs during setup.
+
+`--destination HEX` chooses one edge from the init `destinations` file; the
+first entry is the default and zero means exit 128 **only when the guard fires**.
+An invalid site/action or failed build cannot publish a usable generation.
+`--overwrite` replaces an inactive output explicitly; active writers and input
+trees remain protected.
+
+The output contains `generation.json`, one `.brgpatched`, its exact E9 metadata
+and observation binding. `generation.json` records `e9.num_traps` from the
+built artifact. A nonzero count emits a warning: the artifact needs B0 loader
+seccomp support unavailable in the current QEMU engines. Native setup keeps
+its hooks; it does not silently prune them. Zero traps alone is **not** GPE
+QEMU/tracer admission. Historical manifests without this diagnostic field
+remain readable; absence is not a zero-trap certification.
+
+The generation ID binds original/run identity, site, plan, action, actual
+artifact, tools, provider scopes and execution policy.
+Appending concrete cases does not change it. Changing a plan, action or provider
+requires a new build. Load once and compile selections against that frozen plan:
+
+```python
+from pathlib import Path
+from binradar.gpe_generation import load_generation
+
+generation = load_generation(Path("generation"), Path("concrete-run"))
+selection = generation.selection(1, "if (rcx == 0) goto error_handling;")
+# Pass selection as environment variables when launching generation.artifact.
+```
+
+A generation defaults to neutral ID 0. Every positive ID requires its explicit
+GPE descriptor, including ID 1; missing selection never means a neutral
+candidate. This differs from a standalone plugin embedding an ID-1 program.
+Changing a candidate does not rebuild or rehash the artifact on each selection.
+`verified=false` remains unchanged. Rebuild a generation to pick up runtime
+fixes; saved artifacts and captures keep their original identities and are not
+relabelled by a source update.
+
+### Provider choices and limits
+
+| Option | Offered capability and scope |
+|---|---|
+| `--heap plt` | Whole-access bounds over the main-image libc PLT live table |
+| `--heap ring` | Bounds from the supplied allocator trace ring; not lifetime history |
+| `--projection` | Ordered allocation projection using the selected provider (PLT by default) |
+| `--lifetime` | Requested-byte freed-range facts from observed main-image PLT lifetimes |
+| `--permissions` | Current native Linux mapping permissions, without writes to guest bytes |
+| `--quarantine-bytes N` | Optional delayed free at a proved supported entry; requires lifetime tracking |
+
+Missing capabilities are reported as gaps, not invented facts. Unrelated scalar
+guards remain eligible. Proven libc PLT entries are retained even when other
+allocator-named entries cannot be proved; excluded entries remain scope gaps.
+A release whose old extent is unknown makes lifetime queries unavailable, not
+independent heap bounds or projection. Full live-table loss still invalidates
+those capabilities. A repeated release of an already retired known object does
+not invent an extent or newly lose lifetime history, with or without quarantine;
+the guest allocator still determines the outcome of an actual double free.
+Unsupported memory operands never become synthetic zero-width accesses.
+`op[]` follows E9 operand ordinals; `mem[]` separately names actual supported
+memory accesses. Memory scalar values use the fault-contained
+probe, not an eagerly dereferenced E9 argument. Declared stack/observation limits
+and contradictory provider requests still need to be valid.
+
+These artifacts target **native Linux AMD64, one guest thread**. PLT monitoring
+is not process-wide interception; requested-byte lifetime tracking is not QASAN
+padding/quarantine parity. Neutral and active candidates use the same hooks and
+allocator policy. GPR-only plans need no allocator hooks, projection or guest
+memory probes. Provider reads occur only when demanded unless capture is enabled.
+
+No legacy `binradar.env` or BRCH manifest is produced. Existing GPH capture stays
+GPH; BRGC, tracer/resident admission, outcome reuse, synthesis and FINAL support
+are not enabled by this command. Do not run a native generation through a legacy
+verifier merely because it contains E9 or observation sidecars.
 
 ## Standalone implementation
 

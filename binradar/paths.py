@@ -32,6 +32,8 @@ BENCHMARK_SCRIPTS = _CHECKOUT / "benchmarks/scripts"
 BRPATCH_SOURCE = _CHECKOUT / "resources/patches/brpatch.c"
 BRPATCH_CACHED_SOURCE = _CHECKOUT / "resources/patches/brpatch-cached.c"
 BR_OBSERVATION_SOURCE = _CHECKOUT / "resources/patches/br-observation.h"
+BR_GENERAL_SOURCE = _CHECKOUT / "resources/patches/br_general_patch.c"
+BR_LIFETIME_SOURCE = _CHECKOUT / "resources/patches/br-lifetime.h"
 
 E9_GUIX_SPEC = "e9patch@1.0.1"
 
