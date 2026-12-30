@@ -1,0 +1,136 @@
+# Choosing and freezing observations
+
+Two visits to a patch site can have identical scalar registers but different
+outcomes. For example, `rdx` may contain a requested length while the capacity
+is a field of an object reached through `rdi`. A comparison using only `rdx`
+misses that difference. An **observation slot** describes how the guest can
+obtain the field *before* the patched instruction. The predicate can read a
+slot, not choose a new memory address.
+
+Three operations are easy to confuse:
+
+1. **Discovery** is optional offline analysis of the original program. It
+   proposes extra inputs and does not run candidate patches.
+2. **Freezing** binds a specific list of slots to an artifact. Zero additional
+   slots (`K=0`) is a supported configuration.
+3. **Capture** records the status and value of each frozen slot at each hit.
+   A plan is not a capture. A slot that looked useful in analysis may be
+   unavailable on a later run.
+
+The current staged workflow plans for a selected ERM family before building
+its neutral cached artifact. A selected Single does not acquire slots from an
+ambient plan. In [GPE/1](gpe.md), the host's site input plan also declares
+instruction operands and providers. Those declarations do not themselves
+require discovering extra `obs[]` slots.
+
+## Run the independent planner
+
+From the project root, use the original x86-64 ELF, original-image patch and
+reference PCs in hexadecimal, the completed [original-only run](workflow.md)
+and a fresh analysis directory:
+
+```sh
+uv run binradar-plan-observations \
+  --binary "$ORIGINAL" --patch-location "$SITE" --fault-reference "$FAULT" \
+  --concrete-run "$RUN" --output-dir "$ANALYSIS"
+```
+
+`--config` accepts the subject's `config.env` for observation limits. For an
+isolated analysis instead of `--concrete-run`, supply repeatable `--crash-input`
+and optional `--normal-input` arguments with `--test-cmd`. The first crash input
+is the representative. An explicit input list does **not** establish the
+producer binding required to import a plan for a selected run.
+
+The standalone CLI takes an original and a corpus, not a selection workdir.
+The subject recipe `just post-patch plan workdir-patch` resolves the selection
+through the synthesis runner. Use that path for a prepared synthesis run.
+
+### Which cases matter?
+
+The planner authenticates the concrete corpus and takes **up to 32 target
+crashes and 32 normals**. Within each class it puts the representative first,
+then uses numeric case ID. It interleaves the two classes. Other crashes are
+not contrast cases. This is a cap, not a quota or a diversity guarantee.
+
+The representative probe establishes the native tracer's fault identity. The
+concrete and native PCs are not assumed identical. At least one usable target
+analysis is needed for discovery. A normal-free run can still find direct
+fault dependencies, but cannot measure how they separate the two populations.
+A normal-only run cannot supply a target.
+
+By default a primary replay uses `MALLOC_PERTURB_=85`. Targets supply full
+traces; normals supply snapshots. `--require-stability` adds a perturbation
+partner for matching visits. A partner is a stability check, not an independent
+fault oracle. A complete, framed exact finding can end analysis before guest
+termination; the later process outcome remains unknown. Telemetry, incomplete
+records and timeouts alone are not trace evidence.
+
+## How a slot earns its place
+
+1. Trace the dependencies of a finding back to the relevant patch visit.
+   Data, address and control dependencies matter. Bytes first supplied by a
+   later read cannot be recovered from the earlier state.
+2. Look for bounded paths from the state at the patch: a register, a stack
+   root, a global or the last observed allocation at a particular site. A
+   direct global uses an image-relative address. Chains have at most four
+   offsets. Slot widths are 1, 2, 4 or 8 bytes with explicit signedness.
+3. Evaluate each candidate on retained visits. Missing snapshot bytes,
+   unresolved lifetimes, unsupported allocator hooks and inconsistent paired
+   values cannot authorize a slot. A known data status is different from
+   missing evidence.
+4. Prefer slots separating targets and normals with identical scalar register
+   states, then slots separating cases across the population, then relevant
+   direct-fault context. Remove duplicate observations. At most 64 slots are
+   frozen; this limit is unrelated to the 64 sampled inputs.
+
+If normal and target visits still have the same available inputs, more
+expression search alone cannot distinguish those visits. Check the site and
+when the needed data becomes available before increasing analysis budgets.
+
+## Read `observation-plan.json`
+
+| Field or result | Interpretation |
+|---|---|
+| `corpus_counts` and `collection.cases` | Available, selected and completed cases differ. Inspect exclusions and attempts by class. |
+| `analysis_status=ok` | Use the actual slot list. This is not a repair verdict. |
+| `no_additional_separating_slot` | The analysis did not select an extra slot. Existing registers may suffice, or the measured states may be indistinguishable. |
+| `analysis_completeness=partial` | Some discovery work or origins remain unresolved. Retained slots still require complete evidence for their own origins. |
+| `k0_fallback=true` | Explicitly admitted empty diagnostic plan. Keep the original status and reasons. It cannot contain slots or mask `execution_error`. |
+| `slots` | Consecutive IDs from 0; inspect root, offsets, width, signedness and separation before relying on a slot. |
+
+The default total deadline is 1,800 seconds, with up to four workers and a
+60-second first pass per case. Default limits include two million events,
+65,536 objects, 8 MiB of initialization shadow and a 256 MiB aggregate trace
+budget. A limit can reduce discovery coverage; raising it cannot create a
+missing dependency or establish allocator coverage.
+
+## Use a slot safely
+
+Each runtime observation has a status: `OK`, `NULL`, `UNMAPPED`, `FREED` or
+`OOB`. Non-OK payloads are stored as zero, **not** a measured zero. Reading
+such a value traps. Test availability first and choose what absence should
+mean. In the current generic **safe** predicate syntax:
+
+```text
+valid(o0) && o0 > 0
+```
+
+If slot 0 is unavailable, the expression is false without reading `o0`, so
+this safe predicate requests the repair. Reversing the operands would trap.
+In the standalone **error** language, `valid(obs[0]) && obs[0] > 0` instead
+leaves the original flow unchanged when the slot is unavailable. These are
+not interchangeable predicates.
+
+Setup validates the original digest, site and plan and emits `brobs_plan.inc`.
+The artifact's `.brobs.json` binds the original and instrumented binaries and
+the authorized read probe. Slot reads are made in the guest; offline consumers
+use captured bytes, never guest addresses as host pointers. Validity alone does
+not certify initialization or global lifetime coverage.
+
+After changing a plan, rebuild the relevant artifact, manifest and sidecars
+and recollect [captures](capture.md). `--generate-concrete` cannot activate a
+plan. For neutral ERM preparation use `binradar-setup --generate-binradar` in
+its own workdir; ordinary verification needs ordinary setup.
+
+Implementation: [collection](../binradar/plan_observations.py), [analysis and ranking](../binradar/observation_analysis.py),
+[plan validation](../binradar/observation_plan.py), [guest reads](../resources/patches/br-observation.h).

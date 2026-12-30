@@ -11,7 +11,7 @@ python3 -m pip install sbsv
 ## Native acceleration and C library
 
 The Python package builds an optional CPython extension backed by
-[libsbsv](./libsbsv). `parser.loads()`, `parser.load()`, and
+[libsbsv](../utils/sbsv/libsbsv/README.md). `parser.loads()`, `parser.load()`, and
 `parser.parse_line_detached()` use it automatically while preserving the
 existing `SbsvData` result API. Schemas are compiled once per parser. Built-in
 fields stay entirely in C; only values declared with a Python custom type call
@@ -394,7 +394,7 @@ uv publish
 ```
 
 Binary wheels for Linux, Windows, and macOS are built by the
-[build-wheels workflow](.github/workflows/build-wheels.yml) with
+[build-wheels workflow](../utils/sbsv/.github/workflows/build-wheels.yml) with
 [cibuildwheel](https://cibuildwheel.readthedocs.io/). It runs automatically
 when a GitHub release is published and then publishes every wheel and the
 sdist to PyPI.

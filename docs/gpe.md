@@ -1,0 +1,379 @@
+# General Patch Expression (GPE/1)
+
+A guard answers one question at each execution of a patch site: **should the
+program take the error edge now?** The answer is Boolean. The host, not the
+expression, decides where that edge leads.
+
+**Status: standalone compiler and E9 plugin, not a released workflow.** This
+specification describes both the standalone implementation and the contract
+for integrating it. [Ordinary setup](patch-formats.md), [selection](workflow.md),
+[BRCH](capture.md), [resident replay](replay.md) and [synthesis](synthesis.md)
+still use their existing interfaces. Do not put GPE bytes into those artifacts.
+The [integration requirements](#6-cutover-and-acceptance) describe work still
+needed, not results.
+
+## Compile a guard
+
+In a development checkout containing `binradar/general_patch.py`, try this
+from the project root. It compiles an example without running a guest:
+
+```python
+from binradar.general_patch import Operand, Plan, compile_patch, render_plan
+
+# At this example site operand 0 is the low four bytes of rcx (register 2).
+plan = Plan(operands=(Operand("reg", width=4, index=2),))
+statement = "if (op[0] == 0) goto error_handling;"
+program = compile_patch(statement, plan)
+assert program.hex() == "475045012005000200"
+include = render_plan(statement, plan)
+```
+
+If `rcx` contains `0x100000000`, the low four bytes are zero even though the
+full register is not. `op[0]` tests the operand actually declared by the host.
+Changing its recipe changes the meaning of the same descriptor. A plan that
+does not declare operand 0 rejects the statement even on a dead branch.
+
+Read the [candidate examples](#candidate-cookbook) for source-level usage,
+the [grammar](#2-source-language) for types, the [site inputs](#3-frozen-site-inputs)
+for memory semantics, and the [binary form](#4-canonical-executable-expression)
+for interoperability.
+
+## Standalone implementation
+
+The plugin is `resources/patches/br_general_patch.c`; the freed-range index
+is `resources/patches/br-lifetime.h`. These are development sources, not
+prerequisites for using the ordinary CLI.
+
+- Emit `br_general_plan.inc` from `render_plan` and supply a matching
+  `brobs_plan.inc` from the [observation plan compiler](../binradar/observation_plan.py).
+  Bind `TAOSC_DEST` in original-image coordinates. The embedded program is ID 1.
+- A register-only callback uses `dest(state)`. For one memory access use
+  `dest_mem(state,&mem[0],mem[0].size,mem[0].access)`; `dest_mem2` takes two
+  such triples. Supplying an address does not supply allocation history.
+  Lifetime checks require matching allocation and release instrumentation.
+- `PATCH_ID=0` selects the neutral control. For an alternative positive ID,
+  provide `TAOSC_PRED` as lowercase descriptor hex. The reserved selector ID
+  `123456` uses a shared-memory header of four little-endian uint32 fields:
+  ID, iteration, byte length and capacity, followed by raw program bytes.
+  Publish a nonzero iteration last. Iteration zero means unpublished.
+- If used, `PATCH_FD` and `PATCH_CACHED_FD` must be distinct open descriptors
+  above 2. A plugin error (`[gpe-error]`, exit 125) is neither a semantic trap
+  nor a successful repair.
+- `Plan` declares operand recipes (up to eight), memory ordinals (up to two), heap/permission/lifetime masks, projection, stack bytes, observation count and signedness, and up to 64 explicit range pairs. `compile_patch(statement, plan)` returns binary GPE/1; `render_plan(statement, plan)` produces `br_general_plan.inc` with the same embedded candidate, no pointer relocations. The separate `brobs_plan.inc` must agree. See [standalone implementation](#standalone-implementation).
+- A single guest thread owns the hit, provider caches and PLT frame stack. Use the main-image PLT entry/return hooks for full live-table checks and projection. `GPE_TRACE_RING` plus the actual `BRPATCH_ALLOC_*` define selects trace-only spatial bounds instead; it cannot supply UAF queries. `access_denied` reads current Linux `/proc/self/maps` on demand without writing guest bytes. Do not enable it on engines that cannot supply the actual guest mapping or authorize this operation. A memory operand value or stack scalar uses the private probe, not a load from an unchecked guest pointer.
+- The PLT provider observes known `malloc`/`calloc`/`realloc` returns and `free` entries, assumes Linux/glibc zero-size realloc semantics, and maintains a separate ordered index of marked byte ranges. `GPE_FREE_ALIGNMENT=1` uses requested bytes; only set e.g. `16` with allocator backing and alignment evidence. `gpe_release(base,n)` and `gpe_replace(base,n)` accept exact provider extents, including backing/redzone replacements. `gpe_lost()` invalidates missing history. The index holds up to 65,536 disjoint runs by default; capacity loss is sticky, never eviction. Main PLT monitoring is not automatic process-wide interposition. The host must establish hook coverage; missing DSO-internal events cannot be detected from a table lookup.
+- Optional `GPE_QUARANTINE_BYTES` uses `gpe_quarantine(&rdi)` **instead of** the kind-3 callback at one proved `free` entry. It retires the original block, passing NULL or the oldest delayed block to that call. The FIFO has `GPE_QUARANTINE_SLOTS` entries (default 4096); zero-size, oversized and multiple-eviction requests bypass delay. No forced drain at shutdown. This changes allocator reuse and memory cost, does not intercept `realloc`'s internal physical release, and is **not** a claim of matching QASAN's quarantine. Keep it identical for neutral and candidate trials.
+- `PATCH_CACHED_FD` writes a distinct **GPH/1** stream, never BRCH. The fixed binding includes input-plan and observation digests, site, action, provider and capacity policy. Each record has byte length, actual ID/iteration/branch, count, reserved zero, a plan-sized frame and sparse ordered clamp entries. Zero record length invalidates the prefix. `gpe_replay` is the C frozen-input evaluator in the same translation unit; it does not restore a process, authenticate artifacts or transfer outcomes. The caller must bind actual program, artifact, execution and case independently. No existing verifier or resident peer is a GPH consumer.
+- The standalone tests in `tests/test_general_patch_runtime.py` build the plugin directly and exercise synthetic lifetime histories, replay and a controlled native/QASAN fixture. They are not general UAF parity, functional repair or FINAL evidence.
+
+## One site, one guard, one action
+
+One site, one Boolean guard, one host-bound error action. The **only** patch form is:
+
+```c
+if (expr) goto error_handling;
+```
+
+`true` means **take the error edge now**. `false` means execute the original instruction. The expression describes the failure, not a condition for continuing. Source, model prompt, search, filter, guest, offline evaluator, replay and published artifact all use this polarity. No implicit `!`, `== 0`, inverted labels or family-specific reduction at the root. In particular, never branch on the truthiness of a numeric evaluator return code: `2` is a trap, not `true`.
+
+**Single is a candidate origin, not a runtime kind.** A fixed template, a manual edit and a synthesized guard with the same typed tree have the same meaning. ERM searches over these trees. A site can mix scalar, memory and allocation tests in one guard. The origin still matters for trial order, provenance and acceptance policy; it cannot change evaluation.
+
+### Candidate cookbook
+
+Each row is a complete GPE/1 statement. Names in the first column are explanatory, not parser modes. Inputs refer to the **patched instruction**, not necessarily the crashing instruction.
+
+| Intent | Statement |
+|---|---|
+| Neutral control | `if (false) goto error_handling;` |
+| Fixed assertion / CWE-617 | `if (true) goto error_handling;` |
+| Fixed zero divisor / CWE-369 | `if (op[0] == 0) goto error_handling;` |
+| Fixed use-after-free / CWE-416, direct load or store | `if (freed(mem[0])) goto error_handling;` |
+| Copy from or to freed storage, SysV AMD64 `memcpy` / `memmove` call site | `if (freed_range(rsi, rdx) \|\| freed_range(rdi, rdx)) goto error_handling;` |
+| One-byte use through a pointer argument | `if (freed_range(rdi, 1)) goto error_handling;` |
+| Fixed tracked allocation violation / CWE-805 | `if (heap_oob(mem[0])) goto error_handling;` |
+| Fixed mapping permission violation / CWE-823 | `if (access_denied(mem[0])) goto error_handling;` |
+| Negative signed result or zero count | `if (i64(rax) < 0 \|\| rcx == 0) goto error_handling;` |
+| Observed unsigned capacity smaller than requested length | `if (valid(obs[0]) && rdx > obs[0]) goto error_handling;` |
+| No projected object contains the pointer | `if (none(c, fits(c, rdi, 1))) goto error_handling;` |
+| No one projected object covers the whole nonempty copy | `if (rdx != 0 && none(c, fits(c, rdi, rdx))) goto error_handling;` |
+| Pointer and strict scaled length must match the same object | `if (none(c, fits(c, rdi, 1) && checked_mul(4, rcx) < c.end - c.begin)) goto error_handling;` |
+| Overflow itself is a reason to repair | `if (mul_overflow(4, rcx) \|\| 4 * rcx > rdx) goto error_handling;` |
+| Refine a fixed guard with a scalar condition | `if (rdx != 0 && heap_oob(mem[0])) goto error_handling;` |
+
+`none` asks for **zero witnesses**. It is not a rewrite of each leaf into a branch. [Freed storage](#freed-storage-and-cwe-416), allocation bounds and mapping permissions are independent facts. A freed allocation can remain mapped; a live object can be too small. None of these tests is the negation of observation validity. Plans using only register arithmetic pay for none of these capabilities.
+
+## 1. Execution contract
+
+- Bind the original image and instruction, the frozen input plan and exactly one destination before testing. `error_handling` is a reserved token, not a writable label or address. A nonzero destination is an admitted original-image recovery edge with the actual load bias applied once. Destination zero binds the label to a stub that exits 128; it is not a null jump or disabled patch.
+- Evaluate on the pre-instruction state of **each** hit. Log the selected ID, branch and iteration, and record pre-action evidence when enabled, before transferring control. A taken edge skips the original instruction. No guest-state assignments, arbitrary calls, allocations, loops, pointer dereferences, other labels, alternate actions or candidate-managed history.
+- ID 0 is the neutral control and always evaluates to `false`. A missing/invalid candidate is never ID 0. An unpublished selector is not a hit of the neutral candidate. IDs, iteration, labels, outcomes, corpus class and hit number are not expression inputs.
+
+| Result | Branch | Guest action | Evidence |
+|---|---:|---|---|
+| `false` | 0 | Original instruction | No activation |
+| `true` | 1 | Transfer to `error_handling` | Activation, **not** proof of repair |
+| Visited expression trap | 2 | No transfer; retain original flow | Reject a complete candidate on authenticated trap evidence, even if other hits fired |
+| Malformed program, missing capability, broken probe, corrupt or incomplete evidence | — | Reject before use or report execution/capture failure | Never synthesize a 0, 1 or 2; no inference or positive admission from the gap |
+
+The last row is not a fourth Boolean. A capture writer failure invalidates that capture, not a decision already computed. A provider failure that prevents a decision must be reported independently of the guest outcome. A recorded semantic trap remains a rejection even when subsequent outcome evidence is unavailable.
+
+## 2. Source language
+
+The interchange text is one statement, not arbitrary C. Parse the entire input with a closed grammar. The wrapper is fixed; a structured tool may supply just the `expr` subtree to the same compiler. Persist and display the full statement. Never parse a second, “safe predicate” dialect.
+
+```ebnf
+patch    = "if" "(" expr ")" "goto" "error_handling" ";" EOF ;
+expr     = prefix { binary prefix } ;                       (* precedence below *)
+prefix   = ("!" | "~") prefix | "(" expr ")" | atom ;
+atom     = "true" | "false" | ["-"] number | "READ" | "WRITE" | gpr
+         | scalar | memory "." ("addr" | "size" | "access")
+         | ("valid" | "invalid") "(" scalar ")"
+         | ("heap_oob" | "access_denied" | "freed") "(" memory ")"
+         | "freed_range" "(" range_base "," range_size ")"
+         | ("i64" | "u64") "(" expr ")" | "sext" "(" expr "," index ")"
+         | arith2 "(" expr "," expr ")"
+         | ("any" | "none") "(" "c" "," expr ")"
+         | "c" "." ("begin" | "end") | "fits" "(" "c" "," expr "," expr ")" ;
+scalar   = ("op" | "obs") "[" index "]" | "stack" "(" index "," index ")" ;
+memory   = "mem" "[" index "]" ;
+range_base = gpr | scalar | memory "." "addr" ;
+range_size = gpr | scalar | memory "." "size" | number ;
+arith2   = "checked_add" | "checked_sub" | "checked_mul"
+         | "add_overflow" | "sub_overflow" | "mul_overflow" ;
+binary   = "*" | "/" | "%" | "+" | "-" | "<<" | ">>" | "<" | "<=" | ">" | ">="
+         | "==" | "!=" | "&" | "^" | "|" | "&&" | "||" ;
+```
+
+ASCII, case-sensitive, longest token first. Only spaces, tabs, CR and LF separate tokens; no comments, escapes, macros or identifiers beyond the grammar. `index` is unsigned decimal; `number` is decimal or `0x` followed by hex digits. Leading zeroes never mean octal. A minus in operand position is part of a negative integer literal only. All indices, scalar type widths and stack offsets are compile-time constants. Access byte counts can be dynamic. `gpr` is one of the following names, in encoding order starting at 0:
+
+```text
+rax rbx rcx rdx rsi rdi rsp rbp r8 r9 r10 r11 r12 r13 r14 r15
+```
+
+Tightest to loosest: atoms/calls; prefix `! ~`; `* / %`; `+ -`; `<< >>`; `< <= > >=`; `== !=`; `&`; `^`; `|`; `&&`; `||`. Prefix associates right, binary operators left. Parenthesize bit tests, e.g. `(mem[0].access & WRITE) != 0`. The root must be `bool`. Bare `rax`, `1`, a memory handle or a clamp is not a guard.
+
+### Types and evaluation order
+
+- Only `bool`, `u64` and `i64` are values. `mem[i]` and bound `c` are syntactic handles, not addresses that can be passed around. No implicit truthiness, pointer conversions, mixed signed/unsigned operations or width promotions.
+- A nonnegative literal adopts the type of its numeric peer in a same-type binary operation or two-argument arithmetic call; otherwise it is `u64`. Two nonnegative literals default to `u64`. A negative literal is `i64`. Parentheses do not affect typing. Check range **before** encoding, including `-9223372036854775808`. `i64(x)` and `u64(x)` reinterpret the same 64 bits; `sext(x,b)` sign-extends the low `b` bits of a `u64` to `i64`, `1 <= b <= 64`.
+- `== !=` take equal types; ordering takes like-typed integers. All comparisons produce `bool`. `!` is explicit Boolean complement only. `&&` and `||` require Booleans and short-circuit left to right. Evaluate all other arguments left to right, stopping immediately at the first visited trap. No action on a skipped subtree, even if it would trap.
+- `+ - *` wrap modulo 2^64. `& | ^ ~` operate on bits. The result keeps the operand type. `<< >>` take a `u64` count; left shifts discard high bits, right shifts sign-fill only for `i64`. Counts ≥64 return zero except arithmetic right shift of a negative value, which returns −1. No host-language undefined shifts or signed overflow.
+- `/ %` use integer quotient truncated toward zero and remainder `a - quotient*b`. Zero divisor and signed `INT64_MIN / -1` **or** `% -1` trap. `checked_add/sub/mul` trap on mathematical overflow of the operand type. `add/sub/mul_overflow` return a Boolean instead; they do not swallow traps in their operands. A failing arithmetic check must use the latter if it should fire the patch.
+
+Validate **both** sides and all bound inputs before execution, including statically dead branches. For a declared but unavailable observation, `valid(obs[0]) && obs[0] == 0` is false; reversing the operands traps. For an undeclared `obs[0]`, both programs are invalid. No global Boolean normalization, operand sorting or eager common-subexpression evaluation.
+
+## 3. Frozen site inputs
+
+The host compiles an immutable site plan. Expressions can combine what that plan declares, never request new hooks or guest reads. A plan records the original instruction identity, operand numbering/widths, stack extent, observation definitions, allocator view, lifetime provider and approved range queries, and permission provider. Capability absence rejects **that proposal**, not the site or unrelated candidates. Upstream weakness labels are proposal hints, not proof that a capability exists.
+
+| Term | Type | Meaning at this hit |
+|---|---|---|
+| GPR | `u64` | Raw pre-instruction bits |
+| `op[i]` | `u64` | E9 operand ordinal, not memory ordinal. Actual scalar bit pattern at decoded width, zero-extended; includes register slices and supported memory values |
+| `mem[i].addr` | `u64` | Effective address supplied by E9, including displacement, indexing, wrapping and RIP/RSP adjustment |
+| `mem[i].size` | `u64` | Actual access width in **bytes**, not register width or element count |
+| `mem[i].access` | `u64` | Normalized flags `READ=1`, `WRITE=2`, read-modify-write = 3 |
+| `freed(mem[i])` | `bool` | The referenced read/write touches storage currently marked freed; no payload load |
+| `freed_range(a,n)` | `bool` | The plan-bound `u64` address and `u64` byte count describe a range touching freed storage |
+| `stack(off,n)` | `u64` | Little-endian scalar of `n` bytes at pre-hit `rsp + off`, zero-extended. `off` is a **byte** offset |
+| `obs[i]` | `u64` or `i64` | Frozen observation, zero- or sign-extended as declared. Register, global, bounded dereference chain or heap metadata |
+| `valid(x)`, `invalid(x)` | `bool` | Recorded scalar status is `OK`, or is a known non-OK data status, respectively. Neither consumes its value |
+
+`op` and stack scalar loads support 1, 2, 4 or 8 bytes. Segment-dependent, multi-access or variable-size instructions need an exact provider for the referenced operand; never substitute `rax`, a base register, or a synthetic zero-width `mem[0]` for a missing operand. A direct jump with no memory operand makes memory templates inapplicable. An **existing** zero-width access is a distinct, non-firing case. A divisor test is not a test for every cause of a divide exception.
+
+Read memory-valued operands and stack cells only through the bound, fault-contained collector. Do not pass an eagerly dereferenced memory operand to an E9 callback just because some candidate may need it. Check `off <= extent` and `n <= extent - off`, including skipped leaves. A scalar has `OK` or a recorded data reason (`NULL`, `UNMAPPED`, `FREED`, `OOB`); non-OK payload bits are zero for storage only. Consuming such a value traps. Lost instrumentation, an invalid channel, an unsupported request or absent bytes in a capture are **not** data reasons. `invalid(x)` cannot turn them into a repair.
+
+The [observation plan](observations.md) remains host-owned. `valid` does not establish initialization, object lifetime beyond the tracked scope, or write permission. No `load(expr)`, model-chosen syscall, raw guest pointer lookup on the host or arbitrary heap query.
+
+### Tracked allocation violation
+
+`heap_oob(mem[i])` is a planned Boolean fact for that exact access. Let `a` be its address and `n` its byte width. Zero width returns false without a lookup. Otherwise return true **iff no one tracked object** contains the whole interval. For each object the positive witness is:
+
+```text
+begin <= a && a < end && n <= end - a
+```
+
+Compare unsigned endpoints, subtract only after the bounds checks, and never form `a + n`. Equality at the upper boundary is allowed. Two adjacent objects cannot jointly witness one access. With overlaps, **any** containing object with enough room suffices, not just the exact-base or first lookup. A healthy table with no witness is a violation relative to that table; a lost tracker is unavailable, not an empty table.
+
+The plan binds the actual provider: full live PLT table, including free/realloc lifetime changes, or the traced allocation ring where that is the available tracking scope. These are not interchangeable execution identities. A ring miss does not prove a violation in the entire process. Do not substitute the bounded projection below, or `obj_remaining` of one chosen object. Example: in `[100,116)`, `a=114,n=4` fails although the pointer is inside and `4 <= 16`.
+
+### Freed storage and CWE-416
+
+**Target:** catch the address-based heap use-after-free (UAF) that the pinned [QASAN allocator and shadow checker](concrete-oracle.md) can observe, **before** the offending instruction or call. This is a condition on a selected access, not a process-wide sanitizer. The deployed patch must work without QEMU, `libqasan.so`, a QASAN shadow address or a crash log. QASAN is the differential oracle, never an expression input.
+
+#### Query semantics
+
+Let `F` be the set of guest byte addresses whose **current** lifetime mark is freed. For a known nonempty access, the test is existential: **any byte** in the requested range intersects `F`. Do not test just the base, endpoints or containing object. Do not read the bytes to test them.
+
+```text
+freed(mem[i])     = false if the operand has no READ or WRITE bit
+                    otherwise query(mem[i].addr, mem[i].size)
+freed_range(a,n)  = query(a,n)
+
+query(a,n):
+    if n == 0:                 return false
+    if n - 1 > UINT64_MAX - a: trap
+    last = a + (n - 1)
+    return F intersects [a,last]
+```
+
+Evaluate declared scalar arguments left to right under the ordinary trap rules. Zero count needs no lifetime lookup; `UINT64_MAX,1` is representable, `UINT64_MAX,2` is not. Overflow does not prove UAF. A healthy, complete provider returns false for never-freed storage, including unpoisoned stack or global bytes. A lost event stream, unknown required lifetime or unavailable provider is **not** a negative answer. An out-of-bounds access or an inaccessible page alone is not freed storage. A mixed span can satisfy multiple bad-event predicates; this does not change the oracle's first reported fault type.
+
+The site plan enumerates each permitted query by operand ordinal or the exact ordered pair of typed argument sources, with site, ABI, callee contract and access direction. Check this allowlist even on a dead RHS. No arbitrary addresses, synthesized range arithmetic, clamp-relative queries or nested probes. A declared scalar used as a base must supply the pointer **value**, not the result of reading through it. A scalar `FREED` status may refer to an earlier hop and `invalid` covers several reasons; neither substitutes for this query.
+
+- Direct access: use the actual effective address and byte width for each relevant read, write or read-modify-write operand. No eager load through the suspect pointer, not even to form a guard argument.
+- At a proved call boundary use [wrapper ranges](concrete-oracle.md), not the call instruction's memory operand. On SysV AMD64, `memcpy`/`memmove` check `(rsi,rdx)` then `(rdi,rdx)`, `memset` checks `(rdi,rdx)`, and `read`/`write` check `(rsi,rdx)` in their respective directions. Short-circuit in access order. A one-byte query covers one byte only. For a data-dependent string scan, instrument the actual access or bind a proven pre-access range; never call `strlen` on a suspect pointer to obtain a length. An unresolved range is a coverage gap.
+
+#### Lifetime provider
+
+The plan binds the allocator domains, hook routes, target ABI, poison alignment and granularity, quarantine/reuse policy, capacity limits and provider version. Initialize before relevant allocations; update at **lifetime events**, even when the guard is disabled, skipped or neutral. Keep the state coherent with guest snapshot/restore and private to the execution. A decision uses one consistent generation; do not reuse cached hits or misses after a lifetime change.
+
+| Observed event | Required transition |
+|---|---|
+| Successful allocation | Record the actual returned base and requested size. Clear prior freed marks exactly where the new lifetime unpoisons or replaces shadow. Split overlapping retired intervals; preserve uncovered fragments. Failed allocation creates no object. |
+| `free(p)` | A confirmed release marks the old allocation freed immediately, including while quarantined. `free(NULL)` is a no-op. Invalid/interior free, double free and unknown size do not create a new guessed extent. |
+| `realloc(p,n)` | Commit the observed result. Move: retire old, install new. In-place: update bounds; a removed tail is not automatically freed poison. Positive-size failure keeps the old lifetime. For zero size use the actual allocator's release contract, not `NULL` alone. An unresolved return is not evidence of free. |
+| Quarantine drain or metadata pressure | Returning a block to the backend does not by itself clear freed poison. Never evict a still-relevant mark and answer false. Loss of required state makes dependent queries unavailable. |
+| Reuse or other shadow replacement | Latest state wins per byte/granule. Fresh live data, redzones and other poison are not `FREED`. A stale pointer into newly live storage is indistinguishable from the new pointer by address alone, as in QASAN. Pointer provenance is not required. |
+
+For the QASAN target, reproduce `ASAN_HEAP_FREED` (`0xfd`), **not** “any poison”. One shadow byte describes eight guest bytes. The [reference free path](../utils/binradar-aflplusplus/qemu_mode/libqasan/malloc.c) rounds a nonzero requested size up to the target allocator alignment before poisoning; match the actual affected granules, including padding. Allocation unpoisons the backing chunk and reinstalls redzones. Track these overwrites, not just the new requested payload. Never round a native extent into another live object by assumption. A requested-size-only tracker has narrower semantics and cannot certify this profile.
+
+A standalone implementation can use a sparse freed-granule bitmap with nonempty-block summaries or an ordered disjoint-interval index. Query by range, without walking every object or allocating on a hit. For `[lo,hi)` in the index the overlap test is `lo <= last && a < hi`. Cache only under a lifetime generation. A 256-clamp projection, the live table's complement, or an evictable retired-object cache cannot implement `F`.
+
+#### What qualifies as QASAN-level coverage
+
+1. Observe every relevant lifetime transition in the claimed domain, including allocator wrappers and DSO-internal routes intercepted by the reference. Cover `malloc`, `calloc`, `realloc`, `free` and aligned allocation variants, with the actual returned pointer for out-parameter APIs. Main-image PLT hooks alone do not establish this. Bind any exclusions and retain uncovered cases in the denominator.
+2. Separate **query parity on identical lifetime histories** from **end-to-end coverage**. The latter also requires comparable reuse timing. The standalone allocator integration must delay physical reuse for the claimed quarantine window, or demonstrate matching behavior on the tested histories. A tombstone cannot stop native allocation from reusing an address. Do not assume a 50 MiB FIFO from the reference constant: pin the actual library and measure bypass, release and reuse. Bind quarantine to the neutral and candidate artifacts alike; measure memory and normal-behavior costs.
+3. If only a bounded tracking scope is available, label the scope explicitly. Do not present a PLT-only guard, unknown lifetime, earlier reuse, or an unreachable patch site as QASAN parity. Keep unrelated candidates eligible. Neither address-based engine guarantees detection after the same bytes become live again.
+
+### Mapping permission violation
+
+`access_denied(mem[i])` is a separate planned Boolean fact. Zero width or no read/write bits returns false. For a nonempty requested access, an unrepresentable exclusive end (`n > UINT64_MAX - a`) returns true. Otherwise every byte must have **all** requested permissions. A gap or a denied byte returns true. Adjacent compatible mappings may cover the access; a write-only request does not require read permission.
+
+The provider must reflect the **current guest** mapping and access mode, not a startup map, host addresses, allocator membership, payload readability or QASAN redzones. Require a non-mutating permission check; no write-back probe on guest bytes. Cache only with an authoritative mapping/permission generation. A provider error is not a denied access. Unsupported mapping semantics or an engine without an authorized provider leave this capability unavailable. Do not broaden the [resident scalar-read capability](observations.md) to implement it.
+
+This specifies the supported permission condition, **not** a promise to predict every future SIGSEGV/SIGBUS or reproduce the side effects of a native probe. Mapping races and file/device-specific faults need separate evidence. The existing CWE-823 trial is a differential reference on supported inputs, not a provider that can be reused blindly.
+
+### Ordered allocation predicates
+
+`any(c, P)` and `none(c, P)` bind `c` over the site's ordered **projection**, not the full live table. `P` must be Boolean. `c.begin` and `c.end` are `u64`, usable only in that body. `fits(c,a,n)` takes two `u64` arguments and is true for a nonempty access satisfying the witness above; `n == 0` gives false. A caller testing a variable-length violation guards the zero-length case as in the cookbook. Size-only comparisons use the explicit unsigned span `c.end - c.begin`; require `c.begin < c.end` when an inclusive comparison must exclude empty slots.
+
+- Bind the traced ring or register-first, recent-live projection of 256 slots. Visit raw indices 255 down to 0, including `(0,0)` slots. Sparse transport restores their positions. An empty slot can still visit a scalar guard or trap. A missing projection is not 256 empty slots.
+- Evaluate the **whole body on one slot**. First true returns true for `any`, false for `none`; exhaustion returns the opposite. A trap encountered first wins. `none` changes only the two Boolean outcomes, never the trap. No nested quantifiers or unbounded iteration.
+- For `[100,115)` and `[200,300)`, `rdi=110,rdx=20`, one interval contains the pointer and the other has sufficient total span. Neither witnesses both tests. Reducing the leaves independently would invent a witness.
+
+Neither `heap_oob` nor the lifetime queries require a projection. For a call-site guard with no memory operand, use declared argument ranges, scalar arguments, observations or the projection; do not attribute a later callee's memory operand to the call site.
+
+## 4. Canonical executable expression
+
+Compile once to a **typed, ordered tree**. The descriptor is a compact serialization, not the hot-path interpreter. One parser/type checker in BinRadar owns source lowering for fixed, manual, LLM and non-LLM proposals. Independent guest and tracer readers validate the descriptor against the frozen plan. There is no family discriminator, source-polarity flag or implicit top-level operation.
+
+### GPE/1 descriptor
+
+Bytes `47 50 45 01` followed by exactly one prefix tree. One byte per tag (hex below); operands follow in source order. `#` marks an immediate, encoded as shortest unsigned LEB128 (at most 64 bits). Signed literals use ZigZag: `2*x` for nonnegative `x`, `-2*x-1` otherwise. Other arguments are subtrees. The binder is implicit in the scope tags; a memory handle encodes only its ordinal. `READ` and `WRITE` lower to unsigned literals. No NUL convention, pointers, text operators, terminator, jumps or trailing bytes.
+
+| Tag(s) | Payload / children in tag order |
+|---|---|
+| `00 01` | `false`, `true` |
+| `02 03` | unsigned `#value`, signed `#zigzag` |
+| `04 05 06 07` | GPR `#id`, operand `#i`, observation `#i`, stack `#off #n` |
+| `08 09 0a 0b 0c` | `addr`, `size`, `access`, `heap_oob`, `access_denied`, each `#memory_index` |
+| `0d 0e 0f` | `c.begin`, `c.end`, `fits(a,n)` |
+| `10 11 12 13 14` | `valid(x)`, `invalid(x)`, `i64(x)`, `u64(x)`, `sext` with `#bits` then `x` |
+| `15 16` | `!x`, `~x` |
+| `17 18` | `freed` with `#memory_index`; `freed_range` with two ordered, plan-approved `u64` source subtrees `(address,byte_count)` |
+| `20 21 22 23 24 25` | `== != < <= > >=`, each `(left,right)` |
+| `26 27` | `&&` and `\|\|`, each `(left,right)` |
+| `28 29 2a 2b 2c 2d 2e 2f` | `+ - * / % << >> &`, each `(left,right)` |
+| `30 31` | `^` and bitwise OR, each `(left,right)` |
+| `32 33 34` | checked add, sub, mul, each `(left,right)` |
+| `35 36 37` | add, sub, mul overflow tests, each `(left,right)` |
+| `38 39` | `any(body)`, `none(body)` |
+
+Types follow from tags and plan, never the bits seen on a particular run. Reject unknown tags, nonminimal/overflowing immediates, invalid arity, scope, types, input bounds, root or trailing data. Validate before optimization. Parentheses, whitespace and literal spelling disappear; do not algebraically simplify the identity. Hex examples, **after** the four-byte header:
+
+| Expression | Bytes |
+|---|---|
+| `false` | `00` |
+| `true` | `01` |
+| `op[0] == 0` | `20 05 00 02 00` |
+| `heap_oob(mem[0])` | `0b 00` |
+| `access_denied(mem[0])` | `0c 00` |
+| `freed(mem[0])` | `17 00` |
+| `freed_range(rdi, 1)` | `18 04 05 02 01` |
+| `freed_range(rsi, rdx) \|\| freed_range(rdi, rdx)` | `27 18 04 04 04 03 18 04 05 04 03` |
+| `i64(rax) < 0` | `22 12 04 00 03 00` |
+| `none(c, fits(c, rdi, 1))` | `39 0f 04 05 02 01` |
+
+Bound the whole statement and descriptor independently to 4096 bytes each, depth to 256 nodes including the root, stack extent to 1 MiB and the existing analysis plan to 64 observation slots of at most four dereference hops. One tag per node bounds storage by the descriptor length. Instruction facts do **not** consume the 64 analysis slots. No nested range scans: evaluation visits at most the outside nodes once plus 256 visits per body node, excluding provider work.
+
+### Execution and cost model
+
+1. Decode once at admission/selection, derive exact dependency masks, maximum stack extent and scope-independent subtrees. Static and cached plugins use the same immutable, index-based execution form. Use relocation-free arrays for E9. No per-hit parsing, heap allocation, string dispatch or whole-tree initialization for a scalar guard.
+2. Specialize by **operations**, never by CWE or candidate origin. A fixed zero test can be a single typed comparison. Constant-fold site metadata from an authenticated decode. Lower `&&`/`||` to skip edges. Cache repeated scalar reads, checked arithmetic and provider facts only after first demand in this hit. Never hoist a possible trap out of its guard or loop.
+3. In decision-only mode fetch only visited dependencies. No capture sink means no unconditional register/stack copy, projection or observation sweep. Keep positive heap bounds only while their lifetime generation is current; a failed fast check must still search for other witnesses. Adjacent identical projected slots may be skipped **after** the first visit. No reordering across a potential trap.
+4. For offline search, compute per-hit truth and trap masks, with false the remainder on complete inputs. For `L && R`, visit `R` only under `true(L)`; for `L || R`, only under `false(L)`. For quantifiers, reduce per-slot body masks in order over still-undecided hits. Share identical ordered subtrees across proposals. Predictions rank work; they do not manufacture executed outcomes.
+
+## 5. Capture, replay and publication
+
+**Freeze facts, not an entire process or a final branch in place of its inputs.** The site plan is the union of capabilities offered to a search, not every capability the language supports. A fixed-only trial may have a smaller plan; changing it creates a new evidence identity. Use a versioned, length-delimited GPE descriptor in the manifest, selector and replay protocol; legacy NUL-terminated descriptors cannot carry these bytes. Where a text field is required, use lowercase hex of the exact bytes and check the decoded size.
+
+| Lifetime | Required information |
+|---|---|
+| Plan / artifact | Original image, normalized instruction and operand map, constant widths/flags, stack layout, slot definitions, provider scopes and hooks, enabled facts, encoding versions, selected action, artifact and E9 identities |
+| Per hit, before action | Ordered branch, required GPRs and stack bytes, dynamic operands/addresses, scalar statuses and values, planned memory Boolean facts, ordered projection only when offered |
+| Execution | Actual selector, descriptor, iteration, plan/artifact identity, complete hit order, capture completion and outcome/oracle in their own channels |
+
+Use a plan-indexed layout: constants live once in the plan, pack known Boolean facts into bits, share duplicate input sources, and encode projections sparsely with original indices. Never dump the full live heap or all mappings. For `heap_oob(mem[0])` a frozen violation bit plus its authenticated provider definition suffices to reevaluate that atom; it does **not** authorize another width, address, allocation view or an independent proof of tracker correctness.
+
+For lifetime queries, assign each distinct approved query a stable plan index. Freeze its pre-action result once per hit in plan order, **including on neutral runs**: two bits `00` clear, `01` freed, `10` semantic trap if visited, `11` provider unavailable (incomplete frame, no inference). Pack low bits first with zero padding. Retain dynamic operand values/statuses and bind the exact query definitions, provider scope, hook map and quarantine policy to the plan identity. Do not serialize the shadow or use a final branch bit as a lifetime fact. A skipped `10` is not a trap; a missing fact is not `00`. Offline evaluation can reuse a fact only for the identical query, not a different address source, width or hit. Without recording, evaluate a query only on demand.
+
+- With recording active, gather the plan's inputs once in deterministic order, even for neutral runs. Prefetch only side-effect-free, fault-contained data; recording a non-OK status does not itself evaluate the leaf. If full recording fails, mark incomplete and disable inference from it. Do not make an unvisited expression trap because a collector tried to fill a frame. Preserve actual branch logging when a capture budget is exhausted.
+- Host evaluation reads only the authenticated capture. Never re-probe a process, rebuild live state from a projection, or infer permissions from a successful scalar read. An unavailable capability means obtain new execution evidence under a suitable plan or leave a gap. A missing slot is not a zero, and a truncated vector is not a shorter successful run.
+- First check the recorded program against **every** hit and the independent branch log. Reuse an outcome only under the same case, oracle, artifact, action, plan and execution policy with an equal complete ordered branch vector. A different branch invalidates the suffix: stop at the first divergence and execute if eligible. A predicted trap beyond divergence is not evidence against that candidate. Preserve the actual representative identity.
+- Cache keys bind semantic version, descriptor bytes, plan, action, native artifacts and relevant execution identity, not Python source hashes or local candidate IDs. A search journal may deduplicate descriptors; trial provenance and admission policy remain explicit. Do not infer equivalence across a changed binary, destination or capture plan.
+
+## 6. Cutover and acceptance
+
+Integrating GPE would replace the [current runtime families and evaluator grammars](patch-formats.md), not the upstream labels supplied during [preparation](workflow.md). Today `Single CWE-416` and `ERM CWE-416` are input labels only. At cutover, offer the direct `freed` template for an applicable fixed trial and the declared `freed`/`freed_range` atoms to every proposer, including at proved call sites. Do not infer a lifetime provider from the label or treat UAF as CWE-805. An unavailable or rejected fixed trial still permits ordinary synthesis. Native ANN serialization, arbitrary C, multi-site repair, destination synthesis and guaranteed detection of all memory faults are out of scope.
+
+| Owner | Required change before enabling GPE/1 |
+|---|---|
+| BinRadar selection, setup and observation planner | Select fixed source templates from applicable sites; build one typed plan and program path. Replace specialized-binary reuse and direct-only dispatch. Keep ordered destination trials and isolated fallback to synthesis. |
+| Guest plugins and builder | Replace family evaluators and `jnz`-only actions with the shared evaluator. Generate just the bound E9 inputs/hooks. Use identical instrumentation for metadata and executable, and the evaluated artifact for publication. |
+| Tracer, Python mirror and resident replay | Admit the same bytes, type/scope rules, capture layout, selector publication and trap semantics. Coordinate new manifest, capture, selector and replay versions. Fail mixed-peer admission before execution. |
+| Manual, Pi and non-LLM synthesis | Use the same compiler, direct failure labels, site capabilities, ordered search and publisher. Remove safe-source inversion from prompts, tools, adapters, feedback and tests. No additional model authority. |
+| Workdirs, packages and campaigns | Rebuild native peers together. Regenerate affected selections, plans, artifacts, captures, datasets, journals and caches. Keep historical results separately readable as history; no compatibility parser, implicit polarity conversion or relabelling. |
+
+Keep [Single-first acceptance](workflow.md) independent of expression origin: an observed repair must fire and reach the required normal result; normal controls must remain normal without firing for fixed admission. A normal hit rejects the unconditional assertion template. Preserve gaps, destination-specific failures and the remaining synthesis path. [Known candidate traps](synthesis.md) reject before publication; guarded drafts may still be explored. No search score, equal vector or selected fixed guard establishes FINAL. Keep `verified=false` until independent verification.
+
+### Required conformance evidence
+
+These are acceptance tests for the future implementation, not results.
+
+| Boundary | Required cases and expected behavior |
+|---|---|
+| Front ends and codec | All cookbook statements and byte vectors round-trip. Every producer emits identical bytes for the same tree. Reject a scalar root, user-chosen label, dead undeclared input, oversized/overlong encoding, invalid scope and nested scan. |
+| Decisions | `false/true/trap` → `0/1/2`; only 1 jumps or exits 128, after logging. Cover neutral ID, changing selectors, repeated hits, no-hit, destination zero and early exit. |
+| Values | Zero divisor in register slice and memory, nonzero upper register bits, signed minimum, `UINT64_MAX`, shift counts 0/63/64, divide and remainder traps, overflow guard vs checked overflow, exact and one-byte-short stack extents. |
+| Memory | Negative displacement, scaled index wrap, RIP-relative and unsupported operands. Width 0, exact final byte, one-past, wrapped access end, overlap, adjacent objects vs adjacent mappings, read/write/RMW, permission change, freed/reallocated objects, >256 live objects and provider failure. |
+| Order | Guarded unavailable scalar vs reversed operands, two objects satisfying different leaves, empty slot before a trapping RHS, first witness before a later trap. Compare scalar, optimized and packed search results. |
+| Evidence | Static guest, cached guest, native tracer and Python agree hit-for-hit. Reject stale plans, tampered facts, vector mismatch, truncated captures and old peers. Exercise fallback after first divergence and authenticated trap rejection. |
+| Cost and utility | On matched sites and inputs compare fixed templates with direct guards, scalar-only, clamp-heavy and mixed searches. Report time/hit, bytes/hit, provider calls, capture truncation, candidates/s, fired targets, normal activations, gaps and held-out outcomes. Require zero unnecessary probes/projections for scalar-only plans. Do not trade away vector parity for throughput. |
+
+### UAF differential gate
+
+Use the [existing QASAN guest](../tests/fixtures/qasan_runtime.c) and [reference checks](../tests/test_qasan_runtime.py) as a starting point, not GPE acceptance. The `uaf` fixture frees the **source** before `memcpy`; check the destination independently. Require the following additional cases:
+
+| Boundary | Expected result |
+|---|---|
+| Marked `[96,144)` | `(95,1)` clear; `(95,2)`, `(143,1)` and `(90,64)` freed; `(144,1)` and `(108,0)` clear. Interior-only overlap matters. |
+| Clear exactly `[112,128)` within that mark | `(112,16)` clear; `(111,2)` and `(127,2)` freed. Full reuse clears the old answer, even for an old pointer. |
+| Padded free, alignment 16 | Free a 17-byte payload at 256: `[256,288)` is marked, including byte 287 but not 288. Test the reference profile separately from requested-size-only tracking. |
+| Poison identity | Aligned and padded frees, unaligned spans crossing granules, read/write/RMW, redzone-only and user-poison-only controls, mapped freed bytes and mixed faults. Only freed marks count for this atom. |
+| Lifetime sequences | `free(NULL)`, aligned allocation, failed/moved/in-place/zero-size realloc, split reuse, pressure beyond retired-cache capacity, quarantine bypass/drain and allocator activity within a DSO. Missing events must not silently produce clear. |
+| Evaluation | Direct operand, both copy arms, guarded unavailable argument, zero length, last address, wrap trap, undeclared pair and lost provider. Verify neutral capture, short-circuit, ordered replay, plan mismatch and fork isolation. |
+
+For each reference UAF, pair the original QASAN report with the same input, site, dynamic access and allocation-relative range. Check the unpatched reference, neutral instrumented run, active guard under QASAN and standalone guard **without** QASAN. Require activation before the matched UAF, a normal outcome at the chosen destination and no activation on matched normal controls. Separate missed events, earlier reuse, instrumentation drift, unsupported sites, false fires and fired-but-still-crashing trials. Report total reference UAFs, comparable events, detections and actual repairs separately. Do not claim full coverage with a miss or gap, or count disappearance of the fault under a changed allocator as a repair.
+
+Promote this specification only after cross-engine conformance, supported-provider parity, measured cost and independent acceptance; a language cutover alone closes none of those gates.
