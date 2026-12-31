@@ -63,8 +63,13 @@ count from `[coverage]`, not the length of the displayed list.
 ## Keep the two fault references separate
 
 **Concrete execution** compares with the original representative's acknowledged
-QASAN instruction identity. A candidate reproducing that fault or trapping
-in its predicate is rejected. Normal-to-normal branch differences reduce
+QASAN instruction identity. Rewritten `.brgpatched` instructions require the
+artifact-bound exact E9 instruction map; signal attribution starts at the
+original ELF entrypoint, not the rewritten loader. A relocated instruction
+maps only to its recorded original PC. An unmapped E9/helper or other
+unattributed crash remains unavailable, never a successful repair or an
+identified different fault. A candidate reproducing the reference fault or
+trapping in its predicate is rejected. Normal-to-normal branch differences reduce
 confidence but are not by themselves hard concrete rejections. That differs
 from [fixed selection](workflow.md), which rejects any observed normal repair
 activation. See [concrete comparisons](concrete-oracle.md).

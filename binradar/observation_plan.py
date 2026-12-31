@@ -495,14 +495,17 @@ def observation_instrumentation(workdir: Path, original: Path, spec, plugin_name
 def _cwe805_plt_plan(workdir: Path, original: Path, allocator):
     """Resolve PLT allocator routes, observation site bindings, and return sets.
 
-    Returns ``None`` when the binary lacks a supported main PLT allocator route
-    for ``allocator`` (legacy/DSO fallback). Otherwise returns
+    With no trace (``allocator=None``), classify the observed PLT routes without
+    inventing trace returns. Otherwise require the traced allocator and primary
+    return, returning ``None`` for legacy/DSO fallback. Returns
     ``(allocators, calls, sites, required_returns, optional_indirect_returns)``.
     """
     workdir, original = Path(workdir), Path(original)
-    kind_id = _ALLOCATORS.get(allocator.kind)
-    primary_return = int(allocator.returns[0], 16) if allocator.returns else None
-    if kind_id is None or primary_return is None or not original.is_file():
+    kind_id = _ALLOCATORS.get(allocator.kind) if allocator is not None else None
+    primary_return = (int(allocator.returns[0], 16)
+                      if allocator is not None and allocator.returns else None)
+    if (not original.is_file()
+            or allocator is not None and (kind_id is None or primary_return is None)):
         return None
     try:
         # A normal path can use an indirect allocator call absent from the
@@ -512,8 +515,11 @@ def _cwe805_plt_plan(workdir: Path, original: Path, allocator):
         allocators, calls = _allocator_routes(original, max_calls=None)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
-    if not (any(k == kind_id for _, k in allocators)
-            and any(ret == primary_return for _, ret, _ in calls)):
+    if allocator is not None:
+        if not (any(k == kind_id for _, k in allocators)
+                and any(ret == primary_return for _, ret, _ in calls)):
+            return None
+    elif not calls or not any(kind != 3 for _, kind in allocators):
         return None
 
     sites = {}
@@ -526,7 +532,7 @@ def _cwe805_plt_plan(workdir: Path, original: Path, allocator):
             # returns update the shared heap, not an unrelated alloc_site root.
             sites = {ret: index for index, (_, ret, _) in enumerate(obs_calls)}
 
-    trace_returns = {int(addr, 16) for addr in allocator.returns}
+    trace_returns = {int(addr, 16) for addr in allocator.returns} if allocator is not None else set()
     direct_returns = {ret for _, ret, kind in calls if kind >= 0}
     required_returns = frozenset(trace_returns | direct_returns | set(sites))
     optional_indirect_returns = frozenset(

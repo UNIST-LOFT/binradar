@@ -735,9 +735,12 @@ def test_build_records_extracted_native_traps(original, tmp_path, monkeypatch, c
         assert 'Warning:' not in stderr
 
 
+@pytest.mark.parametrize('origin', [None, 'native', 'qasan'])
+@pytest.mark.parametrize('lifetime', [False, True])
 @pytest.mark.parametrize('weakness', [None, '', 'unknown', 'CWE-617', 'CWE-369',
                                       'CWE-416', 'CWE-805', 'CWE-823'])
-def test_new_generation_manifest_matches_saved_json_without_reread(tmp_path, monkeypatch, weakness):
+def test_new_generation_manifest_matches_saved_json_without_reread(tmp_path, monkeypatch, weakness,
+                                                                  lifetime, origin):
     source, run, output = (tmp_path / name for name in ('source', 'run', 'generation'))
     source.mkdir()
     run.mkdir()
@@ -745,7 +748,16 @@ def test_new_generation_manifest_matches_saved_json_without_reread(tmp_path, mon
     original.write_bytes(b'inert generation identity')
     if weakness is not None:
         (source / 'weakness').write_text(f'  {weakness}\n', encoding='utf-8')
-    producer = {'run_id': 'benign', 'identity': {'original_sha256': digest(original.read_bytes())}}
+    from binradar.binradar_verifier import CONCRETE_ORACLE
+    execution = {'engine': {'path': '/unavailable/qemu', 'sha256': 'a' * 64},
+                 'runtime': {'path': '/unavailable/libqasan.so', 'sha256': 'b' * 64}}
+    if origin is not None:
+        execution.update(schema_version=1, oracle=CONCRETE_ORACLE if origin == 'qasan' else 'native')
+    qasan = lifetime or weakness in ('CWE-416', 'CWE-805') or origin == 'qasan'
+    producer = {'run_id': 'benign',
+                'identity': {'original_sha256': digest(original.read_bytes()),
+                             'binary': 'benign', 'invocation': ['@@']},
+                'execution': execution}
     site = Site(b'\x90', (), 0, 'memcpy', (('rsi', 'rdx'), ('rdi', 'rdx')), 'call',
                 gaps=('synthetic site',))
     observation = {'plan_sha256': '0' * 64}
@@ -758,7 +770,9 @@ def test_new_generation_manifest_matches_saved_json_without_reread(tmp_path, mon
     monkeypatch.setattr(gpe, '_observations', lambda *args: (None, observation))
     monkeypatch.setattr(gpe.observations, 'emit_observation_plan', lambda *args: None)
 
-    def build(work, original, location, destination, site, plan, inputs, slots, observation, run):
+    def build(work, original, location, destination, site, plan, inputs, slots, observation, run,
+              *, require_qemu_compatible):
+        assert require_qemu_compatible is qasan
         artifact = work / 'benign.brgpatched'
         artifact.write_bytes(b'inert artifact; never executed')
         binding = gpe._capture_binding(plan, location, destination, observation, providers, execution)
@@ -773,6 +787,7 @@ def test_new_generation_manifest_matches_saved_json_without_reread(tmp_path, mon
                 'destination': destination, 'instrumentation': asdict(spec),
                 'observation': observation, 'providers': providers,
                 'execution_sha256': execution, 'brgc_binding': gpe.encode_binding(binding).hex(),
+                'e9': {'exclude_ranges': '', 'relocated_calls': '', 'num_traps': 0},
                 'verified': False}
 
     monkeypatch.setattr(gpe, '_build', build)
@@ -790,21 +805,215 @@ def test_new_generation_manifest_matches_saved_json_without_reread(tmp_path, mon
     with monkeypatch.context() as guard:
         guard.setattr(Path, 'read_bytes', forbid_manifest_read)
         guard.setattr(Path, 'read_text', forbid_manifest_text)
-        generation = gpe.build_generation(source, run, output, inputs=gpe.Inputs(lifetime=True))
+        generation = gpe.build_generation(source, run, output, inputs=gpe.Inputs(lifetime=lifetime))
     saved = json.loads((output / 'generation.json').read_bytes())
     assert generation.manifest == saved
-    assert saved['plan']['ranges'] == [['rsi', 'rdx'], ['rdi', 'rdx']]
+    assert saved['plan']['ranges'] == ([['rsi', 'rdx'], ['rdi', 'rdx']] if lifetime else [])
     assert saved['site']['ranges'] == [['rsi', 'rdx'], ['rdi', 'rdx']]
     assert saved['site']['gaps'] == ['synthetic site']
     assert saved['instrumentation']['entries'] == [['0x1000', 'hook()']]
-    assert generation.plan.ranges == site.ranges
+    assert generation.plan.ranges == (site.ranges if lifetime else ())
     assert generation.manifest == gpe.load_generation(output, run).manifest
     assert generation.generation_id == gpe._digest({key: value for key, value in saved.items()
                                                     if key != 'generation_id'})
     assert saved['execution_sha256'] == execution
+    from binradar.gpe_evaluation import Evaluator, Oracle, system_oracle
+    native = Oracle('normal', 17)
+    if qasan:
+        assert saved['qasan_system'] == {'source': str(source), 'engine': 'a' * 64, 'runtime': 'b' * 64}
+        assert system_oracle(generation, native).kind == 'qasan-normal'
+        assert generation.generation_id != gpe._digest({key: value for key, value in saved.items()
+                                                       if key not in ('generation_id', 'qasan_system')})
+        # A bound but unavailable peer is a gap, not a native outcome. No
+        # process, toolchain or QASAN guest is started by this controlled seam.
+        from types import SimpleNamespace
+        from binradar import gpe_qasan
+        monkeypatch.setattr(gpe_qasan.PrivateQemuRunner, '__init__', lambda *a, **kw: None)
+        monkeypatch.setattr(gpe_qasan.paths, 'QASAN_QEMU_BIN', str(tmp_path / 'missing-qemu'))
+        monkeypatch.setattr(gpe_qasan.paths, 'qasan_library', lambda: tmp_path / 'missing-runtime')
+        evaluator = SimpleNamespace(_qasan=None, generation=generation, artifact=generation.artifact)
+        result = Evaluator._execute_qasan(evaluator, None, None, tmp_path, None)
+        assert result.verdict == 'unavailable'
+        assert 'QASAN engine missing or changed' in result.reason
+        engine = tmp_path / 'bound-qemu'
+        engine.write_bytes(b'inert pinned peer, never executed')
+        monkeypatch.setattr(gpe_qasan.paths, 'QASAN_QEMU_BIN', str(engine))
+        monkeypatch.setattr(gpe_qasan, 'cached_sha256', lambda path: 'a' * 64)
+        result = Evaluator._execute_qasan(evaluator, None, None, tmp_path, None)
+        assert result.verdict == 'unavailable'
+        assert 'QASAN runtime missing or changed' in result.reason
+    else:
+        assert 'qasan_system' not in saved
+        assert system_oracle(generation, native) is native
     if weakness and weakness.startswith('CWE-'):
         assert saved['weakness'] == weakness
         assert generation.generation_id != gpe._digest({key: value for key, value in saved.items()
                                                         if key not in ('generation_id', 'weakness')})
     else:
         assert 'weakness' not in saved
+    if qasan:
+        # Historical manifests retain their recorded native oracle even if
+        # their weakness or producer would select QASAN for a fresh build.
+        saved.pop('qasan_system')
+        saved.pop('generation_id')
+        saved['generation_id'] = gpe._digest(saved)
+        (output / 'generation.json').write_text(json.dumps(saved))
+        historical = gpe.load_generation(output, run)
+        assert system_oracle(historical, native) is native
+
+
+@pytest.fixture
+def plt_builder(tmp_path, monkeypatch):
+    """Controlled backend for inert bytes, retaining real hook/binding checks."""
+    source, work = tmp_path / 'source', tmp_path / 'build'
+    source.mkdir()
+    original = source / 'benign.orig'
+    original.write_bytes(b'inert original, never executed')
+    entries = [(0x1100, 0), (0x1120, 3)]
+    attempts, compiled = [], []
+    slot = {'id': 0, 'kind': 'heap_meta', 'width': 8, 'signed': False,
+            'root': {'kind': 'reg', 'reg': 'rdi'}, 'meta_op': 'obj_size',
+            'allocator_ret_pcs': ['0x2025']}
+    site = Site(b'\x90', (), 0, None, (), 'nop')
+    observation = {**gpe.observations.zero_observation_binding(), 'count': 1}
+    run = {'run_id': 'benign', 'identity': {'original_sha256': digest(original.read_bytes())}}
+
+    for name in ('e9compile', 'e9tool', 'e9patch'):
+        monkeypatch.setattr(gpe.paths, name, lambda: sys.executable)
+    monkeypatch.setattr(gpe, 'libc_plt_symbols', lambda *args: {0x1100: 'malloc', 0x1120: 'free'})
+    monkeypatch.setattr(gpe.observations, '_probe_pc', lambda *args: 0x8888)
+
+    def compile_guest(argv, *, cwd, **kwargs):
+        include = (cwd / 'br_general_plan.inc').read_text()
+        compiled.append(include.split('#define GPE_EXECUTION_SHA256 "')[1].split('"')[0])
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(gpe.subprocess, 'run', compile_guest)
+
+    def build(traps, *, optional_count=2, trace=True, require_qemu_compatible=True):
+        work.mkdir()
+        optional = [0x3005 + index * 16 for index in range(optional_count)]
+        calls = [(0x2000, 0x2005, 0), (0x2010, 0x2015, -1), (0x2020, 0x2025, -1),
+                 *((ret - 5, ret, -1) for ret in optional)]
+
+        def routes(original, *, required_returns=None, max_calls=4096):
+            selected = calls if required_returns is None else [
+                call for call in calls if call[2] >= 0 or call[1] in required_returns]
+            return entries, selected
+
+        monkeypatch.setattr(gpe.observations, '_allocator_routes', routes)
+        (work / 'observation-plan.json').write_text(json.dumps({
+            'schema_version': 1, 'analysis_status': 'ok',
+            'artifact_orig_sha256': run['identity']['original_sha256'],
+            'patch_location': '0x1000', 'slots': [slot]}))
+        if trace:
+            (source / 'trace').mkdir()
+            (source / 'trace/malloc.calls').write_text('0 2010\n')
+            (source / 'trace/malloc.returns').write_text('2015\n')
+
+        def backend(workdir, original_binary, metadata, artifact, location, spec, **kwargs):
+            assert kwargs['require_qemu_compatible'] is require_qemu_compatible
+            csv = workdir / 'cwe805_rets.csv'
+            hooks = {int(address, 16) for address, _ in spec.entries
+                     if not address.startswith('defined(')}
+            table = csv.read_bytes() if csv.exists() else None
+            if table is not None:
+                hooks.update(int(line.split(b',')[0], 16) for line in table.splitlines())
+            attempts.append({'spec': asdict(spec), 'csv': table,
+                             'execution': compiled[-1], 'hooks': hooks})
+            count, addresses = traps[min(len(attempts) - 1, len(traps) - 1)]
+            if require_qemu_compatible and count:
+                raise setup.QEMUIncompatibleE9ArtifactError(
+                    'controlled B0 trap', num_traps=count, trap_addrs=addresses)
+            rows = []
+            for offset, address in enumerate(sorted(hooks)):
+                rows.extend([json.dumps({'method': 'instruction', 'address': hex(address),
+                                         'length': 1, 'offset': offset}),
+                             json.dumps({'method': 'patch', 'offset': offset})])
+            metadata.write_text('\n'.join(rows) + '\n')
+            artifact.write_text(json.dumps({'execution': compiled[-1], 'hooks': sorted(hooks)}))
+            (workdir / f'{artifact.name}.e9map.json').write_text(json.dumps({
+                'original-sha256': run['identity']['original_sha256'],
+                'artifact-sha256': digest(artifact.read_bytes())}))
+            return setup.E9RuntimeMetadata((), (), num_traps=count)
+
+        monkeypatch.setattr(setup, '_build_e9_and_extract_metadata', backend)
+        inputs = gpe.Inputs(projection=True)
+        return gpe._build(work, original, 0x1000, 0, site, inputs.resolve(site, [slot]),
+                          inputs, [slot], observation, run,
+                          require_qemu_compatible=require_qemu_compatible)
+
+    return build, work, attempts, compiled
+
+
+@pytest.mark.parametrize('trace', [False, True], ids=['without-trace', 'with-trace'])
+@pytest.mark.parametrize('optional_count', [2, 30, 31], ids=['explicit', 'csv-to-explicit', 'csv'])
+def test_qasan_plt_optional_b0_prunes_and_rebinds_final_execution(plt_builder, trace, optional_count):
+    build, work, attempts, compiled = plt_builder
+    manifest = build([(1, (0x3005,)), (0, ())], trace=trace, optional_count=optional_count)
+    assert len(attempts) == 2
+    assert attempts[0]['hooks'] - attempts[1]['hooks'] == {0x3005}
+    assert {0x1000, 0x1100, 0x1120, 0x2005, 0x2015, 0x2025} <= attempts[1]['hooks']
+    assert manifest['instrumentation'] == attempts[1]['spec']
+    assert manifest['e9']['num_traps'] == 0
+    assert compiled[0] != compiled[1] == manifest['execution_sha256']
+    assert manifest['execution_sha256'] == gpe._digest({
+        'gpe_version': 1, 'brgc_version': 1, 'selector_version': 1,
+        'run': manifest['run'], 'site': manifest['site'], 'destination': manifest['destination'],
+        'plan': manifest['plan'], 'observation': manifest['observation'],
+        'providers': manifest['providers'], 'instrumentation': manifest['instrumentation'],
+        'return_sites_sha256': manifest['return_sites_sha256'],
+        'policy': manifest['policy'], 'tools': manifest['e9']['tools']})
+    manifest['generation_id'] = gpe._digest(manifest)
+    generation = gpe._generation(work, manifest)
+    artifact = json.loads(generation.artifact.read_bytes())
+    assert artifact['execution'] == generation.binding.execution_sha256 == compiled[-1]
+    assert set(artifact['hooks']) == attempts[-1]['hooks']
+    csv = work / 'cwe805_rets.csv'
+    if optional_count == 31:
+        assert attempts[0]['spec'] == attempts[1]['spec']
+        assert attempts[0]['csv'] != attempts[1]['csv']
+        assert manifest['return_sites_sha256'] == manifest['files'][csv.name] == digest(csv.read_bytes())
+        assert b'0x3005,' not in csv.read_bytes()
+        assert b'0x2025,1\n' in csv.read_bytes()  # Frozen observation-site ordinal.
+    else:
+        assert not csv.exists() and manifest['return_sites_sha256'] is None
+        assert csv.name not in manifest['files']
+
+
+@pytest.mark.parametrize(('count', 'traps'), [
+    (1, (0x1000,)), (1, (0x1100,)), (1, (0x1120,)),
+    (1, (0x2005,)), (1, (0x2015,)), (1, (0x2025,)),
+    (1, (0xdead,)), (2, (0x3005, 0x2005)), (2, (0x3005,)), (1, ()),
+], ids=['patch-site', 'allocator-entry', 'release-entry', 'direct-return', 'trace-return',
+        'observation-return', 'unknown', 'mixed-required', 'incomplete-trap-set', 'missing-trap-set'])
+def test_qasan_plt_required_or_unproved_b0_is_fatal(plt_builder, count, traps):
+    build, work, attempts, _ = plt_builder
+    with pytest.raises(setup.QEMUIncompatibleE9ArtifactError, match='controlled B0 trap'):
+        build([(count, traps)])
+    assert len(attempts) == 1
+    assert not (work / 'benign.brgpatched.brobs.json').exists()
+
+
+def test_qasan_plt_repeated_pruned_trap_is_fatal(plt_builder):
+    build, _, attempts, _ = plt_builder
+    with pytest.raises(setup.QEMUIncompatibleE9ArtifactError):
+        build([(1, (0x3005,))])
+    assert len(attempts) == 2
+    assert 0x3005 not in attempts[-1]['hooks']
+
+
+def test_qasan_plt_pruning_has_three_round_limit(plt_builder):
+    build, _, attempts, _ = plt_builder
+    with pytest.raises(RuntimeError, match='failed to eliminate E9 B0 traps'):
+        build([(1, (ret,)) for ret in (0x3005, 0x3015, 0x3025, 0x3035)], optional_count=4)
+    assert len(attempts) == 4
+
+
+def test_native_only_plt_b0_retains_hooks_as_diagnostic(plt_builder, capsys):
+    build, _, attempts, compiled = plt_builder
+    manifest = build([(1, (0x3005,))], require_qemu_compatible=False)
+    assert len(attempts) == 1 and 0x3005 in attempts[0]['hooks']
+    assert manifest['e9']['num_traps'] == 1
+    assert manifest['execution_sha256'] == compiled[0]
+    assert 'native build remains usable' in capsys.readouterr().err

@@ -912,6 +912,100 @@ def test_scratch_creation_failure_is_case_local(native_generation, tmp_path):
     assert result.reason.startswith('native-execution-unavailable:')
 
 
+def test_qasan_neutral_and_divergence_keep_the_bound_oracle(evaluator, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from binradar import gpe_evaluation as native
+
+    evaluator.generation.manifest['qasan_system'] = {'source': str(tmp_path)}
+    oracle = native.system_oracle(evaluator.generation, Oracle('normal', 17))
+    case = system_case(evaluator, tmp_path, oracle=oracle)
+    calls = []
+
+    def probe(staged, work, timeout, memory_mb, *, selection, capture, deadline):
+        assert staged.read_bytes() == b'3' and staged.parent == work
+        calls.append(selection)
+        branch = int(selection.id != 0)
+        frame = codec.Frame(evaluator.generation.plan, id=selection.id,
+                            iteration=0, branch=branch, regs=(1,) + (0,) * 15)
+        capture.write(codec.encode_capture(evaluator.binding, [frame]))
+        return (SimpleNamespace(exit_info='ok' if branch else 'crash',
+                                concrete_fault_addr=None if branch else 0x1234, patch_hit_cnt=1),
+                f'[patch] [id {selection.id}] [br {branch}] [v 0]\n'.encode(), None)
+
+    evaluator._qasan = SimpleNamespace(probe=probe)
+    monkeypatch.setattr(native.qasan_execution, 'spawn',
+                        lambda *a, **kw: pytest.fail('QASAN cannot fall back to native execution'))
+    neutral = evaluator.selection(statement('false'), id=0)
+    baseline = evaluator.evaluate(case, neutral)
+    assert baseline.verdict == 'fail' and baseline.outcome == Outcome('qasan-crash', 0x1234)
+    equal = evaluator.selection(statement('rax == 9'))
+    assert evaluator.evaluate(case, equal, evidence=baseline.recording, execute=False).verdict == 'fail'
+    candidate = evaluator.selection(statement('rax == 1'))
+    offline = evaluator.evaluate(case, candidate, evidence=baseline.recording, execute=False)
+    assert offline.verdict == 'unavailable' and offline.reason == 'branch-divergence'
+    actual = evaluator.evaluate(case, candidate, evidence=baseline.recording)
+    assert actual.verdict == 'pass' and actual.outcome == Outcome('qasan-normal')
+    assert actual.recording.branch_log.branches == (1,)
+    assert actual.recording.oracle_identity == oracle.identity
+    assert evaluator.evaluate(case, replace(candidate, id=9)).source == 'reuse'
+    assert calls == [neutral, candidate]
+
+
+@pytest.mark.parametrize('gap', ['timeout', 'qasan-crash-identity-unavailable',
+                                 'qasan-outcome-unavailable', 'qasan-branch-count-mismatch',
+                                 'incomplete-capture'])
+def test_qasan_evidence_gaps_never_become_native_success(evaluator, tmp_path, monkeypatch, gap):
+    from types import SimpleNamespace
+    from binradar import gpe_evaluation as native
+
+    evaluator.generation.manifest['qasan_system'] = {'source': str(tmp_path)}
+    case = system_case(evaluator, tmp_path, oracle=native.system_oracle(evaluator.generation, Oracle()))
+    candidate = evaluator.selection(statement('true'))
+
+    def probe(staged, work, timeout, memory_mb, *, selection, capture, deadline):
+        frame = codec.Frame(evaluator.generation.plan, id=selection.id, iteration=0,
+                            branch=1, regs=(0,) * 16)
+        capture.write(codec.encode_capture(evaluator.binding, [frame], complete=gap != 'incomplete-capture'))
+        completed = gap in ('qasan-branch-count-mismatch', 'incomplete-capture')
+        result = SimpleNamespace(exit_info='ok', concrete_fault_addr=None,
+                                 patch_hit_cnt=2 if gap == 'qasan-branch-count-mismatch' else 1)
+        return (result if completed else None,
+                f'[patch] [id {selection.id}] [br 1] [v 0]\n'.encode(), None if completed else gap)
+
+    evaluator._qasan = SimpleNamespace(probe=probe)
+    monkeypatch.setattr(native.qasan_execution, 'spawn',
+                        lambda *a, **kw: pytest.fail('missing QASAN evidence cannot use native outcomes'))
+    result = evaluator.evaluate(case, candidate)
+    assert result.verdict == 'unavailable' and result.reason == gap
+    assert evaluator.evaluate(case, candidate).source == 'executed'
+
+
+def test_qasan_observed_trap_survives_missing_completion(evaluator, tmp_path):
+    from types import SimpleNamespace
+    from binradar.gpe_evaluation import system_oracle
+
+    evaluator.generation.manifest['qasan_system'] = {'source': str(tmp_path)}
+    case = system_case(evaluator, tmp_path, oracle=system_oracle(evaluator.generation, Oracle()))
+    candidate = evaluator.selection(statement('1 / 0 == 1'))
+    evaluator._qasan = SimpleNamespace(probe=lambda *a, **kw:
+        (None, b'[patch] [id 1] [br 2] [v 0]\n', 'timeout'))
+    result = evaluator.evaluate(case, candidate)
+    assert result.verdict == 'rejected' and result.reason == 'authenticated-semantic-trap'
+    assert result.outcome is None and not result.recording.completed
+
+
+def test_qasan_oracle_requires_new_generation_binding(evaluator, tmp_path):
+    from binradar.gpe_evaluation import system_oracle
+
+    oracle = Oracle('normal', 17)
+    assert system_oracle(evaluator.generation, oracle) is oracle
+    with pytest.raises(ValueError, match='bound generation'):
+        system_case(evaluator, tmp_path, oracle=Oracle('qasan-normal', None, 'qasan-main-v2'))
+    for value in (0, 17):
+        with pytest.raises(ValueError, match='oracle expectation'):
+            Oracle('qasan-normal', value, 'qasan-main-v2')
+
+
 def test_wire_only_selection_stays_unavailable_to_resident(evaluator, tmp_path):
     case = replace(system_case(evaluator, tmp_path), kind='FUNCTION',
                    oracle=Oracle('resident-normal', None), mutation_id=1)

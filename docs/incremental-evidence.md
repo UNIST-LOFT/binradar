@@ -79,15 +79,31 @@ source is protected before the first admission.
 
 ### SYSTEM oracle limits
 
-The current SYSTEM backend is the [native C-stage evaluator](gpe.md#native-case-evaluation).
-`--normal-exit` is the explicit desired native exit oracle for candidate
-comparison, not a claim that this exit proves repair. Original QASAN labels stay
-separate. Warming detects known outcome-category drift and site misses, but a
-native signal matching the original crash category is only
-`crash-outcome-only` alignment: **exact native/QASAN fault equivalence is not
-established**. Other original faults remain diagnostic exclusions, never new
-target labels. A usable warm recording can fail the desired candidate oracle;
-neutral target failures are evidence, not a failed warm operation.
+Fresh generations bind a QASAN SYSTEM backend when the concrete producer records
+`execution.oracle=qasan-main-v2`, regardless of weakness, or when lifetime inputs
+or a frozen `CWE-416`/`CWE-805` weakness request it. Producer engine/runtime hashes
+without that oracle marker alone do not turn a native source into QASAN evidence.
+Neutral warming and divergent candidate execution use the
+same recorded QASAN engine/runtime identities and exact `.brgpatched` artifact.
+A target becomes usable only when neutral execution reproduces its original
+canonical fault PC, with complete authenticated BRGC/branch evidence and a site
+hit (`exact-qasan-fault`). Native normal exit is never a substitute. A different
+fault, site miss, timeout, missing peer or incomplete evidence remains a case-local
+gap; another exact target can still start synthesis. Candidate outcomes distinguish
+QASAN normal completion, the original target and other crashes. Normal completion
+is not functional-preservation proof.
+
+Native-origin generations without a QASAN request, and historical generations
+without a saved QASAN binding, retain the [native evaluator](gpe.md#native-case-evaluation).
+`--normal-exit` sets their exact native exit oracle; it does not constrain QASAN's
+normal-completion classification. Native/QASAN matching crash categories still
+provide only `crash-outcome-only` alignment, **not exact fault equivalence**.
+Rebuild historical generations into a fresh directory to enable QASAN SYSTEM
+evidence; saved generations, labels and caches are not relabelled.
+FUNCTION cases retain their separately bound native resident oracle. Other
+original faults remain diagnostic exclusions, never new target labels. A usable
+neutral target can fail the candidate oracle: this is evidence, not a failed
+warm operation. None of these outcomes replaces independent FINAL.
 
 ## Add committed FUNCTION evidence
 

@@ -63,6 +63,27 @@ as `not_assessed` and `cutover` as `not_authorized`:
   (`binradar-verify-gpe`, `gpe-verification-v1`) and held-out checks remain
   explicit separate evidence.
 
+## GPE campaign execution
+
+Loftix and ARVO `gpe-run` recipes serialize fresh concrete-environment setup
+across independent arms sharing an init workdir. Setup diagnostics go to stderr;
+stdout contains only the coordinator's authoritative JSON result. Setup failure
+stops the recipe before synthesis rather than producing a parseable success.
+
+Paired publications record the shared concrete producer directory explicitly,
+including the LLM arm whose search directory has no private producer. Independent
+verification authenticates that producer against the frozen generation and uses
+its full committed corpus for concrete checks and fresh mutation verification.
+A missing recorded directory is an error, not permission to silently verify only
+the representative PoC. Historical publications without this locator can use a
+saved coordinator layout or an explicit `--concrete-run`; genuine PoC-only checks
+remain partial and cannot start fresh mutations without a concrete producer.
+
+Campaign verification selects the requested paired or independent result layout;
+coexisting results from another mode are not substitutes. Saved collector and
+monitor views keep synthesis unverified and display independent FINAL evidence
+separately.
+
 The [subject coordinator](coordinator.md) and `--workflow gpe` remain opt-in;
 the ordinary staged workflow default is unchanged until equal-budget cohort
 comparison is completed.

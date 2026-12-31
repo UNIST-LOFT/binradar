@@ -16,12 +16,9 @@ import math
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
-import subprocess
 import sys
 import tempfile
-import threading
 import time
 from typing import Any
 
@@ -34,11 +31,10 @@ from . import (
     gpe_evaluation as evaluation,
     gpe_generation as generation_mod,
     gpe_replay as replay,
-    paths,
-    qasan_execution,
 )
 from .general_patch import compile_patch
-from .native_exec import cached_sha256, native_environment, safe_input_suffix, sha256
+from .gpe_qasan import GpeQasan
+from .native_exec import cached_sha256, safe_input_suffix, sha256
 
 FORMAT = "gpe-verification-v1"
 SCHEMA_VERSION = 1
@@ -277,20 +273,6 @@ def load_published_selection(
     )
 
 
-class _QasanGpeRunner(verifier.BinRadarQemuRunner):
-    """QASAN runner bound to one immutable ``.brgpatched`` artifact."""
-
-    gpe_generation: generation_mod.Generation
-    gpe_artifact_path: Path
-
-    def e9_metadata_for_binary(self, binary_path: str) -> tuple[str, list[str]]:
-        if Path(binary_path).resolve() == self.gpe_artifact_path:
-            meta = self.gpe_generation.manifest["e9"]
-            calls = [c for c in meta["relocated_calls"].split(",") if c]
-            return meta["exclude_ranges"], calls
-        return "", []
-
-
 @dataclass(frozen=True, slots=True)
 class _ConcreteCase:
     case_id: str
@@ -408,90 +390,10 @@ def _load_concrete_cases(
     return cases, held_out, source_complete, source_reason
 
 
-def _run_qasan_probe(
-    runner: _QasanGpeRunner,
-    binary_path: Path,
-    input_path: Path,
-    env: dict[str, str],
-    work: Path,
-    timeout: float,
-    *,
-    capture_branches: bool = False,
-) -> tuple[verifier.BinRadarProbeResult | None, bytes, str | None]:
-    """Execute one QASAN stacktrace probe with explicit control/branch channels."""
-    command = runner.get_qemu_stacktrace_command_for_binary(str(binary_path), str(input_path))
-    with (
-        tempfile.TemporaryFile(dir=work) as errors,
-        tempfile.TemporaryFile(dir=work) as branch_fd,
-    ):
-        settings = dict(env)
-        pass_fds: tuple[int, ...] = ()
-        if capture_branches:
-            settings["PATCH_FD"] = str(branch_fd.fileno())
-            pass_fds = (branch_fd.fileno(),)
-        else:
-            settings.pop("PATCH_FD", None)
-        settings.pop("PATCH_RLE_FD", None)
-        settings.pop("PATCH_CACHED_FD", None)
-        with qasan_execution.spawn(
-            command,
-            limits=runner.limits,
-            cwd=work,
-            env=settings,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=errors,
-            pass_fds=pass_fds,
-        ) as run:
-            try:
-                status = run.process.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                return None, b"", "timeout"
-        if run.failure:
-            return None, b"", run.failure
-        errors.seek(0)
-        controls: dict[bytes, bytes] = {}
-        prefixes = (
-            b"[patch-info]", b"[main-image]", b"[exit]", b"[qemu-exit]",
-            b"[patch-cov]", b"[patch-func]", b"[fault-addr]",
-        )
-        gpe_error = False
-        for line in iter(lambda: errors.readline(65536), b""):
-            if b"libqasan.so" in line and b"cannot be preloaded" in line:
-                return None, b"", "qasan-preload-unavailable"
-            if line.startswith((b"[gpe-error]", b"[gpe-capture-error]")):
-                gpe_error = True
-            if line.startswith(prefixes):
-                key = line.split(b" ", 1)[0]
-                if key == b"[main-image]" and key in controls:
-                    controls[key] = controls[key][:65536] + line
-                else:
-                    controls[key] = line
-        branch_fd.seek(0)
-        branch_bytes = branch_fd.read() if capture_branches else b""
-        if status < 0:
-            return None, branch_bytes, f"wrapper-terminated-by-signal:{-status}"
-        diagnostics = b"".join(controls.values()).decode("utf-8", errors="replace")
-        probe = verifier.BinRadarProbeResult.from_log(diagnostics)
-        if probe is None:
-            return None, branch_bytes, "qasan-outcome-unavailable"
-        if probe.exit_info == "timeout":
-            return probe, branch_bytes, "timeout"
-        if probe.exit_info not in ("ok", "crash") or probe.concrete_oracle != verifier.CONCRETE_ORACLE:
-            return probe, branch_bytes, "qasan-outcome-unavailable"
-        runner._normalize_probe(probe, str(binary_path))
-        if gpe_error:
-            return probe, branch_bytes, "gpe-runtime-error"
-        if probe.exit_info == "crash" and probe.concrete_fault_addr is None:
-            return probe, branch_bytes, "qasan-crash-identity-unavailable"
-        return probe, branch_bytes, None
-
-
 def _run_qasan_case(
-    runner: _QasanGpeRunner,
-    artifact_staged: Path,
+    runner: GpeQasan,
     case: _ConcreteCase,
-    descriptor_hex: str,
+    sel: evaluation.Selection,
     suffix: str,
     poc_fault: int | None,
     scratch_root: Path,
@@ -519,22 +421,11 @@ def _run_qasan_case(
         if remaining <= 0:
             return {"id": case.case_id, "scope": case.scope, "status": "gap", "reason": "verification-deadline"}
 
-        env = runner.get_env_for_exec("1", binary=str(artifact_staged))
-        env.update(
-            HOME=str(work),
-            TMPDIR=str(work),
-            LC_ALL="C",
-            TAOSC_PRED=descriptor_hex,
-            BINRADAR_QEMU_MEMORY_MB=str(memory_mb),
-        )
         try:
-            probe, branch_bytes, err = _run_qasan_probe(
-                runner, artifact_staged, staged, env, work, remaining, capture_branches=True
-            )
-        except Exception as exc:
+            probe, branch_bytes, err = runner.probe(staged, work, remaining, memory_mb, selection=sel, deadline=deadline)
+        except (OSError, ValueError, RuntimeError) as exc:
             return {"id": case.case_id, "scope": case.scope, "status": "gap", "reason": f"qasan-error:{exc}"}
 
-        sel = evaluation.Selection(bytes.fromhex(descriptor_hex), id=1, iteration=0)
         completed = probe is not None and err is None and probe.exit_info in ("ok", "crash")
         try:
             blog = evaluation.read_branches(
@@ -558,7 +449,7 @@ def _run_qasan_case(
             outcome = None
         elif probe.exit_info == "ok":
             outcome = "normal"
-        elif probe.exit_info == "crash":
+        elif probe.exit_info == "crash" and cand_fault is not None:
             outcome = "target" if (poc_fault is not None and cand_fault == poc_fault) else "other-crash"
         else:
             outcome = None
@@ -580,7 +471,11 @@ def _run_qasan_case(
         elif outcome == "target":
             row["rejection"] = "same-crash" if case.scope == "target" else "introduced-crash"
         elif outcome is None:
-            row["reason"] = err or f"exit:{None if probe is None else probe.exit_info}"
+            row["reason"] = err or (
+                "qasan-crash-identity-unavailable"
+                if probe is not None and probe.exit_info == "crash" and cand_fault is None
+                else f"exit:{None if probe is None else probe.exit_info}"
+            )
         elif not branch_complete:
             row["reason"] = "incomplete-branch-channel"
         return row
@@ -712,10 +607,8 @@ def _verify_concrete_qasan(
 ) -> dict:
     """Independent QASAN execution of the exact .brgpatched artifact + descriptor."""
     identity = selection.generation.manifest["run"]["identity"]
-    location = selection.generation.manifest["site"]["address"]
     source = Path(source).resolve(strict=True)
     binary = identity["binary"]
-    invocation = shlex.join(identity["invocation"])
     suffix = safe_input_suffix(identity["poc"]["path"])
 
     # Stage immutable original & .brgpatched ONCE in a shared read-only workdir
@@ -734,28 +627,12 @@ def _verify_concrete_qasan(
     if obs_plan.is_file():
         shutil.copy2(obs_plan, stage_dir / "observation-plan.json")
 
-    settings = {
-        "BINARY": binary,
-        "PATCH_LOC": hex(location),
-        "TEST_CMD": invocation,
-        "BINRADAR_QEMU_EXEC_TIMEOUT": str(case_timeout),
-        qasan_execution.MEMORY_KEY: str(memory_mb),
-    }
-    runner = _QasanGpeRunner.from_env(str(stage_dir), settings)
-    runner.gpe_generation = selection.generation
-    runner.gpe_artifact_path = art_staged.resolve()
-    # Preload E9 instruction map ONCE before dispatching worker threads.
-    runner.load_instruction_map(str(art_staged))
+    runner = GpeQasan(selection.generation, stage_dir, art_staged)
 
     # Independently establish concrete QASAN fault reference on .orig + PoC.
     poc_path = source / identity["poc"]["path"]
     poc_timeout = case_timeout if deadline is None else min(case_timeout, max(1.0, deadline - time.monotonic()))
-    poc_env = runner.get_env_for_exec("0", binary=str(orig_staged))
-    poc_env.update(HOME=str(stage_dir), TMPDIR=str(stage_dir), LC_ALL="C",
-                   BINRADAR_QEMU_MEMORY_MB=str(memory_mb))
-    poc_probe, _, poc_err = _run_qasan_probe(
-        runner, orig_staged, poc_path, poc_env, stage_dir, poc_timeout, capture_branches=False
-    )
+    poc_probe, _, poc_err = runner.probe(poc_path, stage_dir, poc_timeout, memory_mb, deadline=deadline)
     poc_fault = (
         poc_probe.concrete_fault_addr
         if poc_probe is not None and poc_err is None and poc_probe.exit_info == "crash"
@@ -783,27 +660,15 @@ def _verify_concrete_qasan(
             "cases": [],
         }
 
-    descriptor_hex = selection.descriptor.hex()
+    sel = evaluation.Selection(selection.descriptor, id=1, iteration=0)
     case_scratch = scratch_root / "cases"
     case_scratch.mkdir(parents=True, exist_ok=True)
-    lock = threading.Lock()
 
     def run_one(case: _ConcreteCase) -> dict:
-        # Clone lightweight runner config per worker call; share preloaded E9 map!
-        with lock:
-            worker_runner = _QasanGpeRunner.from_env(str(stage_dir), settings)
-            worker_runner.gpe_generation = selection.generation
-            worker_runner.gpe_artifact_path = art_staged.resolve()
-            worker_runner._instruction_maps = runner._instruction_maps
-            worker_runner._instruction_native_ranges = runner._instruction_native_ranges
-            worker_runner._instruction_entrypoints = runner._instruction_entrypoints
-            worker_runner._instruction_hashes = runner._instruction_hashes
-            worker_runner._observation_cache = runner._observation_cache
         return _run_qasan_case(
-            worker_runner,
-            art_staged,
+            runner,
             case,
-            descriptor_hex,
+            sel,
             suffix,
             poc_fault,
             case_scratch,
@@ -1199,20 +1064,23 @@ def _infer_coordinator_inputs(
     concrete_run: Path | None,
 ) -> tuple[Path | None, Path | None]:
     """Resolve private workdir/concrete paths from a coordinator run layout when omitted."""
+    if concrete_run is None and "concrete_run" in sel.publication:
+        # A recorded path is a locator, never authority: verify_published binds
+        # the resolved producer identity to the authenticated generation below.
+        concrete_run = Path(sel.publication["concrete_run"]).resolve(strict=True)
     if sel.source_format != "gpe-subject-result-v1":
         return source, concrete_run
+    # Older paired LLM publications have no private concrete directory. The
+    # shared generation resides beside the owning coordinator's workdir.
+    roots = [sel.generation_dir.parent]
     cand_meta = sel.publication.get("candidate_manifest")
-    if not isinstance(cand_meta, dict) or not isinstance(cand_meta.get("path"), str):
-        return source, concrete_run
-    run_root = Path(cand_meta["path"]).resolve().parent.parent
-    if source is None:
-        candidate_source = run_root / "workdir"
-        if (candidate_source / "generate-concrete.env").is_file():
-            source = candidate_source
-    if concrete_run is None:
-        candidate_concrete = run_root / "concrete"
-        if (candidate_concrete / "original-identity.json").is_file():
-            concrete_run = candidate_concrete
+    if isinstance(cand_meta, dict) and isinstance(cand_meta.get("path"), str):
+        roots.append(Path(cand_meta["path"]).resolve().parent.parent)
+    for root in roots:
+        if source is None and (root / "workdir" / "generate-concrete.env").is_file():
+            source = root / "workdir"
+        if concrete_run is None and (root / "concrete" / "original-identity.json").is_file():
+            concrete_run = root / "concrete"
     return source, concrete_run
 
 

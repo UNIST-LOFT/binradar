@@ -152,6 +152,7 @@ def _identity_runner(tmp_path, entries=None, *, artifact="brpatched"):
     import struct
     header = bytearray(64)
     header[:7] = b"\x7fELF\x02\x01\x01"
+    struct.pack_into("<Q", header, 24, 0x1100)
     struct.pack_into("<Q", header, 32, 64)
     struct.pack_into("<HH", header, 54, 56, 1)
     original.write_bytes(bytes(header) + struct.pack("<IIQQQQQQ", 1, 5, 0, 0x1000, 0x1000, 0, 0x3000, 0x1000))
@@ -187,8 +188,9 @@ def _concrete_probe(pc, outcome="crash"):
     (0, 0, "native"), (0x1000, 0x1000, "native"),
     (0x9000, 0x1000, "relocated"), (0x9010, None, "unavailable"),
     (0x9001, None, "unavailable"), (0xb000, None, "unavailable")])
-def test_exact_concrete_normalization_roundtrip(tmp_path, raw, canonical, source):
-    runner, binary, _, _ = _identity_runner(tmp_path)
+@pytest.mark.parametrize('artifact', ['brpatched', 'brgpatched'])
+def test_exact_concrete_normalization_roundtrip(tmp_path, raw, canonical, source, artifact):
+    runner, binary, _, _ = _identity_runner(tmp_path, artifact=artifact)
     probe = _concrete_probe(raw)
     runner._normalize_probe(probe, binary)
     restored = binradar_verifier.BinRadarProbeResult.deserialize("[probe-info] " + probe.serialize())
@@ -197,6 +199,47 @@ def test_exact_concrete_normalization_roundtrip(tmp_path, raw, canonical, source
     assert restored.concrete_fault_addr == canonical
     # Call triples are not an instruction-identity fallback at helper PC 9010.
     assert restored.fault_addr == (raw if canonical is None else canonical)
+
+
+@pytest.mark.parametrize('artifact', ['brpatched', 'brcached', 'brgpatched'])
+def test_rewritten_qasan_command_uses_authenticated_original_entrypoint(tmp_path, artifact):
+    runner, binary, _, _ = _identity_runner(tmp_path, artifact=artifact)
+    command = runner.get_qemu_stacktrace_command_for_binary(binary, 'input')
+    assert command[command.index('--e9-original-entrypoint') + 1] == '0x1100'
+    assert runner.tracer_instruction_pairs(binary) == '9000:1000'
+    original = runner.get_qemu_stacktrace_command_for_binary(runner.original_binary(), 'input')
+    assert '--e9-original-entrypoint' not in original
+
+
+@pytest.mark.parametrize('raw,expected,status,rejection', [
+    (0x1000, 'target', 'evaluated', 'same-crash'),
+    (0x9000, 'target', 'evaluated', 'same-crash'),
+    (0x2000, 'other-crash', 'evaluated', None),
+    (0x9010, None, 'gap', None),
+    (0xb000, None, 'gap', None),
+])
+def test_gpe_final_never_counts_unmapped_crash_as_repair(tmp_path, raw, expected, status, rejection):
+    import hashlib
+    from binradar import gpe_evaluation, gpe_verification
+    from binradar.general_patch import Plan, compile_patch
+
+    runner, binary, _, _ = _identity_runner(tmp_path, artifact='brgpatched')
+    probe = _concrete_probe(raw)
+    runner._normalize_probe(probe, binary)
+    # Exercise the FINAL boundary even if a runner returns an unclassified
+    # completed crash without its own error, alongside a complete fired branch.
+    runner.probe = lambda *args, **kwargs: (probe, b'[patch] [id 1] [br 1] [v 0]\n', None)
+    testcase = tmp_path / 'input'
+    testcase.write_bytes(b'inert case')
+    case = gpe_verification._ConcreteCase('case', testcase, hashlib.sha256(testcase.read_bytes()).hexdigest(), 'target')
+    selection = gpe_evaluation.Selection(compile_patch('if (true) goto error_handling;', Plan()), id=1)
+    row = gpe_verification._run_qasan_case(runner, case, selection, '', 0x1000,
+                                          tmp_path, None, 64, 1)
+    assert row['outcome'] == expected and row['status'] == status
+    assert row.get('rejection') == rejection
+    summary = gpe_verification._summarize_concrete('qasan', {'valid': True}, [row], [])
+    assert summary['counts']['repairs'] == 0
+    assert summary['status'] == ('rejected' if rejection else 'unavailable' if status == 'gap' else 'not_rejected')
 
 
 @pytest.mark.parametrize("defect", ["missing", "artifact", "original", "cross-artifact", "conflict", "bool", "outside"])

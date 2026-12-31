@@ -185,7 +185,8 @@ def _observations(work: Path, path: Path | None, run: dict, boundary: dict, loca
 
 
 def _instrument(work: Path, original: Path, location: int, plan: Plan, inputs: Inputs,
-                slots: list[dict]) -> tuple[Plan, InstrumentationSpec, list[str], dict]:
+                slots: list[dict], *, exclude_optional_returns: frozenset[int] = frozenset()
+                ) -> tuple[Plan, InstrumentationSpec, list[str], dict]:
     site = hex(location)
     callback = ('dest', 'dest_mem', 'dest_mem2')[plan.memory_count]
     args = ''.join(f',&mem[{i}],mem[{i}].size,mem[{i}].access' for i in range(plan.memory_count))
@@ -252,7 +253,10 @@ def _instrument(work: Path, original: Path, location: int, plan: Plan, inputs: I
                 if any(s['kind'] in ('heap_meta', 'deref_chain') for s in slots):
                     _, observed = observations._runtime_allocator_routes(original, slots)
                     sites = {ret: index for index, (_, ret, _) in enumerate(observed)}
-                returns = sorted({ret for _, ret, _ in calls})
+                returns = sorted({ret for _, ret, _ in calls} - exclude_optional_returns)
+                # Rebuilding can move below the CSV matcher's threshold. Never
+                # leave a stale table in the final hook or execution binding.
+                (work / 'cwe805_rets.csv').unlink(missing_ok=True)
                 providers.update(allocator='main-libc-plt', capacity=65536, frame_depth=32,
                                  scope='proved main-image libc PLT routes, not process-wide',
                                  lifetime='requested-bytes' if plan.freed_mask or plan.ranges else None,
@@ -294,38 +298,66 @@ def _capture_binding(plan: Plan, location: int, destination: int, observation: d
 
 
 def _build(work: Path, original: Path, location: int, destination: int, site: Site,
-           plan: Plan, inputs: Inputs, slots: list[dict], observation: dict, run: dict) -> dict:
+           plan: Plan, inputs: Inputs, slots: list[dict], observation: dict, run: dict,
+           *, require_qemu_compatible: bool = False) -> dict:
     for path in (paths.BR_GENERAL_SOURCE, paths.BRPATCH_SOURCE, paths.BR_LIFETIME_SOURCE):
         shutil.copyfile(path, work / path.name)
-    plan, spec, defines, providers = _instrument(work, original, location, plan, inputs, slots)
     tools = {'e9compile': paths.e9compile(), 'e9tool': paths.e9tool(), 'e9patch': paths.e9patch()}
     tool_ids = {name: cached_sha256(Path(path)) for name, path in tools.items()}
     site_identity = {**asdict(site), 'encoded': site.encoded.hex(), 'address': location}
     policy = 'native-linux-x86-64-single-thread-v1'
-    # The guest cannot contain its own artifact hash. Bind the complete build
-    # contract here; generation.json separately binds the resulting executable.
-    execution_id = _digest({
-        'gpe_version': 1, 'brgc_version': 1, 'selector_version': 1,
-        'run': run, 'site': site_identity, 'destination': destination,
-        'plan': _plan_fields(plan), 'observation': observation, 'providers': providers,
-        'instrumentation': asdict(spec), 'policy': policy, 'tools': tool_ids,
-    })
-    capture_binding = _capture_binding(plan, location, destination, observation,
-                                       providers, execution_id)
-    (work / 'br_general_plan.inc').write_text(
-        render_plan(_NEUTRAL, plan) + f'#define GPE_EXECUTION_SHA256 "{execution_id}"\n',
-        encoding='ascii')
     runtime_manifest = work / 'gpe-runtime.brgm'
-    runtime_manifest.write_bytes(encode_manifest(capture_binding, {}))
-    subprocess.run([tools['e9compile'], f'{_PLUGIN}.c', '-DGPE_SELECTABLE', '-DGPE_BRGC',
-                    f'-DTAOSC_DEST={destination:#x}', *defines], cwd=work, check=True,
-                   stdout=2)
     artifact = work / original.with_suffix('.brgpatched').name
     metadata = work / f'{artifact.name}.json'
-    with redirect_stdout(sys.stderr):
-        e9 = setup._build_e9_and_extract_metadata(
-            work, original, metadata, artifact, hex(location), spec,
-            raise_on_cmd_fail=True, require_qemu_compatible=False)
+    excluded = frozenset()
+    for attempt in range(4):
+        plan, spec, defines, providers = _instrument(
+            work, original, location, plan, inputs, slots, exclude_optional_returns=excluded)
+        returns = work / 'cwe805_rets.csv'
+        return_sites_sha256 = sha256(returns) if returns.exists() else None
+        # Recompile after pruning: both the guest and BRGM must bind the final
+        # hook set, including the actual contents behind a CSV matcher.
+        execution_id = _digest({
+            'gpe_version': 1, 'brgc_version': 1, 'selector_version': 1,
+            'run': run, 'site': site_identity, 'destination': destination,
+            'plan': _plan_fields(plan), 'observation': observation, 'providers': providers,
+            'instrumentation': asdict(spec), 'return_sites_sha256': return_sites_sha256,
+            'policy': policy, 'tools': tool_ids,
+        })
+        capture_binding = _capture_binding(plan, location, destination, observation,
+                                           providers, execution_id)
+        (work / 'br_general_plan.inc').write_text(
+            render_plan(_NEUTRAL, plan) + f'#define GPE_EXECUTION_SHA256 "{execution_id}"\n',
+            encoding='ascii')
+        runtime_manifest.write_bytes(encode_manifest(capture_binding, {}))
+        subprocess.run([tools['e9compile'], f'{_PLUGIN}.c', '-DGPE_SELECTABLE', '-DGPE_BRGC',
+                        f'-DTAOSC_DEST={destination:#x}', *defines], cwd=work, check=True,
+                       stdout=2)
+        try:
+            with redirect_stdout(sys.stderr):
+                e9 = setup._build_e9_and_extract_metadata(
+                    work, original, metadata, artifact, hex(location), spec,
+                    raise_on_cmd_fail=True, require_qemu_compatible=require_qemu_compatible)
+        except setup.QEMUIncompatibleE9ArtifactError as error:
+            if providers['allocator'] != 'main-libc-plt':
+                raise
+            required = {location} | {
+                int(address, 16) for address, hook in spec.entries
+                if hook.startswith(('cwe805_alloc_entry(', 'gpe_quarantine('))}
+            if required.intersection(error.trap_addrs):
+                raise
+            allocator = parse_allocator_trace(original.parent / 'trace')
+            pruned = setup.prune_cwe805_b0_optional_returns(
+                error, work, original, allocator, excluded)
+            if not pruned:
+                raise
+            if attempt == 3:
+                raise RuntimeError(f'failed to eliminate E9 B0 traps for {artifact.name}') from error
+            excluded = excluded | pruned
+            print(f'Pruning {len(pruned)} optional GPE PLT indirect return(s) '
+                  f'requiring E9 B0 traps ({len(excluded)} total)', file=sys.stderr)
+            continue
+        break
     if e9.num_traps:
         print(f'Warning: native GPE artifact contains {e9.num_traps} E9 B0 trap(s); '
               'their loader seccomp requirement is incompatible with current QEMU loaders. '
@@ -350,6 +382,7 @@ def _build(work: Path, original: Path, location: int, destination: int, site: Si
             'site': site_identity,
             'plan': _plan_fields(plan), 'observation': observation, 'providers': providers,
             'policy': policy, 'instrumentation': asdict(spec),
+            'return_sites_sha256': return_sites_sha256,
             'e9': {'tools': tool_ids,
                    'exclude_ranges': e9.exclude_ranges_str(), 'relocated_calls': e9.relocated_calls_str(),
                    'num_traps': e9.num_traps},
@@ -392,6 +425,11 @@ def build_generation(source: Path, run: Path, output: Path, *, observation_plan:
         if destination:
             decode_site(original, destination)
         site = decode_site(original, location)
+        weakness_path = source / 'weakness'
+        weakness = weakness_path.read_text(encoding='utf-8').strip() if weakness_path.exists() else None
+        from .binradar_verifier import CONCRETE_ORACLE
+        qasan = (inputs.lifetime or weakness in ('CWE-416', 'CWE-805')
+                 or (producer.get('execution') or {}).get('oracle') == CONCRETE_ORACLE)
         with tempfile.TemporaryDirectory(dir=output.parent, prefix=f'.{output.name}.') as tmp:
             work = Path(tmp)
             analysis, binding = _observations(work, observation_plan, producer, boundary, location)
@@ -400,16 +438,17 @@ def build_generation(source: Path, run: Path, output: Path, *, observation_plan:
             (work / 'stack-size').write_text(f'{plan.stack_size}\n')
             observations.emit_observation_plan(work, original, location, analysis, binding)
             manifest = _build(work, original, location, destination, site, plan, inputs,
-                              slots, binding, producer)
+                              slots, binding, producer, require_qemu_compatible=qasan)
             if (_run_binding(run)[0] != producer
                     or _source(source, producer['identity']) != (original, location)
                     or _destinations(source / 'destinations') != admitted):
                 raise ValueError('generation inputs changed during setup')
-            weakness_path = source / 'weakness'
-            if weakness_path.exists():
-                weakness = weakness_path.read_text(encoding='utf-8').strip()
-                if weakness in ('CWE-617', 'CWE-369', 'CWE-416', 'CWE-805', 'CWE-823'):
-                    manifest['weakness'] = weakness
+            if weakness in ('CWE-617', 'CWE-369', 'CWE-416', 'CWE-805', 'CWE-823'):
+                manifest['weakness'] = weakness
+            if qasan:
+                from .gpe_qasan import engine_binding
+                # Reuse the immutable original, not a binary copy per worker or case.
+                manifest['qasan_system'] = {'source': str(source), **engine_binding(producer)}
             generation_id = _digest(manifest)
             manifest['generation_id'] = generation_id
             serialized = json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + '\n'

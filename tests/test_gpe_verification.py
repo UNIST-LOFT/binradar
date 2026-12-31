@@ -230,6 +230,132 @@ def _publish(pub_dir: Path, fixture: dict, statement: str, *, origin: str = "no-
     return res_path
 
 
+@pytest.fixture
+def inert_publication(tmp_path):
+    """Authenticated publication/corpus with inert files; no compiler or target runs."""
+    from binradar import gpe_evaluation as evaluation, observation_plan
+    from binradar.general_patch import Plan
+
+    source = tmp_path / 'init'
+    (source / 'input/poc').mkdir(parents=True)
+    original = source / 'prog.orig'
+    original.write_bytes(b'inert original identity')
+    poc = source / 'input/poc/crash.bin'
+    poc.write_bytes(b'B')
+    (source / 'patch-location').write_text('0x1000\n')
+    (source / 'generate-concrete.env').write_text(
+        'BINARY="prog"\nTEST_CMD="@@"\nPOC_INPUT="input/poc/crash.bin"\nPATCH_LOC="0x1000"\n')
+    concrete_run = _make_concrete_run(tmp_path / 'producer', original, poc, 0x1000,
+                                    [('poc.bin', b'B', 'crash'), ('normal.bin', b'G', 'normal')])
+    # The winning action may be a child coordinator, not the root or LLM arm.
+    gen_dir = tmp_path / 'paired/arms/no-llm/runs/owner/destination-search/1/runs/child/generation'
+    gen_dir.mkdir(parents=True)
+    artifact = gen_dir / 'prog.brgpatched'
+    artifact.write_bytes(b'inert rewritten identity; never executable')
+    plan = Plan()
+    observation = observation_plan.zero_observation_binding()
+    providers = {'allocator': None, 'quarantine_bytes': 0}
+    binding = gpe._capture_binding(plan, 0x1000, 0, observation, providers, 'e' * 64)
+    runtime = gen_dir / 'gpe-runtime.brgm'
+    runtime.write_bytes(codec.encode_manifest(binding))
+    manifest = {
+        'schema_version': 1, 'gpe_version': 1, 'brgc_version': 1, 'selector_version': 1,
+        'artifact': artifact.name, 'runtime_manifest': runtime.name,
+        'files': {path.name: _sha(path.read_bytes()) for path in (artifact, runtime)},
+        'run': gpe._run_binding(concrete_run)[0], 'site': {'address': 0x1000},
+        'destination': 0, 'plan': json.loads(json.dumps(gpe._plan_fields(plan))),
+        'observation': observation, 'providers': providers, 'execution_sha256': 'e' * 64,
+        'brgc_binding': codec.encode_binding(binding).hex(),
+        'policy': evaluation.NATIVE_POLICY, 'verified': False,
+    }
+    manifest['generation_id'] = gpe._digest(manifest)
+    (gen_dir / 'generation.json').write_text(json.dumps(manifest))
+    generation = gpe.load_generation(gen_dir, concrete_run)
+    fixture = {'source': source, 'concrete_run': concrete_run, 'gen_dir': gen_dir,
+               'generation': generation}
+    arm = tmp_path / 'paired/arms/llm'
+    result = _publish(arm / 'search', fixture, 'if (rax == 66) goto error_handling;',
+                      origin='llm', as_subject_result=True)
+    saved = json.loads(result.read_bytes())
+    saved['candidate']['concrete_run'] = str(concrete_run)
+    result = arm / 'result.json'
+    result.write_text(json.dumps(saved))
+    return {**fixture, 'publication': result}
+
+
+def test_paired_llm_final_uses_full_shared_corpus_and_reaches_fresh_mutation(
+    inert_publication, tmp_path, monkeypatch
+):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from binradar import gpe_evaluation as evaluation
+
+    fixture = inert_publication
+
+    def execute(engine, case, candidate):
+        target = case.input_path.read_bytes() == b'B'
+        # Synthetic independent observations: candidate repairs PoC but breaks
+        # the normal corpus member. PoC-only verification would miss rejection.
+        outcome = evaluation.Outcome('signal', 11) if candidate.id == 0 or not target else evaluation.Outcome('normal', 0)
+        branch = int(candidate.id != 0 and target)
+        return SimpleNamespace(outcome=outcome, verdict='not_rejected', reason=None,
+                               recording=SimpleNamespace(branch_log=evaluation.BranchLog(candidate, (branch,), True)))
+
+    @contextmanager
+    def resident(generation, source, concrete_run, output, **kwargs):
+        # Model only a completed empty resident protocol, never native mutation
+        # generation. Authenticate the actual propagated producer as usual.
+        gpe.load_generation(generation.artifact.parent, concrete_run)
+        output.mkdir(parents=True)
+        server = ReplayServer(str(output), 'GPE/1', gpe_generation=generation)
+        server.execution_sha256 = 'e' * 64
+        server._mutation_ids = []
+        server.update_generation(state='ready', retained_mutations=0,
+                                 generation_stop='exhausted', remaining_plans=0)
+        server.start()
+        try:
+            yield SimpleNamespace(stop_reason='exhausted')
+        finally:
+            server.close()
+
+    monkeypatch.setattr(evaluation.Evaluator, '_execute_system', execute)
+    monkeypatch.setattr(verify.replay, 'resident', resident)
+    before = fixture['publication'].read_bytes()
+    record = verify.verify_published(fixture['publication'], tmp_path / 'final',
+                                     source=fixture['source'], concrete_engine='native', workers=1)
+    assert record['concrete']['counts']['total'] == 2
+    assert record['concrete']['counts']['normals'] == 1
+    assert record['concrete']['counts']['repairs'] == 1
+    assert record['concrete']['rejections'] == [
+        {'case_id': 'concrete:1', 'scope': 'normal', 'reason': 'introduced-crash'}]
+    assert record['verdict'] == 'rejected'
+    assert record['concrete']['coverage'] == 'complete'
+    assert record['mutation']['status'] == 'unavailable'
+    assert record['mutation']['reason'] == 'zero-retained-mutations'
+    assert record['coverage'] == 'partial'
+    assert fixture['publication'].read_bytes() == before
+
+
+@pytest.mark.parametrize('defect', ['missing', 'different-producer'])
+def test_paired_llm_recorded_corpus_cannot_silently_fall_back_to_poc(
+    inert_publication, tmp_path, defect
+):
+    fixture = inert_publication
+    saved = json.loads(fixture['publication'].read_bytes())
+    if defect == 'missing':
+        saved['candidate']['concrete_run'] = str(tmp_path / 'missing-producer')
+    else:
+        other = _make_concrete_run(tmp_path / 'other', fixture['source'] / 'prog.orig',
+                                   fixture['source'] / 'input/poc/crash.bin', 0x1000,
+                                   [('poc.bin', b'B', 'crash')])
+        saved['candidate']['concrete_run'] = str(other)
+    fixture['publication'].write_text(json.dumps(saved))
+    with pytest.raises((OSError, ValueError)):
+        verify.verify_published(fixture['publication'], tmp_path / 'final',
+                                source=fixture['source'], concrete_engine='native')
+    assert not (tmp_path / 'final').exists()
+
+
 def test_real_native_verification_passes_repaired_candidate_and_keeps_publication_unverified(
     native_fixture, tmp_path
 ):

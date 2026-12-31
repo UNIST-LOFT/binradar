@@ -513,7 +513,8 @@ class Campaign:
             mode = stage.removeprefix("gpe-")
             return command + ["gpe-run", mode, self.work, f"{self.gpe_dir}/{mode}"]
         if stage == GPE_VERIFY:
-            return command + ["gpe-verify", self.work, self.gpe_dir, self.verify_dir]
+            mode = "--paired" if self.paired else "--independent"
+            return command + ["gpe-verify", self.work, self.gpe_dir, self.verify_dir, mode]
         return command + ["post-patch", stage.removeprefix("post-patch-"), self.patch, self.plan]
 
     def _subject_remaining(self, subject: str) -> float | None:

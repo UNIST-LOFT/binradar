@@ -160,9 +160,7 @@ gpe-run mode workdir="workdir" output=(workdir + "-gpe/" + mode) *args:
     for name in args poc weakness patch-location destinations patch-format trace/qasan.log; do
         [[ -s "$work/$name" && ! -L "$work/$name" ]] || { echo "Incomplete taosc-init: $work/$name" >&2; exit 1; }
     done
-    if [[ ! -f "$work/generate-concrete.env" ]]; then
-        uv run --project {{quote(FUZZOLIC_ROOT)}} binradar-setup -w "$work" --generate-concrete
-    fi
+    uv run --project {{quote(FUZZOLIC_ROOT)}} python {{quote(BENCHMARK_PATH + "/scripts/gpe_campaign.py")}} setup "$work"
     project={{quote(FUZZOLIC_ROOT + "/utils/taosc-llm")}}
     subcmd=coordinate
     cmd_args=(--source "$work" --output "$out")
@@ -196,53 +194,7 @@ gpe-verify workdir="workdir" gpe_dir=(workdir + "-gpe") output=(gpe_dir + "/veri
     #!/usr/bin/env bash
     set -euo pipefail
     work=$1; gpe_dir=$2; out=$3; shift 3
-    exec uv run --project {{quote(FUZZOLIC_ROOT)}} python - "$work" "$gpe_dir" "$out" "$@" <<'PY'
-    import json, sys
-    from pathlib import Path
-    from binradar.gpe_verification import verify_published
-
-    work, gpe_dir, out = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve()
-    extra = sys.argv[4:]
-    engine = "native" if "--native" in extra else "qasan"
-    disable_mut = "--disable-binradar" in extra
-    arms = {}
-    candidates = [
-        ("no-llm", gpe_dir / "no-llm" / "result.json"),
-        ("llm", gpe_dir / "llm" / "result.json"),
-        ("no-llm", gpe_dir / "paired" / "arms" / "no-llm" / "result.json"),
-        ("llm", gpe_dir / "paired" / "arms" / "llm" / "result.json"),
-    ]
-    for arm_name, path in candidates:
-        if arm_name in arms or not path.is_file():
-            continue
-        data = json.loads(path.read_bytes())
-        if data.get("format") == "gpe-subject-result-v1" and data.get("status") == "evaluated" and data.get("reconciled") is True:
-            rec = verify_published(
-                path, out / arm_name, source=work,
-                concrete_engine=engine, disable_binradar=disable_mut, overwrite=True,
-            )
-            arms[arm_name] = {
-                "verdict": rec["verdict"], "verified": rec["verified"],
-                "coverage": rec["coverage"], "output": str((out / arm_name).resolve()),
-            }
-    if not arms:
-        sys.exit(f"No reconciled published GPE candidate found under {gpe_dir}")
-    verdicts = [a["verdict"] for a in arms.values()]
-    overall = "rejected" if "rejected" in verdicts else "not_rejected" if "not_rejected" in verdicts else "unavailable"
-    covs = [a["coverage"] for a in arms.values()]
-    cov = "unavailable" if all(c == "unavailable" for c in covs) else "complete" if all(c == "complete" for c in covs) else "partial"
-    summary = {
-        "format": "gpe-verification-summary-v1",
-        "verdict": overall,
-        "verified": overall in ("not_rejected", "rejected"),
-        "coverage": cov,
-        "output": str(out),
-        "arms": arms,
-    }
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
-    print(json.dumps(summary, sort_keys=True))
-    PY
+    exec uv run --project {{quote(FUZZOLIC_ROOT)}} python {{quote(BENCHMARK_PATH + "/scripts/gpe_campaign.py")}} verify "$work" "$gpe_dir" "$out" "$@"
 
 
 setup workdir="workdir":

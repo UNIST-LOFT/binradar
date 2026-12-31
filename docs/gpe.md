@@ -60,7 +60,8 @@ existing `max(N, 4096)` extent, independently of `stack(off,n)`; a root needing
 more than 4 KiB requires an explicit sufficient `--stack-size`. An imported
 observation plan does not automatically enlarge it. The [subject coordinator](coordinator.md)
 separately forwards its staged init stack extent and selects providers from the
-weakness; these defaults do not change this direct builder command.
+weakness, including PLT heap bounds **and projection** for fresh CWE-805
+generations; these defaults do not change this direct builder command.
 
 `--registers-only` requests only raw GPRs. All options in the GPE argument group
 require `--generate-gpe`; other setup modes reject them instead of ignoring
@@ -75,17 +76,30 @@ trees remain protected.
 
 The output contains `generation.json`, one `.brgpatched`, its exact E9 metadata
 and observation binding. `generation.json` records `e9.num_traps` from the
-built artifact. A nonzero count emits a warning: the artifact needs B0 loader
-seccomp support unavailable in the current QEMU engines. Native setup keeps
-its hooks; it does not silently prune them. Zero traps alone is **not** GPE
-QEMU/tracer admission. Historical manifests without this diagnostic field
-remain readable; absence is not a zero-trap certification.
+built artifact. Fresh QASAN-bound builds reject remaining B0 traps, whose loader
+seccomp support is unavailable in the current QEMU engines. With the PLT provider,
+setup may prune only exact trapped optional indirect returns and rebuild, for at
+most three pruning rounds. The patch site, allocator entries, direct allocator
+returns, supplied trace returns and active observation returns are never pruned.
+The final hooks, return-table contents, guest execution identity and BRGC runtime
+manifest are bound together. Native-only builds may retain traps with a warning;
+zero traps alone is **not** GPE QEMU/tracer admission. Historical manifests without
+this diagnostic field remain readable; absence is not a zero-trap certification.
 
 The generation ID binds original/run identity, site, plan, action, actual
 artifact, tools, provider scopes and execution policy. A recognized init `weakness`
 is saved as a fixed-template hint, not as a runtime family or permission to use
 an unplanned provider. The Python builder and loader expose the same JSON field types.
-Appending concrete cases does not change it. Changing a plan, action or provider
+Appending concrete cases does not change it. Fresh lifetime-enabled, `CWE-416`
+or `CWE-805` generations, and any generation whose producer records
+`execution.oracle=qasan-main-v2`, additionally record `qasan_system`: the immutable
+original source and QASAN engine/library digests from the producer (or locally
+resolved peers for historical producers). Producer engine hashes alone are not
+a QASAN oracle marker. Warming and synthesis use these peers for both neutral
+and candidate SYSTEM execution; missing/changed peers are unavailable, with no
+native fallback. This does not enlarge any provider's allocator scope.
+Historical generations without this field keep their native oracle; rebuild into
+a fresh directory for QASAN SYSTEM evidence. Changing a plan, action or provider
 requires a new build. Load once and compile selections against that frozen plan:
 
 ```python
@@ -133,8 +147,24 @@ and contradictory provider requests still need to be valid.
 These artifacts target **native Linux AMD64, one guest thread**. PLT monitoring
 is not process-wide interception; requested-byte lifetime tracking is not QASAN
 padding/quarantine parity. Neutral and active candidates use the same hooks and
-allocator policy. GPR-only plans need no allocator hooks, projection or guest
-memory probes. Provider reads occur only when demanded unless capture is enabled.
+allocator policy. Automatic routes cover proved main-image `malloc`, `calloc`,
+`realloc`, `free` PLT entries and their supported libc aliases, not calls made
+inside DSOs or aligned-allocation APIs. `free_alignment=1` tracks requested bytes;
+do not round to 16 without a provider that knows the actual backing extent.
+Quarantine is optional and off by default. Its byte budget is not evidence of
+QASAN-equivalent reuse timing or memory cost. Automatic CWE-805 projection and
+QASAN-bound SYSTEM execution do not add DSO-internal or aligned-allocation hooks,
+recover unobserved lifetimes, or make reused addresses retain a freed fact.
+Unsupported routes and provider losses remain explicit gaps, not native or
+trace-ring fallbacks.
+
+Before broader rollout, count original QASAN targets, provider-trackable targets,
+exact neutral reproductions, guard activations, post-action normal completions,
+normal-input activations/preservation, and exclusions (reuse, unobserved events,
+site misses and evidence gaps) separately. Controlled runtime and orchestration
+checks do not establish these cohort denominators or equal-budget performance.
+GPR-only plans need no allocator hooks, projection or guest memory probes.
+Provider reads occur only when demanded unless capture is enabled.
 
 No legacy `binradar.env` or BRCH manifest is produced. New generations include
 `gpe-runtime.brgm` and a BRGC execution binding. Historical native-only generations
@@ -179,9 +209,12 @@ does not, because a program may legitimately return that value.
 
 ### Native case evaluation
 
-The host API evaluates an explicit input against an explicit native exit/signal
-oracle; it is not a QASAN fault classifier, candidate search or repair verifier.
-A `pass` means agreement with that oracle only. For example:
+The host API evaluates an explicit input against an explicit oracle; it is not
+candidate search or independent repair verification. Native exit/signal oracles
+execute directly. `system_oracle(generation, Oracle(...))` selects the frozen
+QASAN normal-completion oracle for a QASAN-bound generation, as warming and
+synthesis do; both neutral and divergent executions then use QASAN. A `pass`
+means agreement with that oracle only. For an explicit native comparison:
 
 ```python
 from pathlib import Path

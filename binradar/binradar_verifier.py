@@ -1225,7 +1225,8 @@ class BinRadarQemuRunner:
     binary: str
     test_cmd: str
     patch_loc: str
-    # E9 metadata per artifact ("brpatched", "brcached"):
+    _MAPPED_SUFFIXES = (".brpatched", ".brcached", ".brgpatched")
+    # E9 metadata per artifact, keyed by the suffix without its dot:
     # (exclude_ranges, [relocated-call records]).  All prefixed values are
     # stored; the executed binary's path selects the proper one.
     e9_metadata: Dict[str, Tuple[str, List[str]]]
@@ -1298,12 +1299,10 @@ class BinRadarQemuRunner:
     def e9_metadata_for_binary(self, binary_path: str) -> Tuple[str, List[str]]:
         """(exclude_ranges, relocated-call records) of the artifact the
         given binary path belongs to.  Original binaries have no E9
-        metadata; .brpatched and .brcached each select their own prefixed
-        values."""
-        for artifact, suffix in (("brpatched", ".brpatched"),
-                                 ("brcached", ".brcached")):
+        metadata; each rewritten artifact selects its own values."""
+        for suffix in self._MAPPED_SUFFIXES:
             if binary_path.endswith(suffix):
-                return self.e9_metadata.get(artifact, ("", []))
+                return self.e9_metadata.get(suffix[1:], ("", []))
         return "", []
     
     def _observation_environment(self, binary: str, expected_binding: Optional[dict]) -> Dict[str, str]:
@@ -1489,7 +1488,7 @@ class BinRadarQemuRunner:
 
     def tracer_instruction_pairs(self, binary: str) -> str:
         """Prepare artifact-bound exact identities before constructing an environment."""
-        if not binary.endswith((".brpatched", ".brcached")):
+        if not binary.endswith(self._MAPPED_SUFFIXES):
             return ""
         return ",".join(f"{raw:x}:{original:x}" for raw, original in
                         sorted(self.load_instruction_map(binary).items(),
@@ -1502,7 +1501,7 @@ class BinRadarQemuRunner:
         Instruction maps already authenticate both ELF files; no new sidecar
         field or guessed patch-site/function address is needed.
         """
-        if not binary.endswith((".brpatched", ".brcached", ".patched")):
+        if not binary.endswith((*self._MAPPED_SUFFIXES, ".patched")):
             return ""
         # The Single observer passes a basename as guest argv[0], but binds
         # its private .patched/.brpatched copies by their worker paths.
@@ -1522,7 +1521,7 @@ class BinRadarQemuRunner:
                                 binary: Optional[str] = None) -> Tuple[int, str]:
         """Return exact canonical PC and proof source; never borrow call metadata."""
         binary = binary if binary is not None else self.patched_binary()
-        if not binary.endswith((".brpatched", ".brcached")):
+        if not binary.endswith(self._MAPPED_SUFFIXES):
             return fault_addr, "native"
         mapping = self.load_instruction_map(binary)
         if fault_addr < 0:

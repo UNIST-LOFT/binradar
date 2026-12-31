@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 from importlib import import_module
+import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -110,6 +113,8 @@ if stage == "gpe-run":
     sys.exit(0)
 
 if stage == "gpe-verify":
+    expected_mode = "--paired" if "paired" in entry else "--independent"
+    assert rest[3:] == [expected_mode], rest
     work, gpe_dir, out = rest[0], rest[1], rest[2]
     out_dir = (Path(subject) / out).resolve()
     arm_dir = out_dir / "no-llm"
@@ -282,3 +287,191 @@ def test_gpe_paired_campaign_and_collector_verification_projection(tmp_path, mon
     fields = monitor_mod._gpe_fields(snap.rows[0].gpe)
     assert fields["Verified"] is True
     assert fields["Verification"] == "rejected"
+
+
+@pytest.mark.parametrize("cohort", ["loftix", "arvo"])
+@pytest.mark.parametrize("paired", [False, True])
+def test_real_gpe_campaign_fresh_setup_is_serial_and_json_only(tmp_path, cohort, paired):
+    if shutil.which("just") is None:
+        pytest.skip("just is not installed")
+    bench = tmp_path / "bench"
+    subject = bench / "proj/bug"
+    work = subject / "init work"
+    work.mkdir(parents=True)
+    (bench / "exp.list").write_text("proj/bug\n")
+    (subject / "Justfile").write_text(
+        f'import "{ROOT / "benchmarks" / cohort / (cohort + ".justfile")}"\n')
+    evidence = {
+        "args": "prog @@\n", "poc": "input/poc/crash", "weakness": "CWE-617\n",
+        "patch-location": "0x401000\n", "destinations": "0x401010\n",
+        "patch-format": "ERM generic\n", "trace/qasan.log": "saved trace\n",
+        "prog.orig": "saved original", "input/poc/crash": "saved poc",
+    }
+    for name, value in evidence.items():
+        path = work / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value)
+    config = ('BINARY="prog"\nTEST_CMD="@@"\nPOC_INPUT="input/poc/crash"\n'
+              'POC_DIR="input/poc"\n')
+    (subject / "config.env").write_text(config)
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    calls = tmp_path / "setup-calls"
+    entered = tmp_path / "entered"
+    entered.mkdir()
+    uv = tools / "uv"
+    uv.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "assert args[:2] == ['run', '--project'], args\n"
+        "if args[3] == 'python':\n"
+        "    if args[5] == 'setup':\n"
+        "        (Path(os.environ['SETUP_ENTERED']) / str(os.getpid())).touch()\n"
+        "    os.execv(sys.executable, [sys.executable, *args[4:]])\n"
+        "assert args[3] == 'taosc-llm-gpe', args\n"
+        "source = Path(args[args.index('--source') + 1])\n"
+        "settings = (source / 'generate-concrete.env').read_text()\n"
+        "assert 'BINRADAR_GENERATE_CONCRETE=\"1\"' in settings, settings\n"
+        "assert 'BINRADAR_CONCRETE_INPUT_SCHEDULE=\"fifo\"' in settings, settings\n"
+        "arm = {'format': 'gpe-subject-result-v1', 'status': 'no_candidate',\n"
+        "       'reconciled': True, 'verified': False}\n"
+        "result = ({'format': 'gpe-paired-result-v1', 'verified': False,\n"
+        "           'matched': True, 'arms': {'no-llm': arm, 'llm': arm}}\n"
+        "          if args[4] == 'coordinate-paired' else arm)\n"
+        "print(json.dumps(result))\n"
+    )
+    uv.chmod(0o755)
+    setup = tools / "binradar-setup"
+    setup.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "from binradar.binradar_setup import _generate_concrete\n"
+        "with open(os.environ['SETUP_CALLS'], 'a') as log: log.write('setup\\n')\n"
+        "_generate_concrete(Path.cwd(), Path(sys.argv[sys.argv.index('-w') + 1]))\n"
+    )
+    setup.chmod(0o755)
+    env = {
+        **os.environ, "PATH": f"{tools}:{os.environ['PATH']}",
+        "PYTHONPATH": os.pathsep.join((str(ROOT), str(ROOT / "utils/taosc-llm/src"))),
+        "BINARY": "prog", "POC_INPUT": "input/poc/crash", "POC_DIR": "input/poc",
+        "GUIX_SPEC": "fixture", "TEST_CMD": "@@", "SETUP_CALLS": str(calls),
+        "SETUP_ENTERED": str(entered),
+    }
+    command = [sys.executable, str(ROOT / "benchmarks/scripts/experiment.py"), "run",
+               "init work", "--workflow", "gpe", "--from-stage", "gpe-synthesis",
+               "--no-gpe-verify", "--jobs", "2", "--llm-jobs", "1"]
+    if paired:
+        command.append("--paired")
+    # The real recipes must block even before checking for the handoff. This
+    # makes the race deterministic without delaying or executing a native tool.
+    with (subject / ".init work.gpe-setup.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        process = subprocess.Popen(command, cwd=bench, env=env, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 10
+            expected = 1 if paired else 2
+            while len(list(entered.iterdir())) < expected and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert len(list(entered.iterdir())) == expected
+            assert not calls.exists(), "setup ran outside the shared lock"
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            stdout, stderr = process.communicate(timeout=15)
+            assert process.returncode == 0, (stdout, stderr)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate(timeout=5)
+    assert calls.read_text().splitlines() == ["setup"]
+    campaign = (bench / "logs/experiment-taosc-llm/latest").resolve()
+    state = json.loads((campaign / "state.json").read_text())
+    stages = ["gpe-paired"] if paired else ["gpe-no-llm", "gpe-llm"]
+    for stage in stages:
+        assert state["subjects"]["proj/bug"][stage]["status"] == "ok"
+    # The setup implementation really emits stdout, but it must not enter the
+    # coordinator JSON stream consumed by the campaign scheduler.
+    diagnostics = "\n".join((campaign / stage / "proj_bug.err").read_text() for stage in stages)
+    assert "original execution environment saved to" in diagnostics
+    settings_before = (work / "generate-concrete.env").read_bytes()
+    resumed = subprocess.run(command, cwd=bench, env=env, capture_output=True, text=True, timeout=15)
+    assert resumed.returncode == 0, resumed.stderr
+    assert calls.read_text().splitlines() == ["setup"]
+    assert (work / "generate-concrete.env").read_bytes() == settings_before
+    for name, value in evidence.items():
+        assert (work / name).read_text() == value
+
+
+def test_gpe_setup_failure_keeps_diagnostics_off_authoritative_stdout(tmp_path):
+    work = tmp_path / 'init'
+    work.mkdir()
+    tools = tmp_path / 'tools'
+    tools.mkdir()
+    setup = tools / 'binradar-setup'
+    setup.write_text(f'#!{sys.executable}\nimport sys\n'
+                     'print("setup diagnostic")\n'
+                     'print("setup failed", file=sys.stderr)\n'
+                     'sys.exit(7)\n')
+    setup.chmod(0o755)
+    result = subprocess.run(
+        [sys.executable, str(ROOT / 'benchmarks/scripts/gpe_campaign.py'), 'setup', str(work)],
+        env={**os.environ, 'PATH': f'{tools}:{os.environ["PATH"]}'},
+        capture_output=True, text=True, timeout=5,
+    )
+    assert result.returncode != 0
+    assert result.stdout == ''
+    assert 'setup diagnostic' in result.stderr and 'setup failed' in result.stderr
+    assert not (work / 'generate-concrete.env').exists()
+
+
+@pytest.mark.parametrize("mode", ["independent", "paired"])
+def test_gpe_verification_selects_requested_layout_without_touching_evidence(tmp_path, monkeypatch, mode):
+    monkeypatch.syspath_prepend(str(ROOT / "benchmarks/scripts"))
+    helper = import_module("gpe_campaign")
+    verifier = import_module("binradar.gpe_verification")
+    gpe_dir = tmp_path / "gpe"
+    snapshots = {}
+    for layout in ("independent", "paired"):
+        for name in ("no-llm", "llm"):
+            path = gpe_dir / name / "result.json" if layout == "independent" else gpe_dir / "paired/arms" / name / "result.json"
+            path.parent.mkdir(parents=True)
+            data = json.dumps({"format": "gpe-subject-result-v1", "status": "evaluated",
+                               "reconciled": True, "verified": False, "layout": layout}).encode()
+            path.write_bytes(data)
+            snapshots[path] = data
+    calls = []
+
+    def verify(path, output, **kwargs):
+        calls.append((path, kwargs))
+        return {"verdict": "not_rejected", "verified": True, "coverage": "complete"}
+
+    monkeypatch.setattr(verifier, "verify_published", verify)
+    result = helper._verify(tmp_path / "init", gpe_dir, tmp_path / "verify", mode=mode,
+                            native=False, disable_binradar=False)
+    assert result["mode"] == mode
+    expected = [gpe_dir / name / "result.json" if mode == "independent"
+                else gpe_dir / "paired/arms" / name / "result.json" for name in ("no-llm", "llm")]
+    assert [path for path, _ in calls] == expected
+    assert all(options["concrete_engine"] == "qasan" and options["disable_binradar"] is False
+               for _, options in calls)
+    with pytest.raises(ValueError, match="Both independent and paired"):
+        helper._verify(tmp_path / "init", gpe_dir, tmp_path / "ambiguous", mode=None,
+                       native=False, disable_binradar=False)
+    assert not (tmp_path / "ambiguous").exists()
+    assert all(path.read_bytes() == data for path, data in snapshots.items())
+
+
+@pytest.mark.parametrize("mode", ["independent", "paired"])
+def test_gpe_verification_does_not_fall_back_to_other_layout(tmp_path, monkeypatch, mode):
+    monkeypatch.syspath_prepend(str(ROOT / "benchmarks/scripts"))
+    helper = import_module("gpe_campaign")
+    other = tmp_path / "gpe" / ("paired/arms/no-llm" if mode == "independent" else "no-llm")
+    other.mkdir(parents=True)
+    (other / "result.json").write_text(json.dumps({"format": "gpe-subject-result-v1",
+                                                  "status": "evaluated", "reconciled": True}))
+    with pytest.raises(ValueError, match="No reconciled published GPE candidate"):
+        helper._verify(tmp_path / "init", tmp_path / "gpe", tmp_path / "verify", mode=mode,
+                       native=False, disable_binradar=False)
+    assert not (tmp_path / "verify").exists()

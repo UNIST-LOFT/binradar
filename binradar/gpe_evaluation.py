@@ -71,6 +71,8 @@ class Oracle:
             valid = integer and 0 <= self.value <= 255
         elif self.kind == 'signal':
             valid = integer and 0 < self.value < 128
+        elif self.kind == 'qasan-normal':
+            valid = self.value is None and self.reference == 'qasan-main-v2'
         else:
             valid = self.kind in ('resident-normal', 'resident-target-crash',
                                   'resident-other-crash') and self.value is None
@@ -80,6 +82,13 @@ class Oracle:
     @property
     def identity(self) -> str:
         return _identity([self.version, self.kind, self.value, self.reference])
+
+
+def system_oracle(generation, native_oracle: Oracle) -> Oracle:
+    """A SYSTEM case keeps the same engine for neutral and every divergent run."""
+    if 'qasan_system' in generation.manifest:
+        return Oracle('qasan-normal', None, 'qasan-main-v2')
+    return native_oracle
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,6 +310,7 @@ class Evaluator:
             raise ValueError('invalid frozen invocation')
         self._policy = manifest['policy']
         self._residents = {}
+        self._qasan = None
         self.context = _identity([SEMANTICS, generation.generation_id, self.artifact_sha256,
                                   codec.encode_binding(self.binding).hex(),
                                   codec.encode_plan(generation.plan).hex(), self._policy,
@@ -343,8 +353,10 @@ class Evaluator:
         """Bind a case; a trusted committed reader may supply its admitted digest."""
         self._limits(timeout, memory_mb)
         timeout = float(timeout)
-        if oracle.kind not in ('normal', 'signal'):
-            raise ValueError('SYSTEM cases require a native outcome oracle')
+        if oracle.kind not in ('normal', 'signal', 'qasan-normal'):
+            raise ValueError('SYSTEM cases require a native or QASAN outcome oracle')
+        if oracle.kind == 'qasan-normal' and 'qasan_system' not in self.generation.manifest:
+            raise ValueError('QASAN SYSTEM execution requires a bound generation')
         path = Path(input_path).resolve(strict=True)
         if admitted_sha256 is not None and (not isinstance(admitted_sha256, str)
                 or re.fullmatch(r'[0-9a-f]{64}', admitted_sha256) is None):
@@ -605,6 +617,8 @@ class Evaluator:
                         output.write(chunk)
                 if digest.hexdigest() != case.input_sha256:
                     return Evaluation('unavailable', 'unavailable', 'input-changed-after-admission')
+                if case.oracle.kind == 'qasan-normal':
+                    return self._execute_qasan(case, candidate, work, staged)
                 command = [str(self.artifact), *(arg.replace('@@', input_name) for arg in self._invocation)]
                 env = native_environment()
                 env.update(HOME=str(work), TMPDIR=str(work), LC_ALL='C',
@@ -668,6 +682,39 @@ class Evaluator:
                                       result.representative, result.first_divergence, record)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             return Evaluation('unavailable', 'unavailable', f'native-execution-unavailable: {exc}')
+
+    def _execute_qasan(self, case, candidate, work, staged):
+        from .gpe_qasan import GpeQasan
+        try:
+            if self._qasan is None:
+                source = Path(self.generation.manifest['qasan_system']['source'])
+                self._qasan = GpeQasan(self.generation, source, self.artifact)
+            with tempfile.TemporaryFile(dir=work) as capture:
+                probe, text, gap = self._qasan.probe(
+                    staged, work, case.timeout, case.memory_mb, selection=candidate,
+                    capture=capture, deadline=self.execution_deadline)
+                capture.seek(0)
+                raw = capture.read()
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            return Evaluation('unavailable', 'unavailable', f'qasan-execution-unavailable: {exc}')
+        completed = gap is None
+        outcome = None
+        if completed:
+            outcome = (Outcome('qasan-normal') if probe.exit_info == 'ok' else
+                       Outcome('qasan-crash', probe.concrete_fault_addr))
+        try:
+            log = read_branches(text, candidate, complete=completed,
+                                zero_hits=completed and not text and probe.patch_hit_cnt == 0)
+            if completed and len(log.branches) != probe.patch_hit_cnt:
+                gap = 'qasan-branch-count-mismatch'
+                log = BranchLog(candidate, log.branches, False)
+        except BranchChannelError as exc:
+            log, gap = exc.log, str(exc)
+        record = self.recording(case, candidate, capture=raw, branch_log=log,
+                                completed=completed, outcome=outcome, gap=gap)
+        result = self.compare(case, candidate, record)
+        reason = (gap or result.reason) if result.verdict == 'unavailable' else result.reason
+        return replace(result, source='executed', reason=reason, outcome=outcome, recording=record)
 
     def evaluate_functions(self, cases: list[Case], candidate: Selection) -> list[Evaluation]:
         """Replay a candidate in bounded batches, returning results in caller order."""
