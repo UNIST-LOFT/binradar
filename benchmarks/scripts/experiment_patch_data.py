@@ -13,6 +13,17 @@ SELECT = 'binradar-select-patch'
 SINGLE = 'post-patch-single'
 REUSED_SINGLE = 'reused-single'
 PAIRED = 'post-patch-paired'
+GPE_NO_LLM = 'gpe-no-llm'
+GPE_LLM = 'gpe-llm'
+GPE_PAIRED = 'gpe-paired'
+GPE_VERIFY = 'gpe-verify'
+GPE_STAGES = (GPE_NO_LLM, GPE_LLM, GPE_PAIRED, GPE_VERIFY)
+_SAVED_GPE_FORMATS = {
+    'gpe-final.json': 'gpe-verification-v1',
+    'paired-result.json': 'gpe-paired-result-v1',
+    'result.json': 'gpe-subject-result-v1',
+    'candidate.json': 'gpe-synthesis-publication-v1',
+}
 
 
 @cache
@@ -67,6 +78,26 @@ def _report(subject: str, root: Path, files: _Files, cases: bool) -> dict:
     files.add(root / 'run.json')
     files.update(row.pop('dependencies'))
     return row
+
+
+def read_saved_gpe(root: Path, filename: str) -> dict:
+    """Project an explicitly opened saved result, without runtime or artifact reads."""
+    try:
+        saved = _collector()._read_json(root / filename)
+        expected = _SAVED_GPE_FORMATS.get(filename)
+        if expected is None or saved.get('format') != expected:
+            raise ValueError(f'Expected {expected}: {root / filename}')
+        # Deliberately bypass collect_report's legacy run.json dispatch: an
+        # unrelated runner file must never trigger artifact authentication here.
+        projector = importlib.import_module('taosc_llm.collection_gpe')
+        row = projector.project_gpe(saved)
+        return {**row, 'mode': 'gpe', 'collection_error': None, 'saved_file': str(root / filename)}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError) as exc:
+        return {'mode': 'gpe', 'collection_error': f'{type(exc).__name__}: {exc}',
+                'lifecycle': 'unavailable', 'synthesis_status': 'unavailable',
+                'saved_file': str(root / filename), 'verified': False,
+                'verification_status': 'not_run', 'binradar_verification': 'not_run',
+                'final_observed': False}
 
 
 def _prior_single(campaign: Path, subject: str, files: _Files) -> tuple[str, dict]:
@@ -279,6 +310,28 @@ def read_stage(campaign: Path, subject: str, stage: str, detail_mode: str, *,
             if selector.is_file():
                 row['selector_run'] = campaign.name
             result = {'arms': {'single': row}}
+        elif stage in GPE_STAGES:
+            stdout, _ = _log_paths(campaign, subject, stage)
+            files.add(stdout)
+            saved = _read(stdout, files)
+            projector = importlib.import_module('taosc_llm.collection_gpe')
+            if stage == GPE_VERIFY:
+                out = files.directory(saved, 'output')
+                arms = {}
+                for name, info in (saved.get('arms') or {}).items():
+                    arm_dir = files.directory(info, 'output')
+                    arms[name] = read_saved_gpe(arm_dir, 'gpe-final.json')
+                    files.add(arm_dir / 'gpe-final.json')
+                result = {'arms': arms, 'verification_summary': saved}
+            elif stage == GPE_PAIRED:
+                projected = projector.project_gpe(saved)
+                result = {'arms': {'gpe': {**projected, 'mode': 'gpe', 'collection_error': None,
+                                           'saved_file': str(stdout)}},
+                          'matched': bool(projected.get('matched'))}
+            else:
+                projected = projector.project_gpe(saved)
+                result = {'arms': {stage: {**projected, 'mode': 'gpe', 'collection_error': None,
+                                           'saved_file': str(stdout)}}}
         else:
             stdout, _ = _log_paths(campaign, subject, stage)
             files.add(stdout)

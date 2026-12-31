@@ -81,12 +81,32 @@
     return rows;
   }
 
+  function gpeOverview(table) {
+    return [['Subject', ...Array.from(table.tHead.rows[0].cells).slice(1).map(text), 'Run', 'Workdir'],
+      ...Array.from(table.tBodies[0].rows, row => [text(row.querySelector('th a')),
+        ...Array.from(row.cells).slice(1).map(text), row.dataset.run, row.dataset.workdir])];
+  }
+
+  function mergeRows(left, right) {
+    if (!left.length) return right;
+    const columns = [...new Set([...left[0], ...right[0]])];
+    return [columns, ...[left, right].flatMap(rows => rows.slice(1).map(row =>
+      columns.map(column => row[rows[0].indexOf(column)] ?? '')))];
+  }
+
   function snapshot({subject, mode, domain, run, workdir}) {
-    const table = results.querySelector('table');
+    const table = results.querySelector('table:not([data-gpe])');
+    const gpe = results.querySelector('table[data-gpe="overview"]');
+    const gpeCard = results.querySelector('article[data-gpe]');
     let rows;
     if (mode) {
       if (!table) return [];
       rows = Array.from(table.rows).filter(row => !row.querySelector('.empty')).map(row => Array.from(row.cells, text));
+    } else if (gpeCard) {
+      rows = [['Field', 'GPE saved metadata'], ...Array.from(gpeCard.querySelectorAll('[data-field]'),
+        el => [el.dataset.field, text(el)])];
+    } else if (!subject && gpe) {
+      rows = mergeRows(table ? overview(table) : [], gpeOverview(gpe));
     } else {
       rows = subject ? comparison(table) : overview(table);
     }

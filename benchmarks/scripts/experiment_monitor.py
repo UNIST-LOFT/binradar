@@ -18,7 +18,7 @@ _ACTIVE_CAMPAIGN = frozenset({"running", "draining", "interrupting"})
 _CAMPAIGN_TERMINAL = frozenset({"completed", "failed", "interrupted"})
 _TERMINAL_PHASES = frozenset({"finished", "failed", "interrupted", "timed-out"})
 _STATUS_ORDER = ("running", "queued", "blocked", "ok", "failed", "skipped", "cancelled", "missing", "unknown")
-_ARMS = frozenset({"post-patch-no-llm", "post-patch-llm"})
+_ARMS = frozenset({"post-patch-no-llm", "post-patch-llm", "gpe-no-llm", "gpe-llm"})
 _LABELS = {
     "taosc-init": "INIT",
     "br-gen-con": "GEN",
@@ -28,6 +28,10 @@ _LABELS = {
     "post-patch-no-llm": "NO-LLM",
     "post-patch-llm": "LLM",
     "post-patch-paired": "PAIRED",
+    "gpe-no-llm": "GPE-NL",
+    "gpe-llm": "GPE-LLM",
+    "gpe-paired": "GPE-PR",
+    "gpe-verify": "VERIFY",
 }
 
 
@@ -77,15 +81,19 @@ def _progress(cell: dict[str, Any], stage: str) -> str | None:
         return None
     phase = progress.get("phase")
     status = progress.get("status")
-    if not isinstance(phase, str) or not isinstance(status, str):
+    if not isinstance(phase, str):
         return None
-    if status in _TERMINAL_PHASES or phase in _TERMINAL_PHASES:
+    if isinstance(status, str) and (status in _TERMINAL_PHASES or phase in _TERMINAL_PHASES):
         return None
-    if phase in {"wait_llm", "llm", "no_llm"}:
+    if phase.lower() in {"done", *_TERMINAL_PHASES}:
+        return None
+    if phase.lower() in {"wait_llm", "llm", "no_llm", "prepare", "warm", "reconcile"}:
         return phase.upper()
+    if not isinstance(status, str):
+        return None
     mode, sep, operation = phase.partition(":")
     if sep and mode and operation:
-        if stage == "post-patch-paired" and mode in {"no-llm", "llm"}:
+        if stage in ("post-patch-paired", "gpe-paired") and mode in {"no-llm", "llm"}:
             return f"{mode.upper()}:{operation.upper()}"
         return operation.upper()
     return None
@@ -177,6 +185,7 @@ class _Row(NamedTuple):
     active: bool
     fallback: str | None
     elapsed: int | None
+    gpe: dict[str, Any] | None = None  # Saved metadata, never a scheduler verdict.
 
 
 class _Snapshot(NamedTuple):
@@ -192,7 +201,7 @@ class _Snapshot(NamedTuple):
 
     @property
     def pending(self) -> int:
-        return len(self.rows) - self.completed - self.failed - self.cancelled
+        return sum(row.gpe is None for row in self.rows) - self.completed - self.failed - self.cancelled
 
 
 def _snapshot(campaign: Path, manifest: dict[str, Any], state: dict[str, Any],
@@ -260,7 +269,7 @@ def _snapshot(campaign: Path, manifest: dict[str, Any], state: dict[str, Any],
                 ):
                     # Downstream-only reruns record the decision on the skipped arm, not SELECT.
                     selection = "single"
-            verdict = cell.get("verification") if stage == "post-patch-single" and status == "ok" else None
+            verdict = cell.get("verification") if stage in ("post-patch-single", "gpe-verify") and status == "ok" else None
             if verdict not in ("not_rejected", "rejected", "unavailable"):
                 verdict = None
             rendered.append(_Cell(status, phase, elapsed, fallback, selection, verdict))
@@ -315,7 +324,51 @@ def _fit(text: str, width: int) -> str:
     return text + " " * (width - used)
 
 
+def _gpe_fields(saved: dict[str, Any]) -> dict[str, Any]:
+    """Display saved synthesis or independent verification metadata accurately."""
+    is_final = saved.get('format') == 'gpe-verification-v1'
+    return {
+        'Saved file': saved.get('saved_file'), 'Saved status': saved.get('synthesis_status'),
+        'Workflow': saved.get('workflow'),
+        'Publication': saved.get('publication_status'), 'Candidate role': saved.get('candidate_role'),
+        'Candidate': saved.get('candidate_id'), 'Statement': saved.get('candidate_statement'),
+        'Origin': saved.get('candidate_origin'), 'Origins': saved.get('candidate_origins'),
+        'Checkpoint candidate': saved.get('checkpoint_candidate_id'),
+        'Checkpoint statement': saved.get('checkpoint_statement'),
+        'Checkpoint epoch': saved.get('checkpoint_epoch_id'),
+        'Checkpoint origin': saved.get('checkpoint_candidate_origin'),
+        'Artifact path (metadata only)': saved.get('artifact_path'),
+        'Artifact SHA-256 (metadata only)': saved.get('artifact_sha256'),
+        'Generation': saved.get('generation_id'), 'Context': saved.get('context'),
+        'Epoch': saved.get('epoch_id'), 'Final epoch': saved.get('final_epoch'),
+        'Last completed epoch': saved.get('last_completed_epoch'), 'Scope digest': saved.get('scope_digest'),
+        'Descriptor': saved.get('descriptor'), 'Coverage': saved.get('coverage'),
+        'Matched': saved.get('matched'),
+        'Reconciled': saved.get('reconciled'), 'Closure': saved.get('closure'),
+        'GPE summary': saved.get('gpe_summary'),
+        'Checkpoint summary': saved.get('gpe_checkpoint_summary'),
+        'Concrete engine': saved.get('concrete_engine'), 'Concrete status': saved.get('concrete_status'),
+        'Concrete counts': saved.get('concrete_counts'), 'Mutation counts': saved.get('mutation_counts'),
+        'Held-out': saved.get('held_out'),
+        'Budget': saved.get('budget'),
+        'Cleanup gaps': saved.get('cleanup_gaps'), 'Elapsed seconds': saved.get('elapsed_seconds'),
+        'Stop reason': saved.get('termination'), 'Run error': saved.get('run_error'),
+        'Verified': bool(saved.get('verified', False)) if is_final else False,
+        'Verification': saved.get('verification_status', 'not_run') if is_final else 'not_run',
+        'BinRadar': saved.get('binradar_verification', 'not_run') if is_final else 'not_run',
+        'Collection error': saved.get('collection_error'),
+    }
+
+
+def _saved_value(value: Any) -> str:
+    if isinstance(value, str):
+        return value if value.isprintable() else value.encode('unicode_escape').decode('ascii')
+    return json.dumps(value, sort_keys=True) if isinstance(value, (dict, list, bool)) else str(value)
+
+
 def _columns(stages: tuple[str, ...], width: int) -> tuple[list[str], int, int]:
+    if not stages:
+        return [], width, 0
     cell = min(10, max(5, (width - 28) // len(stages) - 1))
     name = width - len(stages) * (cell + 1)
     labels = [_LABELS.get(stage, stage) for stage in stages]
@@ -327,7 +380,16 @@ def _columns(stages: tuple[str, ...], width: int) -> tuple[list[str], int, int]:
 
 def _text(frame: _Snapshot, width: int = 0) -> str:
     rows = frame.rows
-    total = len(rows)
+    total = sum(row.gpe is None for row in rows)
+    if not frame.stages and rows and all(row.gpe is not None for row in rows):
+        lines = [f'Saved directory: {frame.campaign}',
+                 'Saved GPE synthesis · unverified · not_run · not FINAL',
+                 'Diagnostic metadata only; no scheduler lifecycle or success inferred.']
+        for row in rows:
+            lines.append(f'GPE: {row.subject}')
+            lines.extend(f'  {key}: {_saved_value(value)}' for key, value in _gpe_fields(row.gpe).items()
+                         if value is not None)
+        return '\n'.join(lines)
     lines = [
         f"Campaign: {frame.campaign}",
         f"Status: {frame.status} | Elapsed: {frame.elapsed}",
@@ -383,11 +445,39 @@ class Monitor:
 
     def __init__(self, campaign: Path, stages: tuple[str, ...]):
         self.campaign = campaign
-        self.manifest = _read_json(campaign / "manifest.json")
-        self.stages = tuple(self.manifest.get("stages") or stages)
+        self.saved_file = None
+        self._saved_cache: tuple[tuple[int, int] | None, dict[str, Any]] | None = None
+        if not (campaign / 'manifest.json').exists():
+            self.saved_file = next(
+                (name for name in ('gpe-final.json', 'paired-result.json', 'result.json', 'candidate.json')
+                 if (campaign / name).exists()),
+                None,
+            )
+        if self.saved_file:
+            self.manifest = {'subjects': [campaign.name], 'stages': [], 'workdir': str(campaign)}
+            self.stages = ()
+        else:
+            self.manifest = _read_json(campaign / "manifest.json")
+            self.stages = tuple(self.manifest.get("stages") or stages)
         self.fallbacks: dict[str, str | None] = {}
 
     def snapshot(self, subjects: list[str] | None = None) -> _Snapshot:
+        if self.saved_file:
+            target = self.campaign / self.saved_file
+            try:
+                st = target.stat()
+                version: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                version = None
+            if self._saved_cache is not None and version is not None and self._saved_cache[0] == version:
+                saved = self._saved_cache[1]
+            else:
+                from experiment_patch_data import read_saved_gpe
+                saved = read_saved_gpe(self.campaign, self.saved_file)
+                self._saved_cache = (version, saved)
+            row = _Row(self.campaign.name, [], [], False, None, None, saved)
+            # A saved coordinator status is not a scheduler job or campaign exit.
+            return _Snapshot(self.campaign, (), [row], 'SAVED GPE', 'unknown', True, 0, 0, 0)
         state = _read_json(self.campaign / "state.json")
         manifest = self.manifest if subjects is None else {**self.manifest, 'subjects': subjects}
         return _snapshot(self.campaign, manifest, state, self.stages, self.fallbacks)
@@ -427,6 +517,8 @@ def log(subject: str, stage: str, run: str, stages: tuple[str, ...]) -> int:
         campaign = _campaign(run)
         monitor = Monitor(campaign, stages)
         manifest, stages = monitor.manifest, monitor.stages
+        if monitor.saved_file:
+            raise _MonitorError('Saved GPE metadata has no campaign stage logs; use status, watch or web.')
         subjects: list[str] = manifest.get("subjects") or []
         if subject not in subjects:
             normalized = str(Path(subject))

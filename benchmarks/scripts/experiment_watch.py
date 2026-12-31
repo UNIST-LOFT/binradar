@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 
-from experiment_monitor import _LABELS, _Row, _Snapshot, _columns, _fit
+from experiment_monitor import _LABELS, _Row, _Snapshot, _columns, _fit, _text
 
 
 _FILTERS = {"a": "All", "r": "Running", "f": "Failed", "b": "K0 fallback"}
@@ -107,7 +107,7 @@ def _draw(screen: curses.window, frame: _Snapshot, view: _View, colors: dict[str
         screen.addstr(y, 0, _fit(text, width).rstrip(), attr)
 
     root = frame.campaign
-    scope = root.parent.parent.parent.name.upper()
+    scope = 'SAVED GPE' if any(r.gpe is not None for r in frame.rows) else root.parent.parent.parent.name.upper()
     if scope == "BENCHMARKS":
         scope = "COMBINED"
     paused = "PAUSED  " if view.paused else ""
@@ -216,6 +216,9 @@ def interactive(snapshot: Callable[[], _Snapshot]) -> int:
     """Restore the shell before reporting completion or propagating errors."""
     final = curses.wrapper(_watch, snapshot)
     if final is not None:
-        print(f"{final.status} | completed {final.completed}/{len(final.rows)} | failed {final.failed}"
-              f" | cancelled {final.cancelled} | {final.campaign.name}")
+        if any(row.gpe is not None for row in final.rows):
+            print(_text(final))
+        else:
+            print(f"{final.status} | completed {final.completed}/{len(final.rows)} | failed {final.failed}"
+                  f" | cancelled {final.cancelled} | {final.campaign.name}")
     return 0

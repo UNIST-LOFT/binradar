@@ -218,7 +218,14 @@ denominator. It is not a pass rate. **Target removed** (including transitions
 to other crashes) and **Target → normal** exclude unobserved/unknown outcomes
 from the denominator (`target_baselines - target_unobserved`). Branch match measures comparable
 normal-control vectors only. These observations are not FINAL verification.
-Progress, `experiment-watch` and `experiment-status` do not load candidate reports.
+Progress, `experiment-watch` and `experiment-status` do not load candidate reports for campaigns.
+To inspect **already saved GPE metadata**, pass the directory containing `result.json`
+(or standalone publication `candidate.json`) as the existing `RUN` argument to
+`experiment-status`, `experiment-watch` or `experiment-web`. These explicit saved
+views show coordinator status, candidate/checkpoint, scope and coverage separately
+from Single/ERM results. They are always **unverified / not_run / not FINAL**;
+saved metadata never changes a campaign's scheduler status. No stages, execution,
+verification or default cutover are enabled. See [saved-result collection](docs/coordinator.md#read-saved-results-without-execution).
 
 For smaller batches, existing artifacts or a shared live corpus, use the stages
 separately instead. Start at the first unfinished stage; do not replace a concrete

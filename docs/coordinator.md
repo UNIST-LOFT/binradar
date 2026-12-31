@@ -183,3 +183,53 @@ to the exact evaluated `.brgpatched` and descriptor; nothing is rebuilt. Every
 publication has `verified=false`, with independent verification `not_run`.
 Normal preservation beyond the admitted controls, provider coverage, campaign
 comparisons, held-out functional checks and [FINAL](verdicts.md) remain separate.
+
+### Read saved results, paired execution, and independent verification
+
+Run matched no-LLM and slot-gated LLM arms on one sealed final epoch and shared
+resident parent (with separate private candidate caches) via:
+
+```sh
+uv run --project utils/taosc-llm taosc-llm-gpe coordinate-paired \
+  --source "$INIT" --output "$PAIRED_RESULT" --provider-env "$PROVIDER_ENV" \
+  --llm-slots 3
+```
+
+Independently verify a reconciled published selection without rebuilding
+`.brgpatched` or reusing synthesis caches:
+
+```sh
+uv run binradar-verify-gpe --publication "$SUBJECT_RESULT" \
+  --source "$INIT" --output "$VERIFY_OUT"
+```
+
+`binradar-verify-gpe` emits `gpe-final.json` (`gpe-verification-v1`) and
+`gpe-final.sbsv` into the fresh `--output` directory, leaving `result.json` and
+`candidate.json` untouched (`verified=false`). Use `--held-out DIR` for optional
+held-out inputs and `--concrete-engine qasan|native` (default `qasan`).
+
+To run an opt-in incremental GPE campaign alongside the existing staged default,
+pass `--workflow gpe` (with optional `--paired`, `--subject-timeout`,
+`--cpu-cap`, `--memory-cap-bytes`, `--disk-cap-bytes`) or use the benchmark
+recipes `experiment-gpe` / `experiment-gpe-paired` (and their `-tmp`/`-tmp-bug`
+variants).
+
+Collect an existing subject output, paired run, standalone GPE publication, or
+independent verification directory:
+
+```sh
+uv run --project utils/taosc-llm taosc-llm-collect-results \
+  --run-dir "$SUBJECT_RESULT" --format json --output -
+```
+
+The collector distinguishes GPE subject results, paired runs, publications, and
+independent `gpe-verification-v1` FINAL records from legacy ERM results and
+Single mutation checks. It reads saved metadata only: no target, resident,
+evaluator or provider is started. Synthesis records remain `verified=false`;
+only an independent `gpe-final.json` can report `verified=true` and
+`final_observed=true`. Missing or inconsistent records remain collection errors
+rather than successful empty results.
+
+Use [campaign comparison](campaign-comparison.md) (`experiment.py compare`) to
+check declared budget/resource parity and inspect measured `resources.json`
+summaries across staged and GPE campaigns before changing ordinary defaults.

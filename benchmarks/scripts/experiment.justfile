@@ -24,6 +24,27 @@ experiment-taosc-llm-paired-tmp *args:
     #!/usr/bin/env bash
     exec just --justfile {{quote(justfile())}} _experiment-taosc-llm-tmp patched experiment-taosc-llm-paired "$@"
 
+# Incremental GPE campaign variants using the same Taosc/QEMUAFL overlay as staged campaigns.
+[positional-arguments]
+experiment-gpe-tmp-bug *args:
+    #!/usr/bin/env bash
+    exec just --justfile {{quote(justfile())}} _experiment-taosc-llm-tmp bug experiment-gpe "$@"
+
+[positional-arguments]
+experiment-gpe-paired-tmp-bug *args:
+    #!/usr/bin/env bash
+    exec just --justfile {{quote(justfile())}} _experiment-taosc-llm-tmp bug experiment-gpe-paired "$@"
+
+[positional-arguments]
+experiment-gpe-tmp *args:
+    #!/usr/bin/env bash
+    exec just --justfile {{quote(justfile())}} _experiment-taosc-llm-tmp patched experiment-gpe "$@"
+
+[positional-arguments]
+experiment-gpe-paired-tmp *args:
+    #!/usr/bin/env bash
+    exec just --justfile {{quote(justfile())}} _experiment-taosc-llm-tmp patched experiment-gpe-paired "$@"
+
 [positional-arguments]
 _experiment-taosc-llm-tmp taosc_mode recipe *args:
     #!/usr/bin/env bash
@@ -94,6 +115,24 @@ experiment-taosc-llm *args:
 experiment-taosc-llm-paired *args:
     #!/usr/bin/env bash
     exec uv run --no-project python {{quote(source_directory() / "experiment.py")}} run {{experiment_scope}} --paired "$@"
+
+# New incremental GPE campaign: [WORKDIR [GPEDIR [VERIFYDIR]]] [--subject-timeout 7200] [--jobs 50] [--llm-jobs 10] [--llm-slots 3] ...
+[positional-arguments]
+experiment-gpe *args:
+    #!/usr/bin/env bash
+    exec uv run --no-project python {{quote(source_directory() / "experiment.py")}} run {{experiment_scope}} --workflow gpe "$@"
+
+# New paired incremental GPE campaign (matched no-LLM and slot-gated LLM on one sealed epoch + resident).
+[positional-arguments]
+experiment-gpe-paired *args:
+    #!/usr/bin/env bash
+    exec uv run --no-project python {{quote(source_directory() / "experiment.py")}} run {{experiment_scope}} --workflow gpe --paired "$@"
+
+# Compare declared budgets and measured resource accounting between two saved campaigns.
+[positional-arguments]
+experiment-compare baseline candidate:
+    #!/usr/bin/env bash
+    exec uv run --no-project python {{quote(source_directory() / "experiment.py")}} compare "$@"
 
 # Print one campaign snapshot and exit. RUN may be a timestamp or a campaign directory.
 [positional-arguments]

@@ -4,9 +4,12 @@ from __future__ import annotations
 from html import escape
 from typing import NamedTuple
 
-from experiment_monitor import _Row
+from experiment_monitor import _Row, _gpe_fields, _saved_value
 from experiment_patch_cache import PatchCache
-from experiment_patch_data import MODES, PAIRED, REUSED_SINGLE, SELECT, SINGLE
+from experiment_patch_data import (
+    GPE_LLM, GPE_NO_LLM, GPE_PAIRED, GPE_STAGES, GPE_VERIFY,
+    MODES, PAIRED, REUSED_SINGLE, SELECT, SINGLE,
+)
 from experiment_web import _header, _options, _url, _View
 
 _DOMAINS = {'all': 'All cases', 'system': 'System', 'function': 'Function'}
@@ -15,7 +18,8 @@ _FILTERS = {'all': 'All results', 'evaluated': 'Evaluated', 'matched': 'Matched 
             'unavailable': 'Missing / invalid', 'none': 'No candidate', 'active': 'Running',
             'candidate_target_crashes': 'Target present', 'branch_regressions': 'Branch regressions',
             'candidate_other_crashes': 'Other crashes', 'candidate_unknown': 'Unknown outcomes',
-            'predicate_traps': 'Predicate traps'}
+            'predicate_traps': 'Predicate traps', 'gpe_candidate': 'GPE candidate',
+            'gpe_partial': 'GPE partial', 'gpe_infrastructure_error': 'GPE infrastructure error'}
 # Numerators, denominators and raw counters all come from the selected evaluation.
 _RATES = {'target_fixed': ('Target removed', 'target_baselines'),
           'target_normal': ('Target → normal', 'target_baselines'),
@@ -63,7 +67,34 @@ def _single(row: _Row) -> bool:
 
 def _result(view: _View, row: _Row, cache: PatchCache, detail: str | None = None) -> _Result:
     source = view.sources[row.subject]
+    if row.gpe is not None:
+        if detail:
+            raise ValueError('Saved GPE metadata has no legacy case view.')
+        return _Result(row.subject, {'gpe': {**row.gpe, 'stage': 'saved'}}, False, False)
     cells = {s: c for s, c in zip(view.stages, row.cells) if c.status != 'absent'}
+    if any(s in cells for s in GPE_STAGES):
+        if detail:
+            raise ValueError('GPE campaign rows have no legacy case view.')
+        # Prefer independent verification if completed, else paired or synthesis arm.
+        preferred = (
+            GPE_VERIFY if GPE_VERIFY in cells and cells[GPE_VERIFY].status == 'ok'
+            else GPE_PAIRED if GPE_PAIRED in cells
+            else GPE_LLM if GPE_LLM in cells and cells[GPE_LLM].status in ('ok', 'failed', 'cancelled')
+            else GPE_NO_LLM if GPE_NO_LLM in cells
+            else next(s for s in GPE_STAGES if s in cells)
+        )
+        status = cells[preferred].status
+        if status not in ('ok', 'failed', 'cancelled'):
+            return _Result(row.subject, {'gpe': {'mode': 'gpe', 'stage': status, 'synthesis_status': status}}, False, False)
+        key = (source.monitor.campaign, source.subject, preferred, '')
+        data = cache.lookup(key, priority=False)
+        if data is None:
+            return _Result(row.subject, {'gpe': {'mode': 'gpe', 'stage': status, 'loading': True}}, False, True)
+        if 'error' in data:
+            return _Result(row.subject, {'gpe': {'mode': 'gpe', 'stage': status, 'collection_error': data['error']}}, False, False)
+        arms_data = data.get('arms') or {}
+        chosen = next(iter(arms_data.values()), {'mode': 'gpe', 'synthesis_status': status})
+        return _Result(row.subject, {'gpe': {**chosen, 'stage': status}}, bool(data.get('matched')), False)
     if _single(row):
         stage = SINGLE if SINGLE in cells and cells[SINGLE].status not in ('blocked', 'skipped') else SELECT
         groups = {stage: ('single',)}
@@ -143,6 +174,8 @@ def _status(arm: dict) -> str:
         return 'Loading…'
     if arm.get('collection_error'):
         return 'Unavailable'
+    if arm.get('mode') == 'gpe':
+        return arm.get('synthesis_status') or 'Unavailable'
     if arm.get('mode') == 'single':
         return 'Fixed artifact'
     if arm.get('target_status') == 'no_candidate':
@@ -187,6 +220,18 @@ def _matches(result: _Result, kind: str, prefix: str) -> bool:
         return result.matched
     if kind == 'active':
         return any(a['stage'] == 'running' for a in arms)
+    if 'gpe' in result.arms:
+        arm = result.arms['gpe']
+        if kind == 'unavailable':
+            return bool(arm.get('collection_error'))
+        if arm.get('collection_error'):
+            return False
+        status = arm.get('synthesis_status')
+        return (kind == 'evaluated' and status in ('evaluated', 'published', 'not_rejected')
+                or kind == 'none' and status == 'no_candidate'
+                or kind == 'gpe_candidate' and arm.get('candidate_role') in ('selected', 'verified')
+                or kind == 'gpe_partial' and status == 'partial'
+                or kind == 'gpe_infrastructure_error' and status == 'infrastructure_error')
     if 'single' in result.arms:
         counts = _native(result.arms['single'], prefix)
         if kind == 'evaluated':
@@ -220,9 +265,35 @@ def _predicate(arm: dict) -> str:
     return f'<span>{label}</span><code>{_text(expression)}</code>'
 
 
+def _gpe_overview(view: _View, rows: list[_Result], params: dict) -> str:
+    labels = ('Saved status', 'Candidate role', 'Candidate', 'Scope digest', 'Coverage',
+              'Verified', 'Verification', 'BinRadar', 'Collection error')
+    all_final = bool(rows) and all(r.arms['gpe'].get('format') == 'gpe-verification-v1' for r in rows)
+    heading = ('GPE independent verification · FINAL' if all_final
+               else 'Saved GPE · unverified · not_run · not FINAL')
+    parts = [f'<h3>{heading}</h3>',
+             '<table class="results" data-gpe="overview"><thead><tr><th>Subject</th>',
+             *(f'<th>GPE {label}</th>' for label in labels), '</tr></thead><tbody>']
+    for result in rows:
+        arm = result.arms['gpe']
+        fields = _gpe_fields(arm)
+        url = _link(params, subject=result.subject)
+        parts.append(f'<tr {view.sources[result.subject].attributes()}><th><a href="{url}">'
+                     f'{_text(result.subject)}</a>{view.badge(result.subject)}</th>')
+        parts.extend(f'<td>{_text(_saved_value(fields[label])) if fields[label] is not None else "N/A"}</td>'
+                     for label in labels)
+        parts.append('</tr>')
+    return ''.join(parts) + '</tbody></table>'
+
+
 def _overview(view: _View, results: list[_Result], params: dict, prefix: str) -> str:
     kind = params.get('filter', 'all')
     rows = [r for r in results if _matches(r, kind, prefix)]
+    gpe = sorted((r for r in rows if 'gpe' in r.arms), key=lambda r: r.subject.casefold())
+    saved = _gpe_overview(view, gpe, params) if gpe else ''
+    rows = [r for r in rows if 'gpe' not in r.arms]
+    if saved and not rows:
+        return saved
     rows.sort(key=lambda r: r.subject.casefold())
     order = params.get('sort', 'subject')
     if order != 'subject':
@@ -273,10 +344,22 @@ def _overview(view: _View, results: list[_Result], params: dict, prefix: str) ->
             parts.append('</tr>')
     if not rows:
         parts.append('<tr><td colspan="11" class="empty">No matching results.</td></tr>')
-    return ''.join(parts) + '</tbody></table>'
+    return saved + ''.join(parts) + '</tbody></table>'
 
 
 def _card(mode: str, arm: dict, params: dict) -> str:
+    if mode == 'gpe':
+        fields = ''.join(f'<div><dt>{escape(key)}</dt><dd data-field="{escape(key)}">'
+                         f'{_text(_saved_value(value))}</dd></div>'
+                         for key, value in _gpe_fields(arm).items() if value is not None)
+        if arm.get('format') == 'gpe-verification-v1':
+            note = 'Independent GPE verification (gpe-verification-v1 · FINAL).'
+        else:
+            note = ('Unverified · not_run · not FINAL. Saved metadata consistency is not '
+                    'independent verification or scheduler success.')
+        return (f'<article data-gpe="detail"><h3>GPE · {_text(_status(arm))}</h3>'
+                f'<p>{note}</p>'
+                f'<dl>{fields}</dl></article>')
     pieces = [f'<article><h3>{mode.upper()} <span data-field="Result">{_text(_status(arm))}</span></h3>']
     if mode == 'single':
         pieces.append(_mutation(arm))
@@ -321,6 +404,8 @@ def _card(mode: str, arm: dict, params: dict) -> str:
 
 def _comparison(result: _Result, params: dict, prefix: str, paired: bool) -> str:
     parts = ['<div class="cards">', *(_card(m, a, params) for m, a in result.arms.items()), '</div>']
+    if 'gpe' in result.arms:
+        return ''.join(parts)
     if 'single' in result.arms:
         return ''.join(parts) + ('<p>Single · Native selector, not synthesis. Crash includes non-target crashes. '
                                  'Transitions exclude unavailable observations. On normal → normal cases, Branch 0 only '
@@ -385,9 +470,13 @@ def _cases(result: _Result, params: dict, page: int) -> str:
 
 
 def _controls(view: _View, params: dict) -> str:
-    options = {'domain': _DOMAINS}
+    saved_only = all(m.saved_file for m in view.monitors.values())
+    options = {} if saved_only else {'domain': _DOMAINS}
     subject = params.get('subject')
-    if not subject:
+    if not subject and saved_only:
+        keys = ('all', 'evaluated', 'unavailable', 'none', 'gpe_candidate', 'gpe_partial', 'gpe_infrastructure_error')
+        options['filter'] = {key: _FILTERS[key] for key in keys}
+    elif not subject:
         if view.cohorts:
             options['cohort'] = {'': 'All cohorts', **{c: c.title() for c in view.cohorts}}
         options.update(selection=_SELECTIONS, filter=_FILTERS, sort=_SORTS,
@@ -458,6 +547,13 @@ def patch_page(view: _View, cache: PatchCache, params: dict[str, str], *, fragme
         {origin} data-mode="{detail}"{' disabled' if loading else ''}>{copy}</button></div>{body}'''
     if fragment:
         return output
+    if all(m.saved_file for m in view.monitors.values()):
+        return _header(view, patches=True) + f'''<main class="patches">{_controls(view, params)}
+          <div id="patch-results">{output}</div><output id="copy-status" aria-live="polite"></output>
+          <dialog id="copy-manual"><p>Copy the selected saved metadata as text.</p>
+            <textarea aria-label="TSV results" readonly></textarea>
+            <form method="dialog"><button>Close</button></form></dialog>
+          <footer>Saved GPE metadata only · unverified · not_run · not FINAL</footer></main></body></html>'''
     return _header(view, patches=True) + f'''<main class="patches">{_controls(view, params)}
       <div id="patch-results">{output}</div>
       <output id="copy-status" aria-live="polite"></output>

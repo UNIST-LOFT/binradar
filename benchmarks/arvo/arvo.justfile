@@ -147,6 +147,103 @@ _run-synthesis mode workdir observation_plan prepared_run="":
     if [[ {{mode}} == llm || {{mode}} == paired ]]; then args+=(--rea /gnu/store/mwqz9kghrpy1jh2ny7xj2p3yw5m4slsj-taosc-llm-rea-6.8.0/bin/rea --session-feedback --provider-env "$project/.env" --pi-sdk-root "$project/thirdparty/pi"); fi
     exec uv run --project "$project" taosc-llm-run "${args[@]}"
 
+# Incremental GPE coordinator arm (no-llm, llm, or paired) from a completed taosc-init workdir.
+[positional-arguments]
+gpe-run mode workdir="workdir" output=(workdir + "-gpe/" + mode) *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mode=$1; work=$2; out=$3; shift 3
+    case "$mode" in
+        no-llm|llm|paired) ;;
+        *) echo "Expected mode: no-llm, llm or paired, got: $mode" >&2; exit 2 ;;
+    esac
+    for name in args poc weakness patch-location destinations patch-format trace/qasan.log; do
+        [[ -s "$work/$name" && ! -L "$work/$name" ]] || { echo "Incomplete taosc-init: $work/$name" >&2; exit 1; }
+    done
+    if [[ ! -f "$work/generate-concrete.env" ]]; then
+        uv run --project {{quote(FUZZOLIC_ROOT)}} binradar-setup -w "$work" --generate-concrete
+    fi
+    project={{quote(FUZZOLIC_ROOT + "/utils/taosc-llm")}}
+    subcmd=coordinate
+    cmd_args=(--source "$work" --output "$out")
+    if [[ "$mode" == paired ]]; then
+        subcmd=coordinate-paired
+    else
+        cmd_args+=(--mode "$mode")
+    fi
+    if [[ -n "${BINRADAR_EXPERIMENT_SUBJECT_TIMEOUT:-}" ]]; then
+        cmd_args+=(--subject-timeout "$BINRADAR_EXPERIMENT_SUBJECT_TIMEOUT")
+    fi
+    if [[ -n "${BINRADAR_EXPERIMENT_PROGRESS:-}" ]]; then
+        cmd_args+=(--progress-file "$BINRADAR_EXPERIMENT_PROGRESS")
+    fi
+    if [[ "$mode" == llm || "$mode" == paired ]]; then
+        cmd_args+=(--provider-env "$project/.env")
+        if [[ -n "${BINRADAR_EXPERIMENT_LLM_SLOTS:-}" ]]; then
+            cmd_args+=(--llm-slots "$BINRADAR_EXPERIMENT_LLM_SLOTS")
+        fi
+        if [[ -n "${BINRADAR_EXPERIMENT_LLM_SLOT_DIR:-}" ]]; then
+            cmd_args+=(--llm-slot-dir "$BINRADAR_EXPERIMENT_LLM_SLOT_DIR")
+        fi
+    fi
+    unset BINRADAR_EXPERIMENT_PROGRESS BINRADAR_EXPERIMENT_LLM_SLOTS BINRADAR_EXPERIMENT_LLM_SLOT_DIR BINRADAR_EXPERIMENT_SUBJECT_TIMEOUT
+    exec env TAOSC_LLM_PI_SDK_ROOT="$project/thirdparty/pi" \
+        uv run --project "$project" taosc-llm-gpe "$subcmd" "${cmd_args[@]}" "$@"
+
+# Independent H31 verification (FINAL) for published GPE selections under gpe_dir.
+[positional-arguments]
+gpe-verify workdir="workdir" gpe_dir=(workdir + "-gpe") output=(gpe_dir + "/verify") *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    work=$1; gpe_dir=$2; out=$3; shift 3
+    exec uv run --project {{quote(FUZZOLIC_ROOT)}} python - "$work" "$gpe_dir" "$out" "$@" <<'PY'
+    import json, sys
+    from pathlib import Path
+    from binradar.gpe_verification import verify_published
+
+    work, gpe_dir, out = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve()
+    extra = sys.argv[4:]
+    engine = "native" if "--native" in extra else "qasan"
+    disable_mut = "--disable-binradar" in extra
+    arms = {}
+    candidates = [
+        ("no-llm", gpe_dir / "no-llm" / "result.json"),
+        ("llm", gpe_dir / "llm" / "result.json"),
+        ("no-llm", gpe_dir / "paired" / "arms" / "no-llm" / "result.json"),
+        ("llm", gpe_dir / "paired" / "arms" / "llm" / "result.json"),
+    ]
+    for arm_name, path in candidates:
+        if arm_name in arms or not path.is_file():
+            continue
+        data = json.loads(path.read_bytes())
+        if data.get("format") == "gpe-subject-result-v1" and data.get("status") == "evaluated" and data.get("reconciled") is True:
+            rec = verify_published(
+                path, out / arm_name, source=work,
+                concrete_engine=engine, disable_binradar=disable_mut, overwrite=True,
+            )
+            arms[arm_name] = {
+                "verdict": rec["verdict"], "verified": rec["verified"],
+                "coverage": rec["coverage"], "output": str((out / arm_name).resolve()),
+            }
+    if not arms:
+        sys.exit(f"No reconciled published GPE candidate found under {gpe_dir}")
+    verdicts = [a["verdict"] for a in arms.values()]
+    overall = "rejected" if "rejected" in verdicts else "not_rejected" if "not_rejected" in verdicts else "unavailable"
+    covs = [a["coverage"] for a in arms.values()]
+    cov = "unavailable" if all(c == "unavailable" for c in covs) else "complete" if all(c == "complete" for c in covs) else "partial"
+    summary = {
+        "format": "gpe-verification-summary-v1",
+        "verdict": overall,
+        "verified": overall in ("not_rejected", "rejected"),
+        "coverage": cov,
+        "output": str(out),
+        "arms": arms,
+    }
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+    print(json.dumps(summary, sort_keys=True))
+    PY
+
 setup workdir="workdir":
     [ -f {{workdir}}/{{binary}}.orig ] || cp $(python3 {{BENCHMARK_PATH}}/scripts/binradar_get_binary.py) {{workdir}}/{{binary}}.orig
     uv run {{FUZZOLIC_ROOT}}/binradar-setup.py setup -w {{workdir}}

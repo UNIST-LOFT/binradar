@@ -26,6 +26,41 @@ def campaign(base, name, created, rows, **metadata):
     return root
 
 
+def saved_gpe_publication():
+    candidate = {'id': 'candidate-1', 'statement': 'saved <candidate> & text',
+                 'descriptor': '0100', 'origin': 'manual'}
+    identity = {'generation_id': 'generation-1', 'context': 'context-1',
+                'epoch_id': 'epoch-1', 'scope_digest': 'scope-1', 'evaluation_id': 'evaluation-1'}
+    counts = dict.fromkeys(('total', 'known_outcomes', 'unknown_outcomes', 'target_crashes',
+                           'other_crashes', 'comparable', 'regressions', 'normal_fires',
+                           'repairs', 'traps', 'gaps', 'excluded'), 0)
+    system = {**counts, 'total': 1, 'known_outcomes': 1, 'comparable': 1}
+    summary = {'total': 1, 'domains': {'system': system, 'function': counts}, 'excluded': 0,
+               'known_trap_rejected': False, 'fixed_qualification': {}, 'oracle_basis': {}, 'verified': False}
+    report = {'format': 'gpe-synthesis-v1', **identity, 'candidate': candidate, 'mode': 'host',
+              'rows': [{'id': 'system:0', 'domain': 'system', 'scope': 'normal', 'outcome': 'normal',
+                        'hits': 1, 'fired': False, 'trapped': False, 'regression': False}],
+              'exclusions': [], 'qualification': {}, 'oracle_basis': {}, 'rejected': False,
+              'trap_witness': None, 'verified': False}
+    return {'format': 'gpe-synthesis-publication-v1', 'kind': 'gpe-direct-candidate',
+            'status': 'published', **identity, 'candidate': candidate, 'origins': ['manual'],
+            'descriptor': '0100', 'artifact': {'path': '/missing/not-opened', 'sha256': 'a' * 64},
+            'report': report, 'summary': summary, 'coverage': 'complete',
+            'verified': False, 'verification': 'not_run', 'binradar_verification': 'not_run'}
+
+
+def saved_gpe_subject(status='evaluated'):
+    candidate = saved_gpe_publication() if status in ('evaluated', 'partial') else None
+    return {'format': 'gpe-subject-result-v1', 'status': status, 'candidate': candidate,
+            'reconciled': status in ('evaluated', 'no_candidate'), 'generation_id': 'generation-1',
+            'final_epoch': 'epoch-1', 'last_completed_epoch': 'epoch-1',
+            'closure': {'warm': {}, 'gaps': {}, 'exclusions': 0},
+            'budget': {'elapsed': 1.0, 'evaluations': 1}, 'archive': {'state': 'paused'},
+            'cleanup_gaps': {}, 'elapsed_seconds': 1.0,
+            'coverage': 'complete' if status == 'evaluated' else 'partial',
+            'verified': False, 'verification': 'not_run', 'binradar_verification': 'not_run'}
+
+
 @pytest.fixture
 def dashboard(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'benchmarks/scripts'))
@@ -231,3 +266,141 @@ def test_unsettled_or_invalid_source_never_publishes(tmp_path, dashboard, invali
         result = get.preserve(root.name)
         assert ('Invalid relative' if invalid == 'escaping' else 'not settled') in result
     assert not list((tmp_path / 'logs/archives').glob('*'))
+
+
+@pytest.mark.parametrize('status', ['evaluated', 'no_candidate', 'partial', 'infrastructure_error', 'published'])
+def test_explicit_saved_gpe_http_keeps_quality_separate_from_campaign_success(tmp_path, dashboard, status):
+    root = tmp_path / status
+    root.mkdir()
+    filename = 'candidate.json' if status == 'published' else 'result.json'
+    record = saved_gpe_publication() if status == 'published' else saved_gpe_subject(status)
+    (root / filename).write_text(json.dumps(record))
+    with dashboard(root) as get:
+        progress, _ = get('/', root.name)
+        assert 'Saved GPE synthesis' in progress and status in progress
+        assert 'not_run' in progress and 'not FINAL' in progress
+        assert '<progress ' not in progress and 'Create archive' not in progress
+        overview, _ = get('/patches', root.name)
+        assert 'data-gpe="overview"' in overview and f'>{status}</td>' in overview
+        assert '>Single' not in overview and '>NO-LLM<' not in overview and 'Matched pair' not in overview
+        detail, _ = get('/patches', root.name, subject=root.name)
+        assert f'GPE · {status}' in detail and 'data-field="Verified">false' in detail
+        assert 'data-field="Verification">not_run' in detail and 'data-field="Coverage">' in detail
+        if status in ('evaluated', 'published', 'partial'):
+            assert 'saved &lt;candidate&gt; &amp; text' in detail and '<candidate>' not in detail
+        if status == 'partial':
+            assert 'data-field="Checkpoint candidate">candidate-1' in detail
+            assert 'data-field="Candidate">' not in detail
+            assert 'data-field="Checkpoint summary">' in detail
+        else:
+            assert 'Checkpoint candidate' not in detail
+        selected, _ = get('/patches', root.name, filter=(
+            'none' if status == 'no_candidate' else 'gpe_' + status if status in ('partial', 'infrastructure_error')
+            else 'gpe_candidate'))
+        assert 'data-gpe="overview"' in selected
+        with pytest.raises(HTTPError) as error:
+            get('/log', root.name, subject=root.name, stage='gpe', stream='stdout')
+        assert error.value.code == 400
+        with pytest.raises(HTTPError) as error:
+            get('/patches', root.name, subject=root.name, cases='no-llm')
+        assert error.value.code == 400
+
+
+def test_saved_gpe_watch_prints_metadata_and_pins_missing_or_invalid_sources(tmp_path, monkeypatch, capsys):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'benchmarks/scripts'))
+    monitor_module = import_module('experiment_monitor')
+    watch = import_module('experiment_watch')
+    first, second = tmp_path / 'first', tmp_path / 'second'
+    first.mkdir()
+    second.mkdir()
+    source = first / 'result.json'
+    source.write_text(json.dumps(saved_gpe_subject()))
+    (first / 'candidate.json').write_text(json.dumps(saved_gpe_publication()))
+    (second / 'result.json').write_text(json.dumps(saved_gpe_subject('no_candidate')))
+    latest = tmp_path / 'latest'
+    latest.symlink_to(first)
+    monitor = monitor_module.Monitor(monitor_module._campaign(str(latest)), ('taosc-init',))
+    latest.unlink()
+    latest.symlink_to(second)
+    frame = monitor.snapshot()
+    assert frame.campaign == first and frame.stages == ()
+    assert frame.completed == frame.failed == frame.cancelled == frame.pending == 0
+    assert frame.terminal and not frame.rows[0].active and frame.rows[0].failures == []
+    assert frame.rows[0].gpe['synthesis_status'] == 'evaluated'
+    monkeypatch.setattr(watch.curses, 'wrapper', lambda callback, snapshot: snapshot())
+    assert watch.interactive(monitor.snapshot) == 0
+    printed = capsys.readouterr().out
+    assert 'Saved status: evaluated' in printed and 'Scope digest: scope-1' in printed
+    assert 'Coverage: complete' in printed and 'Verified: false' in printed and 'not FINAL' in printed
+    source.write_text(json.dumps(saved_gpe_subject('infrastructure_error')))
+    changed = monitor.snapshot()
+    assert changed.rows[0].gpe['synthesis_status'] == 'infrastructure_error'
+    assert changed.completed == changed.failed == 0  # Not a failed scheduler job either.
+    source.write_text('{')
+    invalid = monitor.snapshot().rows[0].gpe['collection_error']
+    assert invalid and 'FileNotFoundError' not in invalid
+    source.unlink()
+    missing = monitor.snapshot().rows[0].gpe
+    assert 'FileNotFoundError' in missing['collection_error']
+    assert missing.get('candidate_id') is None  # Never use the stale publication instead.
+
+
+def test_explicit_gpe_projection_never_dispatches_legacy_runner_or_reads_artifacts(tmp_path, monkeypatch):
+    import builtins
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'benchmarks/scripts'))
+    monitor_module = import_module('experiment_monitor')
+    data = import_module('experiment_patch_data')
+    root = tmp_path / 'saved'
+    root.mkdir()
+    source = root / 'result.json'
+    source.write_text(json.dumps(saved_gpe_subject()))
+    (root / 'run.json').write_text('{"engine":"taosc-llm-run","artifact":"/must/not/open"}')
+    collector = data._collector()
+    def forbidden(*args, **kwargs):
+        raise AssertionError('saved GPE view entered executable or legacy artifact handling')
+    monkeypatch.setattr(collector, 'collect_report', forbidden)
+    real_read = Path.read_bytes
+    def metadata_only(path):
+        assert path == source, f'unexpected saved view read: {path}'
+        return real_read(path)
+    monkeypatch.setattr(Path, 'read_bytes', metadata_only)
+    real_import = builtins.__import__
+    def safe_import(name, *args, **kwargs):
+        assert name not in ('taosc_llm.runtime', 'taosc_llm.incremental.coordinator',
+                            'taosc_llm.incremental.evaluation', 'taosc_llm.incremental.publication',
+                            'binradar.general_patch', 'binradar.native_exec')
+        return real_import(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, '__import__', safe_import)
+    frame = monitor_module.Monitor(root, ()).snapshot()
+    assert frame.rows[0].gpe['collection_error'] is None
+    assert frame.rows[0].gpe['candidate_id'] == 'candidate-1'
+
+
+def test_campaign_scheduler_authority_ignores_incidental_saved_gpe_result(tmp_path, monkeypatch):
+    import os
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'benchmarks/scripts'))
+    web = import_module('experiment_web')
+    rows = {'running': {'post-patch-paired': {'status': 'running'}},
+            'failed': {'post-patch-paired': {'status': 'failed', 'exit': 1}}}
+    root = campaign(tmp_path, 'campaign', 1, rows)
+    (root / 'state.json').write_text(json.dumps({'status': 'running', 'pid': os.getpid(), 'subjects': rows}))
+    (root / 'result.json').write_text(json.dumps(saved_gpe_subject()))
+    legacy = web.Monitor(root, ())
+    current = legacy.snapshot()
+    assert legacy.saved_file is None and current.completed == 0 and current.failed == 1
+    assert not current.terminal and next(r for r in current.rows if r.subject == 'running').active
+    assert all(r.gpe is None for r in current.rows)
+    saved = tmp_path / 'saved'
+    saved.mkdir()
+    (saved / 'result.json').write_text(json.dumps(saved_gpe_subject('no_candidate')))
+    view = web._View({'campaign': legacy, 'saved': web.Monitor(saved, ())})
+    merged = view.snapshot()
+    assert merged.completed == 0 and merged.failed == 1 and merged.pending == 1
+    assert not merged.terminal
+    matrix = web._matrix(view, merged, {})
+    assert 'RUNNING' in matrix and 'FAILED' in matrix and 'no_candidate' in matrix
+    assert 'Saved GPE · unverified' in matrix
+    summary = web._summary(merged, {})
+    assert '<progress value="0" max="2"' in summary

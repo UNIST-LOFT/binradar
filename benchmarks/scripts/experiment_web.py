@@ -194,7 +194,11 @@ def _summary(frame: _Snapshot, params: dict[str, str]) -> str:
                ("K=0 fallback", sum(bool(r.fallback) for r in frame.rows), "fallback"))
     counts = ''.join(f'<div><dt>{name}</dt><dd class="{tone if value else ""}">{value}</dd></div>'
                      for name, value, tone in metrics)
-    total = len(frame.rows)
+    total = sum(row.gpe is None for row in frame.rows)
+    if not total and any(row.gpe is not None for row in frame.rows):
+        return ('<section id="summary" hx-swap-oob="true"><h2>Saved GPE synthesis</h2>'
+                '<p>Unverified · not_run · not FINAL. Diagnostic metadata only; '
+                'no scheduler lifecycle or success inferred.</p></section>')
     timing = f'Elapsed <b>{frame.elapsed}</b>' if frame.elapsed else 'Newest campaign per subject'
     return f'''<section id="summary" hx-swap-oob="true"{poll}>
       <div class="overview"><span class="state {escape(frame.status.partition(' ')[0].lower())}">{escape(frame.status)}</span>
@@ -211,6 +215,9 @@ def _matrix(view: _View, frame: _Snapshot, params: dict[str, str]) -> str:
     show_times = not params.get('hide_times')
     headers = ''.join(f'<th title="{escape(s)}" aria-sort="{direction if s == stage_sort and direction else "none"}">'
                       f'{escape(_LABELS.get(s, s))}</th>' for s in frame.stages)
+    saved = any(row.gpe is not None for row in frame.rows)
+    if saved:
+        headers += '<th>Saved GPE · unverified</th>'
     parts = [(f'<table><thead><tr><th>Subject <span>{len(rows)} / {len(frame.rows)}</span></th>'
               f'<th>Elapsed</th>{headers}</tr></thead><tbody>')]
     for row in rows:
@@ -242,9 +249,21 @@ def _matrix(view: _View, frame: _Snapshot, params: dict[str, str]) -> str:
                 tone += ' waiting'
             parts.append(f'<td><button class="cell {tone}" hx-get="{url}" title="{escape(title)}"'
                          f' aria-pressed="{str(selected).lower()}">{escape(label)}{timing}</button></td>')
+        if saved:
+            if row.gpe is None:
+                parts.append('<td>—</td>')
+            else:
+                from experiment_monitor import _gpe_fields, _saved_value
+                fields = _gpe_fields(row.gpe)
+                details = ''.join(f'<div>{escape(key)}: <b>{escape(_saved_value(value))}</b></div>'
+                                  for key, value in fields.items() if value is not None)
+                url = _url('/patches', run=view.ids, subject=row.subject)
+                parts.append(f'<td><a href="{url}">Saved GPE · unverified · not_run · not FINAL</a>'
+                             f'<details><summary>{escape(str(row.gpe.get("synthesis_status", "unavailable")))}</summary>'
+                             f'{details}</details></td>')
         parts.append('</tr>')
     if not rows:
-        parts.append(f'<tr><td class="empty" colspan="{len(frame.stages) + 2}">No matching subjects.</td></tr>')
+        parts.append(f'<tr><td class="empty" colspan="{len(frame.stages) + 2 + saved}">No matching subjects.</td></tr>')
     parts.append('</tbody></table>')
     return ''.join(parts)
 
@@ -299,6 +318,9 @@ def _page(view: _View, params: dict[str, str], *, fragment: bool) -> str:
     pills = ''.join(f'<label><input type="radio" name="status" value="{key}"'
                     f'{" checked" if key == params.get("status", "all") else ""}><span>{label}</span></label>'
                     for key, label in _FILTERS.items())
+    footer = ('Explicit saved metadata only · unverified · not_run · not FINAL'
+              if all(row.gpe is not None for row in frame.rows)
+              else 'Click a stage to inspect its logs · * K=0 fallback <span>Refresh every 2s while active</span>')
     return _header(view, patches=False) + f'''<main hx-target="#dashboard" hx-include="#filters" hx-sync="#dashboard:replace">
   {summary}
   <form id="filters" hx-get="/dashboard" hx-include="#selection" hx-swap="innerHTML scroll:#dashboard:top"
@@ -312,7 +334,7 @@ def _page(view: _View, params: dict[str, str], *, fragment: bool) -> str:
   </form>
   <div id="dashboard">{matrix}</div>
   {selection}
-  <footer>Click a stage to inspect its logs · * K=0 fallback <span>Refresh every 2s while active</span></footer>
+  <footer>{footer}</footer>
 </main></body></html>'''
 
 
@@ -341,8 +363,12 @@ def _header(view: _View, *, patches: bool) -> str:
         run = escape(monitor.campaign.name)
         scope = _scope(monitor.campaign, monitor.manifest)
         workdir = source.workdir
-    mode = 'Independent'
-    if 'post-patch-paired' in view.stages:
+    mode = 'Saved GPE · unverified' if monitor.saved_file else 'Independent'
+    if monitor.saved_file == 'gpe-final.json':
+        mode = 'Saved GPE · FINAL'
+    elif monitor.manifest.get('workflow') == 'gpe':
+        mode = 'GPE Paired' if 'gpe-paired' in view.stages else 'GPE Independent'
+    elif 'post-patch-paired' in view.stages:
         mode = 'Mixed modes' if 'post-patch-llm' in view.stages else 'Paired'
     return f'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -410,7 +436,8 @@ class _Server(ThreadingHTTPServer):
             self.bases = {'': self.initial.parent}
         initial = self.monitor(self.initial)
         base = self.initial.parent
-        if relocation is None and base.name == 'experiment-taosc-llm' and base.parent.name in ('logs', 'old'):
+        if (relocation is None and initial.saved_file is None
+                and base.name == 'experiment-taosc-llm' and base.parent.name in ('logs', 'old')):
             if IPv4Address(address[0]).is_loopback and (base.parent.name == 'logs' or base.parent.parent.name == 'logs'):
                 self.archive_root = launch_root(self.initial)
         if relocation is None and base.name == 'experiment-taosc-llm' and base.parent.name == 'logs':
@@ -489,11 +516,15 @@ class _Server(ThreadingHTTPServer):
         if base is None or leaf in ('', '.', '..', 'latest') or '\0' in leaf:
             raise ValueError('Invalid campaign ID.')
         root = base / leaf
-        if root.is_symlink() or not (root / 'manifest.json').is_file():
+        saved_initial = root == self.initial and self.monitor(self.initial).saved_file is not None
+        if root.is_symlink() or not ((root / 'manifest.json').is_file() or saved_initial):
             raise FileNotFoundError('Campaign not found.')
         return root
 
     def runs(self, current: tuple[str, ...], *, patches: bool) -> str:
+        if self.monitor(self.initial).saved_file:
+            return ('<p>Explicit saved GPE directory · pinned metadata only. '
+                    'Open a campaign separately for campaign history.</p>')
         path = '/patches' if patches else '/'
         entries = []
         combined = set()
