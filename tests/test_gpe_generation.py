@@ -557,7 +557,7 @@ def test_actual_memory_inputs_and_bound_providers(original, e9_tools, tmp_path, 
                 'if (freed(mem[0])) goto error_handling;')).returncode == 7
         manifest = json.loads((generation.artifact.parent / 'generation.json').read_text())
         assert manifest['site']['memory_widths'] == [1]
-        assert manifest['providers']['permissions'] == 'native-linux-proc-self-maps'
+        assert manifest['providers']['permissions_binding']['capability'] == 'guest-mapping-query-v1'
         assert manifest['providers']['quarantine_bytes'] == (32 if provider == 'plt' else 0)
         assert manifest['providers']['allocator'] == ('main-libc-plt' if provider == 'plt' else 'trace-ring')
         assert 'not process-wide' in manifest['providers']['scope']
@@ -930,7 +930,8 @@ def test_new_generation_manifest_matches_saved_json_without_reread(tmp_path, mon
         monkeypatch.setattr(gpe_qasan.PrivateQemuRunner, '__init__', lambda *a, **kw: None)
         monkeypatch.setattr(gpe_qasan.paths, 'QASAN_QEMU_BIN', str(tmp_path / 'missing-qemu'))
         monkeypatch.setattr(gpe_qasan.paths, 'qasan_library', lambda: tmp_path / 'missing-runtime')
-        evaluator = SimpleNamespace(_qasan=None, generation=generation, artifact=generation.artifact)
+        evaluator = SimpleNamespace(_qasan=None, generation=generation, artifact=generation.artifact,
+                                    execution_policy=None)
         result = Evaluator._execute_qasan(evaluator, None, None, tmp_path, None)
         assert result.verdict == 'unavailable'
         assert 'QASAN engine missing or changed' in result.reason
@@ -1116,3 +1117,85 @@ def test_native_only_plt_b0_retains_hooks_as_diagnostic(plt_builder, capsys):
     assert manifest['e9']['num_traps'] == 1
     assert manifest['execution_sha256'] == compiled[0]
     assert 'native build remains usable' in capsys.readouterr().err
+
+
+def test_optional_execution_policy_binds_native_generation_and_saved_manifest(original, e9_tools, tmp_path):
+    source, run, writer = prepared(tmp_path, original, streamed=False)
+    policy = {'format': 'gpe-execution-policy-v1', 'case_timeout': 180,
+              'memory_mb': 12288, 'mount_namespace': False,
+              'capture_max_bytes': 67108864, 'lifetime_source': 'plt'}
+    first = gpe.build_generation(source, run, tmp_path / 'first',
+                                inputs=gpe.Inputs(registers_only=True, execution_policy=policy))
+    second = gpe.build_generation(source, run, tmp_path / 'second',
+                                 inputs=gpe.Inputs(registers_only=True, execution_policy={
+                                     **policy, 'capture_max_bytes': 8388608}))
+    assert first.manifest['execution_policy']['case_timeout'] == 180
+    assert first.manifest['execution_policy']['memory_mb'] == 12288
+    assert first.manifest['execution_policy']['capture_max_bytes'] == 67108864
+    assert first.generation_id != second.generation_id
+    assert first.binding.execution_sha256 != second.binding.execution_sha256
+    assert gpe.load_generation(first.artifact.parent, run).manifest == first.manifest
+
+
+def test_permission_generation_fresh_final_peer_rechecks_guest_facts(original, e9_tools, tmp_path):
+    from types import SimpleNamespace
+    from binradar.gpe_capture import read_capture
+    from binradar.gpe_qasan import GpeQasan
+    source, run, writer = prepared(tmp_path, original, site='memory_site', streamed=False)
+    (source / 'fixture.orig').chmod(0o755)
+    generation = gpe.build_generation(source, run, tmp_path / 'generation',
+                                      inputs=gpe.Inputs(permissions=True))
+    descriptor = compile_patch('if (access_denied(mem[0])) goto error_handling;', generation.plan)
+    selection = SimpleNamespace(id=1, descriptor=descriptor)
+    vectors = []
+    for label in ('system', 'fresh-final'):
+        work = tmp_path / label
+        work.mkdir()
+        staged = work / 'input.json'
+        shutil.copyfile(source / 'poc', staged)
+        runner = GpeQasan(generation, source, generation.artifact)
+        try:
+            with (work / 'capture.brgc').open('w+b') as capture:
+                probe, branches, failure = runner.probe(staged, work, 10, 6144,
+                                                        selection=selection, capture=capture)
+                assert failure is None and probe.exit_info == 'ok', (failure, branches)
+                capture.seek(0)
+                frozen = read_capture(capture.read(), generation.binding, 1, 0)
+        finally:
+            runner.close()
+        assert frozen.complete and frozen.branches == (0,)
+        vectors.append(tuple((frame.denied, frame.branch) for frame in frozen.records))
+    assert vectors == [((0, 0),), ((0, 0),)]
+
+
+def test_native_permission_resident_namespace_reports_proven_layout(original, e9_tools, tmp_path):
+    from binradar.gpe_replay import GPEReplayClient, resident
+    source, run, writer = prepared(tmp_path, original, site='memory_site', streamed=False)
+    env = setup.load_env(source / 'generate-concrete.env')
+    setup.save_env({**env, 'TEST_CMD': 'm @@'}, source / 'generate-concrete.env')
+    identity_path = run / 'original-identity.json'
+    identity = json.loads(identity_path.read_bytes())
+    identity['invocation'] = ['m', '@@']
+    identity_path.write_text(json.dumps(identity))
+    generation = gpe.build_generation(source, run, tmp_path / 'generation',
+                                      inputs=gpe.Inputs(permissions=True))
+    output = tmp_path / 'resident with spaces'
+    try:
+        with resident(generation, source, run, output, timeout=30, child_timeout=10,
+                      attempts=1, entrypoint=original[1]['memory'], mount_namespace=True,
+                      capture_max_bytes=65536) as active:
+            metadata = json.loads((output / 'gpe-run.json').read_bytes())
+            assert metadata['guest_layout'] == {
+                'binary': '/mnt/' + generation.artifact.name, 'input': '/mnt/poc',
+                'cwd': '/mnt', 'pwd': '/mnt'}
+            assert metadata['mount_namespace'] is True and metadata['capture_max_bytes'] == 65536
+            assert metadata['mapping_provider'] == 'guest-v1'
+            assert active.inventory['mutation_ids'] == []
+            assert GPEReplayClient(output / 'replay.sock', generation).status()['retained_mutations'] == 0
+    except RuntimeError as error:
+        if 'PermissionError' in str(error) and 'unshare' in str(error):
+            pytest.skip('host denies user namespaces; deterministic refusal is covered separately')
+        raise
+    assert not (output / 'replay.sock').exists()
+    assert not list(tmp_path.glob('.resident with spaces.runtime-*'))
+    assert (source / 'poc').read_bytes() == POC

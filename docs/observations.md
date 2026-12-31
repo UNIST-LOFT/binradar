@@ -149,8 +149,17 @@ when the needed data becomes available before increasing analysis budgets.
 | `analysis_status=ok` | Use the actual slot list. This is not a repair verdict. |
 | `no_additional_separating_slot` | The analysis did not select an extra slot. Existing registers may suffice, or the measured states may be indistinguishable. |
 | `analysis_completeness=partial` | Some discovery work or origins remain unresolved. Retained slots still require complete evidence for their own origins. |
-| `k0_fallback=true` | Explicitly admitted empty diagnostic plan. Keep the original status and reasons. It cannot contain slots or mask `execution_error`. |
+| `k0_fallback=true` | Explicitly admitted empty diagnostic plan for SYSTEM-only execution. A separate admitted copy preserves the original diagnosis and inventories; a failed, unfinished or timed-out analysis cannot supply fallback evidence. |
 | `slots` | Consecutive IDs from 0; inspect root, offsets, width, signedness and separation before relying on a slot. |
+
+Generated fallback admission checks the representative probe and excluded
+cases' required attempts, not just the summary status. For example,
+`native_reference_unavailable` or `missing_target_crash` cannot hide a timeout,
+process failure or unfinished attempt. A completed retry or a retained exact
+finding remains usable despite an earlier timeout; timeout telemetry alone does
+not qualify. The original diagnostic is retained even when fallback is refused.
+A staged `--prepared-run` reuses the inventory-bound admitted plan saved with
+the runtime, not the original diagnostic analysis file.
 
 The default total deadline is 1,800 seconds, with up to four workers and a
 60-second first pass per case. Default limits include two million events,

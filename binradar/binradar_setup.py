@@ -2013,7 +2013,10 @@ def _generate_concrete(configdir: Path, workdir: Path) -> None:
     configdir = configdir.resolve()
     workdir = workdir.resolve()
     env = load_env(configdir / "config.env")
+    # Capture and layout are resolved from the subject by the owned GPE
+    # preparation, not forwarded to the independent original-only stream.
     env.pop("BRCACHE_MAX_CAPTURE_BYTES", None)
+    env.pop("TAOSC_LLM_MOUNT_NAMESPACE", None)
     schedule = resolve_concrete_input_schedule(None, env)
     validate_original_baseline(
         schedule, env.get("BINRADAR_FEEDBACK_MODE", "0") == "1")

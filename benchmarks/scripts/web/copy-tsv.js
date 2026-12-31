@@ -5,7 +5,8 @@
 
   function field(value) {
     // Keep each value in one cell. Treat formula-like names/predicates as text.
-    const s = String(value ?? '').replace(/[\t\r\n\0]+/g, ' ').trim();
+    const s = String(typeof value === 'string' && value.startsWith('/') ? '' : value ?? '')
+      .replace(/[\t\r\n\0]+/g, ' ').replace(/(^|[\s("'=:])\/[^\s"'<>;,)\]}]+/g, '$1[path]').trim();
     return /^[=+@\-"']/.test(s) ? "'" + s : s;
   }
 
@@ -94,12 +95,36 @@
       columns.map(column => row[rows[0].indexOf(column)] ?? '')))];
   }
 
-  function snapshot({subject, mode, domain, run, workdir}) {
-    const table = results.querySelector('table:not([data-gpe])');
+  async function snapshot({subject, mode, domain, run, workdir}) {
+    const table = results.querySelector(mode ? 'table[data-gpe="cases"], table:not([data-gpe])' : 'table:not([data-gpe])');
     const gpe = results.querySelector('table[data-gpe="overview"]');
     const gpeCard = results.querySelector('article[data-gpe]');
+    // HTMX deliberately removes all script tags, including application/json.
+    // A link survives swaps and addresses the already displayed, pinned rows.
+    const saved = !mode && results.querySelector('[data-full-tsv]');
     let rows;
-    if (mode) {
+    if (saved) {
+      const response = await fetch(saved.getAttribute('href') + '&format=json');
+      if (!response.ok) throw new Error('Saved export unavailable; refresh the patch view.');
+      const records = await response.json();
+      // Full downloads retain raw evidence; clipboard rows are the compact view.
+      const excluded = new Set(['saved_metadata', 'gpe_case_rows', 'gpe_case_details', 'dependencies',
+        'metadata_conflicts', 'saved_file', 'artifact_path', 'run_directory', 'source_root']);
+      const compact = value => {
+        if (typeof value === 'string' && value.startsWith('/')) return '';
+        if (Array.isArray(value)) return value.map(compact);
+        if (value !== null && typeof value === 'object') return Object.fromEntries(
+          Object.entries(value).filter(([key]) => !excluded.has(key)).map(([key, item]) => [key, compact(item)]));
+        return value;
+      };
+      const columns = [...new Set(records.flatMap(record => Object.keys(record)))].filter(key => !excluded.has(key));
+      const exported = [columns.map(key => key === 'subject' ? 'Subject' : key),
+        ...records.map(record => columns.map(key => {
+          const value = compact(record[key]);
+          return value !== null && typeof value === 'object' ? JSON.stringify(value) : value;
+        }))];
+      rows = !subject && table ? mergeRows(overview(table), exported) : exported;
+    } else if (mode) {
       if (!table) return [];
       rows = Array.from(table.rows).filter(row => !row.querySelector('.empty')).map(row => Array.from(row.cells, text));
     } else if (gpeCard) {
@@ -116,7 +141,8 @@
     if (mode === 'single') {
       labels.push('SELECT run'); context.push(results.querySelector('.page-links [data-source]')?.dataset.source);
     }
-    return rows.map((row, i) => row.concat(i ? context : labels).map(field).join('\t'));
+    const extra = labels.map((label, i) => [label, context[i]]).filter(([label]) => !rows[0]?.includes(label));
+    return rows.map((row, i) => row.concat(extra.map(pair => pair[i ? 1 : 0])).map(field).join('\t'));
   }
 
   async function copy(tsv) {
@@ -144,13 +170,20 @@
   results.addEventListener('click', async event => {
     const button = event.target.closest('#copy-tsv');
     if (!button) return;
-    const rows = snapshot(button.dataset);
     clearTimeout(timeout);
     status.textContent = '';
-    if (rows.length < 2) status.textContent = 'No rows to copy';
-    else if (await copy(rows.join('\n'))) {
-      const count = rows.length - 1;
-      status.textContent = `Copied ${count} ${count === 1 ? 'row' : 'rows'} as TSV`;
+    button.disabled = true;
+    try {
+      const rows = await snapshot(button.dataset);
+      if (rows.length < 2) status.textContent = 'No rows to copy';
+      else if (await copy(rows.join('\n'))) {
+        const count = rows.length - 1;
+        status.textContent = `Copied ${count} ${count === 1 ? 'row' : 'rows'} as TSV`;
+      }
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      button.disabled = false;
     }
     timeout = setTimeout(() => { status.textContent = ''; }, 3000);
   });

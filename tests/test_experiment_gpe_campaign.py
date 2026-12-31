@@ -1,477 +1,1249 @@
-"""H32: incremental GPE campaign runner, resource accounting, comparison, collector and monitor."""
+"""Benign campaign recipes, one-clock scheduling and immutable FINAL receipts."""
 from __future__ import annotations
 
+import asyncio
+import hashlib
 from importlib import import_module
-import fcntl
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "benchmarks/scripts"
 
 
-def _make_fake_just(bin_dir: Path, subject_behavior: dict[str, dict]) -> Path:
-    """Create a tiny executable 'just' shim for fast deterministic campaign tests."""
-    script = bin_dir / "just"
-    behavior_file = bin_dir / "behavior.json"
-    behavior_file.write_text(json.dumps(subject_behavior))
-    script.write_text(
-        f"""#!{sys.executable}
-import json, os, sys
+def _clean_environment():
+    prefixes = ("BINRADAR_EXPERIMENT_", "BINRADAR_QEMU_", "BINRADAR_FORKSERVER_", "TAOSC_LLM_", "TAOSC_GUARD", "BRCACHE_MAX_CAPTURE_BYTES")
+    return {key: value for key, value in os.environ.items() if not key.startswith(prefixes)}
+
+
+@pytest.fixture
+def helper(monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    return import_module("gpe_campaign")
+
+
+def _policy(source=None, **options):
+    from binradar.gpe_policy import resolve_execution_policy
+    return resolve_execution_policy(source, options=options, environ={})
+
+
+def _publication():
+    return {"format": "gpe-synthesis-publication-v1", "status": "published", "verified": False,
+            "generation_id": "gen-1", "context": "ctx-1", "epoch_id": "ep-1", "scope_digest": "scope-1",
+            "corpus_digest": "corpus-1", "artifact": {"sha256": "a" * 64}, "descriptor": "0100",
+            "candidate": {"id": "candidate-1", "origin": "fixed"}}
+
+
+def _result(status="evaluated"):
+    return {"format": "gpe-subject-result-v1", "status": status, "reconciled": True,
+            "verified": False, "generation_id": "gen-1", "final_epoch": "ep-1",
+            "last_completed_epoch": "ep-1", "candidate": _publication() if status == "evaluated" else None}
+
+
+def _attempt(helper, root, names=("no-llm", "llm"), *, mode="independent", statuses=None):
+    path = root / "attempt.json"
+    helper._new_attempt(path, attempt_id=root.name, mode=mode, requested_arms=names,
+                        policy=_policy(), schedule=helper.SubjectClock(600).snapshot())
+    paths = {}
+    for name in names:
+        result = root / name / "result.json"
+        result.parent.mkdir(parents=True)
+        result.write_text(json.dumps(_result((statuses or {}).get(name, "evaluated"))))
+        paths[name] = result
+    helper._record_result(path, paths)
+    return path
+
+
+def _install_verifier(monkeypatch, callback=None):
+    calls = []
+
+    def verify(path, output, **options):
+        calls.append((path, output, options))
+        if callback:
+            result = callback(path, output, options)
+            if result is not None:
+                return result
+        output.mkdir(parents=True)
+        result = {"format": "gpe-verification-v1", "verdict": "not_rejected", "verified": True,
+                  "coverage": "complete", "final_observed": True}
+        (output / "gpe-final.json").write_text(json.dumps(result))
+        return result
+
+    monkeypatch.setitem(sys.modules, "binradar.gpe_verification", SimpleNamespace(verify_published=verify))
+    return calls
+
+
+@pytest.mark.parametrize("mode", ["independent", "paired"])
+def test_named_receipt_never_imports_stale_sibling(helper, tmp_path, monkeypatch, mode):
+    receipt = _attempt(helper, tmp_path / "selected", ("no-llm",), mode=mode)
+    stale = tmp_path / "selected/llm/result.json"
+    stale.parent.mkdir()
+    stale.write_text(json.dumps(_result()))
+    calls = _install_verifier(monkeypatch)
+    summary = helper._verify(tmp_path, receipt, tmp_path / "verification", mode=mode,
+                             deadline_monotonic=time.monotonic() + 10)
+    assert list(summary["arms"]) == ["no-llm"]
+    assert [call[0] for call in calls] == [receipt.parent / "no-llm/result.json"]
+    assert calls[0][2]["overwrite"] is False
+    assert calls[0][2]["expected_publication_sha256"] == hashlib.sha256(calls[0][0].read_bytes()).hexdigest()
+    assert summary["arms"]["no-llm"]["verified"] is True
+    assert helper._referenced(summary["source"], tmp_path / "verification").name == "source-attempt.json"
+
+
+def test_verification_preserves_admitted_scope_and_named_controls(helper, tmp_path, monkeypatch):
+    receipt = _attempt(helper, tmp_path / 'selected')
+    result = receipt.parent / 'no-llm/result.json'
+    result.write_text(json.dumps({**_result(), 'plan_admission': {'k0_fallback': True, 'reason': 'patch_not_reached'}}))
+    data = helper._record_result(receipt, {'no-llm': result})
+    control = tmp_path / 'held'
+    control.write_bytes(b'normal')
+    data['held_out'] = [helper._reference(control, receipt.parent)]
+    helper._atomic(receipt, data)
+    calls = _install_verifier(monkeypatch)
+    helper._verify(tmp_path, receipt, tmp_path / 'out', deadline_monotonic=time.monotonic() + 10)
+    assert [options['disable_binradar'] for _, _, options in calls] == [True, False]
+    assert all(options['held_out_inputs'] == (control,) for _, _, options in calls)
+    control.write_bytes(b'changed')
+    later = helper._verify(tmp_path, receipt, tmp_path / 'later', deadline_monotonic=time.monotonic() + 10)
+    assert not later['verified'] and len(calls) == 2
+    assert all('mismatch' in arm['reason'] for arm in later['arms'].values())
+
+
+def test_verification_requires_named_attempt_not_directory(helper, tmp_path, monkeypatch):
+    receipt = _attempt(helper, tmp_path / "selected")
+    _install_verifier(monkeypatch)
+    with pytest.raises(OSError):
+        helper._verify(tmp_path, receipt.parent, tmp_path / "out", deadline_monotonic=time.monotonic() + 10)
+    assert not (tmp_path / "out").exists()
+    with pytest.raises(ValueError, match="mode"):
+        helper._verify(tmp_path, receipt, tmp_path / "out", mode="paired", deadline_monotonic=time.monotonic() + 10)
+
+
+@pytest.mark.parametrize("field", ["scope_digest", "generation_id", "descriptor", "artifact"])
+def test_changed_publication_is_arm_local_and_never_passes(helper, tmp_path, monkeypatch, field):
+    receipt = _attempt(helper, tmp_path / "selected")
+    changed = receipt.parent / "no-llm/result.json"
+    record = json.loads(changed.read_bytes())
+    record["candidate"][field] = {"sha256": "b" * 64} if field == "artifact" else "changed-identity"
+    changed.write_text(json.dumps(record))
+    calls = _install_verifier(monkeypatch)
+    summary = helper._verify(tmp_path, receipt, tmp_path / "out", deadline_monotonic=time.monotonic() + 10)
+    assert summary["arms"]["no-llm"]["status"] == "error"
+    assert "SHA-256 mismatch" in summary["arms"]["no-llm"]["reason"]
+    assert summary["arms"]["llm"]["verified"] is True
+    assert len(calls) == 1 and calls[0][0].parent.name == "llm"
+    assert summary["verdict"] == "unavailable" and summary["verified"] is False
+    assert summary["coverage"] == "partial"
+
+
+def test_fresh_verification_attempts_preserve_pinned_evidence(helper, tmp_path, monkeypatch):
+    receipt = _attempt(helper, tmp_path / "selected")
+    calls = _install_verifier(monkeypatch)
+    first = tmp_path / "first"
+    helper._verify(tmp_path, receipt, first, deadline_monotonic=time.monotonic() + 10)
+    saved = {path: path.read_bytes() for path in first.rglob("*.json")}
+    helper._verify(tmp_path, receipt, tmp_path / "second", deadline_monotonic=time.monotonic() + 10)
+    with pytest.raises(ValueError, match="fresh"):
+        helper._verify(tmp_path, receipt, first, deadline_monotonic=time.monotonic() + 10)
+    assert len(calls) == 4
+    assert all(path.read_bytes() == data for path, data in saved.items())
+
+
+def test_interrupt_between_finals_retains_both_requested_arms(helper, tmp_path, monkeypatch):
+    receipt = _attempt(helper, tmp_path / "selected")
+
+    def interrupt(path, output, options):
+        if path.parent.name == "llm":
+            raise KeyboardInterrupt
+
+    _install_verifier(monkeypatch, interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        helper._verify(tmp_path, receipt, tmp_path / "out", deadline_monotonic=time.monotonic() + 10)
+    summary = json.loads((tmp_path / "out/summary.json").read_bytes())
+    assert summary["arms"]["no-llm"]["status"] == "completed"
+    assert summary["arms"]["no-llm"]["verified"] is True
+    assert summary["arms"]["llm"]["status"] == "interrupted"
+    assert summary["verified"] is False
+    assert (tmp_path / "out/no-llm/gpe-final.json").is_file()
+
+
+def test_final_deadline_splits_pending_arms_and_returns_unused_time(helper, tmp_path, monkeypatch):
+    receipt = _attempt(helper, tmp_path / "selected")
+    now = [0.0]
+    monkeypatch.setattr(helper.time, "monotonic", lambda: now[0])
+
+    def elapsed(path, output, options):
+        now[0] += 1
+
+    calls = _install_verifier(monkeypatch, elapsed)
+    held_out = tmp_path / "held-out"
+    held_out.write_text("benign control")
+    helper._verify(tmp_path, receipt, tmp_path / "out", deadline_monotonic=100, held_out_inputs=[held_out])
+    assert [call[2]["deadline_monotonic"] for call in calls] == pytest.approx([50 - 50 / 120, 100 - 99 / 120])
+    assert all(call[2]["held_out_inputs"] == (held_out,) for call in calls)
+    assert all(call[2]["execution_policy"] == _policy() for call in calls)
+
+
+def test_expired_final_has_no_minimum_or_unrun_success(helper, tmp_path, monkeypatch):
+    receipt = _attempt(helper, tmp_path / "selected")
+    calls = _install_verifier(monkeypatch)
+    summary = helper._verify(tmp_path, receipt, tmp_path / "out", deadline_monotonic=time.monotonic() - 1)
+    assert calls == []
+    assert summary["verified"] is False and summary["verdict"] == "unavailable"
+    assert all("deadline exhausted" in arm["reason"] for arm in summary["arms"].values())
+
+
+def test_missing_candidate_remains_explicit_in_final(helper, tmp_path, monkeypatch):
+    receipt = _attempt(helper, tmp_path / "selected", statuses={"llm": "no_candidate"})
+    calls = _install_verifier(monkeypatch)
+    summary = helper._verify(tmp_path, receipt, tmp_path / "out", deadline_monotonic=time.monotonic() + 10)
+    assert len(calls) == 1
+    assert summary["arms"]["llm"]["status"] == "unavailable"
+    assert summary["arms"]["llm"]["verified"] is False
+    assert summary["verified"] is False
+
+
+def test_relocated_attempt_uses_relative_pinned_publication(helper, tmp_path, monkeypatch):
+    original = tmp_path / "original"
+    _attempt(helper, original / "attempts/a")
+    relocated = tmp_path / "relocated"
+    shutil.copytree(original, relocated)
+    shutil.rmtree(original)
+    calls = _install_verifier(monkeypatch)
+    helper._verify(tmp_path, relocated / "attempts/a/attempt.json", relocated / "final",
+                   deadline_monotonic=time.monotonic() + 10)
+    assert all(call[0].is_relative_to(relocated) for call in calls)
+
+
+@pytest.mark.parametrize("seconds,reserve,cleanup", [(600, 90, 5), (7200, 1080, 60), (20000, 1800, 60)])
+def test_subject_clock_reserves_final_and_cleanup_inside_allowance(helper, seconds, reserve, cleanup):
+    now = [100.0]
+    clock = helper.SubjectClock(seconds, clock=lambda: now[0], wall_clock=lambda: 1000, host={"host": "h", "boot": "b"})
+    assert clock.bounds["final_reserve"] == reserve
+    assert clock.bounds["cleanup_reserve"] == cleanup
+    assert clock.remaining("coordinator_end") == seconds - reserve - cleanup
+    now[0] += seconds - reserve - cleanup - .1
+    assert clock.remaining("coordinator_end") == pytest.approx(.1)
+    assert clock.remaining("verification_end") == pytest.approx(reserve + .1)
+    now[0] += reserve + cleanup + 1
+    assert clock.remaining() == 0
+    assert clock.snapshot()["effective_deadlines"]["subject_end"] == 100 + seconds
+
+
+def test_resume_charges_downtime_and_does_not_refund_schedule(helper):
+    now, wall = [10.0], [1000.0]
+    host = {"host": "h", "boot": "b"}
+    first = helper.SubjectClock(600, clock=lambda: now[0], wall_clock=lambda: wall[0], host=host)
+    now[0] += 20
+    saved = first.snapshot()
+    now[0] += 30
+    wall[0] -= 500  # Same-boot NTP rollback does not reset the subject.
+    resumed = helper.SubjectClock(600, saved=saved, clock=lambda: now[0], wall_clock=lambda: wall[0], host=host)
+    assert resumed.remaining() == 550
+    with pytest.raises(ValueError, match="requested"):
+        helper.SubjectClock(601, saved=saved, clock=lambda: now[0], wall_clock=lambda: wall[0], host=host)
+    with pytest.raises(ValueError, match="regression"):
+        helper.SubjectClock(600, saved=saved, clock=lambda: now[0], wall_clock=lambda: wall[0],
+                            host={"host": "other", "boot": "other"})
+
+
+@pytest.mark.parametrize("cooperative", [True, False])
+def test_real_bounded_supervisor_grace_is_not_extra_execution_time(monkeypatch, cooperative):
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    campaign = import_module("experiment").Campaign.__new__(import_module("experiment").Campaign)
+    campaign.grace_seconds = 10
+
+    async def exercise():
+        # Test signal cooperation, not interpreter finalizers within a 10ms reserve.
+        handler = "lambda *args: os._exit(0)" if cooperative else "signal.SIG_IGN"
+        process = await asyncio.create_subprocess_exec(sys.executable, "-c",
+            f"import os,signal,time; signal.signal(signal.SIGTERM, {handler}); print('ready',flush=True); time.sleep(10)",
+            stdout=asyncio.subprocess.PIPE, start_new_session=True)
+        await process.stdout.readline()
+        started = time.monotonic()
+        code, budget_stop = await campaign._bounded_wait(process, 1.2)
+        assert time.monotonic() - started < 1.8
+        assert budget_stop is True and process.returncode is not None
+        assert code == 0 if cooperative else code == -signal.SIGKILL
+
+    asyncio.run(exercise())
+
+
+# The shim emulates only benign producer/consumer publication. The *real*
+# campaign scheduler, receipt selection and verifier dispatcher are exercised.
+_FAKE_JUST = r'''
+import hashlib, json, os, signal, sys, time, types
 from pathlib import Path
-
-behavior = json.loads(Path({str(behavior_file)!r}).read_text())
 args = sys.argv[1:]
-assert args[0] == "--justfile"
-subject = args[1].removesuffix("/Justfile")
-stage = args[2]
-rest = args[3:]
-entry = behavior.get(subject, {{}})
-
-if stage == "taosc-init":
-    work = Path(subject) / rest[0]
-    work.mkdir(parents=True, exist_ok=True)
+assert args[0] == '--justfile'
+subject = args[1].removesuffix('/Justfile')
+stage, rest = args[2], args[3:]
+settings = json.loads(Path(BEHAVIOR).read_text()).get(subject, {})
+def event(kind, **kw):
+    with open(EVENTS, 'a') as stream:
+        stream.write(json.dumps(dict(subject=subject, kind=kind, time=time.monotonic(), **kw)) + '\n')
+event(stage, args=rest, guard=os.environ.get('TAOSC_GUARD'), retry_partial=os.environ.get('BINRADAR_TAOSC_INIT_RETRY_PARTIAL'),
+      remaining=os.environ.get('BINRADAR_EXPERIMENT_REMAINING_TIMEOUT'),
+      requested=os.environ.get('BINRADAR_EXPERIMENT_SUBJECT_TIMEOUT'))
+if stage == 'taosc-init':
+    if settings.get('previous_subject'):
+        import fcntl
+        run_id = Path('logs/experiment-taosc-llm/latest').resolve().name
+        lock = Path(settings['previous_subject']) / (rest[0] + '-gpe') / 'attempts' / run_id / 'campaign.lock'
+        with lock.open('a') as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        event('previous-attempt-unlocked')
+    time.sleep(settings.get('init_sleep', 0))
+    (Path(subject) / rest[0]).mkdir(parents=True, exist_ok=True)
     sys.exit(0)
-
-if stage == "gpe-run":
-    mode, work, out = rest[0], rest[1], rest[2]
-    out_dir = Path(subject) / out
-    out_dir.mkdir(parents=True, exist_ok=True)
-    if "BINRADAR_EXPERIMENT_PROGRESS" in os.environ:
-        p = Path(os.environ["BINRADAR_EXPERIMENT_PROGRESS"])
-        p.write_text(json.dumps({{"phase": "DONE", "mode": mode}}))
-    status = entry.get(mode, "evaluated")
-    cand = None
-    if status == "evaluated":
-        cand = {{
-            "format": "gpe-synthesis-publication-v1", "kind": "gpe-direct-candidate",
-            "status": "published", "generation_id": "gen-1", "context": "ctx-1",
-            "epoch_id": "ep-1", "scope_digest": "sc-1", "evaluation_id": "ev-1",
-            "candidate": {{"id": "c-1", "statement": "if (rax == 1) goto error_handling;",
-                          "descriptor": "0100", "origin": "no-llm" if mode == "no-llm" else "llm"}},
-            "origins": ["no-llm" if mode == "no-llm" else "llm"], "descriptor": "0100",
-            "artifact": {{"path": "/tmp/a.brgpatched", "sha256": "a" * 64}},
-            "report": {{"format": "gpe-synthesis-v1", "generation_id": "gen-1", "context": "ctx-1",
-                        "epoch_id": "ep-1", "scope_digest": "sc-1", "evaluation_id": "ev-1",
-                        "candidate": {{"id": "c-1", "statement": "if (rax == 1) goto error_handling;",
-                                      "descriptor": "0100", "origin": "no-llm" if mode == "no-llm" else "llm"}},
-                        "mode": "host",
-                        "rows": [{{"id": "system:0", "domain": "system", "scope": "target",
-                                   "outcome": "normal", "hits": 1, "fired": True, "trapped": False, "regression": None}}],
-                        "exclusions": [], "qualification": {{}}, "oracle_basis": {{}},
-                        "rejected": False, "trap_witness": None, "verified": False}},
-            "summary": {{
-                "total": 1, "excluded": 0, "known_trap_rejected": False,
-                "fixed_qualification": {{}}, "oracle_basis": {{}}, "verified": False,
-                "domains": {{
-                    "system": {{"total": 1, "known_outcomes": 1, "unknown_outcomes": 0,
-                                "target_crashes": 0, "other_crashes": 0, "comparable": 0,
-                                "regressions": 0, "normal_fires": 0, "repairs": 1,
-                                "traps": 0, "gaps": 0, "excluded": 0}},
-                    "function": {{"total": 0, "known_outcomes": 0, "unknown_outcomes": 0,
-                                  "target_crashes": 0, "other_crashes": 0, "comparable": 0,
-                                  "regressions": 0, "normal_fires": 0, "repairs": 0,
-                                  "traps": 0, "gaps": 0, "excluded": 0}},
-                }},
-            }},
-            "coverage": "complete", "verified": False, "verification": "not_run", "binradar_verification": "not_run",
-        }}
-    if mode == "paired":
-        arm = lambda m: {{
-            "format": "gpe-subject-result-v1", "status": status, "reconciled": True,
-            "generation_id": "gen-1", "final_epoch": "ep-1", "last_completed_epoch": "ep-1",
-            "candidate": cand, "closure": {{"warm": {{}}, "gaps": {{}}, "exclusions": 0}},
-            "budget": {{"elapsed": 0.1, "evaluations": 1}}, "archive": {{}}, "cleanup_gaps": {{}},
-            "elapsed_seconds": 0.1, "coverage": "complete" if cand else "unavailable",
-            "verified": False, "verification": "not_run", "binradar_verification": "not_run",
-        }}
-        rec = {{
-            "format": "gpe-paired-result-v1", "schema_version": 1, "status": status,
-            "matched": True, "generation_id": "gen-1", "final_epoch": "ep-1", "scope_digest": "sc-1",
-            "arms": {{"no-llm": arm("no-llm"), "llm": arm("llm")}},
-            "llm_slot_wait_seconds": 0.0, "elapsed_seconds": 0.2,
-            "verified": False, "verification": "not_run", "binradar_verification": "not_run",
-        }}
-        (out_dir / "paired-result.json").write_text(json.dumps(rec))
+if stage == 'gpe-prepare':
+    out = Path(rest[1]); out.mkdir(parents=True)
+    path = out / 'preparation.json'
+    path.write_text(json.dumps(dict(format='gpe-preparation-v1', status='ready', identity='original-1')))
+    event('original-start')
+    stopped = [False]
+    signal.signal(signal.SIGTERM, lambda *args: stopped.__setitem__(0, True))
+    end = time.monotonic() + settings.get('owner_seconds', .3)
+    while not stopped[0] and time.monotonic() < end:
+        time.sleep(.005)
+    path.write_text(json.dumps(dict(format='gpe-preparation-v1', status='closed', identity='original-1')))
+    event('original-stop')
+    print(json.dumps(dict(status='closed')))
+    sys.exit(settings.get('owner_exit', 0))
+if stage == 'gpe-run':
+    mode, work, out = rest[:3]; out = Path(out); out.mkdir(parents=True, exist_ok=True)
+    if '--preparation' in rest:
+        prep = Path(rest[rest.index('--preparation') + 1])
+        assert json.loads(prep.read_text())['status'] in ('ready', 'closed')
+        event('consumed-preparation', path=str(prep))
+    time.sleep(settings.get(mode + '_sleep', 0))
+    status = settings.get(mode, 'evaluated')
+    pub = dict(format='gpe-synthesis-publication-v1', status='published', verified=False,
+               generation_id='gen-1', context='ctx-1', epoch_id='ep-1', scope_digest='scope-1',
+               corpus_digest='corpus-1', artifact=dict(sha256='a'*64), descriptor='0100',
+               candidate=dict(id='candidate-1', origin='fixed'))
+    arm = dict(format='gpe-subject-result-v1', status=status, reconciled=True, verified=False,
+               generation_id='gen-1', final_epoch='ep-1', last_completed_epoch='ep-1',
+               candidate=pub if status == 'evaluated' else None)
+    if mode == 'paired':
+        arms = {'no-llm': arm, 'llm': arm}
+        if 'failed_peer' in settings:
+            status = 'infrastructure_error'
+            arms[settings['failed_peer']] = dict(arm, status=status, reconciled=False, candidate=None)
+        for name, saved in arms.items():
+            directory = out / 'arms' / name; directory.mkdir(parents=True)
+            (directory / 'result.json').write_text(json.dumps(saved))
+        rec = dict(format='gpe-paired-result-v1', status=status, matched='failed_peer' not in settings, verified=False,
+                   generation_id='gen-1', final_epoch='ep-1', scope_digest='scope-1', arms=arms)
+        (out / 'paired-result.json').write_text(json.dumps(rec))
     else:
-        rec = {{
-            "format": "gpe-subject-result-v1", "status": status, "reconciled": True,
-            "generation_id": "gen-1", "final_epoch": "ep-1", "last_completed_epoch": "ep-1",
-            "candidate": cand, "closure": {{"warm": {{}}, "gaps": {{}}, "exclusions": 0}},
-            "budget": {{"elapsed": 0.1, "evaluations": 1}}, "archive": {{}}, "cleanup_gaps": {{}},
-            "elapsed_seconds": 0.1, "coverage": "complete" if cand else "unavailable",
-            "verified": False, "verification": "not_run", "binradar_verification": "not_run",
-        }}
-        (out_dir / "result.json").write_text(json.dumps(rec))
-    print(json.dumps(rec))
-    sys.exit(0)
-
-if stage == "gpe-verify":
-    expected_mode = "--paired" if "paired" in entry else "--independent"
-    assert rest[3:] == [expected_mode], rest
-    work, gpe_dir, out = rest[0], rest[1], rest[2]
-    out_dir = (Path(subject) / out).resolve()
-    arm_dir = out_dir / "no-llm"
-    arm_dir.mkdir(parents=True, exist_ok=True)
-    verdict = entry.get("verdict", "not_rejected")
-    vrec = {{
-        "format": "gpe-verification-v1", "schema_version": 1,
-        "verified": verdict in ("not_rejected", "rejected"), "final_observed": True,
-        "verdict": verdict, "verification_status": verdict,
-        "binradar_verification": "not_run", "coverage": "complete", "elapsed_seconds": 0.05,
-        "source_publication": {{
-            "path": "/tmp/result.json", "format": "gpe-subject-result-v1",
-            "generation_id": "gen-1", "context": "ctx-1", "epoch_id": "ep-1", "scope_digest": "sc-1",
-            "candidate_id": "c-1", "statement": "if (rax == 1) goto error_handling;",
-            "descriptor": "0100", "origin": "no-llm", "origins": ["no-llm"],
-            "artifact_path": "/tmp/a.brgpatched", "artifact_sha256": "a" * 64,
-        }},
-        "concrete": {{"engine": "native", "status": verdict, "coverage": "complete", "counts": {{"total": 2, "evaluated": 2, "repairs": 1}}}},
-        "mutation": {{"status": "not_run", "coverage": "unavailable", "counts": {{}}}},
-    }}
-    (arm_dir / "gpe-final.json").write_text(json.dumps(vrec))
-    summary = {{
-        "format": "gpe-verification-summary-v1", "verdict": verdict,
-        "verified": verdict in ("not_rejected", "rejected"), "coverage": "complete",
-        "output": str(out_dir),
-        "arms": {{"no-llm": {{"verdict": verdict, "verified": vrec["verified"],
-                             "coverage": "complete", "output": str(arm_dir)}}}},
-    }}
-    print(json.dumps(summary))
-    sys.exit(0)
-
+        rec = arm
+        (out / 'result.json').write_text(json.dumps(rec))
+    event('arm-done', mode=mode)
+    print(json.dumps(rec)); sys.exit(int(status == 'infrastructure_error'))
+if stage == 'gpe-verify':
+    time.sleep(settings.get('verify_sleep', 0))
+    sys.path.insert(0, SCRIPTS)
+    import gpe_campaign
+    def verify(path, output, **options):
+        output.mkdir(parents=True)
+        verdict = settings.get(path.parent.name + '_verdict', 'not_rejected')
+        rec = dict(format='gpe-verification-v1', verdict=verdict, verified=True, coverage='complete', final_observed=True)
+        (output / 'gpe-final.json').write_text(json.dumps(rec))
+        return rec
+    sys.modules['binradar.gpe_verification'] = types.SimpleNamespace(verify_published=verify)
+    mode = 'paired' if '--paired' in rest else 'independent'
+    rec = gpe_campaign._verify(Path(subject) / rest[0], Path(rest[1]), Path(rest[2]), mode=mode,
+              deadline_monotonic=float(os.environ['BINRADAR_EXPERIMENT_VERIFICATION_DEADLINE']))
+    event('verify-done')
+    print(json.dumps(rec)); sys.exit(0)
 sys.exit(2)
-"""
-    )
+'''
+
+
+def _campaign_fixture(tmp_path, subjects=None):
+    subjects = subjects or {"proj/bug": {}}
+    bench, tools = tmp_path / "bench", tmp_path / "tools"
+    bench.mkdir(); tools.mkdir()
+    (bench / "exp.list").write_text("\n".join(subjects) + "\n")
+    for name in subjects:
+        directory = bench / name
+        directory.mkdir(parents=True)
+        (directory / "config.env").write_text('BINRADAR_QEMU_EXEC_TIMEOUT="180"\n')
+    behavior, events = tools / "behavior.json", tools / "events.jsonl"
+    behavior.write_text(json.dumps(subjects))
+    script = tools / "just"
+    script.write_text(f"#!{sys.executable}\nBEHAVIOR={str(behavior)!r}\nEVENTS={str(events)!r}\nSCRIPTS={str(SCRIPTS)!r}\n" + _FAKE_JUST)
     script.chmod(0o755)
-    return script
+    env = {**_clean_environment(), "PATH": f'{tools}:{os.environ["PATH"]}',
+           "PYTHONPATH": os.pathsep.join((str(ROOT), str(ROOT / "utils/taosc-llm/src")))}
+    return bench, env, events
 
 
-def test_gpe_independent_campaign_verification_and_resource_accounting(tmp_path):
-    bench = tmp_path / "bench"
-    bench.mkdir()
-    for subj in ("proj/bug1", "proj/bug2"):
-        (bench / subj).mkdir(parents=True)
-    (bench / "exp.list").write_text("proj/bug1\nproj/bug2\n")
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    _make_fake_just(fake_bin, {
-        "proj/bug1": {"no-llm": "evaluated", "llm": "evaluated", "verdict": "not_rejected"},
-        "proj/bug2": {"no-llm": "no_candidate", "llm": "no_candidate"},
-    })
-    env = {
-        **os.environ,
-        "PATH": f"{fake_bin}:{os.environ['PATH']}",
-        "PYTHONPATH": str(ROOT / "utils/taosc-llm/src"),
-    }
-    res = subprocess.run(
-        [
-            sys.executable, str(ROOT / "benchmarks/scripts/experiment.py"), "run",
-            "workdir-gpe-1", "--workflow", "gpe",
-            "--jobs", "4", "--llm-jobs", "2", "--llm-slots", "1",
-            "--subject-timeout", "3600",
-            "--cpu-cap", "8", "--memory-cap-bytes", str(8 * 1024**3),
-            "--disk-cap-bytes", str(20 * 1024**3),
-        ],
-        cwd=bench, env=env, capture_output=True, text=True, timeout=30,
-    )
-    assert res.returncode == 0, res.stderr
-
-    camp = (bench / "logs/experiment-taosc-llm/latest").resolve()
-    manifest = json.loads((camp / "manifest.json").read_text())
-    assert manifest["workflow"] == "gpe"
-    assert manifest["budget_scope"] == "subject-end-to-end"
-    assert manifest["subject_timeout"] == 3600.0
-    assert manifest["resource_caps"] == {
-        "scope": "campaign", "cpu": 8.0,
-        "memory_bytes": 8 * 1024**3, "disk_bytes": 20 * 1024**3,
-    }
-    state = json.loads((camp / "state.json").read_text())
-    assert state["status"] == "completed"
-    # bug1 ran gpe-verify and recorded verified verdict; bug2 skipped gpe-verify cleanly.
-    b1 = state["subjects"]["proj/bug1"]
-    assert b1["gpe-verify"]["status"] == "ok"
-    assert b1["gpe-verify"]["verification"] == "not_rejected"
-    assert b1["gpe-verify"]["verified"] is True
-    b2 = state["subjects"]["proj/bug2"]
-    assert b2["gpe-verify"]["status"] == "skipped"
-    assert "no published GPE candidate" in b2["gpe-verify"]["reason"]
-
-    resources = json.loads((camp / "resources.json").read_text())
-    assert resources["format"] == "binradar-campaign-resources-v1"
-    assert resources["subjects"]["completed"] == 2
-    assert resources["verification"]["not_rejected"] == 1
-    assert resources["verification"]["not_run"] == 1
-
-    # Compare against a synthetic staged campaign in the same benchmark namespace with identical budget & caps.
-    staged = camp.parent / "staged-control"
-    staged.mkdir()
-    (staged / "manifest.json").write_text(json.dumps({**manifest, "workflow": "staged"}))
-    (staged / "resources.json").write_text(json.dumps(resources))
-    cmp_res = subprocess.run(
-        [sys.executable, str(ROOT / "benchmarks/scripts/experiment.py"),
-         "compare", str(staged), str(camp)],
-        cwd=bench, env=env, capture_output=True, text=True, timeout=10,
-    )
-    assert cmp_res.returncode == 0, cmp_res.stderr
-    cmp_data = json.loads(cmp_res.stdout)
-    assert cmp_data["configured_parity"] == "equal"
-    assert cmp_data["baseline_workflow"] == "staged"
-    assert cmp_data["candidate_workflow"] == "gpe"
-    assert cmp_data["resource_usage"] == "measured"
-    assert cmp_data["verification"] == "measured"
-    assert cmp_data["cutover"] == "not_authorized"
+def _canonical_receipt(bench, root, cell, subject="proj/bug"):
+    pinned = root / cell["attempt_receipt"]
+    data = json.loads(pinned.read_bytes())
+    assert hashlib.sha256(pinned.read_bytes()).hexdigest() == cell["attempt_receipt_sha256"]
+    return bench / subject / "init-gpe/attempts" / data["attempt_id"] / "attempt.json"
 
 
-def test_gpe_paired_campaign_and_collector_verification_projection(tmp_path, monkeypatch):
-    bench = tmp_path / "bench-paired"
-    bench.mkdir()
-    (bench / "proj/bug1").mkdir(parents=True)
-    (bench / "exp.list").write_text("proj/bug1\n")
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    _make_fake_just(fake_bin, {"proj/bug1": {"paired": "evaluated", "verdict": "rejected"}})
-    env = {
-        **os.environ,
-        "PATH": f"{fake_bin}:{os.environ['PATH']}",
-        "PYTHONPATH": str(ROOT / "utils/taosc-llm/src"),
-    }
-    res = subprocess.run(
-        [
-            sys.executable, str(ROOT / "benchmarks/scripts/experiment.py"), "run",
-            "workdir-gpe-p", "--workflow", "gpe", "--paired",
-            "--jobs", "2", "--llm-slots", "1", "--subject-timeout", "1800",
-        ],
-        cwd=bench, env=env, capture_output=True, text=True, timeout=30,
-    )
-    assert res.returncode == 0, res.stderr
-    camp = (bench / "logs/experiment-taosc-llm/latest").resolve()
-    state = json.loads((camp / "state.json").read_text())
-    cell_pair = state["subjects"]["proj/bug1"]["gpe-paired"]
-    assert cell_pair["status"] == "ok" and cell_pair["matched"] is True
-    cell_ver = state["subjects"]["proj/bug1"]["gpe-verify"]
-    assert cell_ver["status"] == "ok" and cell_ver["verification"] == "rejected"
+def _run_campaign(bench, env, *args):
+    result = subprocess.run([sys.executable, str(SCRIPTS / "experiment.py"), "run", "init", "--workflow", "gpe",
+                             "--jobs", "2", "--llm-jobs", "1", *args],
+                            cwd=bench, env=env, capture_output=True, text=True, timeout=15)
+    root = (bench / "logs/experiment-taosc-llm/latest").resolve()
+    return result, root, json.loads((root / "state.json").read_bytes())
 
-    # Collector projects both paired-result.json (unverified) and gpe-final.json (verified FINAL)!
-    monkeypatch.syspath_prepend(str(ROOT / "utils/taosc-llm/src"))
-    collect = import_module("taosc_llm.collect_results")
-    paired_dir = bench / "proj/bug1/workdir-gpe-p-gpe/paired"
-    paired_row = collect.collect_report(collect.RunSpec("proj/bug1", paired_dir))
-    assert paired_row["mode"] == "gpe"
-    assert paired_row["workflow"] == "gpe-paired"
-    assert paired_row["matched"] is True
-    assert paired_row["verified"] is False
-    assert paired_row["verification_status"] == "not_run"
 
-    verify_dir = bench / "proj/bug1/workdir-gpe-p-gpe/verify/no-llm"
-    verify_row = collect.collect_report(collect.RunSpec("proj/bug1", verify_dir))
-    assert verify_row["mode"] == "gpe"
-    assert verify_row["workflow"] == "gpe-verification"
-    assert verify_row["verified"] is True
-    assert verify_row["final_observed"] is True
-    assert verify_row["verification_status"] == "rejected"
-    assert verify_row["concrete_status"] == "rejected"
+def test_scheduler_services_admitted_subject_before_starting_next_clock(tmp_path):
+    subjects = {f"proj/bug{index}": {"no-llm_sleep": .05, "llm_sleep": .05} for index in range(3)}
+    bench, env, events_path = _campaign_fixture(tmp_path, subjects)
+    result, root, state = _run_campaign(bench, env, "--subject-timeout", "2.4", "--no-gpe-verify")
+    assert result.returncode == 0, result.stderr
+    events = [json.loads(line) for line in events_path.read_text().splitlines()]
+    for previous, next_subject in zip(subjects, list(subjects)[1:]):
+        previous_end = max(event["time"] for event in events if event["subject"] == previous and event["kind"] == "arm-done")
+        next_start = next(event["time"] for event in events if event["subject"] == next_subject and event["kind"] == "taosc-init")
+        assert next_start >= previous_end
+    for cells in state["subjects"].values():
+        assert cells["gpe-verify"]["reason"] == "verification disabled"
+        receipt = json.loads((root / cells["gpe-no-llm"]["attempt_receipt"]).read_bytes())
+        assert receipt["schedule"]["bounds"]["final_reserve"] == 0
+        assert receipt["verification"]["status"] == "skipped"
+    resources = json.loads((root / "resources.json").read_bytes())
+    assert "max_rss_kb" not in resources["child_rusage"]
+    assert "not_simultaneous_peak" in next(key for key in resources["child_rusage"] if "rss_kib" in key)
 
-    # Monitor displays saved gpe-final.json with verified=True and FINAL status!
-    monkeypatch.syspath_prepend(str(ROOT / "benchmarks/scripts"))
-    monitor_mod = import_module("experiment_monitor")
-    mon = monitor_mod.Monitor(verify_dir, ())
-    assert mon.saved_file == "gpe-final.json"
-    snap = mon.snapshot()
-    fields = monitor_mod._gpe_fields(snap.rows[0].gpe)
-    assert fields["Verified"] is True
-    assert fields["Verification"] == "rejected"
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_campaign_receipts_pin_requested_arms_and_distinct_finals(tmp_path, paired):
+    bench, env, _ = _campaign_fixture(tmp_path, {"proj/bug": {"llm_verdict": "rejected"}})
+    result, root, state = _run_campaign(bench, env, *( ["--paired"] if paired else []))
+    assert result.returncode == 0, result.stderr
+    cells = state["subjects"]["proj/bug"]
+    receipt_path = _canonical_receipt(bench, root, cells["gpe-verify"])
+    receipt = json.loads(receipt_path.read_bytes())
+    assert set(receipt["arms"]) == {"no-llm", "llm"}
+    assert receipt["arms"]["no-llm"]["verification"]["verdict"] == "not_rejected"
+    assert receipt["arms"]["llm"]["verification"]["verdict"] == "rejected"
+    assert cells["gpe-verify"]["verified"] is True
+    assert receipt["status"] == "completed"
+    if paired:
+        assert receipt["paired_result"]["path"] == "paired/paired-result.json"
+    manifest = json.loads((root / "manifest.json").read_bytes())
+    assert manifest["execution_policies"]["proj/bug"]["effective"]["case_timeout"] == 180
+    assert manifest["resource_cap_enforcement"]["memory_bytes"] == "declared-only"
+
+
+def test_no_candidate_final_is_explicitly_not_run(tmp_path):
+    bench, env, _ = _campaign_fixture(tmp_path, {"proj/bug": {"no-llm": "no_candidate", "llm": "no_candidate"}})
+    result, root, state = _run_campaign(bench, env)
+    assert result.returncode == 0, result.stderr
+    cell = state["subjects"]["proj/bug"]["gpe-verify"]
+    assert cell["status"] == "skipped" and "no published" in cell["reason"]
+    receipt = json.loads((root / cell["attempt_receipt"]).read_bytes())
+    assert all(arm["status"] == "no_candidate" and "publication" not in arm for arm in receipt["arms"].values())
+    assert receipt["verification"]["status"] == "skipped"
+
+
+def test_fresh_single_arm_retry_never_reissues_completed_or_stale_sibling(tmp_path):
+    bench, env, events = _campaign_fixture(tmp_path)
+    first, root, state = _run_campaign(bench, env)
+    assert first.returncode == 0, first.stderr
+    original_receipt = _canonical_receipt(bench, root, state["subjects"]["proj/bug"]["gpe-verify"])
+    original_files = {path: path.read_bytes() for path in original_receipt.parent.rglob("*.json")}
+    second, next_root, next_state = _run_campaign(bench, env, "--from-stage", "gpe-no-llm")
+    assert second.returncode == 0, second.stderr
+    receipt_path = _canonical_receipt(bench, next_root, next_state["subjects"]["proj/bug"]["gpe-verify"])
+    receipt = json.loads(receipt_path.read_bytes())
+    assert receipt_path != original_receipt
+    assert list(receipt["arms"]) == ["no-llm"]
+    assert all(path.read_bytes() == data for path, data in original_files.items())
+    before = events.read_bytes()
+    resume, _, resumed_state = _run_campaign(bench, env, "--resume-attempt", original_receipt.parent.name)
+    assert resume.returncode == 0, resume.stderr
+    assert events.read_bytes() == before
+    assert all(path.read_bytes() == data for path, data in original_files.items())
+    assert all(cell["status"] == "skipped" for cell in resumed_state["subjects"]["proj/bug"].values())
+
+
+def test_verification_only_requires_named_attempt_and_allocates_fresh_output(tmp_path):
+    bench, env, _ = _campaign_fixture(tmp_path)
+    first, root, state = _run_campaign(bench, env)
+    assert first.returncode == 0, first.stderr
+    path = _canonical_receipt(bench, root, state["subjects"]["proj/bug"]["gpe-verify"])
+    retry, retry_root, retry_state = _run_campaign(bench, env, "--from-stage", "gpe-verify", "--source-attempt", path.parent.name)
+    assert retry.returncode == 0, retry.stderr
+    later = json.loads((retry_root / retry_state["subjects"]["proj/bug"]["gpe-verify"]["attempt_receipt"]).read_bytes())
+    original = json.loads(path.read_bytes())
+    assert later["source_attempt_id"] == original["attempt_id"]
+    assert later["verification_summary"]["path"] != original["verification_summary"]["path"]
+    refused, _, _ = _run_campaign(bench, env, "--from-stage", "gpe-verify")
+    assert refused.returncode != 0 and "requires --source-attempt" in refused.stderr
+
+
+def test_shared_preparation_admits_both_consumers_before_owner_closure(tmp_path):
+    bench, env, events_path = _campaign_fixture(tmp_path, {"proj/bug": {"owner_seconds": 2}})
+    result, root, state = _run_campaign(bench, env, "--shared-original")
+    assert result.returncode == 0, result.stderr
+    events = [json.loads(line) for line in events_path.read_text().splitlines()]
+    assert sum(event["kind"] == "original-start" for event in events) == 1
+    joined = [event for event in events if event["kind"] == "consumed-preparation"]
+    assert len(joined) == 2 and joined[0]["path"] == joined[1]["path"]
+    stop = next(event["time"] for event in events if event["kind"] == "original-stop")
+    assert all(event["time"] < stop for event in joined)
+    receipt = json.loads((root / state["subjects"]["proj/bug"]["gpe-verify"]["attempt_receipt"]).read_bytes())
+    assert receipt["preparation_cleanup"]["reaped"] is True
+    assert receipt["preparation_cleanup"]["exit"] == 0
+
+
+@pytest.mark.parametrize('failed', ['no-llm', 'llm'])
+def test_failed_paired_peer_preserves_other_final(tmp_path, failed):
+    bench, env, _ = _campaign_fixture(tmp_path, {'proj/bug': {'failed_peer': failed}})
+    result, root, state = _run_campaign(bench, env, '--paired')
+    assert result.returncode == 1
+    jobs = state['subjects']['proj/bug']
+    assert jobs['gpe-paired']['status'] == 'failed'
+    assert jobs['gpe-verify']['status'] == 'ok'
+    arms = json.loads((root / jobs['gpe-verify']['attempt_receipt']).read_bytes())['arms']
+    peer = 'llm' if failed == 'no-llm' else 'no-llm'
+    assert arms[peer]['verification']['verified'] is True and arms[peer]['publication']
+    assert arms[failed]['verification']['verified'] is False and 'publication' not in arms[failed]
+
+
+@pytest.mark.parametrize('exit_code,seconds', [(9, .2), (0, 3)])
+def test_ready_is_not_a_successful_owner_exit(tmp_path, exit_code, seconds):
+    bench, env, _ = _campaign_fixture(tmp_path, {'proj/bug': {'owner_seconds': seconds, 'owner_exit': exit_code}})
+    result, root, state = _run_campaign(bench, env, '--prepare-only', '--subject-timeout', '1.5')
+    assert result.returncode == 1
+    cell = state['subjects']['proj/bug']['gpe-prepare']
+    assert cell['status'] == 'failed' and cell['budget_stop'] is (exit_code == 0)
+    receipt = json.loads((root / cell['attempt_receipt']).read_bytes())
+    assert receipt['status'] == 'failed' and receipt['preparation_cleanup']['reaped']
+    assert len((root / 'gpe-prepare.tsv').read_text().splitlines()) == 2
+
+
+def test_resume_in_final_reservation_preserves_publications_and_held_out(tmp_path):
+    bench, env, events = _campaign_fixture(tmp_path)
+    (bench / 'proj/bug/held-out').write_bytes(b'independent normal input')
+    first, root, state = _run_campaign(bench, env, '--subject-timeout', '120', '--held-out-input', 'held-out')
+    assert first.returncode == 0, first.stderr
+    saved = _canonical_receipt(bench, root, state['subjects']['proj/bug']['gpe-verify'])
+    receipt = json.loads(saved.read_bytes())
+    receipt['status'] = 'interrupted'
+    receipt.pop('verification_summary')
+    for arm in receipt['arms'].values():
+        arm.pop('verification')
+    receipt['schedule']['clock']['elapsed'] = receipt['schedule']['bounds']['coordinator_end'] + 1
+    saved.write_text(json.dumps(receipt))
+    start = len(events.read_text().splitlines())
+    retry, _, _ = _run_campaign(bench, env, '--resume-attempt', receipt['attempt_id'])
+    assert retry.returncode == 0, retry.stderr
+    verification, = [json.loads(line) for line in events.read_text().splitlines()[start:]
+                      if json.loads(line)['kind'] == 'gpe-verify']
+    assert verification['kind'] == 'gpe-verify'
+    assert verification['args'][-2:] == ['--held-out-input', str(bench / 'proj/bug/held-out')]
+    restored = json.loads(saved.read_bytes())
+    for name, arm in restored['arms'].items():
+        assert arm['publication'] == receipt['arms'][name]['publication']
+        assert arm['verification']['verified'] is True
+    rejected, _, _ = _run_campaign(bench, env, '--resume-attempt', receipt['attempt_id'], '--held-out-input', 'other')
+    assert rejected.returncode == 1
+    assert json.loads(saved.read_bytes()) == restored
+
+
+@pytest.mark.parametrize('options', [('--from-stage', 'gpe-no-llm'), ('--fixed-only',)])
+def test_provider_free_attempts_use_ordinary_job_capacity(tmp_path, options):
+    subjects = {f'proj/bug{i}': {'no-llm_sleep': .5} for i in range(2)}
+    bench, env, events = _campaign_fixture(tmp_path, subjects)
+    result, _, state = _run_campaign(bench, env, *options, '--no-gpe-verify')
+    assert result.returncode == 0, result.stderr
+    sequence = [json.loads(line)['kind'] for line in events.read_text().splitlines()]
+    assert sequence.index('arm-done') > max(i for i, name in enumerate(sequence) if name == 'gpe-run')
+    for jobs in state['subjects'].values():
+        assert 'verification_summary' not in jobs['gpe-verify']
+
+
+def test_preparation_only_and_named_reuse_do_not_start_second_original(tmp_path):
+    bench, env, events = _campaign_fixture(tmp_path)
+    initial, root, state = _run_campaign(bench, env, "--prepare-only")
+    assert initial.returncode == 0, initial.stderr
+    source = _canonical_receipt(bench, root, state["subjects"]["proj/bug"]["gpe-prepare"])
+    original = source.read_bytes()
+    second, _, _ = _run_campaign(bench, env, "--from-stage", "gpe-no-llm", "--reuse-attempt", source.parent.name)
+    assert second.returncode == 0, second.stderr
+    all_events = [json.loads(line) for line in events.read_text().splitlines()]
+    assert sum(event["kind"] == "original-start" for event in all_events) == 1
+    assert source.read_bytes() == original
+    paired, _, state = _run_campaign(bench, env, '--paired', '--reuse-attempt', source.parent.name)
+    assert paired.returncode == 0, paired.stderr
+    assert state['subjects']['proj/bug']['gpe-paired']['status'] == 'ok'
+    manifest = source.parent / json.loads(original)["preparation"]["path"]
+    manifest.unlink()
+    failed, _, _ = _run_campaign(bench, env, "--from-stage", "gpe-no-llm", "--reuse-attempt", source.parent.name)
+    assert failed.returncode != 0
+    assert sum(json.loads(line)["kind"] == "original-start" for line in events.read_text().splitlines()) == 1
+
+
+# Real Just recipes use a shim coordinator/verifier, but *actual* RSS/timeout
+# enforcement executes harmless Python guests through the production worker.
+_RECIPE_UV = r'''
+import json, os, sys, types
+from pathlib import Path
+args = sys.argv[1:]
+assert args[:2] == ['run', '--project'], args
+if args[3] == 'python':
+    if args[5] == 'verify':
+        sys.path.insert(0, str(Path(args[4]).parent))
+        import gpe_campaign
+        from binradar.qasan_execution import execute, Limits
+        def verify(path, output, **kw):
+            output.mkdir(parents=True)
+            effective = kw['execution_policy']['effective']
+            result = execute([sys.executable, '-c', 'print("benign FINAL")'], limits=Limits(effective['memory_mb']),
+                             env={'PATH': os.environ['PATH']}, cwd=output, timeout=effective['case_timeout'])
+            assert result.success, result.failure_reason
+            rec = dict(format='gpe-verification-v1', verdict='not_rejected', verified=True,
+                       coverage='complete', final_observed=True, effective=effective)
+            (output / 'gpe-final.json').write_text(json.dumps(rec))
+            return rec
+        sys.modules['binradar.gpe_verification'] = types.SimpleNamespace(verify_published=verify)
+        sys.argv = args[4:]
+        sys.exit(gpe_campaign.main())
+    os.execv(sys.executable, [sys.executable, *args[4:]])
+assert args[3] == 'taosc-llm-gpe', args
+assert Path(os.environ['TAOSC_GUARD']) == Path(__file__).with_name('taosc-guard')
+from binradar.gpe_policy import load_execution_policy
+from binradar.qasan_execution import execute, Limits
+out = Path(args[args.index('--output') + 1]); out.mkdir(parents=True, exist_ok=True)
+policy = load_execution_policy(Path(args[args.index('--execution-policy') + 1]))
+effective = policy['effective']
+# A bounded worker, not just argv inspection: the configured RSS watchdog kills
+# a large harmless allocation; its independent execution timeout kills a sleep.
+memory = execute([sys.executable, '-c', 'import time; x=bytearray(96*1024*1024); time.sleep(3)'],
+                 limits=Limits(32), env={'PATH': os.environ['PATH']}, cwd=out, timeout=1)
+assert memory.failure_reason == 'memory_limit', memory.failure_reason
+timed = execute([sys.executable, '-c', 'import time; time.sleep(3)'], limits=Limits(effective['memory_mb']),
+                env={'PATH': os.environ['PATH']}, cwd=out, timeout=min(.5, effective['case_timeout']))
+assert not timed.success
+normal = execute([sys.executable, '-c', 'print("bounded benign guest")'], limits=Limits(effective['memory_mb']),
+                 env={'PATH': os.environ['PATH']}, cwd=out, timeout=effective['case_timeout'])
+assert normal.success, normal.failure_reason
+(out / 'effective-guest.json').write_text(json.dumps(dict(effective=effective, memory=memory.failure_reason, timeout=timed.failure_reason)))
+pub = dict(format='gpe-synthesis-publication-v1', verified=False, generation_id='gen-1',
+           scope_digest='scope-1', epoch_id='ep-1', artifact=dict(sha256='a'*64), descriptor='0100', candidate=dict(id='candidate-1'))
+arm = dict(format='gpe-subject-result-v1', status='evaluated', reconciled=True, verified=False, candidate=pub)
+if args[4] == 'coordinate-paired':
+    for name in ('no-llm', 'llm'):
+        child = out / 'arms' / name; child.mkdir(parents=True)
+        (child / 'result.json').write_text(json.dumps(arm))
+    result = dict(format='gpe-paired-result-v1', verified=False, matched=True, arms={'no-llm': arm, 'llm': arm})
+    (out / 'paired-result.json').write_text(json.dumps(result))
+else:
+    result = arm
+    (out / 'result.json').write_text(json.dumps(result))
+print(json.dumps(result))
+'''
 
 
 @pytest.mark.parametrize("cohort", ["loftix", "arvo"])
 @pytest.mark.parametrize("paired", [False, True])
-def test_real_gpe_campaign_fresh_setup_is_serial_and_json_only(tmp_path, cohort, paired):
+@pytest.mark.parametrize("override", [False, True])
+def test_actual_recipes_freeze_policy_and_enforce_benign_guest_limits(tmp_path, cohort, paired, override):
     if shutil.which("just") is None:
         pytest.skip("just is not installed")
     bench = tmp_path / "bench"
-    subject = bench / "proj/bug"
-    work = subject / "init work"
-    work.mkdir(parents=True)
+    subject, tools = bench / "proj/bug", tmp_path / "tools"
+    work = subject / "init"
+    work.mkdir(parents=True); tools.mkdir()
     (bench / "exp.list").write_text("proj/bug\n")
-    (subject / "Justfile").write_text(
-        f'import "{ROOT / "benchmarks" / cohort / (cohort + ".justfile")}"\n')
-    evidence = {
-        "args": "prog @@\n", "poc": "input/poc/crash", "weakness": "CWE-617\n",
-        "patch-location": "0x401000\n", "destinations": "0x401010\n",
-        "patch-format": "ERM generic\n", "trace/qasan.log": "saved trace\n",
-        "prog.orig": "saved original", "input/poc/crash": "saved poc",
-    }
+    (subject / "Justfile").write_text(f'import "{ROOT / "benchmarks" / cohort / (cohort + ".justfile")}"\n')
+    evidence = {"args": "prog @@\n", "poc": "input/poc/benign", "weakness": "CWE-617\n",
+                "patch-location": "0x401000\n", "destinations": "0x401010\n", "patch-format": "ERM generic\n",
+                "trace/qasan.log": "saved benign fixture\n", "prog.orig": "fixture", "input/poc/benign": "hello"}
     for name, value in evidence.items():
-        path = work / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(value)
-    config = ('BINARY="prog"\nTEST_CMD="@@"\nPOC_INPUT="input/poc/crash"\n'
-              'POC_DIR="input/poc"\n')
+        path = work / name; path.parent.mkdir(parents=True, exist_ok=True); path.write_text(value)
+    config = ('BINARY="prog"\nTEST_CMD="@@"\nPOC_INPUT="input/poc/benign"\nPOC_DIR="input/poc"\n'
+              'BINRADAR_QEMU_EXEC_TIMEOUT="180"\nBINRADAR_QEMU_MEMORY_MB="12288"\n'
+              'BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP="900"\nTAOSC_LLM_WARM_TIMEOUT="0"\n'
+              'TAOSC_LLM_OBSERVATION_TIMEOUT="1800"\nBRCACHE_MAX_CAPTURE_BYTES="67108864"\n')
     (subject / "config.env").write_text(config)
-    tools = tmp_path / "bin"
-    tools.mkdir()
-    calls = tmp_path / "setup-calls"
-    entered = tmp_path / "entered"
-    entered.mkdir()
-    uv = tools / "uv"
-    uv.write_text(
-        f"#!{sys.executable}\n"
-        "import json, os, sys\n"
-        "from pathlib import Path\n"
-        "args = sys.argv[1:]\n"
-        "assert args[:2] == ['run', '--project'], args\n"
-        "if args[3] == 'python':\n"
-        "    if args[5] == 'setup':\n"
-        "        (Path(os.environ['SETUP_ENTERED']) / str(os.getpid())).touch()\n"
-        "    os.execv(sys.executable, [sys.executable, *args[4:]])\n"
-        "assert args[3] == 'taosc-llm-gpe', args\n"
-        "source = Path(args[args.index('--source') + 1])\n"
-        "settings = (source / 'generate-concrete.env').read_text()\n"
-        "assert 'BINRADAR_GENERATE_CONCRETE=\"1\"' in settings, settings\n"
-        "assert 'BINRADAR_CONCRETE_INPUT_SCHEDULE=\"fifo\"' in settings, settings\n"
-        "arm = {'format': 'gpe-subject-result-v1', 'status': 'no_candidate',\n"
-        "       'reconciled': True, 'verified': False}\n"
-        "result = ({'format': 'gpe-paired-result-v1', 'verified': False,\n"
-        "           'matched': True, 'arms': {'no-llm': arm, 'llm': arm}}\n"
-        "          if args[4] == 'coordinate-paired' else arm)\n"
-        "print(json.dumps(result))\n"
-    )
-    uv.chmod(0o755)
+    (work / "config.env").write_text(config)
+    guard = tools / 'taosc-guard'
+    guard.write_text('#!/bin/sh\nexit 1\n')
+    guard.chmod(0o755)
+    guix = tools / 'guix'
+    guix.write_text('#!/bin/sh\n[ "$1 $2 $3" = "shell taosc --" ] || exit 1\nshift 3\nexec "$@"\n')
+    guix.chmod(0o755)
+    uv = tools / "uv"; uv.write_text(f"#!{sys.executable}\n" + _RECIPE_UV); uv.chmod(0o755)
     setup = tools / "binradar-setup"
-    setup.write_text(
-        f"#!{sys.executable}\n"
-        "import os, sys\n"
-        "from pathlib import Path\n"
-        "from binradar.binradar_setup import _generate_concrete\n"
-        "with open(os.environ['SETUP_CALLS'], 'a') as log: log.write('setup\\n')\n"
-        "_generate_concrete(Path.cwd(), Path(sys.argv[sys.argv.index('-w') + 1]))\n"
-    )
+    setup.write_text(f'#!{sys.executable}\nfrom pathlib import Path\nimport os,sys\n'
+                     'from binradar.binradar_setup import _generate_concrete\n'
+                     'with open(os.environ["SETUP_CALLS"], "a") as stream: stream.write("setup\\n")\n'
+                     '_generate_concrete(Path.cwd(), Path(sys.argv[sys.argv.index("-w") + 1]))\n')
     setup.chmod(0o755)
-    env = {
-        **os.environ, "PATH": f"{tools}:{os.environ['PATH']}",
-        "PYTHONPATH": os.pathsep.join((str(ROOT), str(ROOT / "utils/taosc-llm/src"))),
-        "BINARY": "prog", "POC_INPUT": "input/poc/crash", "POC_DIR": "input/poc",
-        "GUIX_SPEC": "fixture", "TEST_CMD": "@@", "SETUP_CALLS": str(calls),
-        "SETUP_ENTERED": str(entered),
-    }
-    command = [sys.executable, str(ROOT / "benchmarks/scripts/experiment.py"), "run",
-               "init work", "--workflow", "gpe", "--from-stage", "gpe-synthesis",
-               "--no-gpe-verify", "--jobs", "2", "--llm-jobs", "1"]
-    if paired:
-        command.append("--paired")
-    # The real recipes must block even before checking for the handoff. This
-    # makes the race deterministic without delaying or executing a native tool.
-    with (subject / ".init work.gpe-setup.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        process = subprocess.Popen(command, cwd=bench, env=env, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, text=True)
-        try:
-            deadline = time.monotonic() + 10
-            expected = 1 if paired else 2
-            while len(list(entered.iterdir())) < expected and process.poll() is None and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert len(list(entered.iterdir())) == expected
-            assert not calls.exists(), "setup ran outside the shared lock"
-            fcntl.flock(lock, fcntl.LOCK_UN)
-            stdout, stderr = process.communicate(timeout=15)
-            assert process.returncode == 0, (stdout, stderr)
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.communicate(timeout=5)
-    assert calls.read_text().splitlines() == ["setup"]
-    campaign = (bench / "logs/experiment-taosc-llm/latest").resolve()
-    state = json.loads((campaign / "state.json").read_text())
-    stages = ["gpe-paired"] if paired else ["gpe-no-llm", "gpe-llm"]
-    for stage in stages:
-        assert state["subjects"]["proj/bug"][stage]["status"] == "ok"
-    # The setup implementation really emits stdout, but it must not enter the
-    # coordinator JSON stream consumed by the campaign scheduler.
-    diagnostics = "\n".join((campaign / stage / "proj_bug.err").read_text() for stage in stages)
-    assert "original execution environment saved to" in diagnostics
-    settings_before = (work / "generate-concrete.env").read_bytes()
-    resumed = subprocess.run(command, cwd=bench, env=env, capture_output=True, text=True, timeout=15)
-    assert resumed.returncode == 0, resumed.stderr
-    assert calls.read_text().splitlines() == ["setup"]
-    assert (work / "generate-concrete.env").read_bytes() == settings_before
+    env = {**_clean_environment(), "PATH": f'{tools}:{os.environ["PATH"]}',
+           "PYTHONPATH": os.pathsep.join((str(ROOT), str(ROOT / "utils/taosc-llm/src"))),
+           "BINARY": "prog", "POC_INPUT": "input/poc/benign", "POC_DIR": "input/poc", "GUIX_SPEC": "fixture",
+           "TEST_CMD": "@@", "SETUP_CALLS": str(tmp_path / "setup-calls")}
+    options = (["--paired"] if paired else []) + (["--case-timeout", ".5", "--memory-mb", "32"] if override else [])
+    result, root, state = _run_campaign(bench, env, "--from-stage", "gpe-synthesis", *options)
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "setup-calls").read_text().splitlines() == ["setup"]
+    receipt_path = _canonical_receipt(bench, root, state["subjects"]["proj/bug"]["gpe-verify"])
+    receipt = json.loads(receipt_path.read_bytes())
+    assert receipt["execution_policy"]["effective"]["case_timeout"] == (.5 if override else 180)
+    assert receipt["execution_policy"]["effective"]["memory_mb"] == (32 if override else 12288)
+    assert receipt["execution_policy"]["origins"]["memory_mb"] == ("option" if override else "subject")
+    assert receipt["execution_policy"]["effective"]["warm_timeout"] == 0
+    assert receipt["execution_policy"]["effective"]["capture_max_bytes"] == 67108864
+    assert all(arm["verification"]["verified"] is True for arm in receipt["arms"].values())
+    guests = list(receipt_path.parent.rglob("effective-guest.json"))
+    assert len(guests) == (1 if paired else 2)
+    assert all(json.loads(path.read_bytes())["memory"] == "memory_limit" for path in guests)
+    assert (work / "config.env").read_text() == config
+    assert not (work / "execution-policy.json").exists()
     for name, value in evidence.items():
         assert (work / name).read_text() == value
 
 
-def test_gpe_setup_failure_keeps_diagnostics_off_authoritative_stdout(tmp_path):
+@pytest.mark.parametrize('subcommand', ['coordinate', 'coordinate-paired'])
+@pytest.mark.parametrize('explicit_policy', [False, True])
+@pytest.mark.parametrize('scheduling_override', [False, True])
+def test_prepared_launch_enters_real_consumer_without_original_setup(
+        helper, tmp_path, monkeypatch, subcommand, explicit_policy, scheduling_override):
+    from binradar.concrete_stream import ConcreteWriter, HEADER
+    from binradar.gpe_generation import _run_binding
+
+    prepared = tmp_path / 'shared preparation'
+    work, concrete = prepared / 'workdir', prepared / 'concrete'
+    work.mkdir(parents=True)
+    concrete.mkdir()
+    (work / 'destinations').write_text('0x401010\n0x401020\n')
+    (work / 'stack-size').write_text('0\n')
+    plan = prepared / 'plan.json'
+    plan.write_text(json.dumps({'schema_version': 1, 'analysis_status': 'no_additional_separating_slot',
+        'slots': [], 'artifact_orig_sha256': hashlib.sha256(b'original').hexdigest(), 'patch_location': '0x401000'}))
+    identity = {'schema_version': 1, 'kind': 'original-only-minimizer', 'binary': 'fixture',
+                'original_sha256': hashlib.sha256(b'original').hexdigest(), 'invocation': ['@@'],
+                'patch_location': '0x401000', 'poc': {'path': 'poc', 'sha256': hashlib.sha256(b'control').hexdigest()}}
+    (concrete / 'original-identity.json').write_text(json.dumps(identity))
+    (concrete / 'minimizer.sbsv').write_bytes(HEADER)
+    writer = ConcreteWriter(concrete, identity, started_at=1)
+    writer.close('cancelled')
+    binding, _ = _run_binding(concrete)
+    policy = _policy(memory_mb=32)
+    manifest = prepared / 'preparation.json'
+    manifest.write_text(json.dumps({'format': 'gpe-shared-preparation-v1', 'status': 'closed',
+        'owner': {'pid': os.getpid()}, 'workdir': 'workdir', 'concrete_run': 'concrete',
+        'plan': plan.name, 'plan_sha256': hashlib.sha256(plan.read_bytes()).hexdigest(),
+        'run': binding, 'execution_policy': policy}))
+    consumer_policy = _policy(memory_mb=32, warm_timeout=0) if scheduling_override else policy
+    policy_file = prepared / 'execution-policy.json'
+    policy_file.write_text(json.dumps(consumer_policy))
+    original = {path: path.read_bytes() for path in prepared.rglob('*') if path.is_file()}
+    monkeypatch.setattr(helper, '_setup', lambda *args: pytest.fail('prepared consumer attempted original setup'))
+    monkeypatch.setenv('BINRADAR_QEMU_MEMORY_MB', 'invalid-ambient-policy')
+    results = []
+
+    def execute(_executable, command, _environment):
+        # Keep the actual CLI/parser/coordinator and durable budget stop. Only
+        # replace uv exec; no generation, target or provider may start at expiry.
+        env = {**_clean_environment(), 'PYTHONPATH': os.pathsep.join((str(ROOT), str(ROOT / 'utils/taosc-llm/src')))}
+        completed = subprocess.run([sys.executable, '-m', 'taosc_llm.incremental', *command[5:]],
+            env=env, text=True, capture_output=True, timeout=5)
+        assert completed.returncode == 0, completed.stderr
+        results.append(json.loads(completed.stdout))
+
+    monkeypatch.setattr(helper.os, 'execvpe', execute)
+    options = [f'--preparation={manifest}', '--system-only', '--remaining-timeout', '0.000000001']
+    if explicit_policy:
+        options += ['--execution-policy', str(policy_file)]
+    elif scheduling_override:
+        options += ['--warm-timeout', '0']
+    output = tmp_path / 'consumer'
+    helper._launch(tmp_path / 'absent-original-init', output, ROOT / 'utils/taosc-llm', subcommand, options)
+    result, = results
+    arm = result['arms']['no-llm'] if subcommand == 'coordinate-paired' else result
+    assert arm['status'] == 'partial' and arm['candidate'] is None and arm['verified'] is False
+    assert arm['reason'] == {'build': 'stage-deadline'}
+    assert arm['execution_policy'] == consumer_policy and arm['concrete_run'] == str(concrete)
+    assert arm['preparation'] == str(manifest)
+    assert all(path.read_bytes() == data for path, data in original.items())
+    assert not list(output.rglob('original-identity.json'))
+
+    if shutil.which('just') and not explicit_policy:
+        cohort = 'arvo' if subcommand == 'coordinate-paired' else 'loftix'
+        mode = 'paired' if subcommand == 'coordinate-paired' else 'no-llm'
+        justfile = tmp_path / 'Justfile'
+        justfile.write_text(f'import "{ROOT / "benchmarks" / cohort / (cohort + ".justfile")}"\n')
+        uv = tmp_path / 'uv'
+        uv.write_text(f'#!{sys.executable}\nimport os, sys\nargs = sys.argv[4:]\n'
+                      'if args[0] == "taosc-llm-gpe":\n'
+                      '    args = ["-m", "taosc_llm.incremental", *args[1:]]\n'
+                      'else:\n    assert args.pop(0) == "python"\n'
+                      'os.execv(sys.executable, [sys.executable, *args])\n')
+        uv.chmod(0o755)
+        env = {**_clean_environment(), 'PATH': f'{tmp_path}:{os.environ["PATH"]}',
+               'PYTHONPATH': os.pathsep.join((str(ROOT), str(ROOT / 'utils/taosc-llm/src'))),
+               'BINARY': 'fixture', 'POC_INPUT': 'poc', 'TEST_CMD': '@@', 'GUIX_SPEC': 'fixture'}
+        # Simulate startup spending the entire relative allowance before the
+        # real consumer reaches dispatch. No generation is admissible now.
+        env['BINRADAR_EXPERIMENT_COORDINATOR_DEADLINE'] = str(time.monotonic() - 1)
+        recipe_options = list(options)
+        recipe_options[recipe_options.index('--remaining-timeout') + 1] = '120'
+        actual = subprocess.run(['just', '--justfile', str(justfile), 'gpe-run', mode, 'missing-init',
+                                 'recipe-output', *recipe_options], env=env, capture_output=True,
+                                text=True, timeout=10)
+        assert actual.returncode == 0, actual.stderr
+        actual_arm = json.loads(actual.stdout)
+        if mode == 'paired':
+            actual_arm = actual_arm['arms']['no-llm']
+        assert actual_arm['preparation'] == str(manifest)
+        assert actual_arm['status'] == 'partial' and actual_arm['candidate'] is None
+        assert not (prepared / 'generations').exists()
+        assert not (tmp_path / 'missing-init').exists()
+
+
+@pytest.mark.parametrize('stage', [None, 'gpe-synthesis', 'gpe-no-llm', 'gpe-llm', 'gpe-prepare'])
+def test_publication_source_attempt_cannot_be_used_for_fresh_synthesis(tmp_path, stage):
+    bench, env, events = _campaign_fixture(tmp_path)
+    args = [] if stage is None else ['--from-stage', stage]
+    result = subprocess.run([sys.executable, str(SCRIPTS / 'experiment.py'), 'run', 'init',
+        '--workflow', 'gpe', '--source-attempt', 'old-both-arms', *args],
+        cwd=bench, env=env, capture_output=True, text=True, timeout=5)
+    assert result.returncode != 0
+    assert '--source-attempt requires --from-stage gpe-verify' in result.stderr
+    assert not events.exists()
+    assert not (bench / 'logs').exists()
+
+
+def test_receipt_hashing_supports_python_without_file_digest(helper, tmp_path, monkeypatch):
+    monkeypatch.delattr(hashlib, 'file_digest', raising=False)
+    saved = tmp_path / 'saved.json'
+    payload = b'benign saved evidence\n' * 60000
+    saved.write_bytes(payload)
+    reference = helper._reference(saved, tmp_path)
+    assert reference == {'path': 'saved.json', 'sha256': hashlib.sha256(payload).hexdigest()}
+    assert helper._referenced(reference, tmp_path) == saved
+
+
+def test_setup_failure_keeps_diagnostics_off_authoritative_stdout(tmp_path):
+    work, tools = tmp_path / "init", tmp_path / "tools"
+    work.mkdir(); tools.mkdir()
+    setup = tools / "binradar-setup"
+    setup.write_text(f'#!{sys.executable}\nimport sys\nprint("setup diagnostic")\nprint("setup failed", file=sys.stderr)\nsys.exit(7)\n')
+    setup.chmod(0o755)
+    result = subprocess.run([sys.executable, str(SCRIPTS / "gpe_campaign.py"), "setup", str(work)],
+                            env={**os.environ, "PATH": f'{tools}:{os.environ["PATH"]}'}, capture_output=True, text=True, timeout=5)
+    assert result.returncode != 0 and result.stdout == ""
+    assert "setup diagnostic" in result.stderr and "setup failed" in result.stderr
+    assert not (work / "generate-concrete.env").exists()
+
+
+@pytest.mark.parametrize('overrun', [.001, 10.0])
+def test_committed_final_survives_host_return_overrun(helper, tmp_path, monkeypatch, overrun):
+    receipt = _attempt(helper, tmp_path / "selected")
+    now = [0.0]
+    monkeypatch.setattr(helper.time, "monotonic", lambda: now[0])
+
+    def slow_response(path, output, options):
+        now[0] = 50 + overrun if path.parent.name == 'no-llm' else now[0]
+
+    _install_verifier(monkeypatch, slow_response)
+    summary = helper._verify(tmp_path, receipt, tmp_path / "out", deadline_monotonic=100)
+    assert summary['verified'] is True
+    for name, arm in summary['arms'].items():
+        final = json.loads((tmp_path / 'out' / name / 'gpe-final.json').read_bytes())
+        assert arm['status'] == 'completed'
+        assert all(arm[key] == final[key] for key in ('verified', 'verdict', 'coverage'))
+    assert summary['arms']['no-llm']['budget']['return_overrun_seconds'] == pytest.approx(overrun)
+
+
+def test_unsaved_verifier_claim_cannot_become_final(helper, tmp_path, monkeypatch):
+    receipt = _attempt(helper, tmp_path / "selected", ("no-llm",))
+    _install_verifier(monkeypatch, lambda *args: {"verdict": "not_rejected", "verified": True, "coverage": "complete"})
+    summary = helper._verify(tmp_path, receipt, tmp_path / "out", deadline_monotonic=time.monotonic() + 10)
+    assert summary["verified"] is False
+    assert "did not save" in summary["arms"]["no-llm"]["reason"]
+
+
+@pytest.mark.parametrize("field,value", [("case_timeout", "-1"), ("warm_timeout", "nan"),
+                                         ("memory_mb", "0"), ("capture_max_bytes", "67108865")])
+def test_invalid_recipe_policy_fails_before_setup(helper, tmp_path, monkeypatch, field, value):
+    source = tmp_path / "source"
+    source.mkdir()
+    called = []
+    monkeypatch.setattr(helper, "_setup", lambda *args: called.append(True))
+    with pytest.raises(ValueError, match=field):
+        helper._launch(source, tmp_path / "out", tmp_path, "coordinate", ["--" + field.replace("_", "-"), value])
+    assert called == [] and not (tmp_path / "out").exists()
+
+
+def test_init_exhaustion_does_not_launch_arms_or_unbounded_final(tmp_path):
+    bench, env, events_path = _campaign_fixture(tmp_path, {"proj/bug": {"init_sleep": 1}})
+    result, root, state = _run_campaign(bench, env, "--subject-timeout", ".3")
+    assert result.returncode != 0
+    cells = state["subjects"]["proj/bug"]
+    assert cells["taosc-init"]["status"] == "failed"
+    assert cells["gpe-no-llm"]["status"] == "skipped"
+    assert cells["gpe-verify"]["status"] == "skipped"
+    events = [json.loads(line) for line in events_path.read_text().splitlines()] if events_path.exists() else []
+    assert not any(event["kind"] in ("gpe-run", "gpe-verify") for event in events)
+    receipt = json.loads((root / cells["taosc-init"]["attempt_receipt"]).read_bytes())
+    assert all(arm["status"] == "unavailable" for arm in receipt["arms"].values())
+
+
+def test_fixed_diagnostic_stays_no_llm_and_exposes_all_actions(tmp_path):
+    bench, env, events_path = _campaign_fixture(tmp_path)
+    result, root, state = _run_campaign(bench, env, "--fixed-only", "--max-destinations", "all", "--no-gpe-verify")
+    assert result.returncode == 0, result.stderr
+    events = [json.loads(line) for line in events_path.read_text().splitlines()]
+    modes = [event["args"][0] for event in events if event["kind"] == "gpe-run"]
+    assert modes == ["no-llm"]
+    receipt = json.loads((root / state["subjects"]["proj/bug"]["gpe-no-llm"]["attempt_receipt"]).read_bytes())
+    assert list(receipt["arms"]) == ["no-llm"]
+    assert receipt["dispatch"]["max_destinations"] == "all"
+    assert receipt["dispatch"]["fixed_only"] is True
+
+
+def test_campaign_snapshot_retains_original_data_after_named_attempt_changes(tmp_path):
+    bench, env, _ = _campaign_fixture(tmp_path)
+    result, root, state = _run_campaign(bench, env)
+    assert result.returncode == 0, result.stderr
+    cell = state["subjects"]["proj/bug"]["gpe-verify"]
+    snapshot = root / cell["attempt_receipt"]
+    before = snapshot.read_bytes()
+    canonical = _canonical_receipt(bench, root, cell)
+    later = json.loads(canonical.read_bytes())
+    later["arms"]["llm"]["verification"]["verdict"] = "unavailable"
+    canonical.write_text(json.dumps(later))
+    assert snapshot.read_bytes() == before
+    assert hashlib.sha256(before).hexdigest() == cell["attempt_receipt_sha256"]
+    summary = root / cell["verification_summary"]
+    assert hashlib.sha256(summary.read_bytes()).hexdigest() == cell["verification_summary_sha256"]
+    assert json.loads(before)["arms"]["llm"]["verification"]["verdict"] == "not_rejected"
+
+
+def test_interrupt_and_named_resume_preserve_old_card_and_completed_arm(tmp_path):
+    bench, env, events_path = _campaign_fixture(tmp_path, {"proj/bug": {"llm_sleep": 10}})
+    command = [sys.executable, str(SCRIPTS / "experiment.py"), "run", "init", "--workflow", "gpe",
+               "--jobs", "2", "--llm-jobs", "1", "--subject-timeout", "8", "--graceful-timeout", ".1"]
+    process = subprocess.Popen(command, cwd=bench, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        limit = time.monotonic() + 5
+        while time.monotonic() < limit and process.poll() is None:
+            events = [json.loads(line) for line in events_path.read_text().splitlines()] if events_path.exists() else []
+            if any(event["kind"] == "arm-done" and event["mode"] == "no-llm" for event in events) and any(
+                    event["kind"] == "gpe-run" and event["args"][0] == "llm" for event in events):
+                break
+            time.sleep(.01)
+        else:
+            pytest.fail("benign arms did not reach deterministic interrupt point")
+        process.send_signal(signal.SIGINT)
+        stdout, stderr = process.communicate(timeout=4)
+        assert process.returncode == 130, (stdout, stderr)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate(timeout=3)
+    original_root = (bench / "logs/experiment-taosc-llm/latest").resolve()
+    state = json.loads((original_root / "state.json").read_bytes())
+    assert state['subjects']['proj/bug']['gpe-verify']['status'] == 'cancelled'
+    original_cell = state["subjects"]["proj/bug"]["gpe-no-llm"]
+    snapshot = original_root / original_cell["attempt_receipt"]
+    pinned = snapshot.read_bytes()
+    canonical = _canonical_receipt(bench, original_root, original_cell)
+    saved = json.loads(canonical.read_bytes())
+    assert saved["status"] == "interrupted"
+    policy = canonical.parent / "execution-policy.json"
+    original_policy = policy.read_bytes()
+    behavior = events_path.parent / "behavior.json"
+    behavior.write_text(json.dumps({"proj/bug": {"llm_sleep": 0}}))
+    before = [json.loads(line) for line in events_path.read_text().splitlines()]
+    result, _, _ = _run_campaign(bench, env, "--resume-attempt", saved["attempt_id"])
+    assert result.returncode == 0, result.stderr
+    after = [json.loads(line) for line in events_path.read_text().splitlines()][len(before):]
+    assert [event["args"][0] for event in after if event["kind"] == "gpe-run"] == ["llm"]
+    resumed = json.loads(canonical.read_bytes())
+    assert resumed["schedule"]["requested"]["subject_timeout"] == 8
+    assert resumed["schedule"]["clock"]["elapsed"] >= saved["schedule"]["clock"]["elapsed"]
+    assert policy.read_bytes() == original_policy
+    assert snapshot.read_bytes() == pinned
+
+
+def test_named_verification_override_records_source_and_final_policies(tmp_path):
+    bench, env, _ = _campaign_fixture(tmp_path)
+    first, root, state = _run_campaign(bench, env, "--memory-mb", "64")
+    assert first.returncode == 0, first.stderr
+    source = _canonical_receipt(bench, root, state["subjects"]["proj/bug"]["gpe-verify"])
+    before = source.read_bytes()
+    retry, next_root, next_state = _run_campaign(bench, env, "--from-stage", "gpe-verify",
+        "--source-attempt", source.parent.name, "--memory-mb", "32")
+    assert retry.returncode == 0, retry.stderr
+    path = _canonical_receipt(bench, next_root, next_state["subjects"]["proj/bug"]["gpe-verify"])
+    saved = json.loads(path.read_bytes())
+    assert saved["execution_policy"]["effective"]["memory_mb"] == 32
+    assert saved["source_execution_policy"]["effective"]["memory_mb"] == 64
+    assert source.read_bytes() == before
+
+
+def test_campaign_prefers_subject_config_to_stripped_init_environment(tmp_path):
+    bench, env, _ = _campaign_fixture(tmp_path)
+    subject = bench / 'proj/bug'
+    (subject / 'config.env').write_text('BINRADAR_QEMU_MEMORY_MB="12288"\nBRCACHE_MAX_CAPTURE_BYTES="67108864"\n')
+    (subject / 'init').mkdir()
+    (subject / 'init/generate-concrete.env').write_text('BINRADAR_QEMU_MEMORY_MB="6144"\n')
+    result, root, state = _run_campaign(bench, env, '--from-stage', 'gpe-no-llm', '--no-gpe-verify')
+    assert result.returncode == 0, result.stderr
+    saved = json.loads((root / state['subjects']['proj/bug']['gpe-no-llm']['attempt_receipt']).read_bytes())
+    assert saved['execution_policy']['effective']['memory_mb'] == 12288
+    assert saved['execution_policy']['effective']['capture_max_bytes'] == 67108864
+
+
+def _launch_fixture(tmp_path, monkeypatch, helper):
     work = tmp_path / 'init'
     work.mkdir()
-    tools = tmp_path / 'tools'
-    tools.mkdir()
-    setup = tools / 'binradar-setup'
-    setup.write_text(f'#!{sys.executable}\nimport sys\n'
-                     'print("setup diagnostic")\n'
-                     'print("setup failed", file=sys.stderr)\n'
-                     'sys.exit(7)\n')
-    setup.chmod(0o755)
-    result = subprocess.run(
-        [sys.executable, str(ROOT / 'benchmarks/scripts/gpe_campaign.py'), 'setup', str(work)],
-        env={**os.environ, 'PATH': f'{tools}:{os.environ["PATH"]}'},
-        capture_output=True, text=True, timeout=5,
-    )
-    assert result.returncode != 0
-    assert result.stdout == ''
-    assert 'setup diagnostic' in result.stderr and 'setup failed' in result.stderr
-    assert not (work / 'generate-concrete.env').exists()
+    for name in ('args', 'poc', 'weakness', 'patch-location', 'destinations', 'patch-format', 'trace/qasan.log'):
+        path = work / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('benign frozen input\n')
+    (work / 'stack-size').write_text('0\n')
+    (work / 'generate-concrete.env').write_text('BINRADAR_QEMU_MEMORY_MB="6144"\n')
+    monkeypatch.chdir(tmp_path)
+    for key in tuple(os.environ):
+        if key not in _clean_environment():
+            monkeypatch.delenv(key)
+    monkeypatch.setattr(helper, '_setup', lambda *args: None)
+    commands = []
+    monkeypatch.setattr(helper.os, 'execvpe', lambda _, command, environment: commands.append(command))
+    return work, commands
 
 
-@pytest.mark.parametrize("mode", ["independent", "paired"])
-def test_gpe_verification_selects_requested_layout_without_touching_evidence(tmp_path, monkeypatch, mode):
-    monkeypatch.syspath_prepend(str(ROOT / "benchmarks/scripts"))
-    helper = import_module("gpe_campaign")
-    verifier = import_module("binradar.gpe_verification")
-    gpe_dir = tmp_path / "gpe"
-    snapshots = {}
-    for layout in ("independent", "paired"):
-        for name in ("no-llm", "llm"):
-            path = gpe_dir / name / "result.json" if layout == "independent" else gpe_dir / "paired/arms" / name / "result.json"
-            path.parent.mkdir(parents=True)
-            data = json.dumps({"format": "gpe-subject-result-v1", "status": "evaluated",
-                               "reconciled": True, "verified": False, "layout": layout}).encode()
-            path.write_bytes(data)
-            snapshots[path] = data
-    calls = []
-
-    def verify(path, output, **kwargs):
-        calls.append((path, kwargs))
-        return {"verdict": "not_rejected", "verified": True, "coverage": "complete"}
-
-    monkeypatch.setattr(verifier, "verify_published", verify)
-    result = helper._verify(tmp_path / "init", gpe_dir, tmp_path / "verify", mode=mode,
-                            native=False, disable_binradar=False)
-    assert result["mode"] == mode
-    expected = [gpe_dir / name / "result.json" if mode == "independent"
-                else gpe_dir / "paired/arms" / name / "result.json" for name in ("no-llm", "llm")]
-    assert [path for path, _ in calls] == expected
-    assert all(options["concrete_engine"] == "qasan" and options["disable_binradar"] is False
-               for _, options in calls)
-    with pytest.raises(ValueError, match="Both independent and paired"):
-        helper._verify(tmp_path / "init", gpe_dir, tmp_path / "ambiguous", mode=None,
-                       native=False, disable_binradar=False)
-    assert not (tmp_path / "ambiguous").exists()
-    assert all(path.read_bytes() == data for path, data in snapshots.items())
+@pytest.mark.parametrize('work_config', [False, True])
+def test_direct_launch_prefers_complete_configuration(helper, tmp_path, monkeypatch, work_config):
+    work, commands = _launch_fixture(tmp_path, monkeypatch, helper)
+    (tmp_path / 'config.env').write_text('BRCACHE_MAX_CAPTURE_BYTES="67108864"\n')
+    if work_config:
+        (work / 'config.env').write_text('BRCACHE_MAX_CAPTURE_BYTES="1024"\n')
+    helper._launch(work, tmp_path / 'out', tmp_path, 'coordinate', [])
+    policy = json.loads(Path(commands[0][commands[0].index('--execution-policy') + 1]).read_bytes())
+    assert policy['effective']['capture_max_bytes'] == (1024 if work_config else 67108864)
 
 
-@pytest.mark.parametrize("mode", ["independent", "paired"])
-def test_gpe_verification_does_not_fall_back_to_other_layout(tmp_path, monkeypatch, mode):
-    monkeypatch.syspath_prepend(str(ROOT / "benchmarks/scripts"))
-    helper = import_module("gpe_campaign")
-    other = tmp_path / "gpe" / ("paired/arms/no-llm" if mode == "independent" else "no-llm")
-    other.mkdir(parents=True)
-    (other / "result.json").write_text(json.dumps({"format": "gpe-subject-result-v1",
-                                                  "status": "evaluated", "reconciled": True}))
-    with pytest.raises(ValueError, match="No reconciled published GPE candidate"):
-        helper._verify(tmp_path / "init", tmp_path / "gpe", tmp_path / "verify", mode=mode,
-                       native=False, disable_binradar=False)
-    assert not (tmp_path / "verify").exists()
+def test_direct_launch_resume_ignores_environment_and_replacement_keeps_old_policy(helper, tmp_path, monkeypatch):
+    work, commands = _launch_fixture(tmp_path, monkeypatch, helper)
+    out = tmp_path / 'out'
+    helper._launch(work, out, tmp_path, 'coordinate', [])
+    saved = out / 'execution-policy.json'
+    before = saved.read_bytes()
+    monkeypatch.setenv('BINRADAR_QEMU_MEMORY_MB', 'invalid-current-environment')
+    helper._launch(work, out, tmp_path, 'coordinate', [])
+    assert saved.read_bytes() == before
+    with pytest.raises(ValueError, match='contradicts named resume'):
+        helper._launch(work, out, tmp_path, 'coordinate', ['--memory-mb', '32'])
+    helper._launch(work, out, tmp_path, 'coordinate', ['--overwrite', '--memory-mb', '32'])
+    replacement = Path(commands[-1][commands[-1].index('--execution-policy') + 1])
+    assert replacement != saved and saved.read_bytes() == before
+    assert json.loads(replacement.read_bytes())['effective']['memory_mb'] == 32
+    assert '--overwrite' in commands[-1]
+
+
+def test_direct_journal_resume_and_overwrite_use_frozen_consumer_policy(helper, tmp_path, monkeypatch):
+    work, _ = _launch_fixture(tmp_path, monkeypatch, helper)
+    (work / 'generate-concrete.env').write_text('BINARY="benign"\nPOC_DIR="input"\nPOC_INPUT="input/normal"\nTEST_CMD="@@"\nBINRADAR_QEMU_MEMORY_MB="6144"\n')
+    (work / 'benign.orig').write_bytes(b'inert fixture; no native execution permitted')
+    (work / 'input').mkdir()
+    (work / 'input/normal').write_bytes(b'benign control')
+    completed = []
+    def execute(_executable, command, environment):
+        env = {**environment, 'PYTHONPATH': os.pathsep.join((str(ROOT), str(ROOT / 'utils/taosc-llm/src')))}
+        result = subprocess.run([sys.executable, '-m', 'taosc_llm.incremental', *command[5:]],
+                                env=env, capture_output=True, text=True, timeout=5)
+        assert result.returncode == 0, result.stderr
+        completed.append(json.loads(result.stdout))
+    monkeypatch.setattr(helper.os, 'execvpe', execute)
+    out = tmp_path / 'out'
+    options = ['--mode', 'no-llm', '--system-only', '--remaining-timeout', '0.000000001']
+    helper._launch(work, out, ROOT / 'utils/taosc-llm', 'coordinate', options)
+    old_policy = (out / 'execution-policy.json').read_bytes()
+    monkeypatch.setenv('BINRADAR_QEMU_MEMORY_MB', 'invalid-current-environment')
+    helper._launch(work, out, ROOT / 'utils/taosc-llm', 'coordinate', options)
+    helper._launch(work, out, ROOT / 'utils/taosc-llm', 'coordinate', [*options, '--overwrite', '--memory-mb', '32'])
+    helper._launch(work, out, ROOT / 'utils/taosc-llm', 'coordinate', options)
+    assert [record['execution_policy']['effective']['memory_mb'] for record in completed] == [6144, 6144, 32, 32]
+    assert all(record['status'] == 'partial' and record['candidate'] is None for record in completed)
+    assert (out / 'execution-policy.json').read_bytes() == old_policy
+
+
+def test_direct_launch_rejects_nonexecutable_exported_guard(helper, tmp_path, monkeypatch):
+    work, commands = _launch_fixture(tmp_path, monkeypatch, helper)
+    guard = tmp_path / 'taosc-guard'
+    guard.write_text('not executable\n')
+    monkeypatch.setenv('TAOSC_GUARD', str(guard))
+    with pytest.raises(ValueError, match='TAOSC_GUARD.*executable'):
+        helper._launch(work, tmp_path / 'out', tmp_path, 'coordinate', [])
+    assert commands == []
+
+
+def test_sigterm_unwinds_final_and_restores_handler(helper, tmp_path, monkeypatch):
+    receipt = _attempt(helper, tmp_path / 'selected')
+    previous = signal.getsignal(signal.SIGTERM)
+    cleaned = []
+    def interrupt(path, output, options):
+        if path.parent.name == 'llm':
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+            finally:
+                cleaned.append(True)
+    _install_verifier(monkeypatch, interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        helper._verify(tmp_path, receipt, tmp_path / 'out', deadline_monotonic=time.monotonic() + 10)
+    assert cleaned == [True] and signal.getsignal(signal.SIGTERM) == previous
+    summary = json.loads((tmp_path / 'out/summary.json').read_bytes())
+    assert summary['arms']['no-llm']['verified'] is True
+    assert summary['arms']['llm']['status'] == 'interrupted'
+
+
+@pytest.mark.parametrize('options,allowed', [(['--warm-timeout', '0'], True),
+                                             (['--planner-timeout', '10'], True),
+                                             (['--memory-mb', '32'], False)])
+def test_reuse_classifies_policy_changes_before_child_launch(tmp_path, options, allowed):
+    bench, env, events = _campaign_fixture(tmp_path)
+    first, root, state = _run_campaign(bench, env, '--prepare-only')
+    assert first.returncode == 0, first.stderr
+    source = _canonical_receipt(bench, root, state['subjects']['proj/bug']['gpe-prepare'])
+    before = source.read_bytes()
+    start = len(events.read_text().splitlines())
+    result, _, _ = _run_campaign(bench, env, '--from-stage', 'gpe-no-llm', '--reuse-attempt', source.parent.name, *options)
+    assert (result.returncode == 0) is allowed, result.stderr
+    launched = [json.loads(line) for line in events.read_text().splitlines()[start:]]
+    assert bool(launched) is allowed
+    assert source.read_bytes() == before
+
+
+def test_resume_retries_uncompleted_init_before_arms(tmp_path):
+    bench, env, events = _campaign_fixture(tmp_path)
+    first, root, state = _run_campaign(bench, env, '--no-gpe-verify')
+    assert first.returncode == 0, first.stderr
+    source = _canonical_receipt(bench, root, state['subjects']['proj/bug']['gpe-no-llm'])
+    saved = json.loads(source.read_bytes())
+    saved.update(status='interrupted', init_completed=False)
+    saved['arms'] = {name: {'status': 'pending'} for name in saved['arms']}
+    source.write_text(json.dumps(saved))
+    start = len(events.read_text().splitlines())
+    resumed, _, _ = _run_campaign(bench, env, '--resume-attempt', source.parent.name)
+    assert resumed.returncode == 0, resumed.stderr
+    added = [json.loads(line) for line in events.read_text().splitlines()[start:]]
+    assert added[0]['kind'] == 'taosc-init' and added[0]['retry_partial'] == '1'
+    assert json.loads(source.read_bytes())['init_completed'] is True
+
+
+def test_subject_settlement_releases_named_attempt_lock(tmp_path):
+    bench, env, events = _campaign_fixture(tmp_path, {'proj/a': {}, 'proj/b': {'previous_subject': 'proj/a'}})
+    result, _, _ = _run_campaign(bench, env, '--no-gpe-verify')
+    assert result.returncode == 0, result.stderr
+    assert any(json.loads(line)['kind'] == 'previous-attempt-unlocked' for line in events.read_text().splitlines())
+
+
+def test_terminal_llm_work_releases_admission_while_shared_owner_drains(tmp_path):
+    bench, env, events = _campaign_fixture(tmp_path, {'proj/a': {'owner_seconds': 1}, 'proj/b': {'owner_seconds': .1}})
+    result, _, _ = _run_campaign(bench, env, '--shared-original')
+    assert result.returncode == 0, result.stderr
+    rows = [json.loads(line) for line in events.read_text().splitlines()]
+    second_init = next(row['time'] for row in rows if row['subject'] == 'proj/b' and row['kind'] == 'taosc-init')
+    first_close = next(row['time'] for row in rows if row['subject'] == 'proj/a' and row['kind'] == 'original-stop')
+    assert second_init < first_close
+
+
+def test_shared_owner_stays_in_subject_limit_without_extra_foreground_slot(tmp_path):
+    subjects = {'proj/a': {'owner_seconds': .6}, 'proj/b': {'owner_seconds': .6}}
+    bench, env, events = _campaign_fixture(tmp_path, subjects)
+    result, root, _ = _run_campaign(bench, env, '--shared-original', '--fixed-only', '--jobs', '1')
+    assert result.returncode == 0, result.stderr
+    rows = [json.loads(line) for line in events.read_text().splitlines()]
+    first = [row for row in rows if row['subject'] == 'proj/a']
+    first_close = next(row['time'] for row in first if row['kind'] == 'original-stop')
+    assert next(row['time'] for row in first if row['kind'] == 'consumed-preparation') < first_close
+    assert next(row['time'] for row in first if row['kind'] == 'gpe-verify') >= first_close
+    first_settled = next(row['time'] for row in first if row['kind'] == 'verify-done')
+    assert next(row['time'] for row in rows if row['subject'] == 'proj/b' and row['kind'] == 'taosc-init') >= first_settled
+    owners = set()
+    for row in rows:
+        if row['kind'] == 'original-start':
+            owners.add(row['subject'])
+            assert len(owners) <= 1
+        elif row['kind'] == 'original-stop':
+            owners.remove(row['subject'])
+    assert not owners
+    accounting = json.loads((root / 'manifest.json').read_bytes())['job_accounting']
+    assert accounting['admitted_subject_limit'] == accounting['shared_preparation_owner_limit'] == 1
+    assert accounting['ordinary_foreground_stage_slots'] == 1
+
+
+def test_verification_only_uses_jobs_not_llm_admission(tmp_path):
+    subjects = {'proj/a': {'verify_sleep': .3}, 'proj/b': {'verify_sleep': .3}}
+    bench, env, events = _campaign_fixture(tmp_path, subjects)
+    first, root, state = _run_campaign(bench, env)
+    assert first.returncode == 0, first.stderr
+    source = _canonical_receipt(bench, root, state['subjects']['proj/a']['gpe-verify'], 'proj/a')
+    start = len(events.read_text().splitlines())
+    result, _, _ = _run_campaign(bench, env, '--from-stage', 'gpe-verify', '--source-attempt', source.parent.name)
+    assert result.returncode == 0, result.stderr
+    rows = [json.loads(line) for line in events.read_text().splitlines()[start:]]
+    assert [row['kind'] for row in rows[:2]] == ['gpe-verify', 'gpe-verify']
+
+
+def test_combined_gpe_joblogs_keep_cohort_relative_justfiles(tmp_path):
+    import shlex
+    bench, env, _ = _campaign_fixture(tmp_path, {'loftix/proj/a': {}, 'arvo/proj/b': {}})
+    result, root, state = _run_campaign(bench, env, '--combined', '--exp-list', 'exp.list', '--no-gpe-verify')
+    assert result.returncode == 0, result.stderr
+    for cohort, name in [('loftix', 'a'), ('arvo', 'b')]:
+        local = bench / cohort / 'logs/experiment-taosc-llm' / root.name
+        row = (local / 'gpe-no-llm.tsv').read_text().splitlines()[1].split('\t', 8)
+        assert shlex.split(row[-1])[:3] == ['just', '--justfile', f'proj/{name}/Justfile']
+    combined = (root / 'gpe-no-llm.tsv').read_text()
+    assert 'loftix/proj/a/Justfile' in combined and 'arvo/proj/b/Justfile' in combined
+
+
+def test_ordinary_campaign_resolves_and_exports_helper_once(tmp_path):
+    native_just = shutil.which('just')
+    if native_just is None:
+        pytest.skip('just is not installed')
+    bench, env, events = _campaign_fixture(tmp_path)
+    justfile = bench / 'Justfile'
+    justfile.write_text(f'experiment_scope := ""\nimport "{SCRIPTS / "experiment.justfile"}"\n')
+    tools = events.parent
+    shim = tools / 'just'
+    existing = shim.read_text()
+    shim.write_text(existing.split('\n', 1)[0] + '\nimport os,sys\n'
+        + f'if sys.argv[1:3] == ["--justfile", {str(justfile)!r}]: os.execv({native_just!r}, [{native_just!r}, *sys.argv[1:]])\n'
+        + existing.split('\n', 1)[1])
+    uv = tools / 'uv'
+    uv.write_text('#!/bin/sh\nshift 3\nexec "$@"\n')
+    uv.chmod(0o755)
+    guard = tools / 'taosc-guard'
+    guard.write_text('#!/bin/sh\nexit 0\n')
+    guard.chmod(0o755)
+    guix = tools / 'guix'
+    calls = tools / 'guix-calls'
+    guix.write_text(f'#!/bin/sh\necho resolve >> "{calls}"\nprintf "%s\\n" "{guard}"\n')
+    guix.chmod(0o755)
+    result = subprocess.run([native_just, '--justfile', str(justfile), 'experiment-gpe', 'init',
+        '--jobs', '2', '--llm-jobs', '1', '--no-gpe-verify'], cwd=bench, env=env,
+        capture_output=True, text=True, timeout=5)
+    assert result.returncode == 0, result.stderr
+    assert calls.read_text().splitlines() == ['resolve']
+    arms = [json.loads(line) for line in events.read_text().splitlines() if json.loads(line)['kind'] == 'gpe-run']
+    assert len(arms) == 2 and all(row['guard'] == str(guard) for row in arms)
+

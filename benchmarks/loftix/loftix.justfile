@@ -154,23 +154,24 @@ gpe-run mode workdir="workdir" output=(workdir + "-gpe/" + mode) *args:
     set -euo pipefail
     mode=$1; work=$2; out=$3; shift 3
     case "$mode" in
-        no-llm|llm|paired) ;;
-        *) echo "Expected mode: no-llm, llm or paired, got: $mode" >&2; exit 2 ;;
+        no-llm|llm|paired|prepare) ;;
+        *) echo "Expected mode: no-llm, llm, paired or prepare, got: $mode" >&2; exit 2 ;;
     esac
-    for name in args poc weakness patch-location destinations patch-format trace/qasan.log; do
-        [[ -s "$work/$name" && ! -L "$work/$name" ]] || { echo "Incomplete taosc-init: $work/$name" >&2; exit 1; }
-    done
-    uv run --project {{quote(FUZZOLIC_ROOT)}} python {{quote(BENCHMARK_PATH + "/scripts/gpe_campaign.py")}} setup "$work"
     project={{quote(FUZZOLIC_ROOT + "/utils/taosc-llm")}}
     subcmd=coordinate
-    cmd_args=(--source "$work" --output "$out")
+    cmd_args=()
     if [[ "$mode" == paired ]]; then
         subcmd=coordinate-paired
+    elif [[ "$mode" == prepare ]]; then
+        subcmd=prepare
     else
         cmd_args+=(--mode "$mode")
     fi
     if [[ -n "${BINRADAR_EXPERIMENT_SUBJECT_TIMEOUT:-}" ]]; then
         cmd_args+=(--subject-timeout "$BINRADAR_EXPERIMENT_SUBJECT_TIMEOUT")
+    fi
+    if [[ -n "${BINRADAR_EXPERIMENT_REMAINING_TIMEOUT:-}" ]]; then
+        cmd_args+=(--remaining-timeout "$BINRADAR_EXPERIMENT_REMAINING_TIMEOUT")
     fi
     if [[ -n "${BINRADAR_EXPERIMENT_PROGRESS:-}" ]]; then
         cmd_args+=(--progress-file "$BINRADAR_EXPERIMENT_PROGRESS")
@@ -184,17 +185,24 @@ gpe-run mode workdir="workdir" output=(workdir + "-gpe/" + mode) *args:
             cmd_args+=(--llm-slot-dir "$BINRADAR_EXPERIMENT_LLM_SLOT_DIR")
         fi
     fi
-    unset BINRADAR_EXPERIMENT_PROGRESS BINRADAR_EXPERIMENT_LLM_SLOTS BINRADAR_EXPERIMENT_LLM_SLOT_DIR BINRADAR_EXPERIMENT_SUBJECT_TIMEOUT
+    unset BINRADAR_EXPERIMENT_PROGRESS BINRADAR_EXPERIMENT_LLM_SLOTS BINRADAR_EXPERIMENT_LLM_SLOT_DIR BINRADAR_EXPERIMENT_SUBJECT_TIMEOUT BINRADAR_EXPERIMENT_REMAINING_TIMEOUT
     exec env TAOSC_LLM_PI_SDK_ROOT="$project/thirdparty/pi" \
-        uv run --project "$project" taosc-llm-gpe "$subcmd" "${cmd_args[@]}" "$@"
+        uv run --project {{quote(FUZZOLIC_ROOT)}} python {{quote(BENCHMARK_PATH + "/scripts/gpe_campaign.py")}} \
+        launch "$work" "$out" "$project" "$subcmd" "${cmd_args[@]}" "$@"
 
-# Independent H31 verification (FINAL) for published GPE selections under gpe_dir.
+# Shared original/planner owner; consumers can join preparation.json as soon as ready.
 [positional-arguments]
-gpe-verify workdir="workdir" gpe_dir=(workdir + "-gpe") output=(gpe_dir + "/verify") *args:
+gpe-prepare workdir="workdir" output=(workdir + "-gpe/preparation") *args:
+    #!/usr/bin/env bash
+    exec just --justfile {{quote(justfile())}} gpe-run prepare "$@"
+
+# Independent FINAL for an explicitly named campaign attempt receipt, into a fresh output.
+[positional-arguments]
+gpe-verify workdir receipt output *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    work=$1; gpe_dir=$2; out=$3; shift 3
-    exec uv run --project {{quote(FUZZOLIC_ROOT)}} python {{quote(BENCHMARK_PATH + "/scripts/gpe_campaign.py")}} verify "$work" "$gpe_dir" "$out" "$@"
+    work=$1; receipt=$2; out=$3; shift 3
+    exec uv run --project {{quote(FUZZOLIC_ROOT)}} python {{quote(BENCHMARK_PATH + "/scripts/gpe_campaign.py")}} verify "$work" "$receipt" "$out" "$@"
 
 
 setup workdir="workdir":

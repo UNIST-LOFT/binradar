@@ -651,7 +651,9 @@ def test_native_final_does_not_authenticate_failed_neutral_signal(
 
 
 @pytest.mark.parametrize('evidence_state', [
-    'complete', 'missing-branch', 'count-mismatch', 'malformed-branch', 'runtime-error', 'trap',
+    'complete', 'missing-branch', 'count-mismatch', 'zero-count-fire', 'zero-count-trap',
+    'malformed-branch', 'runtime-error', 'trap', 'pending-rle-fire', 'pending-rle-trap',
+    'foreign-pending-rle',
 ])
 def test_qasan_final_gaps_do_not_count_as_normal_preservation(tmp_path, evidence_state):
     from types import SimpleNamespace
@@ -676,6 +678,19 @@ def test_qasan_final_gaps_do_not_count_as_normal_preservation(tmp_path, evidence
     elif evidence_state == 'trap':
         branches = b'[patch] [id 1] [br 2] [v 0]\n[gpe-capture-error] incomplete capture\n'
         error = 'gpe-runtime-error'
+    elif evidence_state in ('zero-count-fire', 'zero-count-trap'):
+        branch = 2 if evidence_state == 'zero-count-trap' else 1
+        branches = f'[patch] [id 1] [br {branch}] [v 0]\n'.encode()
+        hits = 0
+    elif evidence_state in ('pending-rle-fire', 'pending-rle-trap'):
+        branch = 2 if evidence_state == 'pending-rle-trap' else 1
+        branches = (b'[gpe-error] capture failed\n'
+                    + f'[patch-rle] [id 1] [br {branch}] [v 0] [n 1000000]\n'.encode())
+        hits = 1000000
+    elif evidence_state == 'foreign-pending-rle':
+        branches = (b'[gpe-error] capture failed\n'
+                    b'[patch-rle] [id 9] [br 2] [v 0] [n 1]\n'
+                    b'[patch-rle] [id 1] [br 2] [v 0] [n 1]\n')
     probe = SimpleNamespace(exit_info='ok', patch_hit_cnt=hits, concrete_fault_addr=None)
     runner = SimpleNamespace(probe=lambda *a, **kw: (probe, branches, error))
     row = verify._run_qasan_case(runner, case, candidate, '.bin', 0x1000, tmp_path, None, 64, 1)
@@ -684,14 +699,18 @@ def test_qasan_final_gaps_do_not_count_as_normal_preservation(tmp_path, evidence
     complete = evidence_state == 'complete'
     assert result['counts']['normal_preserved'] == int(complete)
     assert result['held_out']['normal'] == int(complete)
-    if evidence_state == 'trap':
+    trapped = evidence_state in ('trap', 'zero-count-trap', 'pending-rle-trap')
+    assert row['trapped'] is trapped
+    if trapped:
         assert result['status'] == 'rejected'
         assert result['counts']['traps'] == result['held_out']['traps'] == 1
     elif not complete:
         assert result['counts']['gaps'] == result['held_out']['gaps'] == 1
-    if evidence_state == 'runtime-error':
+    if evidence_state in ('runtime-error', 'zero-count-fire', 'pending-rle-fire'):
         assert row['fired'] is True
         assert result['held_out']['fired'] == 1
+    if not complete:
+        assert row['hits'] is None
 
 
 def test_cli_help_and_invocation(native_fixture, tmp_path):
@@ -722,3 +741,239 @@ def test_cli_help_and_invocation(native_fixture, tmp_path):
     assert summary["format"] == "gpe-verification-v1"
     assert summary["verdict"] == "not_rejected"
     assert summary["verified"] is True
+
+
+def test_expired_final_never_promotes_unrun_domains(inert_publication, tmp_path, monkeypatch):
+    monkeypatch.setattr(verify.evaluation.Evaluator, '_execute_system',
+                        lambda *args: pytest.fail('expired concrete execution'))
+    monkeypatch.setattr(verify.replay, 'resident',
+                        lambda *args, **kwargs: pytest.fail('expired mutation generation'))
+    record = verify.verify_published(inert_publication['publication'], tmp_path / 'expired',
+        source=inert_publication['source'], concrete_engine='native', deadline_monotonic=0)
+    assert record['verified'] is False and record['verdict'] == 'unavailable'
+    assert record['concrete']['counts']['total'] == 2
+    assert record['concrete']['counts']['gaps'] == 2
+    assert record['mutation']['reason'] == 'verification-deadline'
+    assert record['coverage'] == 'unavailable'
+
+
+def test_final_output_cannot_replace_retained_attempt_even_with_overwrite(inert_publication, tmp_path):
+    output = tmp_path / 'retained-final'
+    first = verify.verify_published(inert_publication['publication'], output,
+        source=inert_publication['source'], concrete_engine='native', deadline_monotonic=0)
+    before = (output / 'gpe-final.json').read_bytes()
+    with pytest.raises(ValueError, match='fresh attempt'):
+        verify.verify_published(inert_publication['publication'], output,
+            source=inert_publication['source'], concrete_engine='native',
+            deadline_monotonic=0, overwrite=True)
+    assert (output / 'gpe-final.json').read_bytes() == before
+    assert json.loads(before)['verification_id'] == first['verification_id']
+
+
+def test_final_publication_pin_detects_replaced_selection(inert_publication, tmp_path):
+    publication = inert_publication['publication']
+    pinned = _sha(publication.read_bytes())
+    publication.write_bytes(publication.read_bytes() + b'\n')
+    with pytest.raises(ValueError, match='SHA-256'):
+        verify.verify_published(publication, tmp_path / 'pin-failed',
+            expected_publication_sha256=pinned, source=inert_publication['source'],
+            concrete_engine='native')
+    assert not (tmp_path / 'pin-failed').exists()
+
+
+def test_final_records_effective_limits_and_separate_held_out(inert_publication, tmp_path, monkeypatch):
+    from binradar.gpe_policy import resolve_execution_policy
+    policy = resolve_execution_policy(options={'case_timeout': 180, 'memory_mb': 12288,
+                                              'capture_max_bytes': 67108864}, environ={})
+    held = tmp_path / 'held out.bin'
+    held.write_bytes(b'independent benign bytes')
+    seen = []
+
+    def concrete(selection, cases, held_out, scratch, **kwargs):
+        seen.append(kwargs)
+        assert len(cases) == 2 and len(held_out) == 1
+        rows = [{'id': case.case_id, 'scope': case.scope, 'status': 'gap', 'reason': 'fixture-gap'}
+                for case in cases]
+        held_rows = [{'id': held_out[0].case_id, 'scope': 'held-out', 'status': 'gap',
+                      'reason': 'fixture-held-out-gap'}]
+        return verify._summarize_concrete('native', {'valid': False}, rows, held_rows)
+
+    monkeypatch.setattr(verify, '_verify_concrete_native', concrete)
+    record = verify.verify_published(inert_publication['publication'], tmp_path / 'held-final',
+        source=inert_publication['source'], concrete_engine='native', disable_binradar=True,
+        execution_policy=policy, held_out_inputs=[held])
+    assert seen[0]['case_timeout'] == 180 and seen[0]['memory_mb'] == 12288
+    assert record['execution_policy'] == policy
+    assert record['concrete']['held_out']['total'] == 1
+    assert record['concrete']['held_out']['gaps'] == 1
+    assert record['verified'] is False
+    assert record['held_out_inputs'][0]['sha256'] == _sha(held.read_bytes())
+    assert not Path(record['source_publication']['path']).is_absolute()
+
+
+def test_concrete_error_does_not_hide_independent_mutation_rejection(inert_publication, tmp_path, monkeypatch):
+    def failed(*args, **kwargs):
+        raise RuntimeError('controlled concrete worker error')
+
+    monkeypatch.setattr(verify, '_verify_concrete_native', failed)
+    monkeypatch.setattr(verify, '_verify_mutation', lambda *args, **kwargs: {
+        'status': 'rejected', 'coverage': 'partial', 'counts': {'evaluated': 1, 'retained': 2},
+        'reason': 'predicate-trap', 'rejections': [{'mutation': 1, 'reason': 'predicate-trap'}]})
+    record = verify.verify_published(inert_publication['publication'], tmp_path / 'domain-error',
+        source=inert_publication['source'], concrete_engine='native')
+    assert record['concrete']['status'] == 'unavailable'
+    assert record['concrete']['counts']['gaps'] == 2
+    assert 'controlled concrete worker error' in record['concrete']['reason']
+    assert record['verdict'] == 'rejected' and record['verified'] is True
+    assert record['coverage'] == 'partial'
+
+
+@pytest.mark.parametrize('stop', ['deadline', 'error'])
+def test_mutation_final_keeps_completed_batch_when_later_replay_stops(
+    inert_publication, tmp_path, monkeypatch, stop
+):
+    from types import SimpleNamespace
+    selection = verify.load_published_selection(inert_publication['publication'])
+    clock = SimpleNamespace(now=1.0)
+    monkeypatch.setattr(verify, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(verify, '_neutral_mutation_outcomes', lambda path: ({'valid': True}, {}))
+    calls = []
+    class Client:
+        def __init__(self, endpoint, generation, **kwargs):
+            assert kwargs['deadline_monotonic'] == 10
+        def status(self):
+            return {'generation_stop': 'exhausted', 'remaining_plans': 0}
+        def inventory(self):
+            return SimpleNamespace(mutation_ids=tuple(range(1, 258)), resident_id='private-final',
+                                   execution_sha256='a' * 64)
+        def evaluate(self, patches, *, mutation_ids):
+            calls.append(tuple(mutation_ids))
+            if len(calls) > 1:
+                raise TimeoutError('controlled replay failure')
+            if stop == 'deadline':
+                clock.now = 10
+            rows = [{'mutation': mid, 'outcome': 'normal', 'capture': {'patch_id': 1}}
+                    for mid in mutation_ids]
+            rows[0] = {'mutation': mutation_ids[0], 'outcome': 'unavailable',
+                       'reason': 'predicate-trap'}
+            return [*rows, {'done': True}]
+    monkeypatch.setattr(verify.replay, 'GPEReplayClient', Client)
+    result = verify._evaluate_resident_mutations(selection, tmp_path, tmp_path / 'unused.sock',
+                                                 timeout=120, deadline_monotonic=10)
+    assert result['counts']['retained'] == 257
+    assert result['counts']['evaluated'] == 256 and result['counts']['gaps'] == 1
+    assert result['status'] == 'rejected' and result['coverage'] == 'partial'
+    assert result['rejections'] == [{'mutation': 1, 'reason': 'predicate-trap'}]
+    assert len(calls) == (1 if stop == 'deadline' else 2)
+
+
+@pytest.mark.parametrize('provider', ['missing', 'mixed'])
+def test_missing_permission_peer_is_mutation_gap_not_cross_domain_success(
+    inert_publication, tmp_path, monkeypatch, provider
+):
+    from dataclasses import replace
+    from binradar import gpe_mapping, paths
+    from binradar.general_patch import Plan
+    selection = verify.load_published_selection(inert_publication['publication'])
+    engine = tmp_path / 'local-tracer'
+    engine.write_bytes(b'inert local peer; never executed')
+    monkeypatch.setattr(paths, 'TRACER_BIN', str(engine))
+    monkeypatch.setattr(gpe_mapping, '_capability', lambda *args: True)
+    plan = Plan(memory_count=1, denied_mask=1)
+    providers = {} if provider == 'missing' else {
+        'permissions': gpe_mapping.CAPABILITY,
+        'permissions_binding': {'capability': gpe_mapping.CAPABILITY,
+            'peers': {'tracer': {'available': True, 'sha256': 'b' * 64}}}}
+    binding = codec.Binding(plan, 0x1000, 0, codec.plan_digest(plan), '0' * 64, 'a' * 64)
+    generation = replace(selection.generation, plan=plan, binding=binding,
+                         manifest={**selection.generation.manifest, 'providers': providers})
+    denied = replace(selection, generation=generation)
+    resident = tmp_path / 'resident'
+    resident.mkdir()
+    (resident / 'replay.sock').touch()
+    monkeypatch.setattr(verify, '_evaluate_resident_mutations', lambda *args, **kwargs: {
+        'status': 'not_rejected', 'coverage': 'complete', 'counts': {'evaluated': 1},
+        'rejections': []})
+    arguments = dict(source=None, concrete_run=None, resident_run=resident, output=tmp_path / 'final',
+                     timeout=1, child_timeout=1, attempts=0, entrypoint=None, disable_binradar=False)
+    result = verify._verify_mutation(denied, **arguments)
+    assert result['status'] == 'unavailable' and result['coverage'] == 'unavailable'
+    assert 'mapping provider unavailable' in result['reason']
+    scalar = verify._verify_mutation(selection, **arguments)
+    assert scalar['status'] == 'not_rejected'
+
+
+def test_legacy_final_infers_source_before_resolving_limits(inert_publication, tmp_path, monkeypatch):
+    from binradar.gpe_policy import resolve_execution_policy
+    source = inert_publication['gen_dir'].parent / 'workdir'
+    shutil.copytree(inert_publication['source'], source)
+    (source / 'config.env').write_text(
+        'BINRADAR_QEMU_EXEC_TIMEOUT="180"\nBINRADAR_QEMU_MEMORY_MB="12288"\n'
+        'BRCACHE_MAX_CAPTURE_BYTES="67108864"\nTAOSC_LLM_MOUNT_NAMESPACE="1"\n')
+    for key in ('BINRADAR_QEMU_EXEC_TIMEOUT', 'BINRADAR_QEMU_MEMORY_MB',
+                'BRCACHE_MAX_CAPTURE_BYTES', 'TAOSC_LLM_MOUNT_NAMESPACE'):
+        monkeypatch.delenv(key, raising=False)
+    result = verify.verify_published(inert_publication['publication'], tmp_path / 'inferred-final',
+        concrete_engine='native', deadline_monotonic=0)
+    assert result['execution_policy'] == resolve_execution_policy(source)
+    assert result['execution_policy']['effective']['case_timeout'] == 180
+    assert result['execution_policy']['effective']['mount_namespace'] is True
+
+
+def test_mutation_omitted_policy_preserves_manifest_fallback(inert_publication, tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    selection = verify.load_published_selection(inert_publication['publication'])
+    seen = []
+    @contextmanager
+    def resident(*args, **kwargs):
+        seen.append(kwargs)
+        yield SimpleNamespace(stop_reason='fixture')
+    monkeypatch.setattr(verify.replay, 'resident', resident)
+    monkeypatch.setattr(verify, '_evaluate_resident_mutations', lambda *a, **kw: {'status': 'fixture'})
+    result = verify._verify_mutation(selection, source=inert_publication['source'],
+        concrete_run=inert_publication['concrete_run'], resident_run=None,
+        output=tmp_path / 'fresh-final', timeout=1, child_timeout=1, attempts=0,
+        entrypoint=None, disable_binradar=False)
+    assert result['status'] == 'fixture'
+    assert seen[0]['mount_namespace'] is None and seen[0]['capture_max_bytes'] is None
+
+
+def test_native_final_always_closes_evaluator_on_reference_exception(inert_publication, tmp_path, monkeypatch):
+    selection = verify.load_published_selection(inert_publication['publication'])
+    closed = []
+    class Evaluator:
+        def __init__(self, *args, **kwargs):
+            pass
+        def system_case(self, *args, **kwargs):
+            raise RuntimeError('fixture reference exception')
+        def close(self):
+            closed.append(True)
+    monkeypatch.setattr(verify.evaluation, 'Evaluator', Evaluator)
+    case = verify._ConcreteCase('poc', inert_publication['source'] / 'input/poc/crash.bin',
+                                _sha(b'B'), 'target', representative=True)
+    with pytest.raises(RuntimeError, match='fixture reference exception'):
+        verify._verify_concrete_native(selection, [case], [], tmp_path / 'scratch', workers=1,
+            case_timeout=1, memory_mb=128, normal_exit=0, deadline=None)
+    assert closed == [True]
+
+
+@pytest.mark.parametrize('failure', ['probe', 'reference-digest'])
+def test_qasan_final_always_closes_oracle_on_reference_exception(
+        inert_publication, tmp_path, monkeypatch, failure):
+    selection = verify.load_published_selection(inert_publication['publication'])
+    closed = []
+    class Qasan:
+        def __init__(self, *args, **kwargs):
+            pass
+        def probe(self, *args, **kwargs):
+            raise RuntimeError('fixture oracle exception')
+        def close(self):
+            closed.append(True)
+    monkeypatch.setattr(verify, 'GpeQasan', Qasan)
+    if failure == 'reference-digest':
+        (inert_publication['source'] / 'input/poc/crash.bin').write_bytes(b'changed benign input')
+    with pytest.raises((RuntimeError, ValueError), match='fixture oracle exception|reference input digest'):
+        verify._verify_concrete_qasan(selection, inert_publication['source'], [], [],
+            tmp_path / 'scratch', workers=1, case_timeout=1, memory_mb=128, deadline=None)
+    assert closed == [True]

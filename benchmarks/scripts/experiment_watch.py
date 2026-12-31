@@ -107,7 +107,8 @@ def _draw(screen: curses.window, frame: _Snapshot, view: _View, colors: dict[str
         screen.addstr(y, 0, _fit(text, width).rstrip(), attr)
 
     root = frame.campaign
-    scope = 'SAVED GPE' if any(r.gpe is not None for r in frame.rows) else root.parent.parent.parent.name.upper()
+    scope = ('SAVED GPE' if not frame.stages and any(r.gpe is not None for r in frame.rows)
+             else root.parent.parent.parent.name.upper())
     if scope == "BENCHMARKS":
         scope = "COMBINED"
     paused = "PAUSED  " if view.paused else ""
@@ -167,12 +168,22 @@ def _draw(screen: curses.window, frame: _Snapshot, view: _View, colors: dict[str
         line(height - 4, row.subject, curses.A_BOLD)
         if row.fallback:
             line(height - 3, f"PLAN: K0 FALLBACK: {row.fallback}", colors.get("queued", 0))
+        if row.gpe:
+            outcomes = [name + ': ' + ', '.join(
+                f'{item.get("evidence_stage", "saved")} {item.get("verification_status") if item.get("format") == "gpe-verification-v1" else item.get("synthesis_status") or "unavailable"}'
+                for item in arm.get('evidence_rows', [arm]))
+                for name, arm in row.gpe.get('named_arms', {}).items()]
+            line(height - 3, 'GPE ' + ' | '.join(outcomes), curses.A_BOLD)
         phases = [f"{_LABELS.get(stage, stage)}: {cell.label()}"
                   for stage, cell in zip(frame.stages, row.cells) if cell.status == "running"]
         if row.failures:
             line(height - 2, " | ".join(row.failures), colors.get("failed", 0))
-        if phases and not (row.failures and row.fallback):
-            line(height - (3 if row.failures else 2), "   ".join(phases), colors.get("running", 0))
+        if phases:
+            if row.failures:
+                # Keep the GPE/plan row intact; diagnostics share their own row.
+                line(height - 2, " | ".join([*row.failures, *phases]), colors.get("failed", 0))
+            else:
+                line(height - 2, "   ".join(phases), colors.get("running", 0))
     help_text = _HELP if width >= len(_HELP) else _SHORT_HELP
     if width < len(help_text):
         help_text = "j/k  a/r/f/b  / Find  Space Pause  q Quit"
@@ -191,7 +202,7 @@ def _watch(screen: curses.window, snapshot: Callable[[], _Snapshot]) -> _Snapsho
     view = _View()
     while True:
         frame = snapshot()
-        if frame.terminal:
+        if frame.terminal and not any((row.gpe or {}).get("loading") for row in frame.rows):
             return frame
         view.update(frame)
         deadline = time.monotonic() + 1

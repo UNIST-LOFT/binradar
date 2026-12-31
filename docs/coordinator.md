@@ -27,12 +27,19 @@ still crashes, an action lacks usable target evidence, or its search yields no
 observed recovery. `--destination HEX`, a supplied `--generation`, and manual
 mode pin the action: they never silently switch it. A changed action or plan
 needs a fresh generation, not an epoch. `--observation-plan FILE` uses an explicit
-plan instead of running discovery. Failed planning remains an infrastructure
-failure; no failed analysis is replaced by an empty plan. An individual action's
-build/evidence failure is recorded without discarding other usable actions.
+plan instead of running discovery. `--allow-k0-fallback` permits a separately
+admitted empty plan only for an eligible completed generated diagnostic with an
+authenticated original target. It retains the diagnostic, reason and exact source
+inventories and restricts owned execution to SYSTEM. Ordinary successful K=0 is
+not fallback. Direct analysis and unmarked imported diagnostics remain strict;
+failed, unfinished or expired analysis never becomes evidence. An individual
+action's build/evidence failure is recorded without discarding other usable actions.
 
-Automatic exploration is deterministic and bounded to the first 16 admitted
-actions. Applicable fixed guards receive a short preflight over at most two
+Automatic exploration is deterministic and defaults to the first 16 admitted
+actions. `--max-destinations all` admits the full ordered action inventory;
+a positive limit selects its prefix. Untried destinations retain a reason rather
+than counting as evaluated. This is independent of the preflight sample and
+host-evaluation cap. Applicable fixed guards receive a short preflight over at most two
 already committed targets and two normals, representative first; absent normals
 do not delay it. Preflight spends at most 16 cumulative host admissions and
 leaves at least one for ordinary synthesis. Each preparation pass bounds its
@@ -81,12 +88,28 @@ even when the remaining budget cannot start another destination.
 For a fresh generation, the frozen init `weakness` selects only the relevant
 provider: `CWE-805` enables PLT heap bounds and candidate projection (`fits` guards),
 `CWE-416` enables standalone-capable PLT lifetime tracking,
-and `CWE-823` enables mapping permissions. To use QASAN freed-shadow facts,
-explicitly build with `--lifetime --lifetime-source qasan` and supply the resulting
-`--generation` with its `--concrete-run`. Other/missing weaknesses
-add no providers. `--weakness` overrides this selection as well as the search
-hint. A staged init `stack-size` supplies a decimal byte extent from 0 to
-1,048,576 (missing means 0); later changes to the source snapshot are not imported.
+and `CWE-823` enables mapping permissions. `--lifetime-source qasan` explicitly
+selects QASAN freed-shadow facts for applicable fresh lifetime generations,
+including each lazily selected action. Alternatively, build with
+`--lifetime --lifetime-source qasan` and supply that immutable `--generation`
+with its `--concrete-run`. Selecting QASAN as the SYSTEM or FINAL oracle alone
+does not select shadow lifetime. Other/missing weaknesses add no providers;
+a lifetime override on a nonapplicable subject is reported as such. `--weakness` overrides this selection as well as the search
+hint. `taosc-init` itself does not measure `stack-size`. If the source already
+contains that file, its decimal byte extent from 0 to 1,048,576 is copied and
+preserved, including explicit zero. Otherwise owned preparation invokes the
+installed Taosc `measure_stack_size` helper once in its private workdir, before
+building any generation or publishing shared preparation. Fresh campaign recipes
+resolve the helper from the Taosc package used for init. For direct runs, put
+that package on `PATH` or set `TAOSC_GUARD` to its installed guard executable.
+Measurement is bounded
+by `--case-timeout` and the remaining collection allowance. Failure, missing or
+invalid output is a preparation gap, never an implicit zero-byte stack. It does
+not run the selector, guard synthesis or allocator tracing.
+
+The frozen extent reaches every action and arm, including lazy builds and
+prepared reuse; later source changes do not alter it. A shared preparation pins
+the extent and rejects a changed file. The init snapshot is not modified.
 Existing `--generation` artifacts are never rebuilt or enlarged by these hints.
 Provider scopes and native-engine limits remain those of [GPE](gpe.md#provider-choices-and-limits).
 Fresh lifetime/`CWE-416`/`CWE-805` generations and generations from a
@@ -140,6 +163,39 @@ A missing prefix remains an explicit FUNCTION gap. Owned producers instead
 receive `stop-generation` and can publish their final prefix during the bounded
 drain, without destroying the replay parent.
 
+## Execution policy
+
+Fresh runs resolve explicit options before recipe environment overrides, frozen
+subject `config.env` values, and defaults, in that order. Campaign subject
+configuration prefers `work/config.env`, then the subject's `config.env`.
+Omitted options do not override the subject. Historical sources containing only `generate-concrete.env`
+use the values present there; missing capture/layout settings are not invented.
+The run-owned preparation saves requested and effective values with their origins.
+Invalid selected values name the subject and field and stop preparation. Provider
+credentials and arbitrary environment variables are not part of this receipt.
+
+| Subject/recipe control | Effective setting and default |
+|---|---|
+| `BINRADAR_QEMU_EXEC_TIMEOUT` | `--case-timeout`, 60 seconds |
+| `BINRADAR_QEMU_MEMORY_MB` | `--memory-mb`, 6144 positive MiB per execution |
+| `BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP` | Concrete/DIRECTED child cap, 900 seconds; independent of mutation `--child-timeout` |
+| `TAOSC_LLM_OBSERVATION_TIMEOUT` | `--planner-timeout`, 1800 positive seconds, at most 3600 |
+| `TAOSC_LLM_WARM_TIMEOUT` | Soft warm admission cap, 7200 seconds; zero disables only this cap |
+| `TAOSC_LLM_MOUNT_NAMESPACE` | Stable guest layout, `0` or `1`, off by default |
+| `BRCACHE_MAX_CAPTURE_BYTES` | Guest capture capacity, 8 MiB by default, 1–67108864 bytes |
+
+Execution limits, layout, capture capacity and lifetime source belong to the
+execution identity; planner/warm clocks and scheduling limits belong to the
+journal, not a case cache key. Remaining phase and subject deadlines can shorten
+an execution but never extend its configured cap. A saved receipt is not resolved
+again from a changed shell on resume. The campaign also charges recipe setup
+and worker startup to the subject clock; signal grace is not extra work time. A direct generation without a policy can
+still be used: the new evidence pool binds the effective settings at admission.
+Existing pools keep their own context; use a fresh pool for incompatible settings.
+Capture/layout controls are absent from the
+independent original-only environment. Init, probe, AFL and ordinary mutation
+child/replay limits remain separate.
+
 ## Epochs and search
 
 The original representative must authenticate the target identity and is warmed
@@ -188,9 +244,17 @@ revoke fixed qualification. Confirmed traps remain generation-wide vetoes.
 
 Use `--subject-timeout`, `--collect-until`, `--search-until`, `--drain-timeout`
 and `--cleanup-reserve`. Boundaries are elapsed seconds from subject startup and
-must satisfy `T_collect <= T_search < T_end`. For short experiments set all three
-boundaries/reserves explicitly rather than using the two-hour offsets.
-The coordinator can move `T_search` earlier using measured uncached case cost
+must leave cleanup inside `T_end`. With coordinator allowance `B`, default
+collection and search end at `B - min(900, B/8)` and
+`B - min(300, B/24)`; drain and cleanup each reserve `min(60, B/120)`.
+Thus a 600-second window collects until 525 and searches until 575, with
+five-second drain/cleanup limits. Explicit incompatible bounds fail rather than
+silently extending the deadline. Requested limits stay fixed in the journal;
+a separately supplied remaining window can only tighten the saved hard end.
+For example, after init leaves 600 seconds of a 7,200-second request, the
+coordinator uses the 600-second layout, not the original 900-second collection
+offset. Paired arms divide that shortened window once; reopening a journal
+never moves a saved deadline later. The coordinator can move `T_search` earlier using measured uncached case cost
 and the sum of uncached SYSTEM/FUNCTION deltas for the current shortlist. The
 reserve includes cleanup and is capped at `min(1800 s, 25% of T_end)` (never
 shrinking a larger configured reserve). `T_collect` moves earlier as needed to
@@ -198,6 +262,14 @@ leave the configured drain before that search cutoff. The effective deadlines
 are journaled, never moved later on resume, and reported in
 `reconciliation_reserve`. Measurements use bounded counters, not repeated corpus
 or candidate-cache scans; absent measurements retain the configured deadlines.
+
+The soft warm-admission clock starts at first warm startup. `--warm-timeout 0`
+disables only this clock, not collection or the hard subject deadline. Epochs,
+actions, paired arms and resume do not restart it. At cutoff, stop new submissions
+and drain admitted work within the common hard deadline; closure records
+unstarted IDs, their classes and the cutoff reason. The reason is latched when
+admission actually stops; successful early completion and later cleanup do not
+manufacture a deadline cutoff.
 
 `--case-timeout` is preserved as requested, including values longer than the
 drain allowance. Each submitted native warm execution is separately bounded by
@@ -263,6 +335,10 @@ if ownership was never recorded, it fails explicitly rather than starting a
 possible duplicate. A lost resident stays unavailable for divergent replay.
 The same compatible archive/cache can still use authenticated evidence.
 A completed subject returns its saved result without ingesting a larger corpus.
+Named journal resume ignores ambient policy drift; explicit conflicting policy
+options still fail. Campaign init is skipped on resume only when completion was
+recorded. An explicit campaign overwrite stores its new policy under
+`execution-policies/<digest>.json`, leaving old attempts' policy files unchanged.
 
 `--overwrite` starts a new run directory and journal while retaining old run
 directories and unrelated files. It cannot replace an active writer or an input
@@ -350,6 +426,62 @@ pass `--workflow gpe` (with optional `--paired`, `--subject-timeout`,
 `--cpu-cap`, `--memory-cap-bytes`, `--disk-cap-bytes`) or use the benchmark
 recipes `experiment-gpe` / `experiment-gpe-paired` (and their `-tmp`/`-tmp-bug`
 variants).
+
+`--shared-original` shares one preparation across independent consumers;
+`--prepare-only` saves it without synthesis. Readiness lets consumers join the
+live stream, but preparation succeeds only after the owner closes it cleanly.
+If the owner fails, inspect the retained prefix and the separate preparation
+failure. Use `--reuse-attempt ID` to consume the preparation in a **fresh**
+independent or paired attempt, even if the previous mode was different. This
+starts a new warm clock. Prepared consumers and campaign verification use the
+saved workdir, original stream, plan and execution policy; they do not require
+the old init directory, rerun setup or resolve policy from the current shell.
+An explicit policy receipt must agree on execution semantics (case timeout,
+memory, namespace layout, capture capacity and lifetime source). Fresh consumers
+may change planner, warm and original-child scheduling limits without rebuilding
+compatible evidence; only explicitly overridden fields change receipt provenance.
+Named resume still keeps its saved policy. Use
+`--mount-namespace` or `--no-mount-namespace` to override the layout explicitly.
+Shared originals alone do not establish matched evidence. Live owner loss and
+partial preparation or cleanup remain coverage gaps, even if discovered after
+consumer startup. Clean terminal completion is not owner loss; a resumed ready
+owner refreshes its identity before waiting for the original stream.
+
+Generation admission rejects an expired deadline before creating build output.
+Timed-out builders receive only a bounded cleanup/reap grace, not more execution
+time, and their retained attempts can be retried privately once inactive. These
+timeouts are partial destination trials rather than infrastructure failures.
+A failed build may be retried in fresh output after its writer is known to have
+stopped. Direct `warm` uses the generation's saved case timeout and memory limit
+when those options are omitted.
+
+Provider-free campaigns (`--fixed-only`, `--from-stage gpe-no-llm`, preparation
+or verification alone) use `--jobs`, not `--llm-jobs`. Verify-only subjects do
+not reserve LLM capacity. For independent runs requiring both arms the scheduler
+reserves downstream LLM capacity before starting the subject clock.
+`--llm-slots` limits provider operations separately. Waiting for the shared
+original owner before FINAL does not occupy a foreground stage slot; its owner
+remains an admitted subject bounded by `--jobs`. Preparation owners do not take
+an additional foreground slot, so `--jobs 1` can still run a ready consumer. Each FINAL arm
+reserves bounded teardown/save grace inside its allowance; a committed verdict
+survives a late host return, with the overrun recorded separately. Scoped SIGTERM
+handling unwinds owned work, and campaign locks release when the subject settles.
+Ordinary recipes resolve, validate and export `TAOSC_GUARD` once before owned
+stack preparation. Reporting and measured comparison remain in
+[campaign comparison](campaign-comparison.md).
+
+`--source-attempt ID` is only valid with `--from-stage gpe-verify`: it selects
+saved publications for a fresh independent verification attempt. For fresh
+single-arm synthesis use `--from-stage gpe-no-llm` or `gpe-llm`, optionally with
+`--reuse-attempt ID`; the skipped sibling's publication is not imported.
+`--resume-attempt ID` instead continues the same saved schedule and attempt.
+Cancelled stages leave an interrupted, resumable attempt, not a completed result.
+Previously published arms remain eligible when only the FINAL window remains.
+Use repeatable `--held-out-input FILE` for subject-relative verification controls;
+a named resume retains them and rejects substitutions. Start a fresh verification
+attempt to change the inputs. Campaign FINAL preserves SYSTEM-only scope for an
+admitted K=0 fallback. Use a separate independent verification output for an
+additional mutation check.
 
 Collect an existing subject output, paired run, standalone GPE publication, or
 independent verification directory:

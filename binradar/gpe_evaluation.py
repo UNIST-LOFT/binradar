@@ -12,6 +12,7 @@ from dataclasses import InitVar, dataclass, field, replace
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -22,6 +23,8 @@ from . import gpe_capture as codec
 from .general_patch import compile_patch
 from .native_exec import cached_sha256, file_version, native_environment, safe_input_suffix, sha256
 from . import qasan_execution
+from .branch_runs import BranchRuns
+from ._gpe_system_worker import NamespaceUnavailable, NamespaceWorkers, runtime_policy, spawn as system_spawn
 
 SEMANTICS = 'gpe-evidence-v1/gpe1/brgc1/ordered-vector1'
 NATIVE_POLICY = 'native-linux-x86-64-single-thread-v1'
@@ -121,13 +124,14 @@ class Case:
 @dataclass(frozen=True, slots=True)
 class BranchLog:
     selection: Selection
-    branches: tuple[int, ...]
+    branches: tuple[int, ...] | BranchRuns
     complete: bool
     zero_hits: bool = False
 
     def __post_init__(self):
-        if not isinstance(self.branches, tuple) or any(type(b) is not int or b not in (0, 1, 2)
-                                                     for b in self.branches):
+        if not isinstance(self.branches, BranchRuns) and (
+                not isinstance(self.branches, tuple)
+                or any(type(b) is not int or b not in (0, 1, 2) for b in self.branches)):
             raise ValueError('invalid independent branch vector')
         if self.zero_hits and (self.branches or not self.complete):
             raise ValueError('zero-hit evidence must be independently complete')
@@ -136,28 +140,46 @@ class BranchLog:
 class BranchChannelError(ValueError):
     """An unusable vector can still retain independently observed traps."""
     def __init__(self, selection: Selection, branches):
-        self.log = BranchLog(selection, tuple(branches), False)
+        self.log = BranchLog(selection, branches if isinstance(branches, BranchRuns) else tuple(branches), False)
         super().__init__('invalid or foreign independent branch event')
+
+
+_RUN_EVENT = re.compile(rb'\[patch-rle\] \[id ([0-9]+)\] \[br ([012])\] \[v ([0-9]+)\] \[n ([1-9][0-9]{0,18})\]\n')
 
 
 def read_branches(data: bytes, selection: Selection, *, complete: bool,
                   zero_hits: bool = False) -> BranchLog:
-    """A capture diagnostic invalidates reuse, not subsequent actual trap rows."""
-    branches = []
+    """Read ordered text flushes then the shared RLE tail without expanding hits."""
+    from io import BytesIO
+    import sys
+    runs = []
+    hits = 0
     invalid = False
     expected_id = str(selection.id).encode()
     expected_iteration = str(selection.iteration).encode()
-    for line in data.splitlines(keepends=True):
-        if line.startswith(b'[gpe-capture-error]'):
+    for line in BytesIO(data):
+        if line.startswith((b'[gpe-error]', b'[gpe-capture-error]')):
             invalid = True
             continue
         match = _EVENT.fullmatch(line)
-        if match is None or match[1] != expected_id or match[3] != expected_iteration:
-            raise BranchChannelError(selection, branches)
-        branches.append(int(match[2]))
-    if invalid:
+        count = 1
+        if match is None:
+            match = _RUN_EVENT.fullmatch(line)
+            if match is not None:
+                count = int(match[4])
+        if (match is None or match[1] != expected_id or match[3] != expected_iteration
+                or hits + count > sys.maxsize):
+            raise BranchChannelError(selection, BranchRuns(runs) if runs else ())
+        branch = int(match[2])
+        hits += count
+        if runs and runs[-1][0] == branch:
+            runs[-1] = (branch, runs[-1][1] + count)
+        else:
+            runs.append((branch, count))
+    branches = BranchRuns(runs) if runs else ()
+    if invalid or (zero_hits and (branches or not complete)):
         raise BranchChannelError(selection, branches)
-    return BranchLog(selection, tuple(branches), complete, zero_hits)
+    return BranchLog(selection, branches, complete, zero_hits)
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,7 +211,7 @@ class Recording:
             self.actual.descriptor.hex(), self.actual.id, self.actual.iteration,
             None if self.capture is None else hashlib.sha256(self.capture).hexdigest(),
             None if log is None else [log.selection.descriptor.hex(), log.selection.id,
-                                     log.selection.iteration, log.branches,
+                                     log.selection.iteration, ({"rle": log.branches.encode()} if isinstance(log.branches, BranchRuns) else log.branches),
                                      log.complete, log.zero_hits],
             self.completed, None if self.outcome is None else [self.outcome.kind, self.outcome.value],
             self.gap]))
@@ -211,7 +233,7 @@ class Evaluation:
 @dataclass(frozen=True, slots=True)
 class _Authenticated:
     frames: tuple
-    branches: tuple[int, ...]
+    branches: tuple[int, ...] | BranchRuns
 
 
 class _EvidenceCache:
@@ -255,13 +277,17 @@ def _selection_bytes(selection: Selection) -> int:
     return 256 + len(selection.descriptor) + 4 * len(selection.statement or '')
 
 
+def _branch_bytes(branches: tuple[int, ...] | BranchRuns) -> int:
+    return branches.storage_bytes if isinstance(branches, BranchRuns) else 8 * len(branches)
+
+
 def _recording_bytes(record: Recording | None) -> int:
     if record is None:
         return 0
     log = record.branch_log
     return (2048 + _selection_bytes(record.actual)
             + (len(record.capture) if record.capture is not None else 0)
-            + (256 + _selection_bytes(log.selection) + 8 * len(log.branches) if log else 0)
+            + (256 + _selection_bytes(log.selection) + _branch_bytes(log.branches) if log else 0)
             + 4 * len(record.gap or '')
             + (128 + 4 * len(record.outcome.kind) if record.outcome else 0))
 
@@ -286,13 +312,16 @@ class Evaluator:
     """
     def __init__(self, generation, *, directory: Path | None = None,
                  cache_bytes: int = 64 * 1024 * 1024,
-                 execution_deadline: float | Callable[[], float | None] | None = None):
+                 execution_deadline: float | Callable[[], float | None] | None = None,
+                 execution_policy: dict | None = None):
         deadline = execution_deadline() if callable(execution_deadline) else execution_deadline
         if deadline is not None and not math.isfinite(deadline):
             raise ValueError('execution deadline must be finite')
         self.execution_deadline = execution_deadline
         self._cache = _EvidenceCache(cache_bytes)
         self.generation = generation
+        self.execution_policy = runtime_policy(generation.manifest or {}, execution_policy)
+        self._namespace_workers = NamespaceWorkers()
         self.binding = generation.binding
         manifest = generation.manifest
         if self.binding is None or manifest is None or manifest.get('brgc_version') != 1:
@@ -315,6 +344,9 @@ class Evaluator:
                                   codec.encode_binding(self.binding).hex(),
                                   codec.encode_plan(generation.plan).hex(), self._policy,
                                   self._invocation])
+        if execution_policy is not None or manifest.get("execution_policy"):
+            from .gpe_policy import execution_identity
+            self.context = _identity([self.context, execution_identity(self.execution_policy)])
         self.directory = Path(directory).resolve() if directory is not None else None
         plan = generation.plan
         # Upper bounds from the fixed Frame representation. Projection expands
@@ -325,6 +357,11 @@ class Evaluator:
                                      + 2 * plan.observation_count
                                      + plan.freed_mask.bit_count() + len(plan.ranges))
                              + (40000 if plan.projection else 0))
+
+    def close(self):
+        self._namespace_workers.close()
+        if self._qasan is not None:
+            self._qasan.close()
 
     def selection(self, statement: str, *, id: int = 1) -> Selection:
         selection = Selection(compile_patch(statement, self.generation.plan), id, 0, statement)
@@ -348,9 +385,12 @@ class Evaluator:
             raise ValueError('case requires finite positive execution limits')
 
     def system_case(self, input_path: Path, *, oracle: Oracle = Oracle(),
-                    timeout: float = 60, memory_mb: int = 6144,
+                    timeout: float | None = None, memory_mb: int | None = None,
                     admitted_sha256: str | None = None) -> Case:
         """Bind a case; a trusted committed reader may supply its admitted digest."""
+        policy = self.execution_policy["effective"]
+        timeout = policy["case_timeout"] if timeout is None else timeout
+        memory_mb = policy["memory_mb"] if memory_mb is None else memory_mb
         self._limits(timeout, memory_mb)
         timeout = float(timeout)
         if oracle.kind not in ('normal', 'signal', 'qasan-normal'):
@@ -376,7 +416,8 @@ class Evaluator:
         if refresh:
             self._residents.pop(key, None)
         if key not in self._residents:
-            client = GPEReplayClient(endpoint, self.generation, timeout=timeout)
+            client = GPEReplayClient(endpoint, self.generation, timeout=timeout,
+                                     deadline_monotonic=self.execution_deadline)
             client.inventory()
             self._residents[key] = client
         return self._residents[key]
@@ -422,7 +463,7 @@ class Evaluator:
                          capture, branch_log, completed, outcome, gap)
 
     def _authenticated_bytes(self, value: _Authenticated) -> int:
-        return 256 + len(value.frames) * self._frame_bytes + 8 * len(value.branches)
+        return 256 + len(value.frames) * self._frame_bytes + _branch_bytes(value.branches)
 
     def _authenticate(self, record: Recording, *, retain=True) -> _Authenticated:
         key = ('authenticated', self.context, record.case_identity, record.oracle_identity,
@@ -633,17 +674,24 @@ class Evaluator:
                 command = [str(self.artifact), *(arg.replace('@@', input_name) for arg in self._invocation)]
                 env = native_environment()
                 env.update(HOME=str(work), TMPDIR=str(work), LC_ALL='C',
-                           PATCH_ID=str(candidate.id), TAOSC_PRED=candidate.descriptor.hex())
+                           PATCH_ID=str(candidate.id), TAOSC_PRED=candidate.descriptor.hex(),
+                           BRCACHE_MAX_BYTES=str(self.execution_policy["effective"]["capture_max_bytes"]))
+                from . import binradar_verifier as verifier
                 with (tempfile.TemporaryFile(dir=work) as branches,
                       tempfile.TemporaryFile(dir=work) as capture,
-                      tempfile.TemporaryFile(dir=work) as errors):
-                    env.update(PATCH_FD=str(branches.fileno()), PATCH_CACHED_FD=str(capture.fileno()))
+                      tempfile.TemporaryFile(dir=work) as errors,
+                      tempfile.TemporaryFile(dir=work) as rle):
+                    os.ftruncate(rle.fileno(), verifier.PATCH_RLE_MAP_BYTES)
+                    env.update(PATCH_FD=str(branches.fileno()), PATCH_CACHED_FD=str(capture.fileno()),
+                               PATCH_RLE_FD=str(rle.fileno()))
                     completed, outcome, gap = False, None, None
                     if expired():
                         return Evaluation('unavailable', 'unavailable', 'execution-deadline')
-                    with qasan_execution.spawn(command, limits=qasan_execution.Limits(case.memory_mb),
-                            env=env, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=errors, pass_fds=(branches.fileno(), capture.fileno())) as run:
+                    with system_spawn(command, env=env, work=work, binary=self.artifact, staged=staged,
+                            enabled=self.execution_policy["effective"]["mount_namespace"],
+                            workers=self._namespace_workers, deadline=self.execution_deadline,
+                            memory_mb=case.memory_mb, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=errors, pass_fds=(branches.fileno(), capture.fileno(), rle.fileno())) as run:
                         case_deadline = time.monotonic() + case.timeout
                         while True:
                             now, deadline = time.monotonic(), execution_deadline()
@@ -671,36 +719,47 @@ class Evaluator:
                                 completed = True
                                 outcome = Outcome('normal', status) if status >= 0 else Outcome('signal', -status)
                             break
-                    branches.seek(0)
-                    text = branches.read()
+                    from .gpe_qasan import ordered_branches
+                    text = ordered_branches(branches, rle)
                     capture.seek(0)
                     raw = capture.read()
                     try:
                         log = read_branches(text, candidate, complete=completed,
                                             zero_hits=completed and not text)
                     except BranchChannelError as exc:
-                        log, gap = exc.log, str(exc)
+                        log, gap = exc.log, gap or str(exc)
                     errors.seek(0)
-                    if any(line.startswith((b'[gpe-error]', b'[gpe-capture-error]'))
-                           for line in errors):
-                        log = BranchLog(candidate, log.branches, False)
-                        gap = 'gpe-runtime-capture-failure'
+                    from .gpe_qasan import diagnostic_lines
+                    for line in diagnostic_lines(errors):
+                        if line.startswith((b'[gpe-error]', b'[gpe-capture-error]')):
+                            log = BranchLog(candidate, log.branches, False)
+                            guest_gap = ('mount-namespace-unavailable' if line.startswith(
+                                b'[gpe-error] mount-namespace-unavailable') else 'gpe-runtime-capture-failure')
+                            gap = gap or guest_gap
                     record = self.recording(case, candidate, capture=raw, branch_log=log,
                                             completed=completed, outcome=outcome, gap=gap)
                     result = self.compare(case, candidate, record)
                     reason = (gap or result.reason) if result.verdict == 'unavailable' else result.reason
                     return Evaluation(result.verdict, 'executed', reason, outcome,
                                       result.representative, result.first_divergence, record)
+        except NamespaceUnavailable:
+            return Evaluation('unavailable', 'unavailable', 'mount-namespace-unavailable')
+        except TimeoutError:
+            return Evaluation('unavailable', 'unavailable', 'execution-deadline')
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             return Evaluation('unavailable', 'unavailable', f'native-execution-unavailable: {exc}')
 
     def _execute_qasan(self, case, candidate, work, staged, *, capture=True):
         from contextlib import nullcontext
         from .gpe_qasan import GpeQasan
+        if self._qasan is None:
+            source = Path(self.generation.manifest['qasan_system']['source'])
+            try:
+                self._qasan = GpeQasan(self.generation, source, self.artifact,
+                                       execution_policy=self.execution_policy)
+            except ValueError as exc:
+                return Evaluation('unavailable', 'unavailable', f'qasan-execution-unavailable: {exc}')
         try:
-            if self._qasan is None:
-                source = Path(self.generation.manifest['qasan_system']['source'])
-                self._qasan = GpeQasan(self.generation, source, self.artifact)
             with (tempfile.TemporaryFile(dir=work) if capture else nullcontext()) as channel:
                 probe, text, gap = self._qasan.probe(
                     staged, work, case.timeout, case.memory_mb, selection=candidate,
@@ -709,7 +768,11 @@ class Evaluator:
                 if channel is not None:
                     channel.seek(0)
                     raw = channel.read()
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        except NamespaceUnavailable:
+            return Evaluation('unavailable', 'unavailable', 'mount-namespace-unavailable')
+        except TimeoutError:
+            return Evaluation('unavailable', 'unavailable', 'execution-deadline')
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             return Evaluation('unavailable', 'unavailable', f'qasan-execution-unavailable: {exc}')
         completed = gap is None
         outcome = None
@@ -717,13 +780,15 @@ class Evaluator:
             outcome = (Outcome('qasan-normal') if probe.exit_info == 'ok' else
                        Outcome('qasan-crash', probe.concrete_fault_addr))
         try:
-            log = read_branches(text, candidate, complete=completed,
-                                zero_hits=completed and not text and probe.patch_hit_cnt == 0)
-            if completed and len(log.branches) != probe.patch_hit_cnt:
-                gap = 'qasan-branch-count-mismatch'
-                log = BranchLog(candidate, log.branches, False)
+            log = read_branches(text, candidate, complete=completed)
+            if completed:
+                if len(log.branches) != probe.patch_hit_cnt:
+                    gap = 'qasan-branch-count-mismatch'
+                    log = BranchLog(candidate, log.branches, False)
+                elif probe.patch_hit_cnt == 0:
+                    log = BranchLog(candidate, log.branches, True, zero_hits=True)
         except BranchChannelError as exc:
-            log, gap = exc.log, str(exc)
+            log, gap = exc.log, gap or str(exc)
         record = self.recording(case, candidate, capture=raw, branch_log=log,
                                 completed=completed, outcome=outcome, gap=gap)
         if capture:
@@ -774,7 +839,7 @@ class Evaluator:
                     for row in rows[:-1]:
                         for index in positions[row['mutation']]:
                             results[index] = self._function_result(cases[index], row)
-            except (OSError, ValueError, RuntimeError) as exc:
+            except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
                 # Re-admit a future case after peer replacement or connection
                 # loss. Existing cases keep their original session identities.
                 self._residents.pop((endpoint, timeout), None)

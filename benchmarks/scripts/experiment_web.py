@@ -1,9 +1,12 @@
 """View saved campaigns and preserve portable snapshots on a local dashboard."""
 from __future__ import annotations
 
+import json
+import secrets
 import shutil
 import sys
 import threading
+from collections import OrderedDict
 from functools import lru_cache, partial
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -50,10 +53,56 @@ class _Source(NamedTuple):
         return f'data-run="{escape(self.run)}" data-workdir="{self.workdir}"'
 
 
+class _Exports:
+    """Retain immutable projected rows by reference; serialize only on demand."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._snapshots = OrderedDict()
+        self._keys = {}
+
+    def pin(self, records):
+        records = tuple(records)
+        key = tuple((id(row), tuple(context.items())) for row, context in records)
+        with self._lock:
+            token = self._keys.get(key)
+            if token is None:
+                token = secrets.token_urlsafe(18)
+                self._keys[key] = token
+                self._snapshots[token] = key, records
+                if len(self._snapshots) > 64:
+                    _, (expired, _) = self._snapshots.popitem(last=False)
+                    del self._keys[expired]
+            self._snapshots.move_to_end(token)
+        return _url('/patches.tsv', snapshot=token)
+
+    def render(self, token, *, as_json=False):
+        with self._lock:
+            snapshot = self._snapshots.get(token)
+            if snapshot is None:
+                raise FileNotFoundError('Saved export expired; refresh the patch view.')
+            self._snapshots.move_to_end(token)
+            records = snapshot[1]
+        rows = [{**row, **context} for row, context in records]
+        if as_json:
+            return json.dumps(rows, ensure_ascii=True, default=str).encode()
+        columns = list(dict.fromkeys(key for row in rows for key in row))
+
+        def field(value):
+            if isinstance(value, (dict, list, tuple, bool)):
+                value = json.dumps(value, ensure_ascii=True, default=str)
+            text = ' '.join(str(value if value is not None else '').replace('\0', ' ').split())
+            return "'" + text if text.startswith(('=', '+', '@', '-', '"', "'")) else text
+
+        return '\n'.join('\t'.join(field(value) for value in values) for values in
+                         [columns, *([row.get(key) for key in columns] for row in rows)]).encode()
+
+
 class _View:
     """Resolve whole subject rows before filtering, reading logs or collecting reports."""
 
-    def __init__(self, monitors: dict[str, Monitor], *, preserve: bool = False):
+    def __init__(self, monitors: dict[str, Monitor], *, preserve: bool = False, exports=None):
+        self.exports = exports if exports is not None else _Exports()
         self.monitors = monitors
         self.preserve = preserve
         self.ids = tuple(monitors)
@@ -184,9 +233,11 @@ def _rows(frame: _Snapshot, params: dict[str, str]) -> list[_Row]:
 
 def _summary(frame: _Snapshot, params: dict[str, str]) -> str:
     poll = ''
-    if not frame.terminal and not params.get("pause"):
+    loading = any((row.gpe or {}).get('loading') for row in frame.rows)
+    if (loading or not frame.terminal) and not params.get("pause"):
         poll = (' hx-get="/dashboard" hx-trigger="every 2s" hx-include="#filters, #selection"'
                 ' hx-sync="#dashboard:drop"')
+    loading_note = "<p>Reading saved results…</p>" if loading else ""
     waiting = sum(any(c.phase == "WAIT_LLM" for c in r.cells) for r in frame.rows)
     metrics = (("Running", sum(r.active for r in frame.rows), "running"),
                ("Failed", frame.failed, "failed"), ("Cancelled", frame.cancelled, "cancelled"),
@@ -194,15 +245,18 @@ def _summary(frame: _Snapshot, params: dict[str, str]) -> str:
                ("K=0 fallback", sum(bool(r.fallback) for r in frame.rows), "fallback"))
     counts = ''.join(f'<div><dt>{name}</dt><dd class="{tone if value else ""}">{value}</dd></div>'
                      for name, value, tone in metrics)
-    total = sum(row.gpe is None for row in frame.rows)
+    total = sum(row.gpe is None or any(cell.status != 'absent' for cell in row.cells) for row in frame.rows)
     if not total and any(row.gpe is not None for row in frame.rows):
-        return ('<section id="summary" hx-swap-oob="true"><h2>Saved GPE synthesis</h2>'
-                '<p>Unverified · not_run · not FINAL. Diagnostic metadata only; '
+        if all((row.gpe or {}).get('format') == 'gpe-verification-v1' for row in frame.rows):
+            return (f'<section id="summary" hx-swap-oob="true"{poll}><h2>Saved GPE independent FINAL</h2>'
+                    '<p>Independent verdicts, domain coverage and gaps remain separate.</p></section>')
+        return (f'<section id="summary" hx-swap-oob="true"{poll}><h2>Saved GPE synthesis</h2>'
+                f'{loading_note}<p>Unverified · not_run · not FINAL. Diagnostic metadata only; '
                 'no scheduler lifecycle or success inferred.</p></section>')
     timing = f'Elapsed <b>{frame.elapsed}</b>' if frame.elapsed else 'Newest campaign per subject'
     return f'''<section id="summary" hx-swap-oob="true"{poll}>
       <div class="overview"><span class="state {escape(frame.status.partition(' ')[0].lower())}">{escape(frame.status)}</span>
-        <span>{timing}</span></div>
+        <span>{timing}</span></div>{loading_note}
       <dl><div class="progress"><dt>Completed</dt><dd>{frame.completed} <small>/ {total}</small></dd>
         <progress value="{frame.completed}" max="{total}" aria-label="Completed subjects"></progress></div>
         {counts}</dl></section>'''
@@ -217,7 +271,7 @@ def _matrix(view: _View, frame: _Snapshot, params: dict[str, str]) -> str:
                       f'{escape(_LABELS.get(s, s))}</th>' for s in frame.stages)
     saved = any(row.gpe is not None for row in frame.rows)
     if saved:
-        headers += '<th>Saved GPE · unverified</th>'
+        headers += '<th>Saved GPE evidence · named arms</th>'
     parts = [(f'<table><thead><tr><th>Subject <span>{len(rows)} / {len(frame.rows)}</span></th>'
               f'<th>Elapsed</th>{headers}</tr></thead><tbody>')]
     for row in rows:
@@ -258,7 +312,7 @@ def _matrix(view: _View, frame: _Snapshot, params: dict[str, str]) -> str:
                 details = ''.join(f'<div>{escape(key)}: <b>{escape(_saved_value(value))}</b></div>'
                                   for key, value in fields.items() if value is not None)
                 url = _url('/patches', run=view.ids, subject=row.subject)
-                parts.append(f'<td><a href="{url}">Saved GPE · unverified · not_run · not FINAL</a>'
+                parts.append(f'<td><a href="{url}">Saved GPE synthesis · unverified · not_run · not FINAL; independent FINAL shown separately</a>'
                              f'<details><summary>{escape(str(row.gpe.get("synthesis_status", "unavailable")))}</summary>'
                              f'{details}</details></td>')
         parts.append('</tr>')
@@ -318,8 +372,8 @@ def _page(view: _View, params: dict[str, str], *, fragment: bool) -> str:
     pills = ''.join(f'<label><input type="radio" name="status" value="{key}"'
                     f'{" checked" if key == params.get("status", "all") else ""}><span>{label}</span></label>'
                     for key, label in _FILTERS.items())
-    footer = ('Explicit saved metadata only · unverified · not_run · not FINAL'
-              if all(row.gpe is not None for row in frame.rows)
+    footer = ('Saved metadata only · synthesis unverified · not_run · not FINAL; independent FINAL is separate'
+              if not frame.stages and all(row.gpe is not None for row in frame.rows)
               else 'Click a stage to inspect its logs · * K=0 fallback <span>Refresh every 2s while active</span>')
     return _header(view, patches=False) + f'''<main hx-target="#dashboard" hx-include="#filters" hx-sync="#dashboard:replace">
   {summary}
@@ -419,8 +473,8 @@ def _archive_status(job: ArchiveJob | None) -> str:
 
 class _Server(ThreadingHTTPServer):
     def __init__(self, run: str, stages: tuple[str, ...], address: tuple[str, int]):
-        self.monitor = lru_cache(maxsize=32)(partial(Monitor, stages=stages))
         self.archive_lock = threading.Lock()
+        self.exports = _Exports()
         self.job: ArchiveJob | None = None
         self.downloads: dict[str, Path] = {}
         self.archive_root = None
@@ -432,16 +486,23 @@ class _Server(ThreadingHTTPServer):
             self.bases = {key.removesuffix(path.name): path.parent for key, path in runs.items()}
         else:
             self.initial = _campaign(run)
-            self.initial_runs = (self.initial.name,)
-            self.bases = {'': self.initial.parent}
+            base = self.initial.parent
+            archived = (base.name == 'experiment-taosc-llm' and base.parent.name == 'old'
+                        and base.parent.parent.name == 'logs')
+            self.initial_runs = (('old/' if archived else '') + self.initial.name,)
+            self.bases = {'': base.parent.parent / base.name if archived else base}
+        self.patches = PatchCache(partial(read_stage, relocation=relocation))
+        self.monitor = lru_cache(maxsize=32)(partial(Monitor, stages=stages, relocation=relocation,
+                                                   cache=self.patches))
         initial = self.monitor(self.initial)
         base = self.initial.parent
         if (relocation is None and initial.saved_file is None
                 and base.name == 'experiment-taosc-llm' and base.parent.name in ('logs', 'old')):
             if IPv4Address(address[0]).is_loopback and (base.parent.name == 'logs' or base.parent.parent.name == 'logs'):
                 self.archive_root = launch_root(self.initial)
-        if relocation is None and base.name == 'experiment-taosc-llm' and base.parent.name == 'logs':
-            launch = base.parent.parent
+        history = self.bases.get('')
+        if relocation is None and history and history.name == 'experiment-taosc-llm' and history.parent.name == 'logs':
+            launch = history.parent.parent
             if launch.name == 'benchmarks' or initial.manifest.get('cohorts'):
                 for cohort in ('loftix', 'arvo'):
                     self.bases[cohort + '/'] = launch / cohort / 'logs' / base.name
@@ -449,7 +510,6 @@ class _Server(ThreadingHTTPServer):
                 self.bases[prefix + 'old/'] = directory.parent / 'old' / directory.name
         self.assets = {f'/{name}': (mime, (_ASSETS / name).read_bytes()) for name, mime in (
             (_HTMX, 'text/javascript'), ('copy-tsv.js', 'text/javascript'), ('experiment.css', 'text/css'))}
-        self.patches = PatchCache(partial(read_stage, relocation=relocation))
         super().__init__(address, _Handler)
 
     def preserve(self, runs: tuple[str, ...], cohort: str, compression: str) -> ArchiveJob:
@@ -603,6 +663,15 @@ class _Handler(BaseHTTPRequestHandler):
         server = cast(_Server, self.server)
         try:
             request = urlsplit(self.path)
+            if request.path == '/patches.tsv':
+                query = parse_qs(request.query, max_num_fields=4)
+                as_json = query.get('format') == ['json']
+                if query.keys() - {'snapshot', 'format'} or query.get('format', ['tsv']) not in (['json'], ['tsv']):
+                    raise ValueError('Invalid saved export request.')
+                token, = query.get('snapshot', [''])
+                body = server.exports.render(token, as_json=as_json)
+                self._send(body, 'application/json' if as_json else 'text/tab-separated-values')
+                return
             if request.path == '/preserve' and server.archive_root is not None:
                 self._send(_archive_status(server.job).encode(), 'text/html')
                 return
@@ -642,7 +711,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(server.runs(runs, patches=params.get('view') == 'patches').encode(), 'text/html')
                 return
             view = _View({key: server.monitor(root) for key, root in roots.items()},
-                         preserve=server.archive_root is not None)
+                         preserve=server.archive_root is not None, exports=server.exports)
             if request.path == '/log':
                 self._send(_log(view, params).encode(), 'text/plain')
                 return

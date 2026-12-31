@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from collections.abc import Callable
 from dataclasses import dataclass
 import hashlib
 import json
@@ -13,7 +14,10 @@ import shlex
 import shutil
 import signal
 import socket
+import sys
 import tempfile
+import threading
+import time
 from typing import cast
 
 from . import binradar_config as config, binradar_runtime as runtime, binradar_setup as setup
@@ -21,7 +25,42 @@ from . import binradar_utils, binradar_verifier as verifier, observation_plan, p
 from .binradar_replay import GenerationAdmissionClosed, ReplayServer, extend_inventory_digest
 from .gpe_capture import encode_binding
 from .gpe_generation import Generation, _output_lock, _source, load_generation
-from .native_exec import cached_sha256, native_environment, run_native
+from .native_exec import cached_sha256, native_environment, run_native, safe_input_suffix
+from .process_supervisor import Job, Supervisor
+
+
+def _remaining(deadline_monotonic: float | None, cap: float | None = None) -> float | None:
+    if deadline_monotonic is None:
+        return cap
+    remaining = deadline_monotonic - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError('resident replay deadline reached')
+    return min(remaining, cap) if cap is not None else remaining
+
+
+@contextmanager
+def _absolute_deadline(service: ReplayServer, deadline_monotonic: float | None):
+    """Bound resident control work too, without shortening the generation budget."""
+    if deadline_monotonic is None:
+        yield
+        return
+
+    def expire():
+        tracer = service.tracer
+        if tracer is not None and tracer.process is not None:
+            binradar_utils.kill_process_group(tracer.process.pid, grace=0,
+                                              first_signal=signal.SIGKILL)
+        service.request_shutdown()
+
+    timer = threading.Timer(_remaining(deadline_monotonic), expire)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield
+        _remaining(deadline_monotonic)
+    finally:
+        timer.cancel()
+        timer.join()
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,34 +79,69 @@ class GPEReplayClient:
     """A trusted host client pinned to one explicitly supplied resident endpoint."""
 
     def __init__(self, endpoint: Path, generation: Generation, *, timeout: float = 120,
-                 resident_id: str | None = None):
+                 resident_id: str | None = None,
+                 deadline_monotonic: float | Callable[[], float | None] | None = None):
         if generation.binding is None:
             raise ValueError('GPE replay requires a BRGC generation')
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError('invalid resident request timeout')
         self.endpoint = Path(endpoint).resolve(strict=True)
         self.generation = generation
         self.timeout = timeout
+        self.deadline_monotonic = deadline_monotonic
         self.resident_id = resident_id
         self._inventory: ResidentInventory | None = None
         self._inventory_digest = hashlib.sha256()
         self.inventory_closed = False
         self._binding = encode_binding(generation.binding).hex()
 
+    def _remaining_timeout(self, request_end=None):
+        deadline = self.deadline_monotonic() if callable(self.deadline_monotonic) else self.deadline_monotonic
+        if deadline is not None and not math.isfinite(deadline):
+            raise ValueError('invalid resident replay deadline')
+        now = time.monotonic()
+        remaining = min(self.timeout, deadline - now if deadline is not None else self.timeout,
+                        request_end - now if request_end is not None else self.timeout)
+        if remaining <= 0:
+            raise TimeoutError('resident replay deadline reached')
+        return remaining
+
     def _request(self, request: dict) -> list[dict]:
+        request_end = time.monotonic() + self.timeout
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            connection.settimeout(self.timeout)
+            connection.settimeout(self._remaining_timeout(request_end))
             connection.connect(str(self.endpoint))
+            connection.settimeout(self._remaining_timeout(request_end))
             connection.sendall(json.dumps(request, separators=(',', ':')).encode() + b'\n')
             rows = []
-            with connection.makefile('rb') as stream:
-                while line := stream.readline():
-                    if not line.endswith(b'\n'):
+            pending = bytearray()
+            scanned = 0
+            while True:
+                remaining = self._remaining_timeout(request_end)
+                connection.settimeout(min(remaining, .05) if callable(self.deadline_monotonic) else remaining)
+                try:
+                    chunk = connection.recv(65536)
+                except socket.timeout:
+                    if callable(self.deadline_monotonic):
+                        continue
+                    raise
+                if not chunk:
+                    if pending:
                         raise ValueError('incomplete resident response row')
-                    row = json.loads(line)
+                    break
+                pending.extend(chunk)
+                start = 0
+                while (end := pending.find(b'\n', max(start, scanned))) >= 0:
+                    row = json.loads(pending[start:end])
                     if not isinstance(row, dict):
                         raise ValueError('resident response is not an object')
                     if 'error' in row:
                         raise ValueError(f'resident refused request: {row["error"]}')
                     rows.append(row)
+                    start = end + 1
+                if start:
+                    del pending[:start]
+                scanned = len(pending)
             return rows
 
     def status(self, *, ready_only: bool = False, compact: bool = False) -> dict:
@@ -268,20 +342,34 @@ def _qasan_environment(generation: Generation) -> dict[str, str]:
             'QEMU_SET_ENV': f'LD_PRELOAD={library}'}
 
 
+def _copy_testcase(source: Path, destination: Path, expected: str) -> None:
+    digest = hashlib.sha256()
+    with source.open('rb') as original, destination.open('xb') as copied:
+        for chunk in iter(lambda: original.read(65536), b''):
+            digest.update(chunk)
+            copied.write(chunk)
+    if digest.hexdigest() != expected:
+        raise ValueError('replay testcase changed while copying its admitted input')
+
+
 def _environment(generation: Generation, source: Path, concrete_run: Path,
                  output: Path, scratch: Path, *, timeout: float, child_timeout: int,
-                 entrypoint: int | None) -> tuple[dict, Path, str, Path]:
+                 entrypoint: int | None,
+                 deadline_monotonic: float | None = None) -> tuple[dict, Path, str, Path]:
+    _remaining(deadline_monotonic)
     manifest = generation.manifest
     if generation.binding is None or manifest is None:
         raise ValueError('resident replay requires a BRGC generation; rebuild native-only generations')
     qasan_environment = _qasan_environment(generation)
     if generation.plan.denied_mask:
-        raise ValueError('native /proc/self/maps permissions have no guest-mapping provider in this tracer')
+        from .gpe_mapping import admit_mapping_peer
+        admit_mapping_peer(generation, Path(paths.TRACER_BIN), 'tracer')
     traps = manifest['e9'].get('num_traps')
     if traps is None:
         traps = setup.parse_e9patch_config(generation.artifact)['num_traps']
     if traps:
         raise ValueError('this artifact requires E9 B0 loader seccomp, unsupported by the tracer')
+    _remaining(deadline_monotonic)
     original, location = _source(source, manifest['run']['identity'])
     identity = manifest['run']['identity']
     invocation = shlex.join(identity['invocation'])
@@ -289,8 +377,11 @@ def _environment(generation: Generation, source: Path, concrete_run: Path,
         'BINARY': identity['binary'], 'PATCH_LOC': hex(location), 'TEST_CMD': invocation,
     }))
     runner.generation = generation
+    _remaining(deadline_monotonic)
     mapping = runner.load_instruction_map(str(generation.artifact))
+    _remaining(deadline_monotonic)
     native_ranges, original_entry = runner._original_executable_metadata()
+    _remaining(deadline_monotonic)
     if entrypoint is None:
         probe = verifier.BinRadarProbeResult.from_sbsv(str(concrete_run / 'probe-results.sbsv'))
         if probe is None or probe.patch_loc != location:
@@ -310,13 +401,18 @@ def _environment(generation: Generation, source: Path, concrete_run: Path,
         observation['BINRADAR_GPE_PROBE_PC'] = hex(probe_pc)
     # The artifact, invocation and representative bytes remain fixed, while
     # guest-created files and the input's open-file offset belong to this run.
+    _remaining(deadline_monotonic)
     binary = scratch / generation.artifact.name
     shutil.copy2(generation.artifact, binary)
     testcase = scratch / Path(identity['poc']['path']).name
     if testcase == binary:
-        testcase = scratch / '.gpe-input'
-    shutil.copy2(source / identity['poc']['path'], testcase)
-    native_timeout = max(1, int(timeout)) if timeout else 0
+        testcase = scratch / ('.gpe-input' + safe_input_suffix(identity['poc']['path']))
+    _copy_testcase(source / identity['poc']['path'], testcase, identity['poc']['sha256'])
+    models = output / 'plt_info.txt'
+    model_command = paths.find_models_command(str(original), str(models), isolated=True)
+    run_native(model_command, scratch, timeout=_remaining(deadline_monotonic, 300))
+    remaining = _remaining(deadline_monotonic, timeout or None)
+    native_timeout = max(1, int(remaining)) if remaining is not None else 0
     phase = config.PhaseEnvironmentConfig(
         timeout=native_timeout, forkserver_child_timeout=child_timeout,
         reverse_directed=False, active_patch_count=0, cache_enabled=True,
@@ -327,8 +423,6 @@ def _environment(generation: Generation, source: Path, concrete_run: Path,
         e9_original_entrypoint=hex(original_entry),
         observation_environment=tuple(observation.items()),
     )
-    models = output / 'plt_info.txt'
-    run_native(paths.find_models_command(str(original), str(models), isolated=True), scratch)
     base = {
         'NO_EXTERNAL_SOLVER': '1', 'BINRADAR_ENTRYPOINT': hex(entrypoint),
         'PLT_INFO_FILE': str(models),
@@ -354,8 +448,27 @@ def _environment(generation: Generation, source: Path, concrete_run: Path,
     environment.pop('BINRADAR_GPE_QASAN', None)
     environment.pop('BINRADAR_GPE_QASAN_LIBRARY_SHA256', None)
     environment.update(qasan_environment)
+    if generation.plan.denied_mask:
+        environment['BINRADAR_GPE_MAPPING_PROVIDER'] = 'guest-v1'
     (output / 'binradar-feedback').mkdir()
     return environment, binary, invocation, testcase
+
+
+def _layout(scratch: Path, output: Path, binary: Path, testcase: Path,
+            environment: dict, *, mount_namespace: bool, capture_max_bytes: int):
+    environment['BRCACHE_MAX_BYTES'] = str(capture_max_bytes)
+    environment['BINRADAR_GPE_MOUNT_NAMESPACE'] = '1' if mount_namespace else '0'
+    workdir = str(scratch)
+    if mount_namespace:
+        if threading.active_count() != 1:
+            raise RuntimeError('mount namespace requires a single-threaded replay worker')
+        from ._mount_namespace import enter
+        guest = {'BINARY': binary.name, 'POC_INPUT': testcase.name}
+        workdir = enter(str(scratch), str(output), guest)
+        binary, testcase = Path(workdir) / binary.name, Path(workdir) / testcase.name
+        environment.update(HOME=workdir, TMPDIR=workdir, SYMBOLIC_TESTCASE_NAME=str(testcase))
+    environment['PWD'] = workdir
+    return workdir, binary, testcase
 
 
 @dataclass
@@ -370,10 +483,71 @@ class Resident:
                            self.inventory['remaining_plans'])
 
 
+@dataclass
+class _WorkerResident:
+    supervisor: Supervisor
+    job: Job
+    inventory: dict
+    stop_reason: str
+
+    def serve(self) -> None:
+        if self.supervisor.wait(self.job):
+            raise RuntimeError('namespace replay worker failed')
+
+
+@contextmanager
+def _namespace_resident(generation, source, concrete_run, output, *, timeout,
+                        child_timeout, attempts, entrypoint, overwrite,
+                        capture_max_bytes, deadline_monotonic):
+    """A subreaper owns the worker even if its calling process dies after READY."""
+    with tempfile.TemporaryDirectory(prefix='binradar-resident-') as temporary:
+        ready = Path(temporary) / 'ready.json'
+        errors = Path(temporary) / 'stderr'
+        command = [sys.executable, '-m', 'binradar.gpe_replay', '--generation',
+                   str(generation.artifact.parent), '--source', str(source), '--concrete-run',
+                   str(concrete_run), '--output', str(output), '--timeout', str(timeout),
+                   '--child-timeout', str(child_timeout), '--attempts', str(attempts),
+                   '--capture-max-bytes', str(capture_max_bytes), '--mount-namespace',
+                   '--namespace-worker', '--ready-file', str(ready)]
+        if entrypoint is not None:
+            command += ['--entrypoint', hex(entrypoint)]
+        if overwrite:
+            command.append('--overwrite')
+        if deadline_monotonic is not None:
+            command += ['--deadline-monotonic', str(deadline_monotonic)]
+        # Do not enter Supervisor: the caller retains its signal dispositions.
+        # The guardian's lifetime channel survives READY and EOF triggers bounded
+        # descendant cleanup, including native children in independent sessions.
+        supervisor = Supervisor(graceful_timeout=0.25)
+        try:
+            _remaining(deadline_monotonic)
+            job = supervisor.start(command, name='namespace replay worker',
+                                   stdout=Path(os.devnull), stderr=errors)
+            while True:
+                remaining = _remaining(deadline_monotonic)
+                status = job.poll()
+                if status is not None:
+                    with errors.open('rb') as stream:
+                        detail = stream.read(8192).decode('utf-8', errors='replace')
+                    raise RuntimeError(f'namespace replay worker unavailable (exit {status}): {detail}')
+                if ready.exists():
+                    result = json.loads(ready.read_bytes())
+                    break
+                # Only the absolute caller bound limits setup/FINISH. The
+                # generation timeout starts inside the worker, after setup.
+                time.sleep(min(0.02, remaining) if remaining is not None else 0.02)
+            inventory = json.loads((output / 'gpe-run.json').read_bytes())
+            yield _WorkerResident(supervisor, job, inventory, result['stop_reason'])
+        finally:
+            supervisor.close()
+
+
 @contextmanager
 def resident(generation: Generation, source: Path, concrete_run: Path, output: Path, *,
              timeout: float = 7200, child_timeout: int = 60, attempts: int = 0,
-             entrypoint: int | None = None, overwrite: bool = False):
+             entrypoint: int | None = None, overwrite: bool = False,
+             mount_namespace: bool | None = None, capture_max_bytes: int | None = None,
+             deadline_monotonic: float | None = None, _namespace_worker: bool = False):
     """Own one generation and its retained parent through shutdown.
 
     ``attempts=0`` uses the existing finite queue/deadline. An explicit original
@@ -382,6 +556,17 @@ def resident(generation: Generation, source: Path, concrete_run: Path, output: P
     """
     source, concrete_run = source.resolve(strict=True), concrete_run.resolve(strict=True)
     output = output.resolve()
+    policy = (generation.manifest or {}).get('execution_policy') or {}
+    if mount_namespace is None:
+        mount_namespace = policy.get('mount_namespace', False)
+    if capture_max_bytes is None:
+        capture_max_bytes = policy.get('capture_max_bytes', 8388608)
+    if type(mount_namespace) is not bool or type(capture_max_bytes) is not int or not 1 <= capture_max_bytes <= 67108864:
+        raise ValueError('invalid resident mount namespace or capture byte policy')
+    if deadline_monotonic is not None:
+        if not math.isfinite(deadline_monotonic):
+            raise TimeoutError('resident replay deadline reached')
+        _remaining(deadline_monotonic)
     if (not math.isfinite(timeout) or timeout < 0
             or type(child_timeout) is not int or not 0 < child_timeout <= (1 << 31) - 1
             or type(attempts) is not int or attempts < 0):
@@ -389,7 +574,16 @@ def resident(generation: Generation, source: Path, concrete_run: Path, output: P
     if any(output.is_relative_to(path) or path.is_relative_to(output)
            for path in (source, concrete_run, generation.artifact.parent)):
         raise ValueError('resident output overlaps an immutable input tree')
+    if mount_namespace and not _namespace_worker:
+        with _namespace_resident(generation, source, concrete_run, output, timeout=timeout,
+                                 child_timeout=child_timeout, attempts=attempts,
+                                 entrypoint=entrypoint, overwrite=overwrite,
+                                 capture_max_bytes=capture_max_bytes,
+                                 deadline_monotonic=deadline_monotonic) as worker:
+            yield worker
+        return
     with _output_lock(output):
+        _remaining(deadline_monotonic)
         if output.exists():
             if not overwrite or not output.is_dir():
                 raise ValueError('resident output exists; choose a new output or use --overwrite')
@@ -397,17 +591,30 @@ def resident(generation: Generation, source: Path, concrete_run: Path, output: P
         output.mkdir()
         service = ReplayServer(str(output), 'GPE/1', generation.plan.stack_size,
                                gpe_generation=generation)
-        with tempfile.TemporaryDirectory(prefix='.runtime-', dir=output) as temporary:
+        with tempfile.TemporaryDirectory(prefix=f'.{output.name}.runtime-',
+                                         dir=output.parent if mount_namespace else output) as temporary:
             environment, binary, invocation, testcase = _environment(
                 generation, source, concrete_run, output, Path(temporary), timeout=timeout,
-                child_timeout=child_timeout, entrypoint=entrypoint)
-            with runtime.PhaseSession('binradar', timeout) as session:
+                child_timeout=child_timeout, entrypoint=entrypoint,
+                deadline_monotonic=deadline_monotonic)
+            _remaining(deadline_monotonic)
+            workdir, binary, testcase = _layout(
+                Path(temporary), output, binary, testcase, environment,
+                mount_namespace=mount_namespace, capture_max_bytes=capture_max_bytes)
+            phase_timeout = _remaining(deadline_monotonic, timeout or None)
+            with runtime.PhaseSession('binradar', phase_timeout) as session, \
+                    _absolute_deadline(service, deadline_monotonic):
+                if deadline_monotonic is not None:
+                    session.deadline = runtime.Deadline(min(
+                        session.deadline.expires_at, deadline_monotonic))
                 try:
                     service.start()
                     service.update_generation(state='generating')
+                    _remaining(deadline_monotonic)
                     session.shared_memory(environment, include_patch_key=True)
+                    _remaining(deadline_monotonic)
                     tracer = session.start_tracer(
-                        mode='binradar', env=environment, workdir=temporary, rundir=str(output),
+                        mode='binradar', env=environment, workdir=workdir, rundir=str(output),
                         binary=str(binary), test_cmd=invocation, testcase=str(testcase),
                         replay_mode=True, gpe_generation=generation)
                     service.attach_tracer(tracer)
@@ -444,7 +651,9 @@ def resident(generation: Generation, source: Path, concrete_run: Path, output: P
                             break
                     if tracer.iter == 0:
                         raise RuntimeError('GPE deadline reached before a committed baseline')
+                    _remaining(deadline_monotonic)
                     inventory = service.finish_generation(tracer)
+                    _remaining(deadline_monotonic)
                     service.update_generation(generation_stop=stop_reason)
                     (output / 'gpe-run.json').write_text(json.dumps({
                         'schema_version': 1, 'generation_id': generation.generation_id,
@@ -453,6 +662,11 @@ def resident(generation: Generation, source: Path, concrete_run: Path, output: P
                         'strict_audit': environment.get('BINRADAR_REPLAY_STRICT_AUDIT') == '1',
                         'child_timeout': int(environment['BINRADAR_FORKSERVER_CHILD_TIMEOUT']),
                         'replay_child_timeout': int(environment['BINRADAR_REPLAY_CHILD_TIMEOUT']),
+                        'mount_namespace': mount_namespace, 'capture_max_bytes': capture_max_bytes,
+                        'mapping_provider': environment.get('BINRADAR_GPE_MAPPING_PROVIDER'),
+                        **({'guest_layout': {'binary': str(binary), 'input': str(testcase),
+                                              'cwd': workdir, 'pwd': environment['PWD']}}
+                           if mount_namespace else {}),
                         'generation_stop': stop_reason, **inventory, 'verified': False,
                     }, sort_keys=True, indent=2) + '\n')
                     yield Resident(service, tracer, inventory, stop_reason)
@@ -471,19 +685,38 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument('--child-timeout', type=int, default=60)
     parser.add_argument('--attempts', type=int, default=0)
     parser.add_argument('--entrypoint', type=lambda value: int(value, 16))
+    parser.add_argument('--mount-namespace', action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument('--capture-max-bytes', type=int, default=None)
+    parser.add_argument('--deadline-monotonic', type=float, default=None)
+    parser.add_argument('--namespace-worker', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--ready-file', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--overwrite', action='store_true')
     args = parser.parse_args(argv)
     generation = load_generation(args.generation, args.concrete_run)
     def interrupted(signum, frame):
+        if args.namespace_worker:
+            # Native executors use independent process groups. Kill those owned
+            # groups before unwinding listener threads, not just the wrapper.
+            for _, pgid in runtime.PROCESS_REGISTRY.snapshot():
+                binradar_utils.kill_process_group(pgid, grace=0, first_signal=signal.SIGKILL)
         raise KeyboardInterrupt
     previous = signal.signal(signal.SIGTERM, interrupted)
+    previous_interrupt = signal.signal(signal.SIGINT, interrupted)
     try:
         with resident(generation, args.source, args.concrete_run, args.output,
                       timeout=args.timeout, child_timeout=args.child_timeout,
-                      attempts=args.attempts, entrypoint=args.entrypoint, overwrite=args.overwrite) as run:
+                      attempts=args.attempts, entrypoint=args.entrypoint, overwrite=args.overwrite,
+                      mount_namespace=args.mount_namespace, capture_max_bytes=args.capture_max_bytes,
+                      deadline_monotonic=args.deadline_monotonic,
+                      _namespace_worker=args.namespace_worker) as run:
+            if args.ready_file is not None:
+                ready = args.ready_file.with_suffix('.tmp')
+                ready.write_text(json.dumps({'stop_reason': run.stop_reason}) + '\n')
+                ready.replace(args.ready_file)
             run.serve()
     finally:
         signal.signal(signal.SIGTERM, previous)
+        signal.signal(signal.SIGINT, previous_interrupt)
 
 
 if __name__ == '__main__':

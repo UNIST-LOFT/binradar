@@ -598,6 +598,8 @@ def test_generate_concrete_cli_isolated_environment(tmp_path, monkeypatch):
     import sys
 
     configdir, workdir = _concrete_subject(tmp_path)
+    with (configdir / "config.env").open("a") as stream:
+        stream.write('TAOSC_LLM_MOUNT_NAMESPACE="1"\n')
     protected = {
         "binradar.env": b'BINARY="must-not-load"\n',
         "predicates": b"invalid predicate data\n",
@@ -632,7 +634,7 @@ def test_generate_concrete_cli_isolated_environment(tmp_path, monkeypatch):
     }
     assert expected.items() <= saved.items()
     assert not {"PATCH_TYPE", "BINRADAR_PATCH_KIND", "TAOSC_TOTAL_PATCHES",
-                "FILTER_TOTAL_PATCHES"}.intersection(saved)
+                "FILTER_TOTAL_PATCHES", "TAOSC_LLM_MOUNT_NAMESPACE"}.intersection(saved)
     assert (workdir / "poc" / "input").read_bytes() == b"benign source"
     assert (workdir / "benign.orig").read_bytes() == b"original fixture"
     for name, data in protected.items():
@@ -918,7 +920,7 @@ def test_gpe_setup_requires_bound_inputs_and_separate_mode(tmp_path, monkeypatch
     ["--permissions"], ["--stack-size", "0"], ["--registers-only"],
     ["--observation-plan", "plan.json"], ["--concrete-run", "run"],
     ["--output", "generation"], ["--overwrite"], ["--projection"],
-    ["--quarantine-bytes=0"], ["--stack-size=0"], ["--life"],
+    ["--quarantine-bytes=0"], ["--stack-size=0"], ["--lifetime-source", "plt"],
 ])
 def test_gpe_options_in_legacy_modes_fail_before_side_effects(
         tmp_path, monkeypatch, capsys, mode, options):

@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-from experiment_monitor import _campaign, _read_json
+from experiment_monitor import _MonitorError, _campaign, _read_json
 
 
 def _positive(value: Any, *, integer: bool = False) -> bool:
@@ -106,4 +106,60 @@ def compare(baseline: str, candidate: str) -> dict:
     }
     if measured:
         report['measured'] = measured
+    saved = {}
+    for side, root, manifest in zip(('baseline', 'candidate'), roots, manifests):
+        if manifest.get('workflow') != 'gpe':
+            continue
+        try:
+            from experiment_patch_data import GPE_STAGES, _projection, read_stage
+            projection = _projection()
+            state = _read_json(root / 'state.json')
+            evidence = []
+            for subject, stages in state.get('subjects', {}).items():
+                for stage, cell in stages.items():
+                    summary = (cell.get('verification_summary')
+                               if projection.verification_summary_expected(cell) else None)
+                    pin = summary or cell.get('attempt_receipt')
+                    failed = cell.get('status') in ('failed', 'cancelled', 'interrupted', 'error')
+                    gap = None
+                    if failed and (not pin or stage not in GPE_STAGES
+                                   or stage == 'gpe-verify' and not summary):
+                        reason = cell.get('error') or cell.get('reason') or f"{stage} {cell['status']}"
+                        gap = {'subject': subject, 'stage': stage, 'campaign_id': root.name,
+                            'attempt_id': cell.get('attempt_id'), 'mode': 'gpe',
+                            'arm': {'gpe-no-llm': 'no-llm', 'gpe-llm': 'llm'}.get(stage),
+                            'evidence_stage': ('final' if stage == 'gpe-verify' else
+                                               'synthesis' if stage in GPE_STAGES else 'preparation'),
+                            'synthesis_status': cell['status'], 'candidate_role': 'none',
+                            'coverage': 'unavailable', 'matched': False, 'pairing_key': None,
+                            'verified': False, 'final_observed': False, 'verification_status': 'not_run',
+                            'collection_status': 'collection_error', 'collection_error': reason,
+                            'termination': reason}
+                    if stage not in GPE_STAGES or not pin:
+                        if gap:
+                            evidence.append(gap)
+                        continue
+                    data, _ = read_stage(root, subject, stage, '')
+                    if 'error' in data:
+                        evidence.append(gap or {'subject': subject, 'stage': stage,
+                                                'collection_error': data['error']})
+                    else:
+                        rows = data.get('evidence_rows')
+                        if rows is None:
+                            rows = list(data.get('arms', {}).values())
+                        if gap:
+                            found = False
+                            for row in rows:
+                                if row.get('evidence_stage') == 'final':
+                                    row.update(gap, arm=row.get('arm'),
+                                               attempt_id=row.get('attempt_id') or gap['attempt_id'])
+                                    found = True
+                            if not found:
+                                rows.append(gap)
+                        evidence.extend({**row, 'subject': subject, 'campaign_id': root.name} for row in rows)
+            saved[side] = {'rows': projection.merge_saved_rows(evidence), 'scope': 'saved-attempts-only'}
+        except (OSError, ValueError, KeyError, TypeError, _MonitorError) as exc:
+            saved[side] = {'rows': [], 'collection_error': str(exc)}
+    if saved:
+        report['saved_evidence'] = saved
     return report

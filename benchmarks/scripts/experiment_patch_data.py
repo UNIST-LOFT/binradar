@@ -1,7 +1,9 @@
 """Reduce one pinned stage in the web monitor's worker, never discover a latest run."""
 from __future__ import annotations
 
+import hashlib
 import importlib
+import os
 import sys
 from functools import cache
 from pathlib import Path
@@ -23,7 +25,21 @@ _SAVED_GPE_FORMATS = {
     'paired-result.json': 'gpe-paired-result-v1',
     'result.json': 'gpe-subject-result-v1',
     'candidate.json': 'gpe-synthesis-publication-v1',
+    'attempt.json': 'gpe-campaign-attempt-v1',
+    'summary.json': 'gpe-verification-summary-v1',
 }
+
+
+@cache
+def _projection():
+    # Monitor recipes use uv --no-project from arbitrary benchmark cwd. Only
+    # the public, standard-library projection is needed for saved GPE metadata.
+    source = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(source))
+    try:
+        return importlib.import_module('binradar.gpe_collection')
+    finally:
+        sys.path.remove(str(source))
 
 
 @cache
@@ -63,9 +79,16 @@ class _Files(set[Path]):
         return self.relocate(Path(value))
 
 
-def _read(path: Path, files: _Files) -> dict:
+def _read_bytes(path: Path, files: _Files) -> bytes:
+    path = Path(os.path.normpath(path))
+    if files.relocation and not path.is_relative_to(files.relocation[1]):
+        raise ValueError('Metadata reference outside the preserved archive')
     files.add(path)
-    return _collector()._read_json(path)
+    return path.read_bytes()
+
+
+def _read(path: Path, files: _Files) -> dict:
+    return _projection().decode_metadata(_read_bytes(path, files), path)
 
 
 def _report(subject: str, root: Path, files: _Files, cases: bool) -> dict:
@@ -80,24 +103,44 @@ def _report(subject: str, root: Path, files: _Files, cases: bool) -> dict:
     return row
 
 
-def read_saved_gpe(root: Path, filename: str) -> dict:
+def read_saved_gpe(root: Path, filename: str, *, files=None, details=True) -> dict:
     """Project an explicitly opened saved result, without runtime or artifact reads."""
+    files = _Files(None) if files is None else files
     try:
-        saved = _collector()._read_json(root / filename)
+        saved = _read(root / filename, files)
         expected = _SAVED_GPE_FORMATS.get(filename)
         if expected is None or saved.get('format') != expected:
             raise ValueError(f'Expected {expected}: {root / filename}')
         # Deliberately bypass collect_report's legacy run.json dispatch: an
         # unrelated runner file must never trigger artifact authentication here.
-        projector = importlib.import_module('taosc_llm.collection_gpe')
-        row = projector.project_gpe(saved)
-        return {**row, 'mode': 'gpe', 'collection_error': None, 'saved_file': str(root / filename)}
+        projector = _projection()
+        def read_metadata(path):
+            return _read_bytes(path, files)
+        rows = projector.project_saved(saved, root, read_metadata, details=details)
+        if len(rows) == 1 and not rows[0].get('arm'):
+            row = rows[0]
+        else:
+            row = {'evidence_rows': rows, 'named_arms': _gpe_arms(rows),
+                   'synthesis_status': saved.get('status', 'saved'),
+                   'matched': bool(rows) and all(item.get('matched') for item in rows)}
+        return {**row, 'mode': 'gpe', 'collection_error': None,
+                'saved_file': str(root / filename), 'dependencies': tuple(files)}
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError) as exc:
         return {'mode': 'gpe', 'collection_error': f'{type(exc).__name__}: {exc}',
                 'lifecycle': 'unavailable', 'synthesis_status': 'unavailable',
                 'saved_file': str(root / filename), 'verified': False,
                 'verification_status': 'not_run', 'binradar_verification': 'not_run',
-                'final_observed': False}
+                'final_observed': False, 'dependencies': tuple(files)}
+
+
+def _gpe_arms(rows):
+    arms = {}
+    for row in rows:
+        name = row.get('arm', 'gpe')
+        previous = arms.get(name)
+        evidence = previous.get('evidence_rows', []) if previous else []
+        arms[name] = {**row, 'evidence_rows': [*evidence, row]}
+    return arms
 
 
 def _prior_single(campaign: Path, subject: str, files: _Files) -> tuple[str, dict]:
@@ -276,12 +319,94 @@ def _synthesis(subject: str, stage: str, saved: dict, files: _Files, detail: str
     return {'arms': arms, 'matched': matched and not detail}
 
 
+def _gpe_stage(campaign: Path, subject: str, stage: str, files: _Files, detail: str) -> dict:
+    projector = _projection()
+    state = _read(campaign / 'state.json', files)
+    jobs = state.get('subjects', {}).get(subject, {})
+    cell = jobs.get(stage, {})
+
+    def project(job, name, *, verification=True):
+        locator = job.get(name)
+        if locator:
+            path = Path(locator)
+            if path.is_absolute() or path.name == 'latest':
+                raise ValueError('Campaign GPE reference must be relative and pinned')
+            path = projector.resolve_saved_path(str(path), campaign)
+            raw = _read_bytes(path, files)
+            checksum = job.get(name + '_sha256')
+            if checksum is not None and hashlib.sha256(raw).hexdigest() != checksum:
+                raise ValueError('Campaign GPE pinned metadata checksum mismatch')
+            saved = projector.decode_metadata(raw, path)
+            expected = 'gpe-verification-summary-v1' if name == 'verification_summary' else 'gpe-campaign-attempt-v1'
+            if saved.get('format') != expected:
+                raise ValueError(f'Expected {expected}: {path}')
+            if job.get('attempt_id') and saved.get('attempt_id') != job['attempt_id']:
+                raise ValueError('Campaign GPE attempt identity mismatch')
+        else:
+            path = _log_paths(campaign, subject, stage)[0]
+            saved = _read(path, files)
+        requested = (('no-llm',) if stage == GPE_NO_LLM else ('llm',) if stage == GPE_LLM
+                     else (detail,) if detail in MODES else None)
+        rows = projector.project_saved(saved, path.parent, lambda target: _read_bytes(target, files),
+                                       include_verification=verification, details=bool(detail), arms=requested)
+        return [{**row, 'campaign_id': campaign.name, 'saved_file': row.get('saved_file', str(path))}
+                for row in rows]
+
+    if stage != GPE_VERIFY:
+        rows = project(cell, 'attempt_receipt')
+        if stage in (GPE_NO_LLM, GPE_LLM):
+            name = 'no-llm' if stage == GPE_NO_LLM else 'llm'
+            rows = [{**row, 'arm': name} for row in rows if row.get('arm') in (None, name)]
+            if not rows:
+                raise ValueError(f'Campaign GPE receipt has no requested {name} arm')
+    elif not projector.verification_summary_expected(cell) and cell.get('status') == 'skipped':
+        rows = []
+    else:
+        # Recover only the very same pinned attempt, never a successful sibling
+        # or a different campaign. The receipt supplies the requested arm set.
+        receipt = cell if cell.get('attempt_receipt') else next((job for name, job in jobs.items()
+            if name in GPE_STAGES and name != GPE_VERIFY and cell.get('attempt_id')
+            and job.get('attempt_id') == cell['attempt_id'] and job.get('attempt_receipt')), None)
+        synthesis = []
+        receipt_error = None
+        if receipt:
+            try:
+                synthesis = project(receipt, 'attempt_receipt', verification=False)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                receipt_error = str(exc)
+        try:
+            rows = project(cell, 'verification_summary')
+            if synthesis and {row.get('arm') for row in rows} != {row.get('arm') for row in synthesis}:
+                raise ValueError('Campaign GPE verification summary arm set mismatch')
+            # A broken summary source cannot erase independently pinned synthesis.
+            if synthesis:
+                rows = projector.merge_saved_rows([*synthesis, *rows])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            if not synthesis:
+                raise ValueError(f'{exc}' + (f'; synthesis: {receipt_error}' if receipt_error else '')) from exc
+            running = cell.get('status') in ('running', 'queued', 'blocked')
+            missing = isinstance(exc, FileNotFoundError)
+            rows = synthesis + [{'mode': 'gpe', 'arm': name, 'evidence_stage': 'final',
+                'attempt_id': cell.get('attempt_id'), 'campaign_id': campaign.name,
+                'synthesis_status': cell.get('status') if running else 'unavailable',
+                'coverage': 'unavailable', 'candidate_role': 'none', 'verified': False,
+                'verification_status': 'not_run', 'binradar_verification': 'not_run',
+                'final_observed': False, 'matched': False, 'gpe_case_rows': None,
+                'termination': 'Independent FINAL is pending' if running and missing else str(exc),
+                'collection_error': None if running and missing else str(exc)}
+                for name in dict.fromkeys(row['arm'] for row in synthesis)]
+    return {'arms': _gpe_arms(rows), 'evidence_rows': rows,
+            'matched': bool(rows) and all(row.get('matched') for row in rows)}
+
+
 def read_stage(campaign: Path, subject: str, stage: str, detail_mode: str, *,
                relocation: tuple[Path, Path] | None = None) -> tuple[dict, tuple[Path, ...]]:
     """Read a pinned stage or explicitly attributed prior SELECT, tracking cache inputs."""
     files = _Files(relocation)
     try:
-        if stage in (SELECT, REUSED_SINGLE):
+        if stage == 'saved-gpe':
+            result = read_saved_gpe(campaign, subject, files=files, details=bool(detail_mode))
+        elif stage in (SELECT, REUSED_SINGLE):
             if stage == REUSED_SINGLE:
                 source_run, saved = _prior_single(campaign, subject, files)
             else:
@@ -311,27 +436,7 @@ def read_stage(campaign: Path, subject: str, stage: str, detail_mode: str, *,
                 row['selector_run'] = campaign.name
             result = {'arms': {'single': row}}
         elif stage in GPE_STAGES:
-            stdout, _ = _log_paths(campaign, subject, stage)
-            files.add(stdout)
-            saved = _read(stdout, files)
-            projector = importlib.import_module('taosc_llm.collection_gpe')
-            if stage == GPE_VERIFY:
-                out = files.directory(saved, 'output')
-                arms = {}
-                for name, info in (saved.get('arms') or {}).items():
-                    arm_dir = files.directory(info, 'output')
-                    arms[name] = read_saved_gpe(arm_dir, 'gpe-final.json')
-                    files.add(arm_dir / 'gpe-final.json')
-                result = {'arms': arms, 'verification_summary': saved}
-            elif stage == GPE_PAIRED:
-                projected = projector.project_gpe(saved)
-                result = {'arms': {'gpe': {**projected, 'mode': 'gpe', 'collection_error': None,
-                                           'saved_file': str(stdout)}},
-                          'matched': bool(projected.get('matched'))}
-            else:
-                projected = projector.project_gpe(saved)
-                result = {'arms': {stage: {**projected, 'mode': 'gpe', 'collection_error': None,
-                                           'saved_file': str(stdout)}}}
+            result = _gpe_stage(campaign, subject, stage, files, detail_mode)
         else:
             stdout, _ = _log_paths(campaign, subject, stage)
             files.add(stdout)
@@ -342,4 +447,6 @@ def read_stage(campaign: Path, subject: str, stage: str, detail_mode: str, *,
             result = _synthesis(subject, stage, _read(source, files), files, detail_mode)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError) as exc:
         result = {'error': str(exc)}
+    if stage in GPE_STAGES:
+        files.discard(campaign / 'state.json')
     return result, tuple(files)

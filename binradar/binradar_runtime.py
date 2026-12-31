@@ -871,6 +871,11 @@ class TracerExecutor:
             if (env.get("BINRADAR_GPE_BINDING") != self._gpe_binding
                     or env.get("BINRADAR_GPE_GENERATION_ID") != gpe_generation.generation_id):
                 raise ValueError("GPE execution binding differs from generation")
+            if gpe_generation.plan.denied_mask:
+                from .gpe_mapping import admit_mapping_peer
+                admit_mapping_peer(gpe_generation, Path(paths.TRACER_BIN), 'tracer')
+                if env.get('BINRADAR_GPE_MAPPING_PROVIDER') != 'guest-v1':
+                    raise ValueError('GPE guest mapping execution requires its bound provider')
         elif gpe_generation is not None:
             raise ValueError("GPE generation requires BINRADAR_GPE_ENABLE=1")
         self.command = [paths.TRACER_BIN, "-symbolic", "-d", "page", binary,

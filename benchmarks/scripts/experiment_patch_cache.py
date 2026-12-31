@@ -81,23 +81,28 @@ class PatchCache:
         self._connection = None
         self._closed = False
 
-    def lookup(self, key: Key, *, priority: bool = False) -> dict | None:
+    def lookup(self, key: Key, *, priority: bool = False, version=None) -> dict | None:
+        """Queue a saved projection, binding only its relevant scheduler receipt."""
         with self._condition:
             if self._closed:
                 return {"error": "Patch cache is closed"}
             cache = self._details if key[3] else self._summaries
             entry = cache.get(key)
             if entry is not None:
-                value, stamps = entry
-                if all(_stamp(path) == stamp for path, stamp in stamps):
+                value, stamps, saved_version = entry
+                if saved_version == version and all(_stamp(path) == stamp for path, stamp in stamps):
                     cache.move_to_end(key)
                     return value
                 del cache[key]
             urgent = priority or bool(key[3])
-            if key == self._active or key in self._pending_details:
+            if key == self._active:
+                return None
+            if key in self._pending_details:
+                self._pending_details[key] = version
                 return None
             if key in self._pending_summaries:
                 if not urgent:
+                    self._pending_summaries[key] = version
                     return None
                 del self._pending_summaries[key]
             pending = self._pending_details if urgent else self._pending_summaries
@@ -106,13 +111,19 @@ class PatchCache:
                     self._pending_summaries.popitem(last=True)
                 else:
                     return None
-            pending[key] = None
+            pending[key] = version
             if self._thread is None:
                 self._thread = threading.Thread(target=self._serve,
                                                 name="patch-cache", daemon=True)
                 self._thread.start()
             self._condition.notify()
             return None
+
+    def wait_for_change(self, timeout: float) -> None:
+        """Allow noninteractive owners to await work without blocking snapshots."""
+        with self._condition:
+            if not self._closed and (self._active or self._pending_details or self._pending_summaries):
+                self._condition.wait(timeout)
 
     @staticmethod
     def _stop(process, connection) -> None:
@@ -177,18 +188,19 @@ class PatchCache:
                 else:
                     pending = self._pending_summaries
                     detail_streak = 0
-                key, _ = pending.popitem(last=False)
+                key, version = pending.popitem(last=False)
                 self._active = key
-            result = self._evaluate(key)
+            value, stamps = self._evaluate(key)
             with self._condition:
                 self._active = None
                 if self._closed:
                     return
                 cache = self._details if key[3] else self._summaries
                 limit = self._DETAIL_LIMIT if key[3] else self._SUMMARY_LIMIT
-                cache[key] = result
+                cache[key] = value, stamps, version
                 while len(cache) > limit:
                     cache.popitem(last=False)
+                self._condition.notify_all()
 
     def close(self) -> None:
         """Discard queued work and stop the child, without draining its workload."""

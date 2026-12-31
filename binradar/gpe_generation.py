@@ -67,6 +67,15 @@ class Inputs:
     lifetime_source: str = 'plt'
     permissions: bool = False
     quarantine_bytes: int = 0
+    execution_policy: dict | None = None
+
+    def __post_init__(self):
+        if self.execution_policy is not None:
+            from .gpe_policy import validate_execution_identity
+            identity = validate_execution_identity(self.execution_policy)
+            if self.lifetime and identity['lifetime_source'] != self.lifetime_source:
+                raise ValueError('execution policy lifetime source differs from requested provider')
+            object.__setattr__(self, 'execution_policy', identity)
 
     def resolve(self, site: Site, slots: list[dict]) -> Plan:
         if self.heap not in (None, 'plt', 'ring'):
@@ -204,8 +213,14 @@ def _instrument(work: Path, original: Path, location: int, plan: Plan, inputs: I
     if inputs.lifetime and not (plan.freed_mask or plan.ranges):
         gaps.append('lifetime: no supported access or proved call range at this site')
     providers = {'version': 1, 'allocator': None, 'quarantine_bytes': 0,
-                 'permissions': 'native-linux-proc-self-maps' if plan.denied_mask else None,
+                 'permissions': 'guest-mapping-query-v1' if plan.denied_mask else None,
                  'capability_gaps': gaps}
+    if plan.denied_mask:
+        from .gpe_mapping import mapping_binding
+        providers['permissions_binding'] = mapping_binding()
+        for role, peer in providers['permissions_binding']['peers'].items():
+            if not peer['available']:
+                gaps.append(f'permissions: {role} guest mapping query unavailable (native-only)')
     qasan_lifetime = inputs.lifetime_source == 'qasan' and bool(plan.freed_mask or plan.ranges)
     if qasan_lifetime:
         defines.append('-DGPE_LIFETIME_QASAN=1')
@@ -339,6 +354,7 @@ def _build(work: Path, original: Path, location: int, destination: int, site: Si
             'plan': _plan_fields(plan), 'observation': observation, 'providers': providers,
             'instrumentation': asdict(spec), 'return_sites_sha256': return_sites_sha256,
             'policy': policy, 'tools': tool_ids,
+            **({'execution_policy': inputs.execution_policy} if inputs.execution_policy is not None else {}),
         })
         capture_binding = _capture_binding(plan, location, destination, observation,
                                            providers, execution_id)
@@ -402,7 +418,8 @@ def _build(work: Path, original: Path, location: int, destination: int, site: Si
             'e9': {'tools': tool_ids,
                    'exclude_ranges': e9.exclude_ranges_str(), 'relocated_calls': e9.relocated_calls_str(),
                    'num_traps': e9.num_traps},
-            'artifact': artifact.name, 'files': files, 'verified': False}
+            'artifact': artifact.name, 'files': files, 'verified': False,
+            **({'execution_policy': inputs.execution_policy} if inputs.execution_policy is not None else {})}
 
 
 @contextmanager
@@ -477,7 +494,15 @@ def build_generation(source: Path, run: Path, output: Path, *, observation_plan:
 
 
 def _generation(output: Path, manifest: dict) -> Generation:
+    if 'execution_policy' in manifest:
+        from .gpe_policy import validate_execution_identity
+        validate_execution_identity(manifest['execution_policy'])
     plan = _manifest_plan(manifest['plan'])
+    if 'execution_policy' in manifest and (plan.freed_mask or plan.ranges):
+        source = ('qasan' if manifest['providers'].get('lifetime') == 'qasan-heap-freed-shadow-v1'
+                  else 'plt')
+        if manifest['execution_policy']['lifetime_source'] != source:
+            raise ValueError('execution policy lifetime source differs from frozen provider')
     binding = None
     if 'brgc_version' in manifest:
         if manifest['brgc_version'] != 1 or manifest.get('selector_version') != 1:
@@ -534,13 +559,19 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--lifetime-source', choices=('plt', 'qasan'), default=None,
                         help='PLT requested-byte tracking (default) or QASAN freed shadow')
     parser.add_argument('--permissions', action='store_true', default=None,
-                        help='native Linux mapping permissions')
+                        help='non-mutating native/compatible guest mapping permission facts')
     parser.add_argument('--quarantine-bytes', type=int, default=None)
+    parser.add_argument('--execution-policy', type=Path, default=None,
+                        help='validated execution policy receipt; binds execution identity only')
 
 
 def prepare(args: argparse.Namespace) -> None:
-    inputs = Inputs(**{field.name: value for field in fields(Inputs)
-                       if (value := getattr(args, field.name)) is not None})
+    values = {field.name: value for field in fields(Inputs)
+              if (value := getattr(args, field.name, None)) is not None}
+    if 'execution_policy' in values:
+        from .gpe_policy import execution_identity, load_execution_policy
+        values['execution_policy'] = execution_identity(load_execution_policy(values['execution_policy']))
+    inputs = Inputs(**values)
     destination = _parse_hex(args.destination, allow_zero=True)[0] if args.destination is not None else None
     result = build_generation(args.workdir, args.concrete_run, args.output, inputs=inputs,
                               observation_plan=args.observation_plan, destination=destination,

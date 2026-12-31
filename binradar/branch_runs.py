@@ -14,13 +14,16 @@ _RUN = re.compile(r"([012]):([1-9][0-9]{0,18})")
 class BranchRuns(Sequence[int]):
     """Canonical maximal runs. Compare two compressed vectors without visiting hits."""
 
-    __slots__ = ("_hits", "_runs")
+    __slots__ = ("_hits", "_runs", "_storage_bytes")
 
     def __init__(self, runs):
         self._runs = tuple(runs)
         hits = 0
+        storage_bytes = sys.getsizeof(self) + sys.getsizeof(self._runs)
         previous = None
-        for branch, count in self._runs:
+        for run in self._runs:
+            branch, count = run
+            storage_bytes += sys.getsizeof(run) + sys.getsizeof(branch) + sys.getsizeof(count)
             if (type(branch) is not int or branch not in (0, 1, 2) or branch == previous
                     or type(count) is not int or count <= 0):
                 raise ValueError("invalid branch run")
@@ -29,6 +32,12 @@ class BranchRuns(Sequence[int]):
         if not 0 < hits <= sys.maxsize:
             raise ValueError("invalid branch run length")
         self._hits = hits
+        self._storage_bytes = storage_bytes
+
+    @property
+    def storage_bytes(self):
+        """Shallow retained storage, conservatively charging shared run values."""
+        return self._storage_bytes
 
     def __len__(self):
         return self._hits

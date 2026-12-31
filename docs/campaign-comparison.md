@@ -80,9 +80,36 @@ saved coordinator layout or an explicit `--concrete-run`; genuine PoC-only check
 remain partial and cannot start fresh mutations without a concrete producer.
 
 Campaign verification selects the requested paired or independent result layout;
-coexisting results from another mode are not substitutes. Saved collector and
-monitor views keep synthesis unverified and display independent FINAL evidence
-separately.
+coexisting results from another mode are not substitutes. A failed paired arm
+does not disqualify a separately committed, reconciled sibling, but that pair
+cannot produce a matched delta. An interrupted or withdrawn publication is not a
+selected result. A disabled FINAL or one skipped for lack of candidates does not
+require a verification summary. A missing or inconsistent requested FINAL is
+reported separately from the same attempt's saved synthesis. Failures before an
+attempt receipt or FINAL summary exists remain visible as gaps; they are not
+dropped from comparisons. Each stage keeps its own source and execution policy.
+A missing, contradictory or withdrawn publication cannot support a matched or
+verified FINAL row. Missing provider wait or held-out accounting stays unknown,
+not zero; paired provider accounting and concrete held-out counts remain separate.
+
+Archive-relative references resolve within the extracted experiment without
+reapplying the original-root relocation. Absolute original references retain
+that relocation and the usual saved-identity checks.
+
+The live campaign uses the per-subject receipts for resolved policy and schedule;
+the campaign manifest collects them at closure. Overview refreshes use a bounded
+background cache and can briefly show loading while saved evidence is checked.
+Each independent arm keeps its own stage status and log links; a successful
+sibling does not hide another arm's collection error. Inspect cases loads details
+on demand rather than retaining full case payloads in every overview.
+
+The Patches view fetches full GPE export rows on demand. Clipboard TSV uses one
+`Subject` column and omits raw metadata, case-detail blobs and host paths; full
+saved-result downloads retain their detailed fields. Page copies remain separate
+from the full filtered export. Explicit `--exp` discovery
+with `--runs all` includes saved GPE attempts and numbered staged runs when both
+are present. Legacy `--workdir` discovery does not silently add sibling GPE
+attempts; select `--mode gpe` or an explicit GPE `--run-dir` to collect them.
 
 The [subject coordinator](coordinator.md) and `--workflow gpe` remain opt-in;
 the ordinary staged workflow default is unchanged until equal-budget cohort

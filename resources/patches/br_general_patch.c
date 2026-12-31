@@ -554,6 +554,27 @@ static int gpe_denied(struct gpe_memory m)
 {
 	if (!m.size || !m.access) return 0;
 	if (m.size > UINT64_MAX - m.address) return 1;
+	static int mode;
+	if (!mode) {
+		const char *provider = getenv("BINRADAR_GPE_MAPPING_PROVIDER");
+		mode = !provider ? 1 : !strcmp(provider, "guest-v1") ? 2 : -1;
+		if (mode == 2) {
+			long version;
+			__asm__ volatile("syscall" : "=a"(version)
+			                 : "a"(0xa2a6ul), "D"(1ul), "S"(0ul), "d"(0ul)
+			                 : "rcx", "r11", "memory");
+			if (version != 1) mode = -1;
+		}
+	}
+	if (mode < 0) return GP_UNAVAILABLE;
+	if (mode == 2) {
+		long result;
+		register uint64_t access __asm__("r10") = m.access;
+		__asm__ volatile("syscall" : "=a"(result)
+		                 : "a"(0xa2a6ul), "D"(0ul), "S"(m.address), "d"(m.size), "r"(access)
+		                 : "rcx", "r11", "memory");
+		return result == 0 || result == 1 ? (int)result : GP_UNAVAILABLE;
+	}
 	uint64_t end = m.address + m.size, previous = 0;
 	int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
 	if (fd < 0) return GP_UNAVAILABLE;

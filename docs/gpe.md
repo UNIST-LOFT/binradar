@@ -59,9 +59,11 @@ declares the `stack(off,n)` byte extent (default 0). The init workdir's
 existing `max(N, 4096)` extent, independently of `stack(off,n)`; a root needing
 more than 4 KiB requires an explicit sufficient `--stack-size`. An imported
 observation plan does not automatically enlarge it. The [subject coordinator](coordinator.md)
-separately forwards its staged init stack extent and selects providers from the
-weakness, including PLT heap bounds **and projection** for fresh CWE-805
-generations; these defaults do not change this direct builder command.
+separately preserves a supplied stack extent or measures a missing one with the
+installed Taosc helper in owned preparation, then forwards it to every action.
+It also selects providers from the weakness, including PLT heap bounds **and
+projection** for fresh CWE-805 generations; these defaults do not change this
+direct builder command.
 
 `--registers-only` requests only raw GPRs. All options in the GPE argument group
 require `--generate-gpe`; other setup modes reject them instead of ignoring
@@ -100,7 +102,11 @@ and candidate SYSTEM execution; missing/changed peers are unavailable, with no
 native fallback. This does not enlarge any provider's allocator scope.
 Historical generations without this field keep their native oracle; rebuild into
 a fresh directory for QASAN SYSTEM evidence. Changing a plan, action or provider
-requires a new build. Load once and compile selections against that frozen plan:
+requires a new build. `--execution-policy FILE` accepts a validated run-owned
+execution-policy receipt. Only case timeout, memory, mount layout, capture bound
+and lifetime source enter the saved `execution_policy` and native identity;
+planner/warm clocks and origins do not. Omitting it preserves historical
+policy-free generation semantics. Load once and compile selections against that frozen plan:
 
 ```python
 from pathlib import Path
@@ -129,7 +135,7 @@ relabelled by a source update.
 | `--lifetime` | Offer freed-access/range facts from the selected lifetime source |
 | `--lifetime-source plt` | Requested-byte main-image PLT tracking; the direct-builder default |
 | `--lifetime-source qasan` | Engine-owned `0xfd` freed-shadow facts, including observed interposed DSO/aligned allocation routes; requires rebuilt QASAN peers |
-| `--permissions` | Current native Linux mapping permissions, without writes to guest bytes |
+| `--permissions` | Current native Linux permissions or versioned, bound guest mapping queries on compatible tracer/QASAN peers; no writes to guest bytes |
 | `--quarantine-bytes N` | Optional delayed free at a proved supported entry; requires lifetime tracking |
 
 `--heap ring --lifetime --lifetime-source qasan` combines trace-scoped spatial
@@ -182,6 +188,13 @@ and observations, not relabelled captures. Automatic CWE-416 generation and
 explicit builder `--lifetime` retain the standalone-capable PLT default. Build
 with `--lifetime --lifetime-source qasan`, then supply that frozen `--generation`
 and its `--concrete-run` to the coordinator to opt into the shadow source.
+Campaign/coordinator `--lifetime-source qasan` explicitly selects this builder
+for applicable CWE-416 actions; automatic/direct lifetime remains PLT by default.
+A supplied generation must agree with the selection. Merely choosing QASAN as
+SYSTEM or FINAL oracle does not select shadow lifetime. For permission plans,
+use a rebuilt tracer that passes the guest mapping selection through to the
+instrumented program in resident mode. A standalone version query alone does
+not establish that the resident used the selected provider.
 
 Before broader rollout, count original QASAN targets, provider-trackable targets,
 exact neutral reproductions, guard activations, post-action normal completions,
@@ -259,11 +272,14 @@ from binradar.gpe_evaluation import Evaluator, Oracle
 from binradar.gpe_generation import load_generation
 
 engine = Evaluator(load_generation(Path("generation"), Path("concrete-run")))
-case = engine.system_case(Path("input"), oracle=Oracle("normal", 0), timeout=60)
-neutral = engine.selection("if (false) goto error_handling;", id=0)
-recorded = engine.evaluate(case, neutral)
-proposal = engine.selection("if (rax == 0) goto error_handling;")
-result = engine.evaluate(case, proposal, evidence=recorded.recording)
+try:
+    case = engine.system_case(Path("input"), oracle=Oracle("normal", 0), timeout=60)
+    neutral = engine.selection("if (false) goto error_handling;", id=0)
+    recorded = engine.evaluate(case, neutral)
+    proposal = engine.selection("if (rax == 0) goto error_handling;")
+    result = engine.evaluate(case, proposal, evidence=recorded.recording)
+finally:
+    engine.close()
 ```
 
 A divergent system case executes the **same admitted artifact directly**, with
@@ -322,6 +338,37 @@ apply. Set `BINRADAR_REPLAY_STRICT_AUDIT=1` to opt into the stricter external-st
 checks. The resident generates `plt_info.txt` from the matching original using
 BinRadar's model tools (`objdump`, `nm`, `ldd`); failure stops startup. These
 tracer models are independent of any allocator facts offered to GPE guards.
+
+`--mount-namespace` opts into a proven private Linux mount view (default off,
+including recipe `TAOSC_LLM_MOUNT_NAMESPACE=0`). A fresh single-threaded worker
+owns writable scratch and binds it at `/mnt`; executable, input, cwd and `PWD`
+are stable, while logs, sockets, locks and evidence keep host paths. Input bytes
+and output visibility are checked before launch. Denied namespaces fail
+explicitly, never fall back to unstable paths. The parent/coordinator is not
+remounted. SYSTEM evaluation reuses a single-threaded resident per calling
+thread, with no per-case Python startup or idle memory-monitor polling. Each
+execution forks a child with its own mount namespace, so case mounts disappear
+when that child exits rather than accumulating in the resident. Memory monitoring
+runs only while a guest is active. Cancellation kills and reaps owned guests;
+`Evaluator.close()` and `GpeQasan.close()` release residents, are idempotent and
+permanently stop admission. Owners must call them in `finally` after their work,
+including failed verification. The view is not a sandbox and does not make
+evidence from different runs equal.
+
+`--capture-max-bytes N` carries the validated `BRCACHE_MAX_CAPTURE_BYTES` policy
+into guest `BRCACHE_MAX_BYTES` (1–67108864; default 8388608). BRGC budgets count
+hit-record bytes, excluding the 256-byte binding; the native reader separately
+allows its 64 MiB ceiling plus binding/incomplete-marker overhead. Host cache
+capacity and guest hit-count limits are independent. Byte or hit exhaustion
+makes the capture incomplete; a neutral prefix cannot certify a complete run.
+When omitted, replay layout/capture use the generation's explicit execution
+identity if present, otherwise the documented defaults. Malformed saved policies
+are errors, not an instruction to restore defaults. A literal warm timeout of
+zero disables only the soft warm-admission cap; nonzero values that underflow
+are invalid. The Concrete child timeout cap is an integer from 1 through
+2147483647 seconds. Legacy FINAL verification infers the saved coordinator's
+source before resolving subject settings; explicit verification overrides still
+win and are recorded separately from synthesis.
 
 `--overwrite` replaces an inactive output, not input trees or an active GPE
 generation or resident writer. This path owns its scratch input/output, native
@@ -624,9 +671,28 @@ A standalone implementation can use a sparse freed-granule bitmap with nonempty-
 
 ### Mapping permission violation
 
-`access_denied(mem[i])` is a separate planned Boolean fact. Zero width or no read/write bits returns false. For a nonempty requested access, an unrepresentable exclusive end (`n > UINT64_MAX - a`) returns true. Otherwise every byte must have **all** requested permissions. A gap or a denied byte returns true. Adjacent compatible mappings may cover the access; a write-only request does not require read permission.
+`access_denied(mem[i])` is a separate planned Boolean fact. Zero width or no read/write bits returns false. For a nonempty requested access, an unrepresentable exclusive end (`n > UINT64_MAX - a`) returns true. Otherwise every byte must have **all** requested permissions. A gap or a denied byte returns true. Adjacent compatible mappings may cover the access; a write-only request does not require read permission. Guest peers reject ranges outside the guest address space before looking up page-table entries; the query ABI is unchanged. Updated executable digests distinguish rebuilt peers, and old captures are not relabelled.
 
 The provider must reflect the **current guest** mapping and access mode, not a startup map, host addresses, allocator membership, payload readability or QASAN redzones. Require a non-mutating permission check; no write-back probe on guest bytes. Cache only with an authoritative mapping/permission generation. A provider error is not a denied access. Unsupported mapping semantics or an engine without an authorized provider leave this capability unavailable. Do not broaden the [resident scalar-read capability](observations.md) to implement it.
+
+New permission generations bind `guest-mapping-query-v1` and the actual tracer
+and QASAN executable digests, including explicit unavailable peers. Their
+read-only syscall `0xa2a6` takes operation/address/length/access: operation 1
+returns ABI 1; operation 0 returns allowed/denied/unavailable as 0/1/3. Unknown
+operations/access modes are unavailable. It needs no QASAN shadow registration.
+Every observation queries current guest mappings, including permission changes,
+adjacent mappings and gaps; capture freezes those same Boolean facts for replay.
+Guest launchers select `BINRADAR_GPE_MAPPING_PROVIDER=guest-v1`; unsupported
+queries never fall back to host `/proc/self/maps`. Direct native execution
+retains its native current-map provider. The BRGC record format is unchanged;
+the capability and peers enter the execution binding instead.
+
+Old permission artifacts and unavailable/changed guest peers remain explicit
+FUNCTION gaps, including independent FINAL. Only plans requiring this capability
+are rejected. Scalar work can continue under a separately bound compatible plan;
+results/scores do not transfer between those plans. E9 B0 and lifetime-provider
+admission limits remain independent. Rebuild both peers and create a fresh
+generation; source updates do not relabel stored evidence.
 
 This specifies the supported permission condition, **not** a promise to predict every future SIGSEGV/SIGBUS or reproduce the side effects of a native probe. Mapping races and file/device-specific faults need separate evidence. The existing CWE-823 trial is a differential reference on supported inputs, not a provider that can be reused blindly.
 

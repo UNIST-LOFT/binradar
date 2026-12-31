@@ -31,7 +31,9 @@ uv run --project utils/taosc-llm python -m taosc_llm.incremental synthesize \
 
 Manual mode evaluates the explicit hypothesis; it does not spend work on other
 pending proposals. Automated modes try applicable fixed templates first, then
-continue synthesis if they fail. Even a prior nonfixed incumbent at the observed
+continue synthesis if they fail. `--fixed-only` stops after those templates,
+without beam search, provider calls or session review. It is a diagnostic
+comparison route, not an independent FINAL verdict. Even a prior nonfixed incumbent at the observed
 optimum does not bypass an applicable fixed trial. `--weakness` overrides the
 recognized init weakness saved by newer builders. Neither hint grants capabilities;
 if both are absent no fixed template is assumed. Automated
@@ -200,11 +202,18 @@ Only these GPE tools are exposed:
 
 | Tool | Authority |
 |---|---|
-| `get_gpe_context` | Frozen plan, grammar, counts and incumbent |
+| `get_gpe_context` | Frozen plan, grammar, counts, incumbent and bounded same-epoch host feedback |
+| `get_gpe_analysis` | Bounded frozen procedure views; absent/failed static analysis stays explicit |
 | `list_gpe_cases` | Up to 64 scoped cases per query-bound page |
 | `get_gpe_case` | Neutral evidence: three hits, or 256 stack bytes / 16 exact projection slots per detail page |
 | `evaluate_gpe` | Offline canonical evaluation; no target execution or resident access |
 | `get_gpe_result` | Issued result feedback, without rerunning evaluation |
+
+Static views are published only after the complete frozen context is ready.
+Cancelling preparation discards its temporary output; a later operation can retry,
+including recovery of incomplete output from an older interrupted preparation.
+Completed contexts are reused only for their bound original, site and action;
+changed frozen files remain unavailable rather than being silently regenerated.
 
 There is no shell, arbitrary path, analysis launcher, provider/plan/action change
 or model-owned execution switch. Readouts are data, not instructions. Context,
@@ -219,11 +228,36 @@ Address restrictions allow explicit bit tests such as `(rax & mask) == mask`
 with the same literal mask. They do not alter the manual GPE grammar.
 
 Each model operation uses a new directory, including after `--overwrite`.
+Model slots are leased only for provider work, not fixed trials, no-LLM search,
+evidence servicing, reconciliation or idle pauses. Cancellable worker-side waits
+leave the coordinator free to import evidence and enforce deadlines. Admission
+rechecks the epoch and deadline; cancellation must acknowledge provider shutdown
+before another operation can use that capacity. Failed lease release or optional
+review admission still closes the operation's slot descriptor. Slot wait, active
+provider time and begun requests are separate accounting fields.
+
+Generated observation-plan receipts retain `source="generated"` as their source
+kind; `diagnostic_source` separately records the original diagnostic-plan path.
+A completed `normal_target_fault` exclusion can coexist with an otherwise eligible
+zero-slot diagnostic, but does not waive the required original target or permit
+failed or unfinished planner attempts.
+
 Reaching the host deadline stops new work without discarding an eligible incumbent;
 unrelated provider or adapter failures still surface as errors. Malformed final
 JSON or unissued citations consume a round (`invalid_proposal_rounds`) but do not
 replace the incumbent or prevent publication. An invalid statement is distinct
 from a stale context or unavailable evidence.
+
+`--session-feedback` explicitly requests one bounded, tool-free review after the
+host has frozen its decision, for LLM mode or the paired LLM arm only. It is off
+by default and may make one additional paid provider call, for the selected
+action only. A discarded action cannot spend review time. The eligible original
+session must still exist; a later fallback to an already retired session or an
+expired budget is recorded as skipped, never recreated and labelled as the
+original. Static analysis and review share the host deadline; neither grants
+more time to synthesize. `session-feedback.md`,
+review status and review usage are separate from synthesis. Refusal, failure or
+timeout cannot change the selected candidate, verdict or exit status.
 
 ## Exact publication and remaining boundaries
 

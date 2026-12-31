@@ -229,6 +229,19 @@ class PatchCacheTests(unittest.TestCase):
         self.assertEqual(self.calls(), ["row|blocked|"])
         self.assertIn("error", self.cache.lookup(self.key()))
 
+    def test_scheduler_versions_reject_inflight_stale_results_without_invalidating_siblings(self):
+        sibling = self.key(subject='sibling')
+        retained = self.value(sibling)
+        key = self.key(stage='blocked')
+        self.cache.lookup(key, version=('running', 'attempt-A'))
+        self.wait_for(lambda: len(self.calls()) == 2)
+        self.assertIsNone(self.cache.lookup(key, version=('failed', 'attempt-A')))
+        (self.campaign / 'release').touch()
+        current = self.wait_for(lambda: self.cache.lookup(key, version=('failed', 'attempt-A')))
+        self.assertEqual(current['stage'], 'blocked')
+        self.assertEqual(self.calls().count('row|blocked|'), 2)
+        self.assertIs(self.cache.lookup(sibling), retained)
+
     def test_close_before_first_lookup_is_safe(self):
         self.cache.close()
         self.cache.close()

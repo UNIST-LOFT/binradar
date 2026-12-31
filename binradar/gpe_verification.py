@@ -20,7 +20,7 @@ import shutil
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, Sequence
 
 from . import (
     binradar_baseline as baseline,
@@ -34,6 +34,7 @@ from . import (
 )
 from .general_patch import compile_patch
 from .gpe_qasan import GpeQasan
+from ._gpe_system_worker import runtime_policy
 from .native_exec import cached_sha256, safe_input_suffix, sha256
 
 FORMAT = "gpe-verification-v1"
@@ -73,6 +74,7 @@ class PublishedSelection:
     origin: str
     origins: tuple[str, ...]
     artifact_sha256: str
+    source_sha256: str = ""
 
 
 def _load_generation_standalone(generation_dir: Path) -> generation_mod.Generation:
@@ -92,6 +94,11 @@ def _load_generation_standalone(generation_dir: Path) -> generation_mod.Generati
             raise ValueError(f"GPE artifact changed: {name}")
     manifest["generation_id"] = generation_id
     return generation_mod._generation(output, manifest)
+
+
+def _relative_path(value, anchor):
+    path = Path(value)
+    return path if path.is_absolute() else anchor / path
 
 
 def load_published_selection(
@@ -114,7 +121,8 @@ def load_published_selection(
             )
     else:
         file_path = resolved
-    raw = json.loads(file_path.read_bytes())
+    source_bytes = file_path.read_bytes()
+    raw = json.loads(source_bytes)
     if not isinstance(raw, dict):
         raise ValueError(f"{file_path}: expected JSON object")
     fmt = raw.get("format")
@@ -188,10 +196,10 @@ def load_published_selection(
     if generation_dir is None:
         gen_meta = publication.get("generation_manifest")
         if isinstance(gen_meta, dict) and isinstance(gen_meta.get("path"), str):
-            gen_manifest_path = Path(gen_meta["path"])
+            gen_manifest_path = _relative_path(gen_meta["path"], file_path.parent)
             generation_dir = gen_manifest_path.parent
         else:
-            generation_dir = Path(artifact_meta["path"]).parent
+            generation_dir = _relative_path(artifact_meta["path"], file_path.parent).parent
     generation_dir = Path(generation_dir).resolve(strict=True)
 
     gen_meta = publication.get("generation_manifest")
@@ -230,7 +238,7 @@ def load_published_selection(
         # Subject results may point to candidate_manifest inside runs/<id>/search/.
         cand_meta = publication.get("candidate_manifest")
         if isinstance(cand_meta, dict) and isinstance(cand_meta.get("path"), str):
-            pub_dir = Path(cand_meta["path"]).parent
+            pub_dir = _relative_path(cand_meta["path"], file_path.parent).parent
     selector_path = pub_dir / "selector.json"
     if selector_path.is_file():
         selector = json.loads(selector_path.read_bytes())
@@ -243,7 +251,7 @@ def load_published_selection(
             raise ValueError("selector.json disagrees with published descriptor")
     cand_meta = publication.get("candidate_manifest")
     brgm_path = (
-        Path(cand_meta["path"])
+        _relative_path(cand_meta["path"], file_path.parent)
         if isinstance(cand_meta, dict) and isinstance(cand_meta.get("path"), str)
         else pub_dir / "candidate.brgm"
     )
@@ -270,6 +278,7 @@ def load_published_selection(
         origin=origin,
         origins=tuple(origins),
         artifact_sha256=actual_artifact_sha,
+        source_sha256=hashlib.sha256(source_bytes).hexdigest(),
     )
 
 
@@ -432,7 +441,6 @@ def _run_qasan_case(
                 branch_bytes,
                 sel,
                 complete=completed,
-                zero_hits=completed and not branch_bytes and probe.patch_hit_cnt == 0,
             )
             branches = blog.branches
             branch_complete = blog.complete and probe is not None and len(branches) == probe.patch_hit_cnt
@@ -479,6 +487,14 @@ def _run_qasan_case(
         return row
 
 
+def _safe_case(run_one, case):
+    try:
+        return run_one(case)
+    except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+        return {"id": case.case_id, "scope": case.scope, "status": "gap",
+                "reason": f"case-verification-error:{exc}"}
+
+
 def _verify_concrete_native(
     selection: PublishedSelection,
     cases: list[_ConcreteCase],
@@ -490,107 +506,114 @@ def _verify_concrete_native(
     memory_mb: int,
     normal_exit: int,
     deadline: float | None,
+    execution_policy: dict | None = None,
 ) -> dict:
     """Independent native execution without reusing any synthesis cache."""
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("verification-deadline")
     # cache_bytes=0 guarantees zero synthesis/in-process reuse; every case runs fresh.
     ev = evaluation.Evaluator(
         selection.generation,
         directory=scratch_root,
         cache_bytes=0,
         execution_deadline=deadline,
+        execution_policy=execution_policy,
     )
-    cand_sel = evaluation.Selection(selection.descriptor, id=1, iteration=0, statement=selection.statement)
-    neutral_sel = evaluation.Selection(evaluation.NEUTRAL, id=0, iteration=0)
-    oracle = evaluation.Oracle("normal", normal_exit)
-
-    # First authenticate the neutral PoC outcome independently on the exact artifact.
-    poc_case = next((c for c in cases if c.representative), cases[0] if cases else None)
-    poc_signal: int | None = None
-    fault_ref: dict[str, Any] = {"engine": "native", "valid": False}
-    if poc_case is not None and poc_case.path.is_file():
-        ecase = ev.system_case(
-            poc_case.path, oracle=oracle, timeout=case_timeout, memory_mb=memory_mb,
-            admitted_sha256=poc_case.sha256,
-        )
-        neutral_res = ev._execute_system(ecase, neutral_sel)
-        if (neutral_res.verdict in ("pass", "fail") and neutral_res.outcome is not None
-                and neutral_res.outcome.kind == "signal"):
-            poc_signal = neutral_res.outcome.value
-            fault_ref = {
-                "engine": "native",
-                "valid": True,
-                "signal": poc_signal,
-                "poc_case_id": poc_case.case_id,
-                "poc_sha256": poc_case.sha256,
-            }
-
-    def run_one(case: _ConcreteCase) -> dict:
-        if deadline is not None and time.monotonic() >= deadline:
-            return {"id": case.case_id, "scope": case.scope, "status": "gap", "reason": "verification-deadline"}
-        if not case.path.is_file():
-            return {"id": case.case_id, "scope": case.scope, "status": "gap", "reason": "missing-input-file"}
-        try:
+    try:
+        cand_sel = evaluation.Selection(selection.descriptor, id=1, iteration=0, statement=selection.statement)
+        neutral_sel = evaluation.Selection(evaluation.NEUTRAL, id=0, iteration=0)
+        oracle = evaluation.Oracle("normal", normal_exit)
+    
+        # First authenticate the neutral PoC outcome independently on the exact artifact.
+        poc_case = next((c for c in cases if c.representative), cases[0] if cases else None)
+        poc_signal: int | None = None
+        fault_ref: dict[str, Any] = {"engine": "native", "valid": False}
+        if poc_case is not None and poc_case.path.is_file():
             ecase = ev.system_case(
-                case.path, oracle=oracle, timeout=case_timeout, memory_mb=memory_mb,
-                admitted_sha256=case.sha256,
+                poc_case.path, oracle=oracle, timeout=case_timeout, memory_mb=memory_mb,
+                admitted_sha256=poc_case.sha256,
             )
-        except (OSError, ValueError) as exc:
-            return {"id": case.case_id, "scope": case.scope, "status": "gap", "reason": str(exc)}
-        res = ev._execute_system(ecase, cand_sel)
-        rec = res.recording
-        branches = rec.branch_log.branches if (rec is not None and rec.branch_log is not None) else ()
-        branch_complete = bool(rec is not None and rec.branch_log is not None and rec.branch_log.complete)
-        trapped = (res.verdict == "rejected" and res.reason == "authenticated-semantic-trap") or (2 in branches)
-        fired = 1 in branches
-        outcome_obj = res.outcome
-        if outcome_obj is None:
-            outcome = None
-        elif outcome_obj.kind == "normal":
-            outcome = "normal"
-        elif outcome_obj.kind == "signal":
-            if poc_signal is not None and outcome_obj.value == poc_signal:
-                outcome = "target"
+            neutral_res = ev._execute_system(ecase, neutral_sel)
+            if (neutral_res.verdict in ("pass", "fail") and neutral_res.outcome is not None
+                    and neutral_res.outcome.kind == "signal"):
+                poc_signal = neutral_res.outcome.value
+                fault_ref = {
+                    "engine": "native",
+                    "valid": True,
+                    "signal": poc_signal,
+                    "poc_case_id": poc_case.case_id,
+                    "poc_sha256": poc_case.sha256,
+                }
+    
+        def run_one(case: _ConcreteCase) -> dict:
+            if deadline is not None and time.monotonic() >= deadline:
+                return {"id": case.case_id, "scope": case.scope, "status": "gap", "reason": "verification-deadline"}
+            if not case.path.is_file():
+                return {"id": case.case_id, "scope": case.scope, "status": "gap", "reason": "missing-input-file"}
+            try:
+                ecase = ev.system_case(
+                    case.path, oracle=oracle, timeout=case_timeout, memory_mb=memory_mb,
+                    admitted_sha256=case.sha256,
+                )
+            except (OSError, ValueError) as exc:
+                return {"id": case.case_id, "scope": case.scope, "status": "gap", "reason": str(exc)}
+            res = ev._execute_system(ecase, cand_sel)
+            rec = res.recording
+            branches = rec.branch_log.branches if (rec is not None and rec.branch_log is not None) else ()
+            branch_complete = bool(rec is not None and rec.branch_log is not None and rec.branch_log.complete)
+            trapped = (res.verdict == "rejected" and res.reason == "authenticated-semantic-trap") or (2 in branches)
+            fired = 1 in branches
+            outcome_obj = res.outcome
+            if outcome_obj is None:
+                outcome = None
+            elif outcome_obj.kind == "normal":
+                outcome = "normal"
+            elif outcome_obj.kind == "signal":
+                if poc_signal is not None and outcome_obj.value == poc_signal:
+                    outcome = "target"
+                else:
+                    outcome = "other-crash"
             else:
-                outcome = "other-crash"
+                outcome = None
+    
+            usable = outcome is not None and branch_complete and res.verdict in ("pass", "fail")
+            row: dict[str, Any] = {
+                "id": case.case_id,
+                "scope": case.scope,
+                "outcome": outcome,
+                "exit": None if outcome_obj is None else f"{outcome_obj.kind}:{outcome_obj.value}",
+                "hits": len(branches) if branch_complete else None,
+                "fired": fired,
+                "trapped": trapped,
+                "status": "evaluated" if usable or trapped else "gap",
+                "reason": None if usable else res.reason,
+            }
+            if trapped:
+                row["rejection"] = "predicate-trap"
+            elif outcome == "target":
+                row["rejection"] = "same-crash" if case.scope == "target" else "introduced-crash"
+            return row
+    
+        corpus_rows: list[dict] = []
+        held_out_rows: list[dict] = []
+        all_work = [("corpus", c) for c in cases] + [("held_out", c) for c in held_out]
+        if workers <= 1 or len(all_work) <= 1:
+            for bucket, item in all_work:
+                (corpus_rows if bucket == "corpus" else held_out_rows).append(_safe_case(run_one, item))
         else:
-            outcome = None
-
-        usable = outcome is not None and branch_complete and res.verdict in ("pass", "fail")
-        row: dict[str, Any] = {
-            "id": case.case_id,
-            "scope": case.scope,
-            "outcome": outcome,
-            "exit": None if outcome_obj is None else f"{outcome_obj.kind}:{outcome_obj.value}",
-            "hits": len(branches) if branch_complete else None,
-            "fired": fired,
-            "trapped": trapped,
-            "status": "evaluated" if usable or trapped else "gap",
-            "reason": None if usable else res.reason,
-        }
-        if trapped:
-            row["rejection"] = "predicate-trap"
-        elif outcome == "target":
-            row["rejection"] = "same-crash" if case.scope == "target" else "introduced-crash"
-        return row
-
-    corpus_rows: list[dict] = []
-    held_out_rows: list[dict] = []
-    all_work = [("corpus", c) for c in cases] + [("held_out", c) for c in held_out]
-    if workers <= 1 or len(all_work) <= 1:
-        for bucket, item in all_work:
-            (corpus_rows if bucket == "corpus" else held_out_rows).append(run_one(item))
-    else:
-        indexed: dict[int, tuple[str, dict]] = {}
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(run_one, item): (idx, bucket) for idx, (bucket, item) in enumerate(all_work)}
-            for fut in as_completed(futures):
-                idx, bucket = futures[fut]
-                indexed[idx] = (bucket, fut.result())
-        for idx in range(len(all_work)):
-            bucket, row = indexed[idx]
-            (corpus_rows if bucket == "corpus" else held_out_rows).append(row)
-
-    return _summarize_concrete("native", fault_ref, corpus_rows, held_out_rows)
+            indexed: dict[int, tuple[str, dict]] = {}
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {pool.submit(_safe_case, run_one, item): (idx, bucket) for idx, (bucket, item) in enumerate(all_work)}
+                for fut in as_completed(futures):
+                    idx, bucket = futures[fut]
+                    indexed[idx] = (bucket, fut.result())
+            for idx in range(len(all_work)):
+                bucket, row = indexed[idx]
+                (corpus_rows if bucket == "corpus" else held_out_rows).append(row)
+    
+        return _summarize_concrete("native", fault_ref, corpus_rows, held_out_rows)
+    finally:
+        ev.close()
 
 
 def _verify_concrete_qasan(
@@ -604,8 +627,11 @@ def _verify_concrete_qasan(
     case_timeout: float,
     memory_mb: int,
     deadline: float | None,
+    execution_policy: dict | None = None,
 ) -> dict:
     """Independent QASAN execution of the exact .brgpatched artifact + descriptor."""
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("verification-deadline")
     identity = selection.generation.manifest["run"]["identity"]
     source = Path(source).resolve(strict=True)
     binary = identity["binary"]
@@ -627,74 +653,85 @@ def _verify_concrete_qasan(
     if obs_plan.is_file():
         shutil.copy2(obs_plan, stage_dir / "observation-plan.json")
 
-    runner = GpeQasan(selection.generation, stage_dir, art_staged)
-
-    # Independently establish concrete QASAN fault reference on .orig + PoC.
-    poc_path = source / identity["poc"]["path"]
-    poc_timeout = case_timeout if deadline is None else min(case_timeout, max(1.0, deadline - time.monotonic()))
-    poc_probe, _, poc_err = runner.probe(poc_path, stage_dir, poc_timeout, memory_mb, deadline=deadline)
-    poc_fault = (
-        poc_probe.concrete_fault_addr
-        if poc_probe is not None and poc_err is None and poc_probe.exit_info == "crash"
-        else None
-    )
-    fault_ref = {
-        "engine": "qasan",
-        "oracle": verifier.CONCRETE_ORACLE,
-        "valid": poc_fault is not None,
-        "fault_addr": hex(poc_fault) if poc_fault is not None else None,
-        "poc_exit": None if poc_probe is None else poc_probe.exit_info,
-        "poc_hits": None if poc_probe is None else poc_probe.patch_hit_cnt,
-        "poc_sha256": identity["poc"]["sha256"],
-    }
-    if poc_fault is None:
-        return {
-            "engine": "qasan",
-            "status": "unavailable",
-            "coverage": "unavailable",
-            "reason": "original-poc-fault-reference-unavailable",
-            "fault_reference": fault_ref,
-            "counts": _empty_concrete_counts(),
-            "rejections": [],
-            "held_out": _summarize_held_out([]),
-            "cases": [],
-        }
-
-    sel = evaluation.Selection(selection.descriptor, id=1, iteration=0)
-    case_scratch = scratch_root / "cases"
-    case_scratch.mkdir(parents=True, exist_ok=True)
-
-    def run_one(case: _ConcreteCase) -> dict:
-        return _run_qasan_case(
-            runner,
-            case,
-            sel,
-            suffix,
-            poc_fault,
-            case_scratch,
-            deadline,
-            memory_mb,
-            case_timeout,
+    runner = GpeQasan(selection.generation, stage_dir, art_staged, execution_policy=execution_policy)
+    try:
+    
+        # Independently establish concrete QASAN fault reference on .orig + PoC.
+        poc_path = source / identity["poc"]["path"]
+        reference_work = scratch_root / "reference"
+        reference_work.mkdir()
+        reference_input = reference_work / (".verify-input" + suffix)
+        shutil.copyfile(poc_path, reference_input)
+        if sha256(reference_input) != identity["poc"]["sha256"]:
+            raise ValueError("original reference input digest mismatch")
+        poc_timeout = case_timeout if deadline is None else min(case_timeout, max(0.0, deadline - time.monotonic()))
+        poc_probe, _, poc_err = runner.probe(reference_input, reference_work, poc_timeout, memory_mb, deadline=deadline)
+        poc_fault = (
+            poc_probe.concrete_fault_addr
+            if poc_probe is not None and poc_err is None and poc_probe.exit_info == "crash"
+            else None
         )
-
-    corpus_rows: list[dict] = []
-    held_out_rows: list[dict] = []
-    all_work = [("corpus", c) for c in cases] + [("held_out", c) for c in held_out]
-    if workers <= 1 or len(all_work) <= 1:
-        for bucket, item in all_work:
-            (corpus_rows if bucket == "corpus" else held_out_rows).append(run_one(item))
-    else:
-        indexed: dict[int, tuple[str, dict]] = {}
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(run_one, item): (idx, bucket) for idx, (bucket, item) in enumerate(all_work)}
-            for fut in as_completed(futures):
-                idx, bucket = futures[fut]
-                indexed[idx] = (bucket, fut.result())
-        for idx in range(len(all_work)):
-            bucket, row = indexed[idx]
-            (corpus_rows if bucket == "corpus" else held_out_rows).append(row)
-
-    return _summarize_concrete("qasan", fault_ref, corpus_rows, held_out_rows)
+        fault_ref = {
+            "engine": "qasan",
+            "oracle": verifier.CONCRETE_ORACLE,
+            "valid": poc_fault is not None,
+            "fault_addr": hex(poc_fault) if poc_fault is not None else None,
+            "poc_exit": None if poc_probe is None else poc_probe.exit_info,
+            "poc_hits": None if poc_probe is None else poc_probe.patch_hit_cnt,
+            "poc_sha256": identity["poc"]["sha256"],
+        }
+        if poc_fault is None:
+            return {
+                "engine": "qasan",
+                "status": "unavailable",
+                "coverage": "unavailable",
+                "reason": "original-poc-fault-reference-unavailable",
+                "fault_reference": fault_ref,
+                **_summarize_concrete("qasan", fault_ref,
+                    [{"id": case.case_id, "scope": case.scope, "status": "gap",
+                      "reason": "original-poc-fault-reference-unavailable"} for case in cases],
+                    [{"id": case.case_id, "scope": case.scope, "status": "gap",
+                      "reason": "original-poc-fault-reference-unavailable"} for case in held_out]),
+                "reason": "original-poc-fault-reference-unavailable",
+            }
+    
+        sel = evaluation.Selection(selection.descriptor, id=1, iteration=0)
+        case_scratch = scratch_root / "cases"
+        case_scratch.mkdir(parents=True, exist_ok=True)
+    
+        def run_one(case: _ConcreteCase) -> dict:
+            return _run_qasan_case(
+                runner,
+                case,
+                sel,
+                suffix,
+                poc_fault,
+                case_scratch,
+                deadline,
+                memory_mb,
+                case_timeout,
+            )
+    
+        corpus_rows: list[dict] = []
+        held_out_rows: list[dict] = []
+        all_work = [("corpus", c) for c in cases] + [("held_out", c) for c in held_out]
+        if workers <= 1 or len(all_work) <= 1:
+            for bucket, item in all_work:
+                (corpus_rows if bucket == "corpus" else held_out_rows).append(_safe_case(run_one, item))
+        else:
+            indexed: dict[int, tuple[str, dict]] = {}
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {pool.submit(_safe_case, run_one, item): (idx, bucket) for idx, (bucket, item) in enumerate(all_work)}
+                for fut in as_completed(futures):
+                    idx, bucket = futures[fut]
+                    indexed[idx] = (bucket, fut.result())
+            for idx in range(len(all_work)):
+                bucket, row = indexed[idx]
+                (corpus_rows if bucket == "corpus" else held_out_rows).append(row)
+    
+        return _summarize_concrete("qasan", fault_ref, corpus_rows, held_out_rows)
+    finally:
+        runner.close()
 
 
 def _empty_concrete_counts() -> dict[str, int]:
@@ -862,8 +899,10 @@ def _evaluate_resident_mutations(
     *,
     timeout: float,
     generation_stop: str | None = None,
+    deadline_monotonic: float | None = None,
 ) -> dict:
-    client = replay.GPEReplayClient(endpoint, selection.generation, timeout=timeout)
+    client = replay.GPEReplayClient(endpoint, selection.generation, timeout=timeout,
+                                    deadline_monotonic=deadline_monotonic)
     status = client.status()
     inventory = client.inventory()
     if not inventory.mutation_ids:
@@ -901,7 +940,14 @@ def _evaluate_resident_mutations(
     mutation_ids = list(inventory.mutation_ids)
     for start in range(0, len(mutation_ids), 256):
         batch = mutation_ids[start : start + 256]
-        rows = client.evaluate(patches, mutation_ids=batch)
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            counts["gaps"] += len(mutation_ids) - start
+            break
+        try:
+            rows = client.evaluate(patches, mutation_ids=batch)
+        except (OSError, ValueError, RuntimeError, TimeoutError):
+            counts["gaps"] += len(mutation_ids) - start
+            break
         for row in rows[:-1]:
             mid = row["mutation"]
             outcome = row["outcome"]
@@ -959,7 +1005,7 @@ def _evaluate_resident_mutations(
     return {
         "status": verdict,
         "coverage": coverage,
-        "reason": rejections[0]["reason"] if rejections else (None if counts["evaluated"] else "no-usable-mutations"),
+        "reason": rejections[0]["reason"] if rejections else ("incomplete-mutation-verification" if counts["gaps"] else None if counts["evaluated"] else "no-usable-mutations"),
         "resident_id": inventory.resident_id,
         "execution_sha256": inventory.execution_sha256,
         "generation_stop": stop_reason,
@@ -981,6 +1027,8 @@ def _verify_mutation(
     attempts: int,
     entrypoint: int | None,
     disable_binradar: bool,
+    deadline_monotonic: float | None = None,
+    execution_policy: dict | None = None,
 ) -> dict:
     empty = {
         "status": "not_run",
@@ -995,13 +1043,19 @@ def _verify_mutation(
     }
     if disable_binradar:
         return empty
+    if timeout <= 0 or (deadline_monotonic is not None and time.monotonic() >= deadline_monotonic):
+        return {**empty, "status": "unavailable", "reason": "verification-deadline"}
     try:
+        from . import paths
+        from .gpe_mapping import admit_mapping_peer
+        admit_mapping_peer(selection.generation, Path(paths.TRACER_BIN), 'tracer')
         if resident_run is not None:
             rdir = Path(resident_run).resolve(strict=True)
             endpoint = rdir / "replay.sock"
             if not endpoint.exists():
                 return {**empty, "status": "unavailable", "reason": "resident-socket-unavailable"}
-            return _evaluate_resident_mutations(selection, rdir, endpoint, timeout=timeout)
+            return _evaluate_resident_mutations(selection, rdir, endpoint, timeout=timeout,
+                                                deadline_monotonic=deadline_monotonic)
         if source is None or concrete_run is None:
             return {**empty, "status": "unavailable", "reason": "missing-source-or-concrete-run-for-mutation"}
         mut_out = output / "mutation"
@@ -1014,13 +1068,17 @@ def _verify_mutation(
             child_timeout=child_timeout,
             attempts=attempts,
             entrypoint=entrypoint,
-            overwrite=True,
+            overwrite=False,
+            deadline_monotonic=deadline_monotonic,
+            mount_namespace=execution_policy["effective"]["mount_namespace"] if execution_policy is not None else None,
+            capture_max_bytes=execution_policy["effective"]["capture_max_bytes"] if execution_policy is not None else None,
         ) as run:
             return _evaluate_resident_mutations(
                 selection,
                 mut_out,
                 mut_out / "replay.sock",
-                timeout=max(60.0, timeout),
+                timeout=timeout,
+                deadline_monotonic=deadline_monotonic,
                 generation_stop=run.stop_reason,
             )
     except (OSError, ValueError, RuntimeError, InterruptedError, TimeoutError) as exc:
@@ -1069,7 +1127,7 @@ def _infer_coordinator_inputs(
     if concrete_run is None and "concrete_run" in sel.publication:
         # A recorded path is a locator, never authority: verify_published binds
         # the resolved producer identity to the authenticated generation below.
-        concrete_run = Path(sel.publication["concrete_run"]).resolve(strict=True)
+        concrete_run = _relative_path(sel.publication["concrete_run"], sel.source_path.parent).resolve(strict=True)
     if sel.source_format != "gpe-subject-result-v1":
         return source, concrete_run
     # Older paired LLM publications have no private concrete directory. The
@@ -1077,7 +1135,7 @@ def _infer_coordinator_inputs(
     roots = [sel.generation_dir.parent]
     cand_meta = sel.publication.get("candidate_manifest")
     if isinstance(cand_meta, dict) and isinstance(cand_meta.get("path"), str):
-        roots.append(Path(cand_meta["path"]).resolve().parent.parent)
+        roots.append(_relative_path(cand_meta["path"], sel.source_path.parent).resolve().parent.parent)
     for root in roots:
         if source is None and (root / "workdir" / "generate-concrete.env").is_file():
             source = root / "workdir"
@@ -1099,23 +1157,32 @@ def verify_published(
     disable_binradar: bool = False,
     workers: int = 4,
     timeout: float = 1800.0,
-    case_timeout: float = 60.0,
-    memory_mb: int = 6144,
+    case_timeout: float | None = None,
+    memory_mb: int | None = None,
     normal_exit: int = 0,
     mutation_timeout: float = 1800.0,
     child_timeout: int = 60,
     attempts: int = 0,
     entrypoint: int | None = None,
     overwrite: bool = False,
+    deadline_monotonic: float | None = None,
+    execution_policy: dict | None = None,
+    held_out_inputs: Sequence[Path] | None = None,
+    expected_publication_sha256: str | None = None,
+    mount_namespace: bool | None = None,
+    capture_max_bytes: int | None = None,
 ) -> dict:
     """Independently verify one published GPE selection and emit gpe-final.{json,sbsv}."""
+    started = time.monotonic()
+    if deadline_monotonic is not None and not math.isfinite(deadline_monotonic):
+        raise ValueError("verification deadline must be finite")
     if concrete_engine not in ("qasan", "native"):
         raise ValueError(f"unsupported concrete engine: {concrete_engine!r}")
     if (
         not math.isfinite(timeout) or timeout <= 0
-        or not math.isfinite(case_timeout) or case_timeout <= 0
+        or (case_timeout is not None and (not math.isfinite(case_timeout) or case_timeout <= 0))
         or not math.isfinite(mutation_timeout) or mutation_timeout <= 0
-        or workers < 1 or memory_mb < 1 or child_timeout < 1 or attempts < 0
+        or workers < 1 or (memory_mb is not None and memory_mb < 1) or child_timeout < 1 or attempts < 0
     ):
         raise ValueError("verification limits must be positive finite values")
 
@@ -1126,7 +1193,28 @@ def verify_published(
         concrete_run=concrete_run,
         source=source,
     )
+    if expected_publication_sha256 is not None and sel.source_sha256 != expected_publication_sha256:
+        raise ValueError("publication SHA-256 differs from selected campaign receipt")
     source, concrete_run = _infer_coordinator_inputs(sel, source, concrete_run)
+    policy = runtime_policy(sel.generation.manifest, execution_policy)
+    if execution_policy is None and not sel.generation.manifest.get("execution_policy"):
+        from .gpe_policy import resolve_execution_policy
+        policy = resolve_execution_policy(source)
+    overrides = {key: value for key, value in (("case_timeout", case_timeout),
+                 ("memory_mb", memory_mb), ("mount_namespace", mount_namespace),
+                 ("capture_max_bytes", capture_max_bytes)) if value is not None}
+    if overrides:
+        from .gpe_policy import resolve_execution_policy
+        parsed = resolve_execution_policy(None, options=overrides, environ={})
+        policy = {**policy,
+                  "requested": {**policy["requested"], **overrides},
+                  "effective": {**policy["effective"],
+                                **{key: parsed["effective"][key] for key in overrides}},
+                  "origins": {**policy["origins"], **dict.fromkeys(overrides, "option")}}
+    case_timeout = policy["effective"]["case_timeout"]
+    memory_mb = policy["effective"]["memory_mb"]
+    publication_sha256 = sel.source_sha256
+    generation_sha256 = sha256(sel.generation_dir / generation_mod._MANIFEST)
     if source is not None:
         generation_mod._source(Path(source).resolve(strict=True), sel.generation.manifest["run"]["identity"])
     if concrete_run is not None:
@@ -1140,50 +1228,50 @@ def verify_published(
     if any(out_dir.is_relative_to(p) or p.is_relative_to(out_dir) for p in protected):
         raise ValueError("verification output overlaps an immutable input tree")
 
-    started = time.monotonic()
     deadline = started + timeout
+    if deadline_monotonic is not None:
+        deadline = min(deadline, deadline_monotonic)
     with generation_mod._output_lock(out_dir):
         if out_dir.exists():
-            if not overwrite or not out_dir.is_dir():
-                raise ValueError(f"verification output already exists: {out_dir}; use --overwrite")
-            shutil.rmtree(out_dir)
+            raise ValueError(f"verification output already exists: {out_dir}; allocate a fresh attempt")
         out_dir.mkdir(parents=True)
 
         cases, ho_cases, source_complete, source_reason = _load_concrete_cases(
             sel, concrete_run, source, held_out
         )
+        if held_out_inputs is not None:
+            for index, path in enumerate(held_out_inputs, start=len(ho_cases)):
+                path = Path(path).resolve(strict=True)
+                if not path.is_file():
+                    raise ValueError(f"held-out input is not a file: {path}")
+                ho_cases.append(_ConcreteCase(f"held-out:{index}:{path.name}", path,
+                                             sha256(path), "held-out"))
         with tempfile.TemporaryDirectory(prefix=".concrete-", dir=out_dir) as concrete_scratch:
-            if concrete_engine == "qasan":
-                if source is None:
-                    raise ValueError("QASAN concrete verification requires --source")
-                concrete_res = _verify_concrete_qasan(
-                    sel,
-                    source,
-                    cases,
-                    ho_cases,
-                    Path(concrete_scratch),
-                    workers=workers,
-                    case_timeout=case_timeout,
-                    memory_mb=memory_mb,
-                    deadline=deadline,
-                )
-            else:
-                concrete_res = _verify_concrete_native(
-                    sel,
-                    cases,
-                    ho_cases,
-                    Path(concrete_scratch),
-                    workers=workers,
-                    case_timeout=case_timeout,
-                    memory_mb=memory_mb,
-                    normal_exit=normal_exit,
-                    deadline=deadline,
-                )
+            try:
+                if concrete_engine == "qasan":
+                    if source is None:
+                        raise ValueError("QASAN concrete verification requires --source")
+                    concrete_res = _verify_concrete_qasan(
+                        sel, source, cases, ho_cases, Path(concrete_scratch),
+                        workers=workers, case_timeout=case_timeout, memory_mb=memory_mb,
+                        deadline=deadline, execution_policy=policy)
+                else:
+                    concrete_res = _verify_concrete_native(
+                        sel, cases, ho_cases, Path(concrete_scratch), workers=workers,
+                        case_timeout=case_timeout, memory_mb=memory_mb, normal_exit=normal_exit,
+                        deadline=deadline, execution_policy=policy)
+            except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+                reason = f"concrete-verification-error:{exc}"
+                gap = lambda case: {"id": case.case_id, "scope": case.scope,
+                                    "status": "gap", "reason": reason}
+                concrete_res = _summarize_concrete(concrete_engine, {"valid": False},
+                                                   list(map(gap, cases)), list(map(gap, ho_cases)))
+                concrete_res["reason"] = reason
         if not source_complete and concrete_res["coverage"] == "complete":
             concrete_res["coverage"] = "partial"
             concrete_res["source_gap"] = source_reason
 
-        rem_mut = min(mutation_timeout, max(1.0, deadline - time.monotonic()))
+        rem_mut = min(mutation_timeout, max(0.0, deadline - time.monotonic()))
         mutation_res = _verify_mutation(
             sel,
             source=source,
@@ -1195,7 +1283,12 @@ def verify_published(
             attempts=attempts,
             entrypoint=entrypoint,
             disable_binradar=disable_binradar,
+            deadline_monotonic=deadline,
+            execution_policy=policy,
         )
+
+        if sha256(sel.source_path) != publication_sha256 or sha256(sel.generation_dir / generation_mod._MANIFEST) != generation_sha256 or sha256(sel.generation.artifact) != sel.artifact_sha256:
+            raise ValueError("selected verification evidence changed during execution")
 
         # Combine independent concrete + mutation verdicts (never hiding rejections or gaps).
         if concrete_res["status"] == "rejected" or mutation_res["status"] == "rejected":
@@ -1228,8 +1321,15 @@ def verify_published(
             "binradar_verification": mutation_res["status"],
             "coverage": coverage,
             "elapsed_seconds": elapsed,
+            "execution_policy": policy,
+            "synthesis_execution_policy": sel.generation.manifest.get("execution_policy"),
+            "deadline_monotonic": deadline,
+            "verification_id": hashlib.sha256(os.urandom(32)).hexdigest(),
             "source_publication": {
-                "path": str(sel.source_path),
+                "path": os.path.relpath(sel.source_path, out_dir),
+                "sha256": publication_sha256,
+                "descriptor_sha256": hashlib.sha256(sel.descriptor).hexdigest(),
+                "generation_manifest_sha256": generation_sha256,
                 "format": sel.source_format,
                 "generation_id": sel.generation.generation_id,
                 "context": pub.get("context"),
@@ -1241,10 +1341,13 @@ def verify_published(
                 "descriptor": sel.descriptor.hex(),
                 "origin": sel.origin,
                 "origins": list(sel.origins),
-                "artifact_path": str(sel.generation.artifact.resolve()),
+                "artifact_path": os.path.relpath(sel.generation.artifact, out_dir),
                 "artifact_sha256": sel.artifact_sha256,
                 "synthesis_coverage": pub.get("coverage"),
             },
+            "corpus_identity": hashlib.sha256(_canonical_json([[case.case_id, case.sha256, case.scope] for case in cases])).hexdigest(),
+            "held_out_identity": hashlib.sha256(_canonical_json([[case.case_id, case.sha256] for case in ho_cases])).hexdigest(),
+            "held_out_inputs": [{"path": os.path.relpath(case.path, out_dir), "sha256": case.sha256, "id": case.case_id} for case in ho_cases],
             "concrete": concrete_res,
             "mutation": mutation_res,
         }
@@ -1271,8 +1374,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--disable-binradar", action="store_true", help="skip independent mutation verification")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--timeout", type=float, default=1800.0)
-    parser.add_argument("--case-timeout", type=float, default=60.0)
-    parser.add_argument("--memory-mb", type=int, default=6144)
+    parser.add_argument("--case-timeout", type=float)
+    parser.add_argument("--memory-mb", type=int)
+    parser.add_argument("--mount-namespace", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--capture-max-bytes", type=int)
+    parser.add_argument("--held-out-input", action="append", type=Path)
     parser.add_argument("--normal-exit", type=int, default=0)
     parser.add_argument("--mutation-timeout", type=float, default=1800.0)
     parser.add_argument("--child-timeout", type=int, default=60)
@@ -1299,6 +1405,9 @@ def main(argv: list[str] | None = None) -> int:
             timeout=args.timeout,
             case_timeout=args.case_timeout,
             memory_mb=args.memory_mb,
+            mount_namespace=args.mount_namespace,
+            capture_max_bytes=args.capture_max_bytes,
+            held_out_inputs=args.held_out_input,
             normal_exit=args.normal_exit,
             mutation_timeout=args.mutation_timeout,
             child_timeout=args.child_timeout,

@@ -61,6 +61,26 @@ def _inventory(root: Path, view: _View, cohort: str) -> tuple[dict, set[Path]]:
         directories = tuple(map(_relative, (work, patch, plan)))
         for subject in manifest['subjects']:
             subject_root = base / _relative(subject)
+            # Reused/named attempts may live outside the current GPE directory.
+            # Preserve exactly the JSON dependencies the read-only projection
+            # consulted, including gaps; never discover a successful sibling.
+            from experiment_patch_data import GPE_STAGES, _projection, read_stage
+            for stage, cell in state.get('subjects', {}).get(subject, {}).items():
+                if stage not in GPE_STAGES or not (cell.get('attempt_receipt')
+                        or _projection().verification_summary_expected(cell)):
+                    continue
+                # Preservation is explicit background work: include details even
+                # though ordinary dashboard summaries defer their enrichment.
+                _, dependencies = read_stage(campaign, subject, stage, 'all')
+                for dependency in dependencies:
+                    dependency = Path(os.path.normpath(dependency))
+                    if not dependency.is_relative_to(root) or dependency.is_symlink():
+                        raise ValueError(f'Pinned metadata outside the archive root: {dependency}')
+                    if dependency.is_file():
+                        if not dependency.is_relative_to(campaign):
+                            paths.add(dependency)
+                    elif not dependency.exists():
+                        missing.add(str(dependency.relative_to(root)))
             for directory in directories:
                 path = subject_root / directory
                 if not path.resolve().is_relative_to(root) or path.is_symlink():
@@ -73,7 +93,9 @@ def _inventory(root: Path, view: _View, cohort: str) -> tuple[dict, set[Path]]:
     trees = {p for p in paths if not any(parent in paths for parent in p.parents)}
     sources = {name: {'run': source.run, 'subject': source.subject} for name, source in view.sources.items()}
     index = dict(format='binradar-experiment-v1', source_root=str(root), cohort=cohort,
-                 runs=runs, subjects=sources, directories=sorted(str(p.relative_to(root)) for p in trees),
+                 runs=runs, subjects=sources,
+                 directories=sorted(str(p.relative_to(root)) for p in trees if p.is_dir()),
+                 metadata_files=sorted(str(p.relative_to(root)) for p in trees if p.is_file()),
                  missing=sorted(missing), omitted=[])
     return index, trees
 

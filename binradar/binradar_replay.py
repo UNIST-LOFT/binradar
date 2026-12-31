@@ -791,6 +791,9 @@ class ReplayServer:
                 "strict_audit": tracer.env.get("BINRADAR_REPLAY_STRICT_AUDIT") == "1",
                 "replay_timeout": tracer.env.get("BINRADAR_REPLAY_CHILD_TIMEOUT"),
                 "child_timeout": tracer.env.get("BINRADAR_FORKSERVER_CHILD_TIMEOUT"),
+                "capture_max_bytes": tracer.env.get("BRCACHE_MAX_BYTES"),
+                "mount_namespace": tracer.env.get("BINRADAR_GPE_MOUNT_NAMESPACE") == "1",
+                "mapping_provider": tracer.env.get("BINRADAR_GPE_MAPPING_PROVIDER"),
                 "invocation": tracer.command,
                 "resident_id": self.resident_id,
             }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()

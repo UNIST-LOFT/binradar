@@ -135,6 +135,124 @@ def test_cli_compares_without_dispatching_jobs(tmp_path, manifest, budget, expec
     assert not (tmp_path / 'logs').exists()
 
 
+def saved_no_candidate_campaign(root, manifest, *, planned_summary=False):
+    import hashlib
+    import os
+
+    subject_root = root.parents[2] / 'p/one/work-gpe'
+    result = {'format': 'gpe-subject-result-v1', 'status': 'no_candidate', 'candidate': None,
+        'reconciled': True, 'generation_id': 'generation-1', 'final_epoch': 'epoch-1',
+        'last_completed_epoch': 'epoch-1', 'closure': {'warm': {}, 'gaps': {}, 'exclusions': 0},
+        'budget': {'elapsed': 1, 'evaluations': 0}, 'archive': {}, 'cleanup_gaps': {},
+        'elapsed_seconds': 1, 'coverage': 'partial', 'verified': False,
+        'verification': 'not_run', 'binradar_verification': 'not_run'}
+    subject_root.mkdir(parents=True)
+    result_path = subject_root / 'result.json'
+    result_path.write_text(json.dumps(result))
+    receipt = {'format': 'gpe-campaign-attempt-v1', 'attempt_id': 'attempt-A',
+        'mode': 'independent', 'arms': {'no-llm': {'status': 'no_candidate', 'result': {
+            'path': os.path.relpath(result_path, root),
+            'sha256': hashlib.sha256(result_path.read_bytes()).hexdigest()}}}}
+    root.mkdir(parents=True)
+    (root / 'receipt.json').write_text(json.dumps(receipt))
+    (root / 'manifest.json').write_text(json.dumps({**manifest, 'workflow': 'gpe'}))
+    cells = {'gpe-no-llm': {'status': 'ok', 'attempt_id': 'attempt-A',
+                            'attempt_receipt': 'receipt.json'}}
+    cells['gpe-verify'] = {'status': 'skipped', 'attempt_id': 'attempt-A',
+                         'verification_summary': 'never-started/summary.json'}
+    if planned_summary:
+        (root / 'never-started').mkdir()
+        (root / 'never-started/summary.json').write_text('{')
+    (root / 'state.json').write_text(json.dumps({'status': 'completed', 'subjects': {'p/one': cells}}))
+    return root
+
+
+@pytest.mark.parametrize('planned_summary', [False, True])
+def test_saved_comparison_skips_unstarted_final(
+        tmp_path, comparison, manifest, planned_summary):
+    baseline = saved_no_candidate_campaign(tmp_path / 'logs/experiment-taosc-llm/baseline', manifest,
+                                           planned_summary=planned_summary)
+    candidate = saved_no_candidate_campaign(tmp_path / 'other/logs/experiment-taosc-llm/candidate', manifest)
+    result = comparison.compare(str(baseline), str(candidate))
+    for side in ('baseline', 'candidate'):
+        row, = result['saved_evidence'][side]['rows']
+        assert row['synthesis_status'] == 'no_candidate' and not row.get('collection_error')
+        assert row['evidence_stage'] == 'synthesis' and row['verified'] is False
+
+
+def test_saved_comparison_keeps_both_independent_stages_sharing_one_receipt(tmp_path, comparison, manifest):
+    baseline = save(tmp_path / 'baseline', manifest)
+    candidate = saved_no_candidate_campaign(
+        tmp_path / 'logs/experiment-taosc-llm/candidate', manifest)
+    receipt_path = candidate / 'receipt.json'
+    receipt = json.loads(receipt_path.read_text())
+    arm = deepcopy(receipt['arms']['no-llm'])
+    source = candidate / arm['result']['path']
+    (candidate / 'llm-result.json').write_bytes(source.read_bytes())
+    arm['result']['path'] = 'llm-result.json'
+    receipt['arms']['llm'] = arm
+    receipt_path.write_text(json.dumps(receipt))
+    state_path = candidate / 'state.json'
+    state = json.loads(state_path.read_text())
+    state['subjects']['p/one']['gpe-llm'] = {
+        'status': 'ok', 'attempt_id': 'attempt-A', 'attempt_receipt': 'receipt.json'}
+    state_path.write_text(json.dumps(state))
+    rows = comparison.compare(baseline, str(candidate))['saved_evidence']['candidate']['rows']
+    assert {row['arm'] for row in rows} == {'no-llm', 'llm'}
+    assert all(row['synthesis_status'] == 'no_candidate' and not row.get('collection_error') for row in rows)
+
+
+def test_saved_comparison_resolves_nested_metadata_after_logs_old_move(tmp_path, comparison, manifest):
+    baseline = saved_no_candidate_campaign(tmp_path / 'logs/experiment-taosc-llm/baseline', manifest)
+    old = tmp_path / 'logs/old/experiment-taosc-llm/baseline'
+    old.parent.mkdir(parents=True)
+    baseline.rename(old)
+    candidate = saved_no_candidate_campaign(tmp_path / 'other/logs/experiment-taosc-llm/candidate', manifest)
+    result = comparison.compare(str(old), str(candidate))
+    row, = result['saved_evidence']['baseline']['rows']
+    assert row['synthesis_status'] == 'no_candidate' and not row.get('collection_error')
+    assert row['candidate_role'] == 'none'
+
+
+@pytest.mark.parametrize('stage,evidence_stage', [
+    ('taosc-init', 'preparation'), ('gpe-prepare', 'preparation'),
+    ('gpe-no-llm', 'synthesis'), ('gpe-llm', 'synthesis'), ('gpe-verify', 'final'),
+])
+def test_failed_stage_before_receipt_remains_explicit_saved_gap(
+        tmp_path, comparison, manifest, stage, evidence_stage):
+    baseline = save(tmp_path / 'baseline', manifest)
+    candidate = save(tmp_path / 'candidate', {**manifest, 'workflow': 'gpe'})
+    state = {'subjects': {'p/one': {stage: {'status': 'failed', 'error': 'fixture stage failed'}}}}
+    (Path(candidate) / 'state.json').write_text(json.dumps(state))
+    report = comparison.compare(baseline, candidate)
+    row, = report['saved_evidence']['candidate']['rows']
+    assert row['subject'] == 'p/one' and row['stage'] == stage
+    assert row['evidence_stage'] == evidence_stage
+    assert row['collection_error'] == row['termination'] == 'fixture stage failed'
+    assert row['coverage'] == 'unavailable' and row['candidate_role'] == 'none'
+    assert row['verified'] is False and row['matched'] is False
+    assert report['cutover'] == 'not_authorized'
+
+
+def test_failed_final_without_summary_keeps_synthesis_and_a_separate_final_gap(
+        tmp_path, comparison, manifest):
+    baseline = save(tmp_path / 'baseline', manifest)
+    candidate = saved_no_candidate_campaign(
+        tmp_path / 'logs/experiment-taosc-llm/candidate', manifest)
+    state_path = candidate / 'state.json'
+    state = json.loads(state_path.read_text())
+    state['subjects']['p/one']['gpe-verify'] = {'status': 'failed', 'attempt_id': 'attempt-A',
+        'attempt_receipt': 'receipt.json', 'error': 'FINAL process failed before summary'}
+    state_path.write_text(json.dumps(state))
+    report = comparison.compare(baseline, str(candidate))
+    rows = report['saved_evidence']['candidate']['rows']
+    synthesis = next(row for row in rows if row.get('evidence_stage') == 'synthesis')
+    final = next(row for row in rows if row.get('evidence_stage') == 'final')
+    assert synthesis['synthesis_status'] == 'no_candidate' and not synthesis.get('collection_error')
+    assert final['collection_error'] == 'FINAL process failed before summary'
+    assert final['verified'] is False and final['final_observed'] is False
+
+
 def test_cli_missing_manifest_is_an_error_not_equal(tmp_path):
     root = tmp_path / 'empty'
     root.mkdir()

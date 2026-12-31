@@ -40,7 +40,8 @@ wd=$3
 bin="$wd/$4"
 binary="$bin.orig"
 args="$(sed 's/[^ ]\+ //' "$wd/args")"
-patch_loc="0x$(< "$wd/patch-location")"
+patch_loc="$(< "$wd/patch-location")"
+patch_loc="0x${patch_loc#0x}"
 '''
 _REFRESH = _BIND + r'''
 exploit="$wd/input/poc/$(< "$wd/poc")"
@@ -81,10 +82,10 @@ def _record(path: Path, *, limit: int | None = None, executable: bool = False,
         raise TaoscError(f"required regular stage file {path.name}: {error}") from error
 
 
-def _text(path: Path) -> str:
+def _text(path: Path, *, encoding: str | None = None) -> str:
     expected = _record(path, limit=_METADATA_LIMIT)
     try:
-        value = path.read_text()
+        value = path.read_text(encoding=encoding)
     except (OSError, UnicodeError) as error:
         raise TaoscError(f"invalid stage text {path.name}: {error}") from error
     if _record(path, limit=_METADATA_LIMIT) != expected:
@@ -252,6 +253,112 @@ def _installation(environment: dict) -> tuple[Path, Path, Path]:
     return guard, helpers, allocator
 
 
+def read_stack_size(path: Path) -> int:
+    """Read an explicit upstream decimal measurement, including register-only zero."""
+    try:
+        with Path(path).open('rb') as stream:
+            raw = stream.read(65)
+        if len(raw) > 64:
+            raise TaoscError('oversized stack-size')
+        value = raw.decode('ascii').strip()
+    except (OSError, UnicodeError, TaoscError) as error:
+        raise TaoscError(f"upstream stack-size must be decimal 0..1048576: {error}") from error
+    if not re.fullmatch(r"[0-9]{1,7}", value) or int(value) > 1048576:
+        raise TaoscError("upstream stack-size must be decimal 0..1048576")
+    return int(value)
+
+
+def _helper_environment(environment: dict, temporary: Path) -> dict:
+    child = dict(environment)
+    # Dyninst otherwise creates a host-sized OpenMP team for every stage.
+    if not child.get("OMP_NUM_THREADS"):
+        child["OMP_NUM_THREADS"] = "8"
+    # Installed helpers must not be overridden by ambient shell startup hooks.
+    for key in tuple(child):
+        if key in {"BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"} or key.startswith("BASH_FUNC_"):
+            child.pop(key)
+    child.update(HOME=str(temporary), TMPDIR=str(temporary), LC_ALL="C")
+    return child
+
+
+def _diagnostic(stdout: Path, stderr: Path) -> str:
+    parts = []
+    for path in (stdout, stderr):
+        if path.exists():
+            with path.open("rb") as stream:
+                stream.seek(max(0, path.stat().st_size - _DIAGNOSTIC_LIMIT))
+                parts.append(stream.read(_DIAGNOSTIC_LIMIT).decode("utf-8", errors="replace"))
+    return "\n".join(parts)[-_DIAGNOSTIC_LIMIT:].strip()
+
+
+def measure_stack(workdir: Path, timeout: float, environment: dict) -> dict:
+    """Prepare only stack-size in a caller-owned private upstream-init copy.
+
+    Existing measurements are validated without loading installed tools. Only
+    an absent file invokes the helper; failed attempts never leave their output
+    available for reuse. No selection or trace is rewritten.
+    """
+    if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
+        raise TaoscError("stage timeout must be finite and positive")
+    deadline = time.monotonic() + timeout
+    workdir = Path(workdir).resolve(strict=True)
+    output = workdir / "stack-size"
+
+    def receipt(value: int) -> dict:
+        return {"kind": "upstream-taosc-stack", "status": "prepared",
+                "stack_size": value, "verified": False}
+
+    if os.path.lexists(output):
+        _record(output, limit=64)
+        return receipt(read_stack_size(output))
+
+    invocation = _text(workdir / "args")
+    binary, separator, _ = invocation.partition(" ")
+    if not separator or binary in (".", "..") or not binary or "/" in binary:
+        raise TaoscError("invalid upstream args binary/invocation")
+    original_path = workdir / f"{binary}.orig"
+    original = _record(original_path, executable=True)
+    _address(_text(workdir / "patch-location"))
+    _, helpers, _ = _installation(environment)
+    with tempfile.TemporaryDirectory(prefix=".upstream-stage-", dir=workdir) as temporary:
+        temporary = Path(temporary)
+        child_environment = _helper_environment(environment, temporary)
+        bash = shutil.which("bash", path=child_environment.get("PATH", os.defpath))
+        if bash is None:
+            raise TaoscError("Bash is required by upstream Taosc helpers")
+        stdout, stderr = temporary / "stdout", temporary / "stderr"
+        completed = False
+        try:
+            with Supervisor(min(1, timeout)) as supervisor:
+                if time.monotonic() >= deadline:
+                    raise TaoscError("upstream Taosc stack measurement exceeded its timeout")
+                try:
+                    job = supervisor.start(
+                        [bash, "--noprofile", "--norc", "-c", _STACK, "taosc-stack",
+                         str(helpers), str(timeout), str(workdir), binary],
+                        cwd=workdir, env=child_environment, stdout=stdout, stderr=stderr,
+                        name="upstream-taosc-stack")
+                    status = supervisor.wait(job, timeout=max(0.001, deadline - time.monotonic()))
+                except RunnerTimeout as error:
+                    raise TaoscError("upstream Taosc stack measurement exceeded its timeout") from error
+                except (OSError, RuntimeError) as error:
+                    raise TaoscError(f"upstream Taosc stack measurement could not complete: {error}") from error
+                if status != 0:
+                    raise TaoscError(f"upstream Taosc stack measurement failed ({status}): "
+                                     f"{_diagnostic(stdout, stderr)}")
+            _record(output, limit=64)
+            value = read_stack_size(output)
+            if _record(original_path, executable=True) != original:
+                raise TaoscError("upstream stack measurement changed the frozen original")
+            completed = True
+            return receipt(value)
+        finally:
+            # Supervisor drains descendants before deleting even a valid-looking
+            # partial output, so a late child cannot recreate reusable evidence.
+            if not completed:
+                output.unlink(missing_ok=True)
+
+
 def stage(workdir: Path, format_text: str, location: str, destination: str,
           timeout: float, environment: dict) -> dict:
     """Complete one private upstream-init site/action, under one wall deadline.
@@ -297,29 +404,14 @@ def stage(workdir: Path, format_text: str, location: str, destination: str,
     artifacts = {}
     with tempfile.TemporaryDirectory(prefix=".upstream-stage-", dir=workdir) as temporary:
         temporary = Path(temporary)
-        child_environment = dict(environment)
-        # Dyninst otherwise creates a host-sized OpenMP team for every stage.
-        if not child_environment.get("OMP_NUM_THREADS"):
-            child_environment["OMP_NUM_THREADS"] = "8"
-        # Shell startup hooks/ambient exported functions must not redefine the
-        # installed upstream helpers.
-        for key in tuple(child_environment):
-            if key in {"BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"} or key.startswith("BASH_FUNC_"):
-                child_environment.pop(key)
-        child_environment.update(HOME=str(temporary), TMPDIR=str(temporary), LC_ALL="C")
+        child_environment = _helper_environment(environment, temporary)
         bash = shutil.which("bash", path=child_environment.get("PATH", os.defpath))
         if bash is None:
             raise TaoscError("Bash is required by upstream Taosc helpers")
         stdout, stderr = temporary / "stdout", temporary / "stderr"
 
         def diagnostic() -> str:
-            parts = []
-            for path in (stdout, stderr):
-                if path.exists():
-                    with path.open("rb") as stream:
-                        stream.seek(max(0, path.stat().st_size - _DIAGNOSTIC_LIMIT))
-                        parts.append(stream.read(_DIAGNOSTIC_LIMIT).decode("utf-8", errors="replace"))
-            return "\n".join(parts)[-_DIAGNOSTIC_LIMIT:].strip()
+            return _diagnostic(stdout, stderr)
 
         with Supervisor(min(1, timeout)) as supervisor:
             def run(command: list[str], accepted: tuple[int, ...] = (0,)) -> int:
@@ -362,10 +454,8 @@ def stage(workdir: Path, format_text: str, location: str, destination: str,
                 # Stack frame indices belong to init's crash/QASAN log pair,
                 # not the allocator replay that replaces qasan.log below.
                 shell(_STACK)
-                stack = _text(workdir / "stack-size")
-                if not re.fullmatch(r"[0-9]{1,7}", stack) or int(stack) > 1048576:
-                    raise TaoscError("upstream stack-size must be decimal 0..1048576")
                 artifacts["stack-size"] = _record(workdir / "stack-size", limit=_METADATA_LIMIT)
+                read_stack_size(workdir / "stack-size")
 
             if cwe805:
                 # Init's QASAN log names the external source. The upstream
@@ -431,3 +521,30 @@ def stage(workdir: Path, format_text: str, location: str, destination: str,
     if guard_status is not None:
         result["guard_status"] = guard_status
     return result
+
+
+def _main() -> int:
+    import argparse
+    import sys
+
+    from .native_exec import native_environment
+
+    parser = argparse.ArgumentParser(description="Prepare upstream Taosc stack metadata only")
+    parser.add_argument("--measure-stack", type=Path, required=True, metavar="WORKDIR")
+    parser.add_argument("--timeout", type=float, required=True, metavar="SECONDS")
+    arguments = parser.parse_args()
+    environment = native_environment()
+    for name in ("TAOSC_GUARD", "OMP_NUM_THREADS"):
+        if name in os.environ:
+            environment[name] = os.environ[name]
+    try:
+        result = measure_stack(arguments.measure_stack, arguments.timeout, environment)
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"Taosc stack preparation failed: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

@@ -449,3 +449,50 @@ def test_generation_diagnostic_distinguishes_resource_failure(service, tmp_path,
             pytest.fail('failed generation must not publish a ready session')
     assert closed == [True]
     assert not (tmp_path / 'failed' / 'gpe-run.json').exists()
+
+
+@pytest.mark.parametrize('timeout,expected', [(0, 1), (20, 1), (0.25, 0.25)])
+def test_absolute_deadline_counts_environment_and_layout_setup(service, tmp_path, monkeypatch,
+                                                               timeout, expected):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from binradar import gpe_replay as replay
+    _, generation = service
+    generation = replace(generation, artifact=tmp_path / 'generation' / 'unused.brgpatched')
+    source, concrete = tmp_path / 'source', tmp_path / 'concrete'
+    source.mkdir()
+    concrete.mkdir()
+    clock = [100.0]
+    monkeypatch.setattr(replay.time, 'monotonic', lambda: clock[0])
+    tracer = SimpleNamespace(iter=0, process=None)
+    listener = SimpleNamespace(
+        tracer=tracer, run_generation_attempt=lambda tracer: SimpleNamespace(
+            success=False, attempt=1, stop_reason=replay.runtime.StopReason.RESOURCE_FAILURE),
+        start=lambda: None, update_generation=lambda **kwargs: None,
+        attach_tracer=lambda tracer: None, close=lambda: None, request_shutdown=lambda: None,
+        shutdown_requested=SimpleNamespace(is_set=lambda: False),
+        generation_stop_requested=SimpleNamespace(is_set=lambda: False))
+    budgets = []
+    def environment(*args, **kwargs):
+        assert kwargs['timeout'] == timeout
+        assert kwargs['deadline_monotonic'] == 110
+        clock[0] += 8
+        return {}, generation.artifact, '', source / 'input'
+    def layout(scratch, output, binary, testcase, environment, **kwargs):
+        clock[0] += 1
+        return str(scratch), binary, testcase
+    def phase(mode, timeout):
+        budgets.append(timeout)
+        session = SimpleNamespace(deadline=replay.runtime.Deadline.from_timeout(timeout),
+                                  shared_memory=lambda *a, **k: None,
+                                  start_tracer=lambda **kwargs: tracer)
+        return nullcontext(session)
+    monkeypatch.setattr(replay, '_environment', environment)
+    monkeypatch.setattr(replay, '_layout', layout)
+    monkeypatch.setattr(replay, 'ReplayServer', lambda *a, **k: listener)
+    monkeypatch.setattr(replay.runtime, 'PhaseSession', phase)
+    with pytest.raises(RuntimeError, match='resource-failure'):
+        with replay.resident(generation, source, concrete, tmp_path / 'output', timeout=timeout,
+                             deadline_monotonic=110):
+            pytest.fail('failed generation admitted')
+    assert budgets == [expected]

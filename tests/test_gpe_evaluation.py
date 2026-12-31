@@ -760,7 +760,7 @@ def test_absolute_execution_watchdog_preserves_case_identity_and_retryable_gaps(
     @contextmanager
     def spawn(*args, **kwargs):
         if clock.complete:
-            branches, capture = kwargs['pass_fds']
+            branches, capture, rle = kwargs['pass_fds']
             os.write(branches, b'[patch] [id 0] [br 0] [v 0]\n')
             os.write(capture, raw)
         try:
@@ -813,7 +813,7 @@ def test_completed_native_result_survives_host_deadline_crossing(
 
     @contextmanager
     def spawn(*args, **kwargs):
-        branches, capture = kwargs['pass_fds']
+        branches, capture, rle = kwargs['pass_fds']
         os.write(branches, b'[patch] [id 0] [br 0] [v 0]\n')
         os.write(capture, raw)
         try:
@@ -831,8 +831,9 @@ def test_completed_native_result_survives_host_deadline_crossing(
         with temporary_file(*args, **kwargs) as output:
             files.append(output)
             if crossing == 'capture-decode' and len(files) == 2:
-                def read():
-                    raw = output.read()
+                read_output = output.read
+                def read(*args):
+                    raw = read_output(*args)
                     clock.now = 3.
                     return raw
                 yield SimpleNamespace(fileno=output.fileno, seek=output.seek, read=read)
@@ -994,6 +995,59 @@ def test_qasan_observed_trap_survives_missing_completion(evaluator, tmp_path):
     assert result.outcome is None and not result.recording.completed
 
 
+@pytest.mark.parametrize('branch', [None, 1, 2])
+@pytest.mark.parametrize('capture', [False, True])
+def test_qasan_zero_count_checks_actual_witnesses(evaluator, tmp_path, branch, capture):
+    from types import SimpleNamespace
+    from binradar.gpe_evaluation import system_oracle
+
+    evaluator.generation.manifest['qasan_system'] = {'source': str(tmp_path)}
+    case = system_case(evaluator, tmp_path, oracle=system_oracle(evaluator.generation, Oracle()))
+    candidate = evaluator.selection(statement('1 / 0 == 1' if branch == 2 else 'true'))
+
+    def probe(*args, capture, **kwargs):
+        if capture is not None:
+            capture.write(codec.encode_capture(evaluator.binding, []))
+        text = b'' if branch is None else f'[patch] [id 1] [br {branch}] [v 0]\n'.encode()
+        return SimpleNamespace(exit_info='ok', concrete_fault_addr=None, patch_hit_cnt=0), text, None
+
+    evaluator._qasan = SimpleNamespace(probe=probe)
+    result = evaluator.evaluate(case, candidate, capture=capture)
+    expected = {None: ('pass', None), 1: ('unavailable', 'qasan-branch-count-mismatch'),
+                2: ('rejected', 'authenticated-semantic-trap')}
+    assert (result.verdict, result.reason) == expected[branch]
+    log = result.recording.branch_log
+    assert log.branches == (() if branch is None else (branch,))
+    assert log.complete is (branch is None)
+    assert log.zero_hits is (branch is None)
+
+
+def test_compact_decision_vector_stays_cached_by_storage_not_hits(evaluator, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from binradar.branch_runs import BranchRuns
+    from binradar.gpe_evaluation import system_oracle
+
+    evaluator = Evaluator(evaluator.generation, cache_bytes=32 * 1024)
+    evaluator.generation.manifest['qasan_system'] = {'source': str(tmp_path)}
+    case = system_case(evaluator, tmp_path, oracle=system_oracle(evaluator.generation, Oracle()))
+    candidate = evaluator.selection(statement('true'))
+    calls = []
+
+    def probe(*args, **kwargs):
+        calls.append(True)
+        return (SimpleNamespace(exit_info='ok', concrete_fault_addr=None, patch_hit_cnt=10**9),
+                b'[patch-rle] [id 1] [br 1] [v 0] [n 1000000000]\n', None)
+
+    evaluator._qasan = SimpleNamespace(probe=probe)
+    monkeypatch.setattr(BranchRuns, '__iter__',
+                        lambda self: pytest.fail('compressed cache admission expanded hits'))
+    result = evaluator.evaluate(case, candidate, capture=False)
+    cached = evaluator.evaluate(case, replace(candidate, id=9), capture=False)
+    assert result.verdict == cached.verdict == 'pass'
+    assert cached.source == 'reuse' and calls == [True]
+    assert 0 < evaluator._cache.bytes <= evaluator._cache.limit
+
+
 def test_qasan_oracle_requires_new_generation_binding(evaluator, tmp_path):
     from binradar.gpe_evaluation import system_oracle
 
@@ -1133,3 +1187,150 @@ def test_function_without_matching_parent_is_explicitly_unavailable(evaluator, t
     result = evaluator.evaluate(function, evaluator.selection(statement('true')))
     assert result.verdict == 'unavailable'
     assert 'resident' in result.reason
+
+
+@pytest.mark.parametrize('runs', [(), ((0, 1),), ((0, 10**9),),
+                                ((0, 2), (1, 1), (0, 3), (2, 1)),
+                                tuple((i % 2, 1) for i in range(32))])
+def test_ordered_rle_does_not_expand_hit_vectors(runs):
+    from binradar.branch_runs import BranchRuns
+    from binradar.gpe_evaluation import Selection
+    selected = Selection(b'GPE\x01\x00', id=0)
+    raw = b''.join(f'[patch-rle] [id 0] [br {branch}] [v 0] [n {count}]\n'.encode()
+                   for branch, count in runs)
+    log = read_branches(raw, selected, complete=True, zero_hits=not runs)
+    assert len(log.branches) == sum(count for _, count in runs)
+    assert (1 in log.branches) == any(branch == 1 for branch, _ in runs)
+    assert (2 in log.branches) == any(branch == 2 for branch, _ in runs)
+    if runs:
+        assert isinstance(log.branches, BranchRuns)
+        assert len(log.branches.encode()) < 256
+
+
+@pytest.mark.parametrize('bad', [b'[patch-rle] [id 9] [br 2] [v 0] [n 3]\n',
+                                b'[patch-rle] [id 0] [br 2] [v 1] [n 3]\n',
+                                b'[patch-rle] [id 0] [br 2] [v 0] [n 0]\n',
+                                b'[patch-rle] [id 0] [br 2] [v 0] [n 9223372036854775807]\n',
+                                b'[patch-rle] [id 0] [br 2] [v 0] [n 3]'])
+def test_bad_rle_retains_only_ordered_witness_prefix(bad):
+    from binradar.gpe_evaluation import Selection
+    selected = Selection(b'GPE\x01\x00', id=0)
+    with pytest.raises(BranchChannelError) as failure:
+        read_branches(b'[patch] [id 0] [br 1] [v 0]\n' + bad, selected, complete=True)
+    assert failure.value.log.branches == (1,)
+    assert not failure.value.log.complete
+    assert 2 not in failure.value.log.branches
+
+
+def test_system_policy_limits_and_case_identity(evaluator, tmp_path):
+    from binradar.gpe_policy import execution_identity, resolve_execution_policy
+    policy = resolve_execution_policy(options={'case_timeout': 180, 'memory_mb': 12288,
+                                              'capture_max_bytes': 67108864}, environ={})
+    evaluator.generation.manifest['execution_policy'] = execution_identity(policy)
+    bound = Evaluator(evaluator.generation)
+    path = tmp_path / 'benign input.bin'
+    path.write_bytes(b'normal')
+    case = bound.system_case(path)
+    assert (case.timeout, case.memory_mb) == (180, 12288)
+    assert bound.execution_policy['effective']['capture_max_bytes'] == 67108864
+    overridden = bound.system_case(path, timeout=3, memory_mb=32)
+    assert (overridden.timeout, overridden.memory_mb) == (3, 32)
+    assert case.identity != overridden.identity
+    assert bound.context != evaluator.context
+
+
+@pytest.mark.parametrize('branch', [1, 2])
+def test_zero_hit_claim_retains_contradictory_authenticated_witness(branch):
+    from binradar.gpe_evaluation import Selection, NEUTRAL
+
+    selected = Selection(NEUTRAL)
+    text = f'[patch] [id 1] [br {branch}] [v 0]\n'.encode()
+    with pytest.raises(BranchChannelError) as failure:
+        read_branches(text, selected, complete=True, zero_hits=True)
+    assert failure.value.log.branches == (branch,)
+    assert not failure.value.log.complete and not failure.value.log.zero_hits
+
+
+@pytest.mark.parametrize('foreign', [b'id 9] [br 2] [v 0', b'id 1] [br 2] [v 9'])
+def test_runtime_marker_does_not_allow_skipping_foreign_selection(foreign):
+    from binradar.gpe_evaluation import Selection, NEUTRAL
+
+    text = (b'[patch] [id 1] [br 1] [v 0]\n[gpe-error] capture failed\n'
+            + b'[patch-rle] [' + foreign + b'] [n 3]\n'
+            + b'[patch-rle] [id 1] [br 2] [v 0] [n 3]\n')
+    with pytest.raises(BranchChannelError) as failure:
+        read_branches(text, Selection(NEUTRAL), complete=True)
+    assert failure.value.log.branches == (1,)
+    assert not failure.value.log.complete and 2 not in failure.value.log.branches
+
+
+def test_text_rle_and_flush_boundaries_have_identical_ordered_vectors():
+    from binradar.gpe_evaluation import Selection
+    selected = Selection(b'GPE\x01\x00', id=0)
+    text = b''.join(f'[patch] [id 0] [br {branch}] [v 0]\n'.encode()
+                    for branch in (0, 0, 0, 1, 1, 1, 0))
+    flushed = (b'[patch-rle] [id 0] [br 0] [v 0] [n 2]\n'
+               b'[patch] [id 0] [br 0] [v 0]\n'
+               b'[patch-rle] [id 0] [br 1] [v 0] [n 2]\n'
+               b'[patch] [id 0] [br 1] [v 0]\n'
+               b'[patch-rle] [id 0] [br 0] [v 0] [n 1]\n')
+    plain = read_branches(text, selected, complete=True)
+    compact = read_branches(flushed, selected, complete=True)
+    assert plain.branches == compact.branches == (0, 0, 0, 1, 1, 1, 0)
+
+
+@pytest.mark.parametrize('deadline', [True, False])
+def test_native_host_timeout_wins_over_guest_and_branch_errors(evaluator, tmp_path, monkeypatch, deadline):
+    from contextlib import contextmanager
+    import os
+    from types import SimpleNamespace
+    from binradar import gpe_evaluation as native
+    clock = SimpleNamespace(now=1.)
+    monkeypatch.setattr(native, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    evaluator.execution_deadline = 1.1 if deadline else None
+    path = tmp_path / 'benign'
+    path.write_bytes(b'benign')
+    case = evaluator.system_case(path, timeout=60 if deadline else .1)
+    class Process:
+        def wait(self, *, timeout):
+            clock.now += timeout
+            raise subprocess.TimeoutExpired('benign timeout', timeout)
+    @contextmanager
+    def spawn(*args, **kwargs):
+        os.write(kwargs['pass_fds'][0], b'malformed branch\n')
+        os.write(kwargs['stderr'].fileno(), b'[gpe-error] guest diagnostic\n')
+        yield SimpleNamespace(process=Process(), failure=None)
+    monkeypatch.setattr(native, 'system_spawn', spawn)
+    result = evaluator.evaluate(case, evaluator.selection(statement('false'), id=0))
+    assert result.verdict == 'unavailable'
+    assert result.reason == ('execution-deadline' if deadline else 'timeout')
+    assert not result.recording.completed
+
+
+def test_native_unexpected_value_error_is_not_hidden(evaluator, tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from binradar import gpe_evaluation as native
+    @contextmanager
+    def broken(*args, **kwargs):
+        raise ValueError('fixture programming error')
+        yield
+    monkeypatch.setattr(native, 'system_spawn', broken)
+    case = system_case(evaluator, tmp_path)
+    with pytest.raises(ValueError, match='fixture programming error'):
+        evaluator.evaluate(case, evaluator.selection(statement('false'), id=0))
+
+
+@pytest.mark.parametrize('failure,reason', [
+    ('namespace', 'mount-namespace-unavailable'), ('deadline', 'execution-deadline')])
+def test_native_namespace_setup_failure_has_stable_reason(evaluator, tmp_path, monkeypatch, failure, reason):
+    from contextlib import contextmanager
+    from binradar import gpe_evaluation as native
+    from binradar._gpe_system_worker import NamespaceUnavailable
+    @contextmanager
+    def unavailable(*args, **kwargs):
+        raise NamespaceUnavailable('fixture denial') if failure == 'namespace' else TimeoutError('fixture cutoff')
+        yield
+    monkeypatch.setattr(native, 'system_spawn', unavailable)
+    case = system_case(evaluator, tmp_path)
+    result = evaluator.evaluate(case, evaluator.selection(statement('false'), id=0))
+    assert result.verdict == 'unavailable' and result.reason == reason

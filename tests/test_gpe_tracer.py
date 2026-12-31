@@ -504,6 +504,9 @@ __attribute__((noinline)) void replay_entry(void) {
 }
 int main(int argc, char **argv, char **envp) {
     init(argc, (const char *const *)argv, envp);
+    const char *provider = getenv("BINRADAR_GPE_MAPPING_PROVIDER");
+    if (!provider || strcmp(provider, "guest-v1") || getenv("BINRADAR_PATCH_MANIFEST"))
+        return 92;
     replay_entry();
     return 0;
 }
@@ -539,6 +542,7 @@ int main(int argc, char **argv, char **envp) {
         'BINRADAR_PATCH_MANIFEST': str(manifest), 'BINRADAR_GPE_ENABLE': '1',
         'BINRADAR_GPE_BINDING': encode_binding(bound).hex(),
         'BINRADAR_GPE_GENERATION_ID': generation_id,
+        'BINRADAR_GPE_MAPPING_PROVIDER': 'guest-v1',
         'BINRADAR_EVIDENCE_FILE': str(tmp_path / 'binradar.br'),
         'BINRADAR_FEEDBACK_DIR': str(feedback), 'BINRADAR_REPLAY_SERVER': '1',
         'BINRADAR_REPLAY_DIR': str(tmp_path / 'replay'), 'BRCACHE_STACK_SIZE': '0',

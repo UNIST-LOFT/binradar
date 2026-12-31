@@ -126,9 +126,10 @@ def test_qasan_instrumented_neutral_uses_capture_and_bounded_wait(tmp_path, monk
         assert env['PATCH_ID'] == '0' and env['TAOSC_PRED'] == NEUTRAL.hex()
         assert env['BINRADAR_GPE_QASAN'] == '1'
         assert env['AFL_QEMU_INST_RANGES'] == '0x9000-0xa000'
-        branch_fd, capture_fd = kwargs['pass_fds']
+        branch_fd, rle_fd, capture_fd = kwargs['pass_fds']
         os.write(branch_fd, b'[patch] [id 0] [br 0] [v 0]\n')
         os.write(capture_fd, b'partial capture')
+        os.write(kwargs['stderr'].fileno(), b'[gpe-error] guest error cannot replace host deadline\n')
         try:
             yield SimpleNamespace(process=Process(), failure=None)
         finally:
@@ -144,3 +145,113 @@ def test_qasan_instrumented_neutral_uses_capture_and_bounded_wait(tmp_path, monk
     assert branches == b'[patch] [id 0] [br 0] [v 0]\n'
     assert seen == [[str(runner.artifact), str(staged)]]
     assert reaped == [True] and sum(waits) == pytest.approx(.2)
+
+
+@pytest.mark.parametrize('overflow,damage', [(0, False), (1, False), (0, True)])
+def test_ordered_text_flush_and_shared_tail_preserve_witnesses(overflow, damage):
+    from binradar import binradar_verifier as verifier
+    from binradar.gpe_evaluation import BranchChannelError, read_branches
+    header = verifier.PATCH_RLE_HEADER.pack(verifier.PATCH_RLE_MAGIC, 1, 2, 4, overflow, 0)
+    raw = header + verifier.PATCH_RLE_ENTRY.pack(1, 0, 1, 0, 1000000)
+    raw += verifier.PATCH_RLE_ENTRY.pack(1, 0, 2, int(damage), 1)
+    text = qasan.ordered_branches(BytesIO(b'[patch] [id 1] [br 0] [v 0]\n'), BytesIO(raw))
+    selection = Selection(b'GPE\x01\x00')
+    if overflow or damage:
+        with pytest.raises(BranchChannelError) as failure:
+            read_branches(text, selection, complete=True)
+        log = failure.value.log
+        assert not log.complete
+    else:
+        log = read_branches(text, selection, complete=True)
+        assert log.complete
+    assert 1 in log.branches
+    assert (2 in log.branches) == (not damage)
+    assert len(log.branches) == 1000001 + int(not damage)
+
+
+@pytest.mark.parametrize('branch', [1, 2])
+@pytest.mark.parametrize('foreign', [None, 'id', 'iteration'])
+@pytest.mark.parametrize('marker', [b'[gpe-error] runtime failed\n',
+                                  b'[gpe-capture-error] capture failed\n'])
+def test_runtime_error_before_pending_tail_retains_only_selected_witnesses(branch, foreign, marker):
+    from binradar import binradar_verifier as verifier
+    from binradar.gpe_evaluation import BranchChannelError, read_branches
+
+    header = verifier.PATCH_RLE_HEADER.pack(verifier.PATCH_RLE_MAGIC, 1, 1, 4, 0, 0)
+    tail = header + verifier.PATCH_RLE_ENTRY.pack(9 if foreign == 'id' else 1,
+                                               int(foreign == 'iteration'), branch, 0, 1000000)
+    text = qasan.ordered_branches(BytesIO(b'[patch] [id 1] [br 0] [v 0]\n' + marker),
+                                 BytesIO(tail))
+    with pytest.raises(BranchChannelError) as failure:
+        read_branches(text, Selection(NEUTRAL), complete=True)
+    log = failure.value.log
+    assert not log.complete and not log.zero_hits
+    assert (branch in log.branches) == (foreign is None)
+    assert len(log.branches) == (1000001 if foreign is None else 1)
+
+
+@pytest.mark.parametrize('capture_bytes', [1, 8388608, 67108864])
+def test_qasan_capture_bound_is_forwarded_without_original_environment(tmp_path, monkeypatch, capture_bytes):
+    import os
+    from binradar.gpe_policy import resolve_execution_policy
+    runner = object.__new__(qasan.GpeQasan)
+    runner.execution_policy = resolve_execution_policy(options={'capture_max_bytes': capture_bytes}, environ={})
+    runner._requires_shadow = False
+    runner.artifact = tmp_path / 'fixture.brgpatched'
+    runner._observation = {}
+    runner.e9_metadata = {'brgpatched': ('', [])}
+    runner.get_qemu_stacktrace_command_for_binary = lambda binary, staged: [binary, str(staged)]
+    runner.original_binary = lambda: str(tmp_path / 'fixture.orig')
+    runner._result = lambda binary, errors, text: (None, text, 'fixture-outcome-gap')
+    staged = tmp_path / 'normal.bin'
+    staged.write_bytes(b'benign')
+    seen = []
+
+    @contextmanager
+    def spawn(command, **kwargs):
+        seen.append(kwargs['env'])
+        assert kwargs['limits'].memory == 32
+        yield SimpleNamespace(process=SimpleNamespace(wait=lambda **kw: 0), failure=None)
+
+    monkeypatch.setattr(qasan.qasan_execution, 'spawn', spawn)
+    with (tmp_path / 'capture').open('w+b') as capture:
+        runner.probe(staged, tmp_path, 1, 32, selection=Selection(NEUTRAL, id=0), capture=capture)
+    runner.probe(staged, tmp_path, 1, 32)
+    assert seen[0]['BRCACHE_MAX_BYTES'] == str(capture_bytes)
+    assert 'PATCH_RLE_FD' in seen[0]
+    assert 'BRCACHE_MAX_BYTES' not in seen[1] and 'PATCH_RLE_FD' not in seen[1]
+
+
+def test_expired_qasan_deadline_never_launches(tmp_path, monkeypatch):
+    runner = object.__new__(qasan.GpeQasan)
+    monkeypatch.setattr(qasan.qasan_execution, 'spawn', lambda *a, **kw: pytest.fail('late launch'))
+    result, branches, reason = runner.probe(tmp_path / 'input', tmp_path, 1, 32, deadline=0)
+    assert result is None and branches == b'' and reason == 'execution-deadline'
+
+
+def test_bounded_diagnostics_do_not_parse_a_long_line_suffix_as_control():
+    runner = object.__new__(qasan.GpeQasan)
+    runner._requires_shadow = False
+    runner.patch_loc = '0x1000'
+    runner._normalize_probe = lambda probe, binary: None
+    raw = b'x' * 65536 + controls()
+    probe, _, gap = runner._result('fixture.orig', BytesIO(raw), b'')
+    assert probe is None and gap == 'gpe-runtime-error'
+
+
+@pytest.mark.parametrize('failure,reason', [
+    ('namespace', 'mount-namespace-unavailable'), ('deadline', 'execution-deadline')])
+def test_qasan_namespace_setup_failure_has_stable_reason(tmp_path, monkeypatch, failure, reason):
+    from binradar._gpe_system_worker import NamespaceUnavailable
+    runner = object.__new__(qasan.GpeQasan)
+    runner._requires_shadow = False
+    runner.artifact = tmp_path / 'fixture.brgpatched'
+    runner.original_binary = lambda: str(tmp_path / 'fixture.orig')
+    runner.get_qemu_stacktrace_command_for_binary = lambda *args: ['/unused']
+    @contextmanager
+    def unavailable(*args, **kwargs):
+        raise NamespaceUnavailable('fixture denial') if failure == 'namespace' else TimeoutError('fixture cutoff')
+        yield
+    monkeypatch.setattr(qasan, 'system_spawn', unavailable)
+    probe, branches, gap = runner.probe(tmp_path / 'input', tmp_path, 1, 32)
+    assert probe is None and branches == b'' and gap == reason

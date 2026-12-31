@@ -1,10 +1,15 @@
 """Exercise saved campaign merges through the dashboard's HTTP interface."""
 
+import hashlib
 import io
 import json
+import os
+from copy import deepcopy
 import re
 import subprocess
+import sys
 import tarfile
+import time
 from contextlib import contextmanager
 from importlib import import_module
 from pathlib import Path
@@ -61,6 +66,23 @@ def saved_gpe_subject(status='evaluated'):
             'verified': False, 'verification': 'not_run', 'binradar_verification': 'not_run'}
 
 
+@pytest.fixture(autouse=True)
+def close_monitors(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'benchmarks/scripts'))
+    monitor = import_module('experiment_monitor').Monitor
+    initialize = monitor.__init__
+    owners = []
+
+    def tracked(self, *args, **kwargs):
+        initialize(self, *args, **kwargs)
+        owners.append(self)
+
+    monkeypatch.setattr(monitor, '__init__', tracked)
+    yield
+    for owner in owners:
+        owner.close()
+
+
 @pytest.fixture
 def dashboard(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'benchmarks/scripts'))
@@ -72,10 +94,29 @@ def dashboard(monkeypatch):
             thread = Thread(target=server.serve_forever, args=(0.01,))
             thread.start()
 
-            def get(path, runs, **params):
+            def get(path, runs, *, _htmx=False, _wait=True, **params):
                 query = urlencode({'run': runs, **params}, doseq=True)
-                with urlopen(f'http://127.0.0.1:{server.server_port}{path}?{query}', timeout=3) as response:
-                    return response.read().decode(), response.headers.get('HX-Replace-Url')
+                request = Request(f'http://127.0.0.1:{server.server_port}{path}?{query}',
+                                  headers={'HX-Request': 'true'} if _htmx else {})
+                deadline = time.monotonic() + 3
+                while True:
+                    with urlopen(request, timeout=3) as response:
+                        page = response.read().decode()
+                        result = page, response.headers.get('HX-Replace-Url')
+                    if not _wait or 'Reading saved results…' not in page or time.monotonic() >= deadline:
+                        return result
+                    server.patches.wait_for_change(0.05)
+
+            def export(page, *, as_json=True):
+                from html import unescape
+                path = unescape(re.search(r'href="([^"]+)" data-full-tsv', page)[1])
+                if as_json:
+                    path += '&format=json'
+                with urlopen(f'http://127.0.0.1:{server.server_port}{path}', timeout=3) as response:
+                    data = response.read().decode()
+                return json.loads(data) if as_json else data
+
+            get.export = export
 
             def preserve(runs, **params):
                 form = urlencode({'run': runs, **params}, doseq=True).encode()
@@ -322,25 +363,25 @@ def test_saved_gpe_watch_prints_metadata_and_pins_missing_or_invalid_sources(tmp
     monitor = monitor_module.Monitor(monitor_module._campaign(str(latest)), ('taosc-init',))
     latest.unlink()
     latest.symlink_to(second)
-    frame = monitor.snapshot()
+    frame = monitor.wait_snapshot()
     assert frame.campaign == first and frame.stages == ()
     assert frame.completed == frame.failed == frame.cancelled == frame.pending == 0
     assert frame.terminal and not frame.rows[0].active and frame.rows[0].failures == []
     assert frame.rows[0].gpe['synthesis_status'] == 'evaluated'
     monkeypatch.setattr(watch.curses, 'wrapper', lambda callback, snapshot: snapshot())
-    assert watch.interactive(monitor.snapshot) == 0
+    assert watch.interactive(monitor.wait_snapshot) == 0
     printed = capsys.readouterr().out
     assert 'Saved status: evaluated' in printed and 'Scope digest: scope-1' in printed
     assert 'Coverage: complete' in printed and 'Verified: false' in printed and 'not FINAL' in printed
     source.write_text(json.dumps(saved_gpe_subject('infrastructure_error')))
-    changed = monitor.snapshot()
+    changed = monitor.wait_snapshot()
     assert changed.rows[0].gpe['synthesis_status'] == 'infrastructure_error'
     assert changed.completed == changed.failed == 0  # Not a failed scheduler job either.
     source.write_text('{')
-    invalid = monitor.snapshot().rows[0].gpe['collection_error']
+    invalid = monitor.wait_snapshot().rows[0].gpe['collection_error']
     assert invalid and 'FileNotFoundError' not in invalid
     source.unlink()
-    missing = monitor.snapshot().rows[0].gpe
+    missing = monitor.wait_snapshot().rows[0].gpe
     assert 'FileNotFoundError' in missing['collection_error']
     assert missing.get('candidate_id') is None  # Never use the stale publication instead.
 
@@ -349,7 +390,6 @@ def test_explicit_gpe_projection_never_dispatches_legacy_runner_or_reads_artifac
     import builtins
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'benchmarks/scripts'))
-    monitor_module = import_module('experiment_monitor')
     data = import_module('experiment_patch_data')
     root = tmp_path / 'saved'
     root.mkdir()
@@ -372,9 +412,9 @@ def test_explicit_gpe_projection_never_dispatches_legacy_runner_or_reads_artifac
                             'binradar.general_patch', 'binradar.native_exec')
         return real_import(name, *args, **kwargs)
     monkeypatch.setattr(builtins, '__import__', safe_import)
-    frame = monitor_module.Monitor(root, ()).snapshot()
-    assert frame.rows[0].gpe['collection_error'] is None
-    assert frame.rows[0].gpe['candidate_id'] == 'candidate-1'
+    saved = data.read_saved_gpe(root, 'result.json', details=False)
+    assert saved['collection_error'] is None
+    assert saved['candidate_id'] == 'candidate-1'
 
 
 def test_campaign_scheduler_authority_ignores_incidental_saved_gpe_result(tmp_path, monkeypatch):
@@ -395,12 +435,659 @@ def test_campaign_scheduler_authority_ignores_incidental_saved_gpe_result(tmp_pa
     saved = tmp_path / 'saved'
     saved.mkdir()
     (saved / 'result.json').write_text(json.dumps(saved_gpe_subject('no_candidate')))
-    view = web._View({'campaign': legacy, 'saved': web.Monitor(saved, ())})
+    saved_monitor = web.Monitor(saved, ())
+    saved_monitor.wait_snapshot()
+    view = web._View({'campaign': legacy, 'saved': saved_monitor})
     merged = view.snapshot()
     assert merged.completed == 0 and merged.failed == 1 and merged.pending == 1
     assert not merged.terminal
     matrix = web._matrix(view, merged, {})
     assert 'RUNNING' in matrix and 'FAILED' in matrix and 'no_candidate' in matrix
-    assert 'Saved GPE · unverified' in matrix
     summary = web._summary(merged, {})
     assert '<progress value="0" max="2"' in summary
+
+
+def save_gpe_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps(value, sort_keys=True).encode()
+    path.write_bytes(raw)
+    return {'path': path.name, 'sha256': hashlib.sha256(raw).hexdigest()}
+
+
+def saved_gpe_attempt(root, statuses=None, *, paired=False, zero_comparable=False):
+    statuses = statuses or {'no-llm': 'evaluated', 'llm': 'evaluated'}
+    record = {'format': 'gpe-campaign-attempt-v1', 'attempt_id': root.name,
+              'mode': 'paired' if paired else 'independent', 'source': None,
+              'execution_policy': {'effective': {'case_timeout': 180, 'memory_mb': 12288}},
+              'schedule': {'subject_timeout': 600, 'verification_end': 600}, 'arms': {}}
+    results = {}
+    for name, status in statuses.items():
+        arm = record['arms'][name] = {'status': status}
+        if status in ('missing', 'error'):
+            arm['reason'] = 'saved arm unavailable'
+            continue
+        saved = saved_gpe_subject(status)
+        saved['llm_slot_wait_seconds'] = 3 if name == 'llm' else 0
+        saved['observation_plan'] = {'k0_fallback': True, 'reason': 'diagnostic-empty'}
+        if saved['candidate']:
+            pub = saved['candidate']
+            row = pub['report']['rows'][0]
+            if zero_comparable:
+                row['regression'] = None
+                pub['summary']['domains']['system']['comparable'] = 0
+            pub['case_details'] = {'format': 'gpe-case-details-v1', 'rows': [
+                {**{key: row.get(key) for key in ('id', 'domain', 'scope', 'case_identity', 'evidence_id')},
+                 'original': {'classification': 'normal'},
+                 'neutral': {'alignment': 'normal', 'outcome': 'normal'}}]}
+        reference = save_gpe_json(root / name / 'result.json', saved)
+        reference['path'] = f'{name}/result.json'
+        arm['result'] = reference
+        results[name] = saved
+        if status == 'evaluated':
+            pub = saved['candidate']
+            arm['publication'] = {**reference, 'generation_id': pub['generation_id'],
+                'artifact_id': pub['artifact']['sha256'], 'descriptor_id': pub['descriptor'],
+                'scope_digest': pub['scope_digest'], 'corpus_digest': None,
+                'context': pub['context'], 'epoch_id': pub['epoch_id'],
+                'candidate_id': pub['candidate']['id']}
+    if paired:
+        pair = {'format': 'gpe-paired-result-v1', 'schema_version': 1, 'status': 'evaluated',
+                'matched': True, 'generation_id': 'generation-1', 'final_epoch': 'epoch-1',
+                'scope_digest': 'scope-1', 'resident_id': 'resident-1', 'arms': results,
+                'verified': False, 'verification': 'not_run', 'binradar_verification': 'not_run'}
+        record['paired_result'] = save_gpe_json(root / 'paired-result.json', pair)
+    save_gpe_json(root / 'attempt.json', record)
+    return record
+
+
+def saved_gpe_final(source, reference, verdict):
+    pub = source['candidate']
+    candidate = pub['candidate']
+    return {'format': 'gpe-verification-v1', 'schema_version': 1, 'verdict': verdict,
+            'verified': verdict != 'unavailable', 'final_observed': True, 'coverage': 'partial',
+            'source_publication': {'generation_id': pub['generation_id'], 'context': pub['context'],
+                'epoch_id': pub['epoch_id'], 'scope_digest': pub['scope_digest'],
+                'candidate_id': candidate['id'], 'statement': candidate['statement'],
+                'origin': candidate['origin'], 'descriptor': candidate['descriptor'],
+                'artifact_path': '../../../../missing/artifact', 'artifact_sha256': pub['artifact']['sha256'],
+                'sha256': reference['sha256']},
+            'concrete': {'engine': 'qasan', 'status': verdict, 'coverage': 'partial',
+                'counts': {'total': 1, 'evaluated': 1},
+                'cases': [{'id': 'concrete:0', 'scope': 'normal', 'outcome': 'normal', 'status': 'evaluated'}],
+                'held_out': {'total': 1, 'evaluated': 0, 'gaps': 1,
+                             'cases': [{'id': 'held-out:0', 'status': 'unavailable', 'outcome': None}]}},
+            'mutation': {'status': 'unavailable', 'coverage': 'unavailable', 'counts': {'total': 0}},
+            'elapsed_seconds': 1.25}
+
+
+def saved_gpe_summary(root, attempt_root, receipt, *, stale=None):
+    snapshot = deepcopy(receipt)
+    for arm in snapshot['arms'].values():
+        for key in ('result', 'publication'):
+            if key in arm:
+                arm[key]['path'] = os.path.relpath(attempt_root / arm[key]['path'], root)
+    if snapshot.get('paired_result'):
+        snapshot['paired_result']['path'] = os.path.relpath(attempt_root / snapshot['paired_result']['path'], root)
+    source = save_gpe_json(root / 'source-attempt.json', snapshot)
+    summary = {'format': 'gpe-verification-summary-v1', 'attempt_id': receipt['attempt_id'],
+               'source_attempt_id': receipt['attempt_id'], 'verification_attempt_id': root.name,
+               'mode': receipt['mode'], 'execution_policy': receipt['execution_policy'],
+               'source': source, 'arms': {}}
+    for name, arm in snapshot['arms'].items():
+        if 'publication' not in arm:
+            summary['arms'][name] = {'status': 'unavailable', 'verdict': 'unavailable',
+                                    'reason': 'no reconciled published candidate'}
+            continue
+        saved = json.loads((root / arm['result']['path']).read_bytes())
+        verdict = 'not_rejected' if name == 'no-llm' else 'rejected'
+        final = saved_gpe_final(saved, arm['publication'], verdict)
+        if stale == name:
+            final['source_publication']['scope_digest'] = 'different-scope'
+        reference = save_gpe_json(root / name / 'gpe-final.json', final)
+        reference.update(path=f'{name}/gpe-final.json', attempt_id=root.name)
+        summary['arms'][name] = {'status': 'completed', 'verdict': verdict,
+                                 'publication': arm['publication'], 'verification': reference}
+    save_gpe_json(root / 'summary.json', summary)
+    return summary
+
+
+def gpe_campaign_fixture(base, *, statuses=None, paired=False, verify=False, stale=None, zero_comparable=False):
+    root = campaign(base, 'parity', 1, {'pkg/case': {'gpe-paired' if paired else 'gpe-no-llm': {'status': 'ok'}}},
+                    workflow='gpe')
+    attempt_root = base / 'pkg/case/work-parity-gpe/attempts/attempt-A'
+    receipt = saved_gpe_attempt(attempt_root, statuses, paired=paired, zero_comparable=zero_comparable)
+    manifest = json.loads((root / 'manifest.json').read_text())
+    manifest['patchdir'] = 'work-parity-gpe'
+    stages = ('gpe-paired',) if paired else tuple('gpe-' + name for name in receipt['arms'])
+    cells = {name: {'status': 'ok', 'attempt_id': receipt['attempt_id'],
+                    'attempt_receipt': os.path.relpath(attempt_root / 'attempt.json', root)}
+             for name in stages}
+    if verify:
+        summary_root = attempt_root / 'verification/verify-1'
+        saved_gpe_summary(summary_root, attempt_root, receipt, stale=stale)
+        cells['gpe-verify'] = {'status': 'ok', 'attempt_id': receipt['attempt_id'],
+                             'verification_summary': os.path.relpath(summary_root / 'summary.json', root)}
+    manifest['stages'] = list(cells)
+    save_gpe_json(root / 'manifest.json', manifest)
+    save_gpe_json(root / 'state.json', {'status': 'completed', 'subjects': {'pkg/case': cells}})
+    return root, attempt_root, receipt
+
+
+def embedded_gpe_rows(page, get):
+    return get.export(page)
+
+
+def test_gpe_http_opposite_final_verdicts_keep_named_arms_and_full_source(tmp_path, dashboard):
+    root, attempt_root, receipt = gpe_campaign_fixture(tmp_path, verify=True)
+    with dashboard(root) as get:
+        page, _ = get('/patches', root.name, subject='pkg/case')
+        assert 'GPE NO-LLM' in page and 'GPE LLM' in page and 'Inspect cases' in page
+        assert 'No matched comparison' in page
+        rows = embedded_gpe_rows(page, get)
+        finals = {row['arm']: row for row in rows if row['evidence_stage'] == 'final'}
+        assert finals['no-llm']['verification_status'] == 'not_rejected'
+        assert finals['llm']['verification_status'] == 'rejected'
+        assert all(row['verified'] is True for row in finals.values())
+        assert finals['llm']['held_out']['gaps'] == 1
+        assert finals['llm']['mutation_counts'] == {'total': 0}
+        source = json.loads((attempt_root / 'verification/verify-1/llm/gpe-final.json').read_text())
+        assert finals['llm']['saved_metadata'] == source
+        synth = [row for row in rows if row['evidence_stage'] == 'synthesis']
+        assert len(synth) == 2 and all(row['verified'] is False for row in synth)
+        assert all(row['execution_policy'] == receipt['execution_policy'] for row in rows)
+        cases, _ = get('/patches', root.name, subject='pkg/case', cases='llm', evidence='synthesis')
+        assert 'system:0' in cases and 'classification' in cases and 'alignment' in cases
+        held_out, _ = get('/patches', root.name, subject='pkg/case', cases='llm', evidence='final', outcome='held-out')
+        assert 'held-out:0' in held_out and 'concrete:0' not in held_out
+        overview, _ = get('/patches', root.name)
+        assert {row['arm'] for row in embedded_gpe_rows(overview, get)} == {'no-llm', 'llm'}
+        progress, _ = get('/', root.name)
+        assert '<progress value="1" max="1"' in progress
+
+
+@pytest.mark.parametrize('statuses', [
+    {'no-llm': 'evaluated', 'llm': 'missing'}, {'no-llm': 'error', 'llm': 'evaluated'},
+    {'no-llm': 'no_candidate', 'llm': 'partial'}, {'no-llm': 'evaluated'},
+])
+def test_gpe_http_missing_error_checkpoint_and_single_arm_never_substitute(tmp_path, dashboard, statuses):
+    root, _, _ = gpe_campaign_fixture(tmp_path, statuses=statuses, verify=True)
+    with dashboard(root) as get:
+        page, _ = get('/patches', root.name, subject='pkg/case')
+        rows = embedded_gpe_rows(page, get)
+        assert {row['arm'] for row in rows} == set(statuses)
+        for name, status in statuses.items():
+            synth = next(row for row in rows if row['arm'] == name and row['evidence_stage'] == 'synthesis')
+            if status == 'partial':
+                assert synth['candidate_role'] == 'checkpoint' and 'candidate_id' not in synth
+            if status != 'evaluated':
+                final = next(row for row in rows if row['arm'] == name and row['evidence_stage'] == 'final')
+                assert final['verified'] is False and final['verification_status'] == 'not_run'
+        assert 'No matched comparison' in page
+
+
+def test_gpe_http_stale_final_is_arm_local_and_watch_retains_verdicts(tmp_path, dashboard, monkeypatch, capsys):
+    root, _, _ = gpe_campaign_fixture(tmp_path, verify=True, stale='llm')
+    with dashboard(root) as get:
+        rows = embedded_gpe_rows(get('/patches', root.name, subject='pkg/case')[0], get)
+        finals = {row['arm']: row for row in rows if row['evidence_stage'] == 'final'}
+        assert finals['no-llm']['verified'] is True
+        assert finals['llm']['verified'] is False and 'mismatch' in finals['llm']['collection_error']
+    watch = import_module('experiment_watch')
+    monitor = import_module('experiment_monitor').Monitor(root, ())
+    monkeypatch.setattr(watch.curses, 'wrapper', lambda callback, snapshot: snapshot())
+    assert watch.interactive(monitor.wait_snapshot) == 0
+    text = capsys.readouterr().out
+    assert 'no-llm' in text and 'llm' in text and 'scope mismatch' in text
+    assert monitor.wait_snapshot().pending == 0
+
+
+def test_gpe_paired_zero_comparable_has_no_branch_delta(tmp_path, dashboard):
+    root, _, _ = gpe_campaign_fixture(tmp_path, paired=True, zero_comparable=True)
+    with dashboard(root) as get:
+        page, _ = get('/patches', root.name, subject='pkg/case')
+        rows = embedded_gpe_rows(page, get)
+        assert all(row['matched'] is True and row['pairing_basis']['scope_digest'] == 'scope-1' for row in rows)
+        assert '<td>0/0</td><td>0/0</td><td>—</td>' in page
+        assert 'branch_comparable' not in rows[0]  # Never populate legacy ERM metrics.
+
+
+def test_gpe_archive_relative_receipts_remain_pinned_after_source_changes(tmp_path, dashboard):
+    root, attempt_root, _ = gpe_campaign_fixture(tmp_path, verify=True)
+    with dashboard(root) as get:
+        before = embedded_gpe_rows(get('/patches', root.name, subject='pkg/case')[0], get)
+        payload = get.preserve([root.name], compression='gz')
+    archived, _ = unpack(payload, tmp_path / 'relocated', 'gz')
+    (attempt_root / 'no-llm/result.json').write_text('{}')
+    with dashboard(archived) as get:
+        after = embedded_gpe_rows(get('/patches', (), subject='pkg/case')[0], get)
+        assert [(row['arm'], row['evidence_stage'], row.get('saved_metadata')) for row in after] == [
+            (row['arm'], row['evidence_stage'], row.get('saved_metadata')) for row in before]
+
+
+@pytest.mark.parametrize('no_candidate', [False, True])
+def test_gpe_preserve_moved_campaign_ignores_skipped_planned_final(tmp_path, dashboard, no_candidate):
+    status = 'no_candidate' if no_candidate else 'evaluated'
+    root, attempt_root, receipt = gpe_campaign_fixture(tmp_path, statuses={'no-llm': status})
+    state = json.loads((root / 'state.json').read_text())
+    planned = attempt_root / 'verification/not-started/summary.json'
+    state['subjects']['pkg/case']['gpe-verify'] = {
+        'status': 'skipped', 'attempt_id': receipt['attempt_id'],
+        'verification_summary': os.path.relpath(planned, root), 'error': 'verification intentionally skipped'}
+    save_gpe_json(root / 'state.json', state)
+    (tmp_path / 'pkg/case/work-parity').mkdir()
+    old = tmp_path / 'logs/old/experiment-taosc-llm/parity'
+    old.parent.mkdir(parents=True)
+    root.rename(old)
+    with dashboard(old) as get:
+        payload = get.preserve(['old/parity'], compression='gz')
+    archived, index = unpack(payload, tmp_path / 'relocated', 'gz')
+    assert not index['missing']
+    assert all('not-started' not in path for path in index['metadata_files'])
+    (attempt_root / 'no-llm/result.json').write_text('{}')
+    with dashboard(archived) as get:
+        rows = embedded_gpe_rows(get('/patches', (), subject='pkg/case')[0], get)
+    synthesis, = [row for row in rows if row['evidence_stage'] == 'synthesis']
+    assert synthesis['synthesis_status'] == status and not synthesis.get('collection_error')
+    assert synthesis['candidate_role'] == ('none' if no_candidate else 'selected')
+    assert all(not row.get('verified') for row in rows)
+
+
+def test_gpe_projection_has_no_private_checkout_import_and_invalidates_missing_reference(tmp_path, monkeypatch):
+    import builtins
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'benchmarks/scripts'))
+    root = tmp_path / 'attempt-A'
+    receipt = saved_gpe_attempt(root)
+    source = root / 'llm/result.json'
+    saved = source.read_bytes()
+    source.unlink()
+    real_import = builtins.__import__
+    def guarded(name, *args, **kwargs):
+        assert not name.startswith(('taosc_llm', 'pi_sdk', 'anthropic', 'openai'))
+        return real_import(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, '__import__', guarded)
+    monitor = import_module('experiment_monitor').Monitor(root, ())
+    first = monitor.wait_snapshot().rows[0].gpe['named_arms']
+    assert first['llm']['verified'] is False and first['llm']['collection_error']
+    source.write_bytes(saved)
+    second = monitor.wait_snapshot().rows[0].gpe['named_arms']
+    assert second['llm']['candidate_role'] == second['no-llm']['candidate_role'] == 'selected'
+
+
+def test_gpe_actual_case_pages_are_bounded_and_keep_historical_unavailable_fields(tmp_path, dashboard):
+    root = tmp_path / 'saved-many'
+    publication = saved_gpe_publication()
+    original = publication['report']['rows'][0]
+    publication['report']['rows'] = [{**original, 'id': f'system:{number:03}'} for number in range(103)]
+    publication['summary']['total'] = 103
+    for key in ('total', 'known_outcomes', 'comparable'):
+        publication['summary']['domains']['system'][key] = 103
+    save_gpe_json(root / 'candidate.json', publication)
+    with dashboard(root) as get:
+        page, _ = get('/patches', root.name, subject=root.name, cases='gpe')
+        assert re.findall(r'<tr><td>(system:\d+)</td>', page) == [f'system:{number:03}' for number in range(50)]
+        assert [row['id'] for row in get.export(page)] == [f'system:{number:03}' for number in range(103)]
+        assert 'unless saved' in page and 'Next →' in page
+        page, _ = get('/patches', root.name, subject=root.name, cases='gpe', page='2')
+        assert re.findall(r'<tr><td>(system:\d+)</td>', page) == ['system:100', 'system:101', 'system:102']
+        assert 'Next →' not in page
+        unavailable, _ = get('/patches', root.name, subject=root.name, cases='gpe', evidence='final')
+        assert 'Saved case rows unavailable' in unavailable
+
+
+def test_gpe_saved_comparison_preserves_arm_rows_without_claiming_budget_match(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'benchmarks/scripts'))
+    baseline, _, _ = gpe_campaign_fixture(tmp_path / 'baseline', verify=True)
+    candidate, _, _ = gpe_campaign_fixture(tmp_path / 'candidate', statuses={'no-llm': 'no_candidate'})
+    result = import_module('experiment_compare').compare(str(baseline), str(candidate))
+    assert result['matched_evidence'] == 'not_assessed' and result['cutover'] == 'not_authorized'
+    left = result['saved_evidence']['baseline']['rows']
+    right = result['saved_evidence']['candidate']['rows']
+    assert {(row['arm'], row['evidence_stage']) for row in left} == {
+        ('no-llm', 'synthesis'), ('llm', 'synthesis'), ('no-llm', 'final'), ('llm', 'final')}
+    assert len(left) == 4
+    assert {row['arm'] for row in right} == {'no-llm'}
+    assert next(row for row in left if row['arm'] == 'llm' and row['evidence_stage'] == 'final')['verification_status'] == 'rejected'
+    assert right[0]['synthesis_status'] == 'no_candidate'
+
+
+def test_gpe_scope_drift_and_receipt_identity_mismatch_never_show_paired_delta(tmp_path, dashboard):
+    root, attempt_root, receipt = gpe_campaign_fixture(tmp_path, paired=True)
+    paired_path = attempt_root / receipt['paired_result']['path']
+    paired = json.loads(paired_path.read_text())
+    drifted = paired['arms']['llm']['candidate']
+    drifted['scope_digest'] = drifted['report']['scope_digest'] = 'different-scope'
+    receipt['paired_result'] = save_gpe_json(paired_path, paired)
+    save_gpe_json(attempt_root / 'attempt.json', receipt)
+    with dashboard(root) as get:
+        page, _ = get('/patches', root.name, subject='pkg/case')
+        assert 'No matched comparison' in page
+        assert all(not row['matched'] for row in embedded_gpe_rows(page, get))
+        receipt['attempt_id'] = 'different-attempt'
+        save_gpe_json(attempt_root / 'attempt.json', receipt)
+        changed, _ = get('/patches', root.name, subject='pkg/case')
+        assert 'attempt identity mismatch' in changed
+        assert 'data-field="Candidate">' not in changed
+
+
+def test_gpe_watch_cli_reports_both_actual_final_verdicts_and_failed_stage(tmp_path):
+    root, _, _ = gpe_campaign_fixture(tmp_path, verify=True)
+    state = json.loads((root / 'state.json').read_text())
+    state['subjects']['pkg/case']['gpe-no-llm']['status'] = 'failed'
+    state['subjects']['pkg/case']['gpe-no-llm']['error'] = 'bounded fixture failure'
+    save_gpe_json(root / 'state.json', state)
+    script = Path(__file__).resolve().parents[1] / 'benchmarks/scripts/experiment.py'
+    result = subprocess.run([sys.executable, str(script), 'watch', str(root)], check=True,
+                            capture_output=True, text=True, timeout=3, cwd=tmp_path)
+    assert 'GPE pkg/case / no-llm' in result.stdout and 'GPE pkg/case / llm' in result.stdout
+    assert 'Verification: not_rejected' in result.stdout and 'Verification: rejected' in result.stdout
+    assert 'bounded fixture failure' in result.stdout and 'Held-out:' in result.stdout
+
+
+def test_gpe_poll_reads_only_changed_pinned_metadata_not_unrelated_campaign_ticks(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'benchmarks/scripts'))
+    root, attempt_root, _ = gpe_campaign_fixture(tmp_path)
+    source = attempt_root / 'llm/result.json'
+    monitor = import_module('experiment_monitor').Monitor(root, ())
+    first = monitor.wait_snapshot().rows[0].gpe['named_arms']
+    assert first['llm']['candidate_role'] == 'selected'
+    state = json.loads((root / 'state.json').read_text())
+    state['updated'] = 2
+    state['subjects']['pkg/case']['gpe-llm']['status'] = 'failed'
+    save_gpe_json(root / 'state.json', state)
+    second = monitor.wait_snapshot().rows[0].gpe['named_arms']
+    assert second['no-llm']['saved_metadata'] is first['no-llm']['saved_metadata']
+    source.write_text('{}')
+    changed = monitor.wait_snapshot().rows[0].gpe['named_arms']
+    assert changed['llm']['verified'] is False and 'checksum mismatch' in changed['llm']['collection_error']
+    assert changed['no-llm']['saved_metadata'] is first['no-llm']['saved_metadata']
+    assert changed['no-llm']['source_stage'] == 'gpe-no-llm'
+    assert changed['no-llm']['scheduler_status'] == 'ok'
+    assert changed['llm']['source_stage'] == 'gpe-llm'
+    assert changed['llm']['scheduler_status'] == 'failed'
+
+
+def test_gpe_campaign_snapshot_checksum_pins_history_across_named_resume(tmp_path, dashboard):
+    root, attempt_root, receipt = gpe_campaign_fixture(tmp_path)
+    snapshot_root = root / 'receipts'
+    snapshot = deepcopy(receipt)
+    for arm in snapshot['arms'].values():
+        for key in ('result', 'publication'):
+            arm[key]['path'] = os.path.relpath(attempt_root / arm[key]['path'], snapshot_root)
+    pin = save_gpe_json(snapshot_root / 'pkg_case.json', snapshot)
+    state = json.loads((root / 'state.json').read_text())
+    for cell in state['subjects']['pkg/case'].values():
+        cell.update(attempt_receipt='receipts/pkg_case.json', attempt_receipt_sha256=pin['sha256'])
+    save_gpe_json(root / 'state.json', state)
+    with dashboard(root) as get:
+        original = embedded_gpe_rows(get('/patches', root.name, subject='pkg/case')[0], get)
+        receipt['arms'] = {'llm': {'status': 'error', 'reason': 'later resume failed'}}
+        save_gpe_json(attempt_root / 'attempt.json', receipt)
+        retained = embedded_gpe_rows(get('/patches', root.name, subject='pkg/case')[0], get)
+        assert [(row['arm'], row['candidate_id']) for row in retained] == [
+            (row['arm'], row['candidate_id']) for row in original]
+        snapshot['arms']['llm']['status'] = 'error'
+        save_gpe_json(snapshot_root / 'pkg_case.json', snapshot)
+        mismatch, _ = get('/patches', root.name, subject='pkg/case')
+        assert 'pinned metadata checksum mismatch' in mismatch and 'data-field="Candidate">' not in mismatch
+
+
+def test_explicit_closed_receipt_uses_its_pinned_final_summary_only(tmp_path, dashboard):
+    _, attempt_root, receipt = gpe_campaign_fixture(tmp_path, verify=True)
+    summary_path = attempt_root / 'verification/verify-1/summary.json'
+    receipt['verification_summary'] = {'path': 'verification/verify-1/summary.json',
+                                       'sha256': hashlib.sha256(summary_path.read_bytes()).hexdigest()}
+    # A stale incidental arm locator must not replace the named summary's FINAL.
+    receipt['arms']['llm']['verification'] = {'path': 'unrelated/gpe-final.json', 'sha256': '0' * 64}
+    save_gpe_json(attempt_root / 'attempt.json', receipt)
+    with dashboard(attempt_root) as get:
+        rows = embedded_gpe_rows(get('/patches', attempt_root.name, subject=attempt_root.name)[0], get)
+        finals = {row['arm']: row for row in rows if row['evidence_stage'] == 'final'}
+        assert finals['llm']['verification_status'] == 'rejected' and finals['no-llm']['verified'] is True
+        summary_path.write_text('{}')
+        broken = embedded_gpe_rows(get('/patches', attempt_root.name, subject=attempt_root.name)[0], get)
+        assert all(row['verified'] is False for row in broken if row['evidence_stage'] == 'final')
+        assert all('checksum mismatch' in row['collection_error'] for row in broken if row['evidence_stage'] == 'final')
+
+
+def test_historical_gpe_rowless_summary_keeps_saved_arm_verdicts_without_following_mutable_outputs(tmp_path, dashboard):
+    root = tmp_path / 'historical'
+    saved = {'format': 'gpe-verification-summary-v1', 'mode': 'independent', 'arms': {
+        'no-llm': {'verdict': 'not_rejected', 'output': '/unavailable/old/no-llm'},
+        'llm': {'verdict': 'rejected', 'output': '/unavailable/old/llm'}}}
+    save_gpe_json(root / 'summary.json', saved)
+    with dashboard(root) as get:
+        page, _ = get('/patches', root.name, subject=root.name)
+        rows = embedded_gpe_rows(page, get)
+        assert {row['arm']: row['recorded_verdict'] for row in rows} == {
+            'no-llm': 'not_rejected', 'llm': 'rejected'}
+        assert all(row['identity_status'] == 'historical-unpinned' and row['verified'] is False for row in rows)
+        assert all(row['saved_metadata'] == saved['arms'][row['arm']] for row in rows)
+        assert 'Saved case rows unavailable' in page and 'Historical recorded verdict' in page
+
+
+@pytest.mark.parametrize('failure', ['missing', 'running', 'running-unplanned', 'malformed', 'checksum', 'wrong-arms'])
+@pytest.mark.parametrize('names', [('no-llm',), ('no-llm', 'llm')])
+def test_gpe_unavailable_final_preserves_same_attempt_synthesis(tmp_path, dashboard, failure, names):
+    root, attempt_root, receipt = gpe_campaign_fixture(tmp_path, statuses=dict.fromkeys(names, 'evaluated'), verify=True)
+    summary = attempt_root / 'verification/verify-1/summary.json'
+    state = json.loads((root / 'state.json').read_text())
+    cell = state['subjects']['pkg/case']['gpe-verify']
+    running = failure.startswith('running')
+    if len(names) > 1 or failure == 'running-unplanned':
+        cell['attempt_receipt'] = os.path.relpath(attempt_root / 'attempt.json', root)
+    if failure in ('missing', 'running', 'running-unplanned'):
+        summary.unlink()
+        if failure == 'running-unplanned':
+            del cell['verification_summary']
+    elif failure == 'malformed':
+        summary.write_text('{')
+    elif failure == 'checksum':
+        cell['verification_summary_sha256'] = '0' * 64
+    else:
+        saved = json.loads(summary.read_text())
+        saved['arms'] = {'llm' if names == ('no-llm',) else 'no-llm': next(iter(saved['arms'].values()))}
+        save_gpe_json(summary, saved)
+    cell['status'] = 'running' if running else 'failed'
+    if running:
+        state.update(status='running', pid=os.getpid())
+    save_gpe_json(root / 'state.json', state)
+    with dashboard(root) as get:
+        page, _ = get('/patches', root.name, subject='pkg/case')
+        rows = get.export(page)
+        assert {row['arm'] for row in rows} == set(names)
+        synthesis = [row for row in rows if row['evidence_stage'] == 'synthesis']
+        assert len(synthesis) == len(names)
+        assert all(row['candidate_role'] == 'selected' and row['candidate_id'] == 'candidate-1' for row in synthesis)
+        finals = [row for row in rows if row['evidence_stage'] == 'final']
+        assert len(finals) == len(names) and all(not row['verified'] for row in finals)
+        assert all(bool(row['collection_error']) == (not running) for row in finals)
+        cases, _ = get('/patches', root.name, subject='pkg/case', cases='no-llm', evidence='synthesis')
+        assert 'system:0' in cases
+        if running:
+            assert 'every 2s' in page
+        text = import_module('experiment_monitor')._text(import_module('experiment_monitor').Monitor(root, ()).wait_snapshot())
+        assert 'Candidate: candidate-1' in text and '/ synthesis:' in text and '/ final:' in text
+
+
+def test_gpe_all_skipped_detail_is_not_a_legacy_comparison(tmp_path, dashboard):
+    root = campaign(tmp_path, 'skipped', 1, {'pkg/case': {
+        'gpe-no-llm': {'status': 'skipped'}, 'gpe-verify': {'status': 'skipped'}}}, workflow='gpe')
+    with dashboard(root) as get:
+        page, _ = get('/patches', root.name, subject='pkg/case')
+        assert 'GPE · skipped' in page and 'No matched comparison' in page
+        assert 'Independent runs may cover' not in page
+        assert all(not row.get('verified') for row in get.export(page))
+
+
+def test_gpe_htmx_exports_pin_full_rows_without_polling_case_payloads(tmp_path, dashboard):
+    root = tmp_path / 'saved-many'
+    publication = saved_gpe_publication()
+    original = publication['report']['rows'][0]
+    publication['report']['rows'] = [{**original, 'id': f'system:{number:03}',
+                                    'reason': 'case-only-payload-' + 'x' * 200} for number in range(103)]
+    publication['summary']['total'] = 103
+    for key in ('total', 'known_outcomes', 'comparable'):
+        publication['summary']['domains']['system'][key] = 103
+    source = root / 'candidate.json'
+    save_gpe_json(source, publication)
+    with dashboard(root) as get:
+        initial, _ = get('/patches', root.name)
+        assert '"allowScriptTags":false' in initial
+        old_rows = get.export(initial)
+        for params in ({}, {'filter': 'gpe_candidate'}, {'q': 'saved'}):
+            fragment, _ = get('/patches', root.name, _htmx=True, **params)
+            assert '<script' not in fragment and 'case-only-payload' not in fragment
+            assert 'saved_metadata' not in fragment and 'gpe_case_rows' not in fragment
+            assert get.export(fragment) == old_rows
+        cases, _ = get('/patches', root.name, _htmx=True, subject=root.name, cases='gpe', outcome='normal')
+        assert '<script' not in cases
+        full = get.export(cases)
+        assert len(full) == 103 and full[-1]['id'] == 'system:102'
+        assert len(re.findall(r'<tr><td>system:', cases)) == 50
+        tsv = get.export(initial, as_json=False)
+        assert 'saved_metadata' in tsv and 'case-only-payload' in tsv
+        publication['status'] = 'invalid-later-publication'
+        save_gpe_json(source, publication)
+        changed, _ = get('/patches', root.name, _htmx=True)
+        assert get.export(initial) == old_rows
+        assert get.export(changed) != old_rows
+        assert get.export(cases) == full
+
+
+def test_gpe_sibling_stage_error_remains_visible_with_correct_arm_logs(tmp_path, dashboard):
+    root, _, _ = gpe_campaign_fixture(tmp_path)
+    state = json.loads((root / 'state.json').read_text())
+    state['subjects']['pkg/case']['gpe-llm'].update(
+        status='failed', attempt_receipt='receipts/missing-llm.json')
+    save_gpe_json(root / 'state.json', state)
+    with dashboard(root) as get:
+        overview, _ = get('/patches', root.name)
+        assert 'missing-llm.json' in overview
+        page, _ = get('/patches', root.name, subject='pkg/case')
+        assert 'GPE NO-LLM' in page and 'GPE LLM' in page
+        assert 'stage=gpe-no-llm' in page and 'stage=gpe-llm' in page
+        rows = get.export(page)
+        arms = {row['arm']: row for row in rows}
+        assert arms['no-llm']['candidate_role'] == 'selected'
+        assert 'missing-llm.json' in arms['llm']['collection_error']
+        assert not arms['llm']['verified']
+
+
+def test_gpe_verify_revalidates_withdrawn_live_synthesis_beside_immutable_final(tmp_path, dashboard):
+    root, attempt_root, receipt = gpe_campaign_fixture(tmp_path, verify=True)
+    withdrawn = save_gpe_json(attempt_root / 'no-llm/withdrawn.json', saved_gpe_subject('no_candidate'))
+    withdrawn['path'] = 'no-llm/withdrawn.json'
+    receipt['arms']['no-llm'] = {'status': 'no_candidate', 'result': withdrawn}
+    save_gpe_json(attempt_root / 'attempt.json', receipt)
+    with dashboard(root) as get:
+        page, _ = get('/patches', root.name, subject='pkg/case')
+        finals = {row['arm']: row for row in get.export(page) if row['evidence_stage'] == 'final'}
+        assert not finals['no-llm']['verified']
+        assert finals['no-llm']['candidate_id'] is None
+        assert 'withdrawn' in finals['no-llm']['collection_error']
+        assert finals['llm']['verified'] and finals['llm']['verification_status'] == 'rejected'
+
+
+def test_gpe_case_details_are_enriched_only_after_inspection(tmp_path, dashboard):
+    root, _, _ = gpe_campaign_fixture(tmp_path)
+    with dashboard(root) as get:
+        overview, _ = get('/patches', root.name)
+        rows = get.export(overview)
+        assert all(row['gpe_case_details_available'] for row in rows)
+        assert all(row.get('gpe_case_details') is None for row in rows)
+        assert all(row['gpe_case_rows'][0].get('original') is None for row in rows)
+        detail, _ = get('/patches', root.name, subject='pkg/case')
+        assert 'Inspect cases' in detail
+        cases, _ = get('/patches', root.name, subject='pkg/case', cases='llm')
+        inspected, = get.export(cases)
+        assert inspected['original'] == {'classification': 'normal'}
+        assert inspected['neutral'] == {'alignment': 'normal', 'outcome': 'normal'}
+        after, _ = get('/patches', root.name)
+        assert all(row.get('gpe_case_details') is None for row in get.export(after))
+
+
+def test_gpe_concurrent_snapshots_never_read_projection_metadata_in_callers(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    root, attempt_root, _ = gpe_campaign_fixture(tmp_path)
+    monitor = import_module('experiment_monitor').Monitor(root, ())
+    original = Path.read_bytes
+
+    def only_worker(path):
+        assert not path.is_relative_to(attempt_root), 'snapshot performed synchronous projection I/O'
+        return original(path)
+
+    monkeypatch.setattr(Path, 'read_bytes', only_worker)
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        frames = list(executor.map(lambda _: monitor.snapshot(), range(16)))
+    assert any(frame.rows[0].gpe['loading'] for frame in frames)
+    ready = monitor.wait_snapshot()
+    assert set(ready.rows[0].gpe['named_arms']) == {'no-llm', 'llm'}
+    assert not ready.rows[0].gpe['loading']
+    assert len(monitor.cache._summaries) <= monitor.cache._SUMMARY_LIMIT
+    assert len(monitor.cache._details) <= monitor.cache._DETAIL_LIMIT
+
+
+def test_gpe_cli_snapshot_finishes_with_more_rows_than_summary_cache(tmp_path):
+    root, _, _ = gpe_campaign_fixture(tmp_path)
+    state = json.loads((root / 'state.json').read_text())
+    jobs = state['subjects']['pkg/case']
+    names = [f'fixture/{number}' for number in range(7)]
+    state['subjects'] = {name: deepcopy(jobs) for name in names}
+    manifest = json.loads((root / 'manifest.json').read_text())
+    manifest['subjects'] = names
+    save_gpe_json(root / 'manifest.json', manifest)
+    save_gpe_json(root / 'state.json', state)
+    monitor = import_module('experiment_monitor').Monitor(root, ())
+    monitor.cache._SUMMARY_LIMIT = 2
+    frame = monitor.wait_snapshot()
+    assert [row.subject for row in frame.rows] == names
+    assert all(set(row.gpe['named_arms']) == {'no-llm', 'llm'} for row in frame.rows)
+    assert all(arm['candidate_role'] == 'selected' for row in frame.rows
+               for arm in row.gpe['named_arms'].values())
+    assert len(monitor.cache._summaries) <= 2
+
+
+def test_gpe_watch_pty_keeps_outcomes_above_failure_and_running_phase(tmp_path):
+    import fcntl
+    import pty
+    import struct
+    import termios
+
+    output = tmp_path / 'screen.json'
+    source = Path(__file__).resolve().parents[1] / 'benchmarks/scripts'
+    script = r'''
+import curses, json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from experiment_monitor import _Cell, _Row, _Snapshot
+from experiment_watch import _View, _draw
+
+def surface(screen):
+    row = _Row('fixture', [_Cell('failed', None, None, None, None),
+        _Cell('running', 'LLM', 1, None, None)], ['gpe-no-llm: fixture failed'], True,
+        None, None, {'named_arms': {'no-llm': {'synthesis_status': 'evaluated'},
+                                  'llm': {'synthesis_status': 'partial'}}})
+    frame = _Snapshot(Path('/tmp/logs/experiment-taosc-llm/fixture'),
+        ('gpe-no-llm', 'gpe-llm'), [row], 'RUNNING', '0:00:01', False, 0, 1, 0)
+    view = _View()
+    view.update(frame)
+    _draw(screen, frame, view, {})
+    height, _ = screen.getmaxyx()
+    Path(sys.argv[2]).write_text(json.dumps([screen.instr(height-3, 0).decode().strip(),
+                                           screen.instr(height-2, 0).decode().strip()]))
+curses.wrapper(surface)
+'''
+    master, slave = pty.openpty()
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 140, 0, 0))
+        completed = subprocess.run([sys.executable, '-c', script, str(source), str(output)],
+                                   stdin=slave, stdout=slave, stderr=slave,
+                                   env={**os.environ, 'TERM': 'xterm'}, timeout=3)
+        assert completed.returncode == 0
+    finally:
+        os.close(slave)
+        os.close(master)
+    outcomes, diagnostics = json.loads(output.read_text())
+    assert outcomes.startswith('GPE ') and 'no-llm: saved evaluated' in outcomes
+    assert 'llm: saved partial' in outcomes
+    assert 'fixture failed' in diagnostics and 'LLM' in diagnostics

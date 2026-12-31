@@ -27,6 +27,11 @@ git submodule update --init --recursive
 uv sync --locked
 ```
 
+The local checkout includes `binradar.gpe_collection`, the shared saved-GPE
+collector used by the matching `utils/taosc-llm` checkout. Keep both Python
+checkouts synchronized when running from source; package versions remain
+unbumped until stabilization.
+
 When upgrading, rebuild the tracer and rerun setup for cached workdirs, including
 patch-zero generation. The runtime table is now `brpatches.sbsv` (v3); old JSON
 manifests and evidence bound to them cannot be renamed or reused as v3. Keep old
@@ -223,9 +228,11 @@ To inspect **already saved GPE metadata**, pass the directory containing `result
 (or standalone publication `candidate.json`) as the existing `RUN` argument to
 `experiment-status`, `experiment-watch` or `experiment-web`. These explicit saved
 views show coordinator status, candidate/checkpoint, scope and coverage separately
-from Single/ERM results. They are always **unverified / not_run / not FINAL**;
-saved metadata never changes a campaign's scheduler status. No stages, execution,
-verification or default cutover are enabled. See [saved-result collection](docs/coordinator.md#read-saved-results-without-execution).
+from Single/ERM results. Synthesis stays **unverified / not_run / not FINAL**;
+independent FINAL records are displayed separately and never inferred from a
+candidate. Saved metadata never changes a campaign's scheduler status. Viewing
+results starts no stages, execution or verification and does not change defaults.
+See [saved-result collection](docs/coordinator.md#read-saved-results-paired-execution-and-independent-verification).
 
 For smaller batches, existing artifacts or a shared live corpus, use the stages
 separately instead. Start at the first unfinished stage; do not replace a concrete

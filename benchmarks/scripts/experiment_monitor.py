@@ -201,7 +201,8 @@ class _Snapshot(NamedTuple):
 
     @property
     def pending(self) -> int:
-        return sum(row.gpe is None for row in self.rows) - self.completed - self.failed - self.cancelled
+        return sum(row.gpe is None or any(cell.status != 'absent' for cell in row.cells)
+                   for row in self.rows) - self.completed - self.failed - self.cancelled
 
 
 def _snapshot(campaign: Path, manifest: dict[str, Any], state: dict[str, Any],
@@ -330,6 +331,18 @@ def _gpe_fields(saved: dict[str, Any]) -> dict[str, Any]:
     return {
         'Saved file': saved.get('saved_file'), 'Saved status': saved.get('synthesis_status'),
         'Workflow': saved.get('workflow'),
+        'Campaign': saved.get('campaign_id'), 'Attempt': saved.get('attempt_id'),
+        'Source attempt': saved.get('source_attempt_id'), 'Arm': saved.get('arm'),
+        'Verification attempt': saved.get('verification_attempt_id'),
+        'Verification identity': saved.get('verification_id'), 'Corpus identity': saved.get('corpus_identity'),
+        'Held-out identity': saved.get('held_out_identity'),
+        'Identity status': saved.get('identity_status'), 'Historical recorded verdict': saved.get('recorded_verdict'),
+        'Evidence stage': saved.get('evidence_stage'), 'Pairing basis': saved.get('pairing_basis'),
+        'Pairing error': saved.get('pairing_error'), 'Execution policy': saved.get('execution_policy'),
+        'Schedule': saved.get('schedule'), 'Deadlines': saved.get('deadlines'),
+        'Fallback': saved.get('fallback') or saved.get('observation_plan'),
+        'Slot wait seconds': saved.get('llm_slot_wait_seconds'), 'Resource usage': saved.get('resource_usage'),
+        'Named arms': list(saved.get('named_arms', {})) or None,
         'Publication': saved.get('publication_status'), 'Candidate role': saved.get('candidate_role'),
         'Candidate': saved.get('candidate_id'), 'Statement': saved.get('candidate_statement'),
         'Origin': saved.get('candidate_origin'), 'Origins': saved.get('candidate_origins'),
@@ -349,7 +362,7 @@ def _gpe_fields(saved: dict[str, Any]) -> dict[str, Any]:
         'Checkpoint summary': saved.get('gpe_checkpoint_summary'),
         'Concrete engine': saved.get('concrete_engine'), 'Concrete status': saved.get('concrete_status'),
         'Concrete counts': saved.get('concrete_counts'), 'Mutation counts': saved.get('mutation_counts'),
-        'Held-out': saved.get('held_out'),
+        'Held-out': {key: value for key, value in (saved.get('held_out') or {}).items() if key != 'cases'} or None,
         'Budget': saved.get('budget'),
         'Cleanup gaps': saved.get('cleanup_gaps'), 'Elapsed seconds': saved.get('elapsed_seconds'),
         'Stop reason': saved.get('termination'), 'Run error': saved.get('run_error'),
@@ -380,15 +393,18 @@ def _columns(stages: tuple[str, ...], width: int) -> tuple[list[str], int, int]:
 
 def _text(frame: _Snapshot, width: int = 0) -> str:
     rows = frame.rows
-    total = sum(row.gpe is None for row in rows)
+    total = sum(row.gpe is None or any(cell.status != 'absent' for cell in row.cells) for row in rows)
     if not frame.stages and rows and all(row.gpe is not None for row in rows):
+        final = all(row.gpe.get('format') == 'gpe-verification-v1' for row in rows)
         lines = [f'Saved directory: {frame.campaign}',
-                 'Saved GPE synthesis · unverified · not_run · not FINAL',
+                 'Saved GPE independent FINAL verification' if final else
+                 'Saved GPE synthesis · unverified · not_run · not FINAL; independent FINAL separate',
                  'Diagnostic metadata only; no scheduler lifecycle or success inferred.']
         for row in rows:
             lines.append(f'GPE: {row.subject}')
             lines.extend(f'  {key}: {_saved_value(value)}' for key, value in _gpe_fields(row.gpe).items()
                          if value is not None)
+            lines.extend(_gpe_lines(row))
         return '\n'.join(lines)
     lines = [
         f"Campaign: {frame.campaign}",
@@ -437,19 +453,31 @@ def _text(frame: _Snapshot, width: int = 0) -> str:
     if frame.failed:
         lines.append("Failures:")
         lines.extend(f"  {r.subject} | {failure}" for r in rows for failure in r.failures)
+    for row in rows:
+        lines.extend(_gpe_lines(row))
     return "\n".join(lines)
 
 
-class Monitor:
-    """Read one pinned campaign, caching only immutable manifest and completed plans."""
+def _gpe_lines(row):
+    for name, arm in (row.gpe or {}).get('named_arms', {}).items():
+        for evidence in arm.get('evidence_rows', [arm]):
+            yield f'GPE {row.subject} / {name} / {evidence.get("evidence_stage", "saved")}:'
+            yield from (f'  {key}: {_saved_value(value)}' for key, value in _gpe_fields(evidence).items()
+                        if value is not None)
+    if row.gpe and row.gpe.get('collection_error'):
+        yield f'GPE {row.subject}: {row.gpe["collection_error"]}'
 
-    def __init__(self, campaign: Path, stages: tuple[str, ...]):
+
+class Monitor:
+    """Read one pinned campaign; saved evidence is projected by a bounded worker cache."""
+
+    def __init__(self, campaign: Path, stages: tuple[str, ...], *, relocation=None, cache=None):
         self.campaign = campaign
+        self.relocation = relocation
         self.saved_file = None
-        self._saved_cache: tuple[tuple[int, int] | None, dict[str, Any]] | None = None
         if not (campaign / 'manifest.json').exists():
             self.saved_file = next(
-                (name for name in ('gpe-final.json', 'paired-result.json', 'result.json', 'candidate.json')
+                (name for name in ('attempt.json', 'summary.json', 'gpe-final.json', 'paired-result.json', 'result.json', 'candidate.json')
                  if (campaign / name).exists()),
                 None,
             )
@@ -460,38 +488,124 @@ class Monitor:
             self.manifest = _read_json(campaign / "manifest.json")
             self.stages = tuple(self.manifest.get("stages") or stages)
         self.fallbacks: dict[str, str | None] = {}
+        if cache is None:
+            from functools import partial
+            from experiment_patch_cache import PatchCache
+            from experiment_patch_data import read_stage
+            cache = PatchCache(partial(read_stage, relocation=relocation))
+            self._owns_cache = True
+        else:
+            self._owns_cache = False
+        self.cache = cache
+
+    @staticmethod
+    def _stage_version(stage, jobs):
+        fields = ('status', 'attempt_id', 'attempt_receipt', 'attempt_receipt_sha256',
+                  'verification_summary', 'verification_summary_sha256')
+        selected = [(stage, jobs.get(stage, {}))]
+        if stage == 'gpe-verify' and not selected[0][1].get('attempt_receipt'):
+            attempt = selected[0][1].get('attempt_id')
+            selected.extend((name, job) for name, job in jobs.items()
+                            if name != stage and name.startswith('gpe-') and attempt
+                            and job.get('attempt_id') == attempt and job.get('attempt_receipt'))
+        return tuple((name, tuple(job.get(field) for field in fields)) for name, job in selected)
+
+    def _saved_stage(self, subject, stage, jobs, detail=''):
+        return self.cache.lookup((self.campaign, subject, stage, detail),
+                                 priority=bool(detail), version=self._stage_version(stage, jobs))
+
+    def _saved_detail(self, subject, stage, detail):
+        if self.saved_file:
+            return self.cache.lookup((self.campaign, self.saved_file, 'saved-gpe', detail), priority=True)
+        jobs = _read_json(self.campaign / 'state.json').get('subjects', {}).get(subject, {})
+        return self._saved_stage(subject, stage, jobs, detail)
+
+    def close(self):
+        if self._owns_cache:
+            self.cache.close()
+
+    def wait_snapshot(self, subjects=None):
+        """Await one output frame, not a permanently resident campaign cache."""
+        frame = self.snapshot(subjects)
+        pending = [row.subject for row in frame.rows if (row.gpe or {}).get('loading')]
+        resolved = {}
+        while pending:
+            self.cache.wait_for_change(0.1)
+            update = self.snapshot(pending)
+            pending = []
+            for row in update.rows:
+                if (row.gpe or {}).get('loading'):
+                    pending.append(row.subject)
+                else:
+                    resolved[row.subject] = row.gpe
+        return frame._replace(rows=[row._replace(gpe=resolved[row.subject]) if row.subject in resolved else row
+                                    for row in frame.rows])
 
     def snapshot(self, subjects: list[str] | None = None) -> _Snapshot:
         if self.saved_file:
-            target = self.campaign / self.saved_file
-            try:
-                st = target.stat()
-                version: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
-            except OSError:
-                version = None
-            if self._saved_cache is not None and version is not None and self._saved_cache[0] == version:
-                saved = self._saved_cache[1]
-            else:
-                from experiment_patch_data import read_saved_gpe
-                saved = read_saved_gpe(self.campaign, self.saved_file)
-                self._saved_cache = (version, saved)
+            saved = self.cache.lookup((self.campaign, self.saved_file, 'saved-gpe', ''))
+            if saved is None:
+                saved = {'mode': 'gpe', 'loading': True, 'synthesis_status': 'loading'}
+            elif 'error' in saved:
+                saved = {'mode': 'gpe', 'collection_error': saved['error'], 'verified': False}
             row = _Row(self.campaign.name, [], [], False, None, None, saved)
             # A saved coordinator status is not a scheduler job or campaign exit.
             return _Snapshot(self.campaign, (), [row], 'SAVED GPE', 'unknown', True, 0, 0, 0)
         state = _read_json(self.campaign / "state.json")
         manifest = self.manifest if subjects is None else {**self.manifest, 'subjects': subjects}
-        return _snapshot(self.campaign, manifest, state, self.stages, self.fallbacks)
+        frame = _snapshot(self.campaign, manifest, state, self.stages, self.fallbacks)
+        if not any(stage.startswith('gpe-') for stage in self.stages):
+            return frame
+        rows = []
+        for row in frame.rows:
+            jobs = state.get('subjects', {}).get(row.subject, {})
+            selected = [(stage, cell) for stage, cell in zip(self.stages, row.cells)
+                        if stage.startswith('gpe-') and (cell.status in ('ok', 'failed', 'cancelled')
+                            or cell.status == 'running' and (jobs.get(stage, {}).get('attempt_receipt')
+                                                            or jobs.get(stage, {}).get('verification_summary')))]
+            pinned = [(stage, jobs.get(stage, {})) for stage, _ in selected if jobs.get(stage, {}).get('attempt_id')]
+            if len({job['attempt_id'] for _, job in pinned}) > 1:
+                focus = max(pinned, key=lambda item: (item[1].get('started') or 0, self.stages.index(item[0])))[1]['attempt_id']
+                selected = [(stage, cell) for stage, cell in selected if jobs.get(stage, {}).get('attempt_id') == focus]
+            if any(stage == 'gpe-verify' for stage, _ in selected):
+                selected = [(stage, cell) for stage, cell in selected if stage == 'gpe-verify']
+            arms = {}
+            errors = []
+            loading = False
+            for stage, cell in selected:
+                data = self._saved_stage(row.subject, stage, jobs)
+                if data is None:
+                    loading = True
+                elif 'error' in data:
+                    error = f'{stage}: {data["error"]}'
+                    errors.append(error)
+                    names = ('no-llm',) if stage == 'gpe-no-llm' else ('llm',) if stage == 'gpe-llm' else ('gpe',)
+                    arms.update({name: {'mode': 'gpe', 'collection_error': error,
+                        'source_stage': stage, 'scheduler_status': cell.status,
+                        'verified': False, 'coverage': 'unavailable'} for name in names})
+                else:
+                    arms.update({name: {**arm, 'source_stage': stage, 'scheduler_status': cell.status}
+                                 for name, arm in data.get('arms', {}).items()})
+            statuses = [cell.status for stage, cell in zip(self.stages, row.cells) if stage.startswith('gpe-')]
+            status = next((value for value in _STATUS_ORDER if value in statuses), 'missing')
+            rows.append(row._replace(gpe={'mode': 'gpe', 'named_arms': arms,
+                'synthesis_status': status, 'scheduler_status': status,
+                'collection_error': '; '.join(errors) or None, 'loading': loading,
+                'matched': bool(arms) and all(arm.get('matched') for arm in arms.values())}))
+        return frame._replace(rows=rows)
 
 
 def display(run: str, stages: tuple[str, ...], *, watch: bool = False) -> int:
     """Print once or follow one resolved campaign, never a moving latest link."""
+    monitor = None
     try:
-        snapshot = Monitor(_campaign(run), stages).snapshot
+        monitor = Monitor(_campaign(run), stages)
+        snapshot = monitor.wait_snapshot
 
         tty = sys.stdout.isatty()
         if watch and tty and sys.stdin.isatty() and os.environ.get("TERM") not in (None, "", "dumb"):
             from experiment_watch import interactive
-            return interactive(snapshot)
+            return interactive(monitor.snapshot)
         while True:
             frame = snapshot()
             print(_text(frame, shutil.get_terminal_size().columns if tty else 0), flush=True)
@@ -504,6 +618,9 @@ def display(run: str, stages: tuple[str, ...], *, watch: bool = False) -> int:
     except _MonitorError as exc:
         print(f"experiment: {exc}", file=sys.stderr)
         return 1
+    finally:
+        if monitor is not None:
+            monitor.close()
 
 
 def _log_paths(campaign: Path, subject: str, stage: str) -> tuple[Path, Path]:
@@ -513,6 +630,7 @@ def _log_paths(campaign: Path, subject: str, stage: str) -> tuple[Path, Path]:
 
 def log(subject: str, stage: str, run: str, stages: tuple[str, ...]) -> int:
     """Follow both stdout and stderr logs for a subject without moving latest links."""
+    monitor = None
     try:
         campaign = _campaign(run)
         monitor = Monitor(campaign, stages)
@@ -564,3 +682,6 @@ def log(subject: str, stage: str, run: str, stages: tuple[str, ...]) -> int:
     except _MonitorError as exc:
         print(f"experiment: {exc}", file=sys.stderr)
         return 1
+    finally:
+        if monitor is not None:
+            monitor.close()
