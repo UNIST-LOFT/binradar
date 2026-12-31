@@ -17,6 +17,8 @@ precede publication of the report; check the report's own terminal row.
 | `patch-selection.json` | A fixed trial met the selection policy on observed cases, or an ERM family and action were prepared. |
 | `observation-plan.json` | Which extra inputs may be collected. Not whether a guard works. |
 | Published synthesis result | A candidate bound to evaluated artifacts and evidence. `verified=false` remains meaningful. |
+| GPE `result.json` / `candidate.json` / `paired-result.json` | Saved subject outcome, paired arms, or exact evaluated selection, under its own format. `evaluated` and `published` are not independent verification (`verified=false`); partial/unreconciled checkpoints are not final-pool winners. |
+| GPE `gpe-final.json` / `gpe-final.sbsv` | Independent verification (`gpe-verification-v1`) produced by `binradar-verify-gpe` on the exact authenticated `.brgpatched` artifact and descriptor (concrete QASAN/native + optional held-out + optional fresh/bound resident mutation). Separate from unverified synthesis JSON and legacy `final.sbsv`; `verified=true` records that independent verification produced a `not_rejected` or `rejected` verdict. |
 | Single mutation check | `rejected`, `not_rejected` or `unavailable` for a fixed candidate on the recorded mutation comparisons. Not concrete verification or FINAL. |
 | `final.sbsv` | Reduction of the configured verification evidence, including coverage, per-patch results and failures. |
 

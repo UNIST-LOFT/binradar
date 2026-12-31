@@ -21,6 +21,7 @@ binradar-test = "binradar.binradar_test:main"
 osprey-evaluation = "binradar.osprey_evaluation:main"
 binradar-plan-observations = "binradar.plan_observations:main"
 binradar-select-patch = "binradar.patch_selection:main"
+binradar-verify-gpe = "binradar.gpe_verification:main"
 
 [build-system]
 requires = ["setuptools>=68"]
