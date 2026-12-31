@@ -70,9 +70,12 @@ class GPEReplayClient:
                     rows.append(row)
             return rows
 
-    def status(self, *, ready_only: bool = False) -> dict:
-        """Return full status, or omit the growing ID list until READY."""
+    def status(self, *, ready_only: bool = False, compact: bool = False) -> dict:
+        """Refresh status; compact polls leave admitted IDs in inventory()."""
         status = self._status(ready_only=ready_only)
+        if compact:
+            status.pop('mutation_ids', None)
+            return status
         if 'after_revision' in status:
             status.pop('after_revision')
             status.pop('inventory_sha256')

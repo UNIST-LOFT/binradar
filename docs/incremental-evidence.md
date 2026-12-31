@@ -109,8 +109,16 @@ completed import checks the live READY identity and inventory and the committed
 file version, without rereading unchanged frames or all previous pool cases.
 An interrupted join does not count as a completed import. The Python importer
 also accepts an absolute monotonic `deadline`; expiry retains earlier committed
-batches without a completed-import receipt. The subject coordinator advances a
-bounded iterator between other work: at most 128 frames/cases per tick, with an
+batches without a completed-import receipt.
+
+The subject coordinator additionally joins authenticated live resident prefixes,
+without waiting for READY or the closure-only `gpe-run.json`. Its durable cursor
+binds the resident/execution/model, native baseline, log identity and committed
+byte offset. Cursor and case updates commit together. A later prefix reads only
+new frames through its last retained ID; sparse attempt numbers and unretained
+attempts do not become extra obligations. Closing metadata, when present, must
+agree with the same identity. The standalone command above keeps its closed-run
+contract. The coordinator advances at most 128 frames/cases per tick, with an
 elapsed budget checked between cases and no open SQLite transaction while idle.
 It accounts for the remaining retained inventory in its closing scope. Only retained IDs
 become FUNCTION obligations. `discarded_unretained` counts committed attempts

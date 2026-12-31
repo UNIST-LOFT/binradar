@@ -99,6 +99,36 @@ def test_compact_poll_only_includes_inventory_at_ready(service):
     assert client.inventory().mutation_ids == tuple(status['mutation_ids'])
 
 
+def test_compact_live_status_refreshes_prefix_without_materializing_ids(service, monkeypatch):
+    server, generation = service
+    server._tracer = object()
+    server._mutation_ids = [2, 5]
+    server.update_generation(state='generating', generation_stop=None, remaining_plans=4)
+    client = GPEReplayClient(Path(server.path), generation)
+    received = []
+    request = client._request
+
+    def observed(payload):
+        rows = request(payload)
+        received.append((payload.get('after_revision'), list(rows[0].get('mutation_ids', []))))
+        return rows
+
+    monkeypatch.setattr(client, '_request', observed)
+    assert 'mutation_ids' not in client.status(compact=True)
+    first = client.inventory()
+    assert first.mutation_ids == (2, 5)
+    server._mutation_ids.append(9)
+    assert client.status(compact=True)['inventory_revision'] == 3
+    grown = client.inventory()
+    assert grown.mutation_ids == (2, 5, 9) and first.mutation_ids == (2, 5)
+    assert 'mutation_ids' not in client.status(compact=True)
+    assert client.inventory() is grown
+    server.update_generation(state='ready', generation_stop='exhausted', remaining_plans=0)
+    assert client.status(compact=True)['state'] == 'ready'
+    assert client.inventory() is grown and client.inventory_closed
+    assert received == [(None, [2, 5]), (2, [9]), (3, []), (3, [])]
+
+
 def test_ready_poll_after_replay_defers_delta_until_closure(service, monkeypatch):
     server, generation = service
     server._tracer = object()

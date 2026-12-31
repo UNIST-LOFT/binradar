@@ -2,7 +2,8 @@
 
 `coordinate` is an opt-in source-checkout workflow. It overlaps the existing
 original-only concrete producer with neutral warming and GPE synthesis. The
-ordinary selector, schema-3 runner, benchmark recipes and FINAL are unchanged.
+ordinary selector and schema-3 runner remain available; campaigns default to
+`staged`. Independent GPE FINAL verification is a separate step below.
 Use matching BinRadar and `utils/taosc-llm` sources and the existing GPE native
 peers. Native children run with the caller's permissions, not in a sandbox.
 
@@ -26,15 +27,33 @@ action or plan needs a fresh generation, not an epoch. `--observation-plan FILE`
 uses an explicit plan instead of running discovery. Planning and build failures
 remain infrastructure failures; no failed analysis is replaced by an empty plan.
 
+For a fresh generation, the frozen init `weakness` selects only the relevant
+provider: `CWE-805` enables PLT heap bounds, `CWE-416` enables PLT lifetime
+tracking, and `CWE-823` enables mapping permissions. Other/missing weaknesses
+add no providers. `--weakness` overrides this selection as well as the search
+hint. A staged init `stack-size` supplies a decimal byte extent from 0 to
+1,048,576 (missing means 0); later changes to the source snapshot are not imported.
+Existing `--generation` artifacts are never rebuilt or enlarged by these hints.
+Provider scopes and native-engine limits remain those of [GPE](gpe.md#provider-choices-and-limits).
+
+Planning starts when eight targets and eight normals are available, at 300 seconds
+of concrete collection, or at collection closure, always requiring the reproduced
+target. The planner's wait ceiling is the remaining collection budget, **not**
+its 300-second start trigger. This permits a target arriving after 300 seconds
+to start planning immediately; shortening the wait ceiling to 300 would instead
+stop admission. The analyzer has its separate bounded planning budget.
+
 Concrete, resident generation and search have independent process owners,
 outputs, logs and scratch directories under `runs/<run-id>/`. The GPE resident
 uses the matching `binradar.gpe_replay` path, not a legacy BRCH artifact. The
 coordinator does not launch a second copy of the concrete producer's inner
 schedule. Four bounded warm workers are the default. An independent persistent
 search worker retains its artifact, archive and private evaluation cache across
-epochs. Although the [resident](replay.md) supports live replay, the coordinator
-polls progress without transferring growing ID lists. It still imports FUNCTION
-evidence only from the full inventory returned at READY.
+epochs. The coordinator imports committed FUNCTION prefixes while the
+[resident](replay.md) is still generating. Status requests transfer only appended
+retained IDs after the first prefix; unchanged polls neither copy the full
+inventory nor rescan historical frames. Each join pins its acknowledged prefix,
+so later mutations enter a successor epoch rather than an in-flight comparison.
 
 To consume an explicitly existing live producer and frozen generation:
 
@@ -49,10 +68,12 @@ signalled. Admission freezes at the subject cutoff. Instead of `--resident-run`,
 supply `--source` to start a private matching resident, or explicitly select
 `--system-only`. A missing/late resident is a visible FUNCTION gap, not a barrier
 to useful SYSTEM search. A replacement parent cannot inherit old mutation IDs.
-A borrowed inventory must have a matching READY acknowledgement before
-`T_collect`. Its frozen join may drain afterward; a parent still generating at
-cutoff, or a READY reply received afterward, remains an explicit FUNCTION gap.
-The coordinator never polls a later inventory to fill that gap.
+A borrowed inventory must have a matching replayable-prefix acknowledgement
+before `T_collect`; READY is not required. Its frozen join may drain afterward.
+No later inventory or reply received after cutoff can enlarge that scope.
+A missing prefix remains an explicit FUNCTION gap. Owned producers instead
+receive `stop-generation` and can publish their final prefix during the bounded
+drain, without destroying the replay parent.
 
 ## Epochs and search
 
@@ -73,7 +94,7 @@ completion. Counts advance with committed case changes; only resume reconstructs
 their baseline. A seal's counts/time are journaled before the pool handoff, and
 recovery restores that baseline even while the original producer remains live.
 Out-of-order completions enter the next explicit ID inventory, never an in-flight
-report. READY FUNCTION import advances at most 128 frames/cases per tick with an
+report. Live and terminal FUNCTION imports advance at most 128 frames/cases per tick with an
 elapsed budget checked between cases, committing before yielding. Search progress,
 warm completions and stop requests continue between those batches.
 

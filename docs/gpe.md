@@ -58,7 +58,9 @@ declares the `stack(off,n)` byte extent (default 0). The init workdir's
 `stack-size` file is not imported. Observation stack-root probes keep their
 existing `max(N, 4096)` extent, independently of `stack(off,n)`; a root needing
 more than 4 KiB requires an explicit sufficient `--stack-size`. An imported
-observation plan does not automatically enlarge it.
+observation plan does not automatically enlarge it. The [subject coordinator](coordinator.md)
+separately forwards its staged init stack extent and selects providers from the
+weakness; these defaults do not change this direct builder command.
 
 `--registers-only` requests only raw GPRs. All options in the GPE argument group
 require `--generate-gpe`; other setup modes reject them instead of ignoring
@@ -272,7 +274,11 @@ a **full GPE statement**, never an inverted legacy safe predicate:
 ```
 
 Status binds the generation, BRGC/selector versions, resident instance and
-native execution identity. Evaluation requires distinct retained cases; zero
+native execution identity. `client.status(compact=True)` refreshes live inventory
+deltas without returning a copied full ID list; `client.inventory()` returns
+the admitted immutable prefix without another request. `ready_only=True` retains
+its separate wait-until-READY inventory behavior.
+Evaluation requires distinct retained cases; zero
 retained mutations are zero coverage. The tracer first authenticates the actual
 recorded program and independent vector, then either reuses it or executes the
 candidate on that same retained parent. Returned capture metadata preserves the

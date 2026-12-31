@@ -3332,6 +3332,33 @@ def test_stream_timer_waits_for_first_reproduced_target(tmp_path, monkeypatch):
     assert plan["concrete_snapshot"]["boundary"]["sequence"] == 1
 
 
+@pytest.mark.parametrize('target_at', [0, 301])
+def test_stream_long_wait_ceiling_starts_at_timer_or_late_target(tmp_path, monkeypatch, target_at):
+    from binradar import plan_observations as planner
+
+    producer = _planning_producer(tmp_path)
+    if target_at == 0:
+        producer.add(b'\0')
+    clock = [0.0]
+    monkeypatch.setattr(planner.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(planner.time, 'time', lambda: producer.writer.started_at + clock[0])
+
+    def advance(delay):
+        clock[0] += delay
+        if target_at and clock[0] == target_at:
+            producer.add(b'\0')
+
+    monkeypatch.setattr(planner.time, 'sleep', advance)
+    args = _planning_wait_args(tmp_path, producer)
+    args.wait_timeout = args.subject_timeout = 6300
+    plan = {'diagnostics': [], 'collection': {'cases': []}}
+    reader, snapshot = planner._wait_for_snapshot(args, plan, 0)
+    assert clock[0] == max(300, target_at)
+    assert not reader.closed and plan['planning_wait']['trigger'] == 'timer'
+    assert plan['planning_wait']['normals'] == 0
+    assert snapshot['selected'][0]['representative']
+
+
 def test_stream_closed_without_target_reports_missing_not_empty_success(tmp_path):
     import time
     from binradar import plan_observations as planner
