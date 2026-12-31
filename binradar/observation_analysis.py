@@ -8,6 +8,7 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
 from dataclasses import dataclass
+import hashlib
 import json
 import re
 from time import monotonic
@@ -1475,13 +1476,335 @@ def _separation(visits, values, indexes):
     return best, availability
 
 
+def _allocation_stack(selected, slots, contexts, visits, pairs, primary_indexes, *,
+                      max_slots, allocator_returns, options, report, check, candidate_limit):
+    """Append certified recipes only; all discovery evidence stays out of the plan."""
+    report.update(eligibility=[], matches=[], cells_scanned=0, initialized_cells=0,
+                  non_pointer_cells=0, exact_matches=0, unique_offsets=0,
+                  selected=[], exclusions={}, fault_kinds={})
+    for visit, _, _ in contexts:
+        kind = visit.events[-1].get("fault_kind", "unknown")
+        report["fault_kinds"][kind] = report["fault_kinds"].get(kind, 0) + 1
+    exclusions = report["exclusions"]
+
+    def exclude(reason):
+        exclusions[reason] = exclusions.get(reason, 0) + 1
+
+    bounds = [(i, entry) for i, entry in enumerate(selected)
+              if entry["slot"]["kind"] == "heap_meta"
+              and entry["slot"].get("meta_op") in ("obj_remaining", "obj_size")]
+    bounds.sort(key=lambda item: (item[1]["slot"]["meta_op"] != "obj_remaining",
+                                  *_path_rank(item[1]["slot"]), item[1]["key"]))
+    if not slots or len(slots) >= max_slots or not bounds:
+        exclude("no_capacity_or_retained_bound")
+        return
+    if allocator_returns is None:
+        exclude("allocator_evidence_unavailable")
+        return
+    if candidate_limit <= 0:
+        exclude("candidate_capacity")
+        return
+    executable = options.get("executable_ranges", ())
+
+    def non_scalar(visit, addr, width):
+        if visit.pointer_leaf(addr, width):
+            return True
+        # A low half of a relocated return address is not a scalar. Compare
+        # the containing full word, in original-image coordinates.
+        start = addr // 8 * 8
+        for cell in range(start, addr + width, 8):
+            region = visit.region(cell)
+            captured = region.read(cell - region.base, 8) if region else None
+            if captured is not None and any(lo <= captured[0] - visit.bias < hi
+                                            for lo, hi in executable):
+                return True
+        return False
+
+    eligible = []
+    hypotheses = {}
+    visit_ids = {(v.case, v.perturb, v.hit): index for index, v in enumerate(visits)}
+    for visit, unresolved, lifetime_barrier in contexts:
+        check()
+        fault = visit.events[-1]
+        row = {"case_id": visit.case, "hit_id": visit.hit,
+               "fault_kind": fault.get("fault_kind"), "quality": fault.get("quality"),
+               "trigger": None, "reason": None}
+        report["eligibility"].append(row)
+        reason = None
+        try:
+            if fault.get("fault_kind") != "heap-buffer-overflow":
+                reason = "wrong_fault_kind"
+            elif _integer(fault.get("hit_id")) != visit.hit:
+                reason = "wrong_fault_hit"
+            else:
+                width = _integer(fault.get("access_width"), 1)
+                row["access_width"] = width
+                if width <= 8:
+                    # A scalar instruction's width is not a dynamic count,
+                    # even if its dependency slice has an unresolved origin.
+                    reason = "non_bulk_access"
+                else:
+                    row["trigger"] = "bulk"
+                    base = _integer(fault.get("object_base"), 1)
+                    size = _integer(fault.get("requested_size"))
+                    offset = _integer(fault.get("tracked_offset"), -(1 << 63), (1 << 63) - 1)
+                    addr = _integer(fault.get("access_addr"))
+                    object_id = _integer(fault.get("object_id"), 1)
+                    generation = _integer(fault.get("generation"), 1)
+                    row["fault_time"] = {"object_base": base, "requested_size": size,
+                                         "tracked_offset": offset, "access_addr": addr}
+                    if fault.get("quality") not in ("tagged", "fallback"):
+                        reason = "missing_fault_quality"
+                    elif (base + size > _U64 + 1 or not 0 <= offset <= size or
+                          base + offset != addr or addr + width > _U64 + 1):
+                        reason = "inconsistent_fault_metadata"
+                    elif lifetime_barrier or any(origin == "fault:object" for origin, _, _ in unresolved):
+                        reason = "slice_lifetime_barrier"
+                    elif (visit.case, 85, visit.hit) not in visit_ids:
+                        reason = "unpaired_fault_visit"
+                    else:
+                        row["fault_time"]["remaining"] = size - offset
+                        partners = []
+                        for slot_id, entry in bounds:
+                            if (visit.case, "fault") not in entry["origins"]:
+                                continue
+                            slot = entry["slot"]
+                            visit._shadow_gap = False
+                            status, pointer = _resolve_pointer(visit, slot["root"], slot["offsets"])
+                            region = visit.region(pointer) if status == "OK" else None
+                            if (region is None or region.kind != "heap" or region.state != "live"
+                                    or not region.lifetime_known or visit._shadow_gap
+                                    or region.site not in allocator_returns
+                                    or (region.object_id, region.generation) != (object_id, generation)
+                                    or region.base != base):
+                                continue
+                            partners.append((slot_id, entry))
+                            row.setdefault("patch_time", []).append({
+                                "slot_id": slot_id, "pointer": pointer,
+                                "object_base": region.base, "object_size": region.size,
+                                "remaining": region.base + region.size - pointer})
+                        if not partners:
+                            reason = "no_same_live_fault_object_bound"
+                        else:
+                            eligible.append((visit, width, partners))
+        except _Reject:
+            reason = "malformed_fault_metadata"
+        if reason:
+            row["reason"] = reason
+            exclude(reason)
+            continue
+        expected = {width // scale: scale for scale in (1, 2, 4, 8) if width % scale == 0}
+        rsp = visit.regs[4]
+        stack = visit.region(rsp)
+        if stack is None or stack.kind != "stack" or stack.state != "live":
+            row["scan_reason"] = "missing_stack_prefix"
+            continue
+        end = min(rsp + 4096, stack.base + stack.size, _U64 + 1)
+        # Stop at the first gap: the supplement has only readable-prefix
+        # authority, unlike ordinary sliced (possibly unaligned) fields.
+        prefix = next(stack.captured_ranges(rsp, end), None)
+        if prefix is None or prefix[0] != rsp:
+            row["scan_reason"] = "missing_stack_prefix"
+            continue
+        for cell_width in (4, 8):
+            for addr in range(rsp + (-rsp) % cell_width, prefix[1] - cell_width + 1, cell_width):
+                if report["cells_scanned"] % 64 == 0:
+                    check()
+                report["cells_scanned"] += 1
+                captured = stack.read(addr - stack.base, cell_width)
+                if captured is None or not captured[1]:
+                    continue
+                report["initialized_cells"] += 1
+                if non_scalar(visit, addr, cell_width):
+                    continue
+                report["non_pointer_cells"] += 1
+                scale = expected.get(captured[0])
+                if scale is None:
+                    continue
+                report["exact_matches"] += 1
+                key = addr - rsp, cell_width, scale
+                if key not in hypotheses:
+                    if len(hypotheses) >= candidate_limit:
+                        exclude("candidate_capacity")
+                        raise _Reject("candidate_capacity")
+                    hypotheses[key] = set()
+                hypotheses[key].add(visit.case)
+    report["unique_offsets"] = len({key[0] for key in hypotheses})
+    denominator = {visit.case for visit, _, _ in eligible}
+    if not hypotheses:
+        return
+    certified = []
+    for (offset, width, scale), cases in sorted(hypotheses.items()):
+        check()
+        slot = {"kind": "deref_chain", "root": {"kind": "reg", "reg": "rsp"},
+                "offsets": [offset], "width": width, "signed": False}
+        row = {"offset": offset, "width": width, "scale": scale,
+               "support_cases": sorted(cases), "support": len(cases),
+               "eligible_cases": len(denominator), "contradictory_cases": [],
+               "missing_cases": [], "reason": None, "selected": False}
+        report["matches"].append(row)
+        # A source discovered on one fault is checked on every retained visit,
+        # not only the visits which happened to match its learned width.
+        values = []
+        for index, visit in enumerate(visits):
+            if index % 32 == 0:
+                check()
+            value = _evaluate(visit, slot)
+            addr = visit.regs[4] + offset
+            region = visit.region(addr)
+            captured = region.read(addr - region.base, width) if region is not None else None
+            reason = None
+            if value[0] != "OK" or captured is None or non_scalar(visit, addr, width):
+                reason = "speculative_unavailable_or_pointer"
+            elif not captured[1]:
+                reason = "speculative_uninitialized"
+            if reason is not None:
+                row["reason"] = row["reason"] or reason
+                row["missing_cases"].append(visit.case)
+            values.append(value)
+        row["missing_cases"] = sorted(set(row["missing_cases"]))
+        for visit, access_width, _ in eligible:
+            status, value, _ = values[visit_ids[(visit.case, 85, visit.hit)]]
+            if status == "OK" and visit.case not in row["missing_cases"] and value * scale != access_width:
+                row["contradictory_cases"].append(visit.case)
+        if row["reason"] is None and any(values[a][:2] != values[b][:2] for a, b in pairs):
+            row["reason"] = "malloc_perturbation_inconsistent"
+        if row["reason"]:
+            exclude(row["reason"])
+            continue
+        # Keep one recipe across cases, resolving each run's own live object.
+        partner_ids = set.intersection(*({slot_id for slot_id, _ in partners}
+                                        for visit, _, partners in eligible if visit.case in cases))
+        if not partner_ids:
+            row["reason"] = "no_common_bound_route"
+            exclude(row["reason"])
+            continue
+        # Each case contributes one any-hit activation and only on comparable
+        # evidence. A known fire dominates another missing hit in that case;
+        # otherwise every retained hit must be comparable to certify a nonfire.
+        contrast_rows = []
+        for slot_id, bound in [item for item in bounds if item[0] in partner_ids][:4]:
+            states = {}
+            for index in primary_indexes:
+                visit = visits[index]
+                bound_value = bound["values"][index]
+                state = states.setdefault((visit.outcome, visit.case), [0, 0, False])
+                state[1] += 1
+                if bound_value[0] == "OK":
+                    state[0] += 1
+                    state[2] |= values[index][1] > bound_value[1] // scale
+            summary = {"partner_slot": slot_id, "meta_op": bound["slot"]["meta_op"],
+                       "target_known": 0, "normal_known": 0, "target_unknown": 0,
+                       "normal_unknown": 0, "target_fires": 0, "normal_fires": 0,
+                       "cases": []}
+            known = set()
+            fires = set()
+            for (outcome, case), (known_hits, total_hits, fire) in sorted(states.items()):
+                available = fire or known_hits == total_hits
+                population = "normal" if outcome == "normal" else "target"
+                summary[population + ("_known" if available else "_unknown")] += 1
+                summary[population + "_fires"] += int(fire)
+                summary["cases"].append({"case_id": case, "outcome": outcome,
+                                         "known": available, "fires": fire,
+                                         "comparable_hits": known_hits, "gap_hits": total_hits - known_hits})
+                if available:
+                    known.add((outcome, case))
+                if fire:
+                    fires.add((outcome, case))
+            summary["available"] = bool(summary["normal_known"] and summary["target_known"])
+            contrast_rows.append((summary, known, fires))
+        row["contrast"] = [summary for summary, _, _ in contrast_rows]
+        fingerprint = hashlib.sha256()
+        for _, value, _ in values:
+            fingerprint.update(value.to_bytes(8, "little"))
+        certified.append((row, slot, fingerprint.digest(), contrast_rows))
+    if not certified:
+        return
+    # Compare counts over common evidence for the same bound recipe. A gap
+    # in an unrelated alternative bound must not erase usable normal controls.
+    common_by_partner = {}
+    for _, _, _, contrasts in certified:
+        for summary, known, _ in contrasts:
+            partner = summary["partner_slot"]
+            if partner not in common_by_partner:
+                common_by_partner[partner] = known.copy()
+            else:
+                common_by_partner[partner].intersection_update(known)
+    for row, _, _, contrasts in certified:
+        scored = []
+        for summary, _, fires in contrasts:
+            common = common_by_partner[summary["partner_slot"]]
+            available = (any(outcome == "normal" for outcome, _ in common) and
+                         any(outcome == "target_crash" for outcome, _ in common))
+            target_fires = sum(outcome == "target_crash" for outcome, _ in fires & common)
+            normal_fires = sum(outcome == "normal" for outcome, _ in fires & common)
+            scored.append(((-target_fires, normal_fires) if available and options.get("contrast", True)
+                           else (0, 0), summary["meta_op"] != "obj_remaining", summary["partner_slot"]))
+        row["contrast_rank"], _, row["partner_slot"] = min(scored)
+    certified.sort(key=lambda item: (-item[0]["support"], *item[0]["contrast_rank"],
+                                     item[0]["offset"], item[0]["width"], item[0]["scale"]))
+    # Defer empirically repeated copies until distinct hypotheses have had a
+    # chance. Only overlapping narrow/wide equivalents are removed outright.
+    distinct, repeated = [], []
+    seen_values = set()
+    overlapping = set()
+    typed_sources = set()
+    for rank, item in enumerate(certified, 1):
+        row, slot, vector, _ = item
+        row["rank"] = rank
+        source = row["offset"], row["width"]
+        if source in typed_sources:
+            row["reason"] = "duplicate_typed_source"
+            continue
+        typed_sources.add(source)
+        marker = row["offset"], vector
+        if marker in overlapping:
+            row["reason"] = "redundant_overlapping_width"
+            continue
+        overlapping.add(marker)
+        (repeated if vector in seen_values else distinct).append(item)
+        seen_values.add(vector)
+    cap = min(options.get("max_additional_slots", 2), max_slots - len(slots))
+    existing = {_canonical({key: slot[key] for key in ("kind", "root", "offsets", "width", "signed")}): slot["id"]
+                for slot in slots if slot["kind"] == "deref_chain"}
+    pending, pending_rows = [], []
+    for row, slot, _, _ in distinct + repeated:
+        check()
+        key = _canonical(slot)
+        if key in existing:
+            row["reason"] = "existing_typed_source"
+            row["slot_id"] = existing[key]
+            continue
+        if len(pending) >= cap:
+            row["reason"] = "supplement_slot_cap"
+            continue
+        slot_id = len(slots) + len(pending)
+        pending.append(dict(slot, id=slot_id, evidence_complete=True,
+                            semantic_kind="size_or_index", signedness_source="inferred-unsigned",
+                            label="inferred allocation size context"))
+        pending_rows.append(row)
+    # Until this last budget check, neither the plan nor the selected-report
+    # inventory exposes any part of the proposed addition.
+    check()
+    slots.extend(pending)
+    for row, slot in zip(pending_rows, pending):
+        slot_id = slot["id"]
+        row.update(selected=True, slot_id=slot_id)
+        report["selected"].append({"slot_id": slot_id, "offset": row["offset"],
+                                   "width": row["width"], "scale": row["scale"],
+                                   "partner_slot": row["partner_slot"]})
+
+
 def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                       patch_location: int, fault_reference: int,
                       max_slots: int = 64, require_stability: bool = False,
                       max_events: int | None = None, max_objects: int | None = None,
                       allocator_returns: set[int] | None = None,
                       deadline: float | None = None,
-                      checkpoint: Callable[[dict], None] | None = None) -> dict:
+                      checkpoint: Callable[[dict], None] | None = None,
+                      allocation_aware_stack: bool = False,
+                      _allocation_options: dict | None = None,
+                      allocation_report: dict | None = None) -> dict:
     """Discover bounded fault-slice ingredients, including admissible K=0 plans.
 
     Seed 85 is required per case. A supplied partner checks stability; without
@@ -1515,7 +1838,29 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
     Sparse regions preserve full extents with bounded captured segments. Partial
     visits require capture_complete=False and limit discovery; any missing leaf
     or pointer byte excludes the candidate, never supplying availability evidence.
+    allocation_aware_stack explicitly enables a final offline width-matching
+    supplement; ordinary callers retain identical plans. allocation_report is
+    separate mutable comparison accounting, never serialized into the plan.
+    _allocation_options is private sensitivity input: max_additional_slots (2,
+    or offline-only 4), contrast (Boolean), and bound executable_ranges in
+    original-image coordinates. No option grants additional trace/read authority.
     """
+    if type(allocation_aware_stack) is not bool:
+        raise ValueError("allocation_aware_stack must be Boolean")
+    allocation_options = {} if _allocation_options is None else _allocation_options
+    if (not isinstance(allocation_options, dict) or
+            set(allocation_options) - {"max_additional_slots", "contrast", "executable_ranges"} or
+            type(allocation_options.get("max_additional_slots", 2)) is not int or
+            allocation_options.get("max_additional_slots", 2) not in (2, 4) or
+            type(allocation_options.get("contrast", True)) is not bool):
+        raise ValueError("invalid private allocation supplement options")
+    for lo, hi in allocation_options.get("executable_ranges", ()):
+        _integer(lo)
+        _integer(hi, lo + 1, _U64 + 1)
+    if allocation_report is not None and not isinstance(allocation_report, dict):
+        raise ValueError("allocation_report must be a mutable dictionary")
+    supplement_contexts = []
+    supplement_report = {} if allocation_report is None else allocation_report
     _integer(patch_location)
     _integer(fault_reference)
     _integer(max_slots, maximum=64)
@@ -1936,6 +2281,20 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                                  for i, site in enumerate(sites)],
                     analysis_status="ok" if selected else "no_additional_separating_slot")
         if final:
+            if allocation_aware_stack:
+                try:
+                    check()
+                    _allocation_stack(selected, slots, supplement_contexts, visits, pairs,
+                                      primary_indexes, max_slots=max_slots,
+                                      allocator_returns=allocator_returns,
+                                      options=allocation_options, report=supplement_report,
+                                      check=check, candidate_limit=_MAX_CANDIDATES - len(candidates))
+                except _BudgetExpired:
+                    limited("analysis_budget_exhausted")
+                    supplement_report["interrupted"] = "analysis_budget_exhausted"
+                except _Reject as error:
+                    limited(error.code)
+                    supplement_report["interrupted"] = error.code
             if not selected and plan["unresolved_origins"]:
                 diagnose("incomplete_dependencies")
             return finish()
@@ -2037,6 +2396,8 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
                     failed = True
                     continue
                 slices.append((index, sliced))
+                if allocation_aware_stack and visit.perturb == 85:
+                    supplement_contexts.append((visit, frozenset(sliced[4]), sliced[5]))
                 for origin, reason, pc in sorted(sliced[4]):
                     incomplete.add(origin)
                     record_unresolved(visit, origin, reason, pc)

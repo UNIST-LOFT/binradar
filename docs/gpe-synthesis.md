@@ -118,7 +118,21 @@ registers and provider facts. In coordinator-built generations, stack fields are
 [ordinary observation slots](observations.md#stack-values-in-gpe). A narrow
 unsigned slot can be sign-extended at its recorded width, for example
 `sext(obs[0], 16)` for two bytes. Only an explicitly built raw window enables
-additional `stack()` sources. Ordered Boolean composition
+additional `stack()` sources. Admitted unsigned scalar recipes also supply
+status-guarded count-versus-capacity hypotheses at scales 1, 2, 4 and 8. Direct
+RSP scalars precede other scalar observations; remaining-byte bounds precede
+weaker total-object-size tests, and short register paths precede deeper bounds.
+Within each priority tier, diagonal traversal gives early distinct counts and
+bounds turns before aliases, completing all four scales for each pair. Total
+size is not remaining capacity at an interior pointer. Division avoids
+multiplication overflow. Projection alternatives require the bound's actual
+zero-hop register pointer, reject nonempty overflow first, and remain limited
+to the ordered projection rather than the full live table. At most 32 distinct
+scaled atoms share the existing atom budget. Four ordinary provider/scalar/relation
+atoms precede each four-atom scaled group, preserving the ordinary first seed
+when slow sampling consumes the preparation window. No trace or fault-width
+input is available to synthesis. A recovered count is not separation: a normal
+with the same inputs activates the same guard. Ordered Boolean composition
 uses truth/trap masks, not eager Boolean algebra. Quantifiers evaluate the whole
 body on one projected slot, in native order including empty slots. Trap-prone
 parts can form a safe guarded expression; a witnessed trap in the complete
@@ -145,8 +159,10 @@ Fixed and no-LLM traversal retain their live iterator/frontier across host slice
 and remember settled proposals by epoch and search settings. A completed partial
 assessment is settled work in that sweep, not a reason to retry the same timeout
 on every slice. Process resume rebuilds traversal once and skips settled IDs
-without restoring their reports or spending fresh admissions. A changed epoch or
-explicit independent recheck can retry transient gaps. Only admitted evaluations
+without restoring their reports or spending fresh admissions. The
+`gpe-beam-atoms-v3` scheduling identity reopens a frontier exhausted under v2;
+recorded evaluation and elapsed-time spending is retained, not reset. A changed
+epoch or explicit independent recheck can retry transient gaps. Only admitted evaluations
 are pending work; a denied draft cannot consume the final shortlist allowance.
 Closing reconciliation can reuse a completed same-scope partial host assessment
 without another admission, including at a budget cap. It cannot discard a newer

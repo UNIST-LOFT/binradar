@@ -234,6 +234,30 @@ def test_capture_large_nonzero_stack_preserves_payload_and_rejects_unused_paddin
                     read_capture(bytes(broken), bound)
 
 
+@pytest.mark.parametrize('count', [1, 6, 7, 8, 15, 62])
+def test_two_extra_observations_charge_exact_frame_delta_without_raw_stack(count):
+    original = Plan(observation_count=count)
+    supplemented = replace(original, observation_count=count + 2)
+    old_frame = scalar_frame(original, observations=(0,) * count,
+                             observation_status=(0,) * count)
+    frame = scalar_frame(supplemented, observations=(0,) * count + (50, 40),
+                         observation_status=(0,) * (count + 2))
+    before = encode_capture(binding(original), [old_frame, old_frame])
+    after = encode_capture(binding(supplemented), [frame, frame])
+    extra = ((count + 9) // 8 - (count + 7) // 8) * 8 + 16
+    assert len(after) - len(before) == 2 * extra
+    assert frame_layout(supplemented)['size'] - frame_layout(original)['size'] == extra
+    recorded = read_capture(after, binding(supplemented))
+    assert recorded.complete and all(hit.stack == b'' for hit in recorded.records)
+    guard = f'valid(obs[{count}]) && valid(obs[{count + 1}]) && obs[{count}] > obs[{count + 1}] / 8'
+    assert evaluate(guard, recorded.records[0]) == 1
+    unavailable = replace(frame, observation_status=(0,) * count + (1, 0),
+                          observations=(0,) * count + (0, 40))
+    assert evaluate(guard, unavailable) == 0
+    with pytest.raises(ValueError):
+        read_capture(after, binding(original))
+
+
 def test_capture_rejects_stale_plan_with_identical_frame_size():
     first = Plan(ranges=(('rdi', '1'),))
     second = Plan(ranges=(('rsi', '1'),))

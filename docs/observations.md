@@ -154,9 +154,42 @@ a guest read failed.
 
 A useful local value need not occur in the dependency trace. For example, a
 caller may retain a dimension that an external library does not read from the
-caller's stack. If no captured dependency reaches that field, the planner
-cannot offer it merely because it was present. Inspect `unresolved_origins`
-and the actual slots before attributing a missed guard to synthesis.
+caller's stack. Ordinary discovery cannot offer that field merely because it
+was present. Inspect `unresolved_origins` and the actual slots before attributing
+a missed guard to synthesis.
+
+### Offline allocation-aware supplement
+
+An explicit analysis API opt-in can supplement a completed ordinary plan with
+at most two unsigned stack observations. This is for offline comparison of
+recorded traces, not a campaign default or a new CLI setting. It requires an
+exact primary heap-buffer-overflow finding with an access width greater than
+eight bytes, and an already retained allocation-bound recipe resolving to the
+same live object through a supported allocator route. A scalar instruction's
+one/two/four/eight-byte width is not a dynamic count; an unresolved slice does
+not make it one. Original unresolved diagnostics remain intact. Missing fault
+identity, uncertain lifetimes and unsupported routes do not authorize enrichment.
+
+The supplement looks only for initialized, complete four- or eight-byte cells
+in the captured readable RSP prefix (at most 4 KiB) whose value times 1, 2, 4 or 8
+exactly equals the recorded access width. Evidenced pointers and address
+fragments are excluded. Every proposed recipe must remain a complete,
+initialized, non-pointer scalar on all retained visits and agree with supplied
+stability partners. Existing fields, IDs, groups and hooks are preserved; an
+empty plan or exhausted slot budget is not enlarged. The complete supplemental
+batch is appended only after a final deadline check; interruption keeps all
+ordinary slots without a partial addition. No-match inputs keep the ordinary
+plan unchanged.
+
+Width matching is a discovery hypothesis, not a proved dependency or a repair.
+In particular, a normal input with the same count and capacity still activates
+the same scaled bound. Case-level support, directional target/normal activation,
+unknown evidence, fault-time metadata and patch-time remaining capacity are
+reported separately by the offline caller, never as runtime fields. Contrast
+compares common case support within each bound recipe; an unavailable alternate
+bound cannot erase another recipe's known normal controls. The frozen
+plan contains only ordinary observation recipes; deployed guards cannot query
+fault reports, case labels or the sampled stack window.
 
 The [coordinator](coordinator.md) records only the selected values and statuses
 in the ordinary `obs[]` slots, not the sampled window. If the field above is

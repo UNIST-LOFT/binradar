@@ -3761,3 +3761,454 @@ def test_sampled_partial_empty_and_nonempty_plans_remain_runtime_admissible(tmp_
     path.write_text(json.dumps(plan))
     admitted, _ = load_observation_plan(path)
     assert admitted["slots"] == plan["slots"]
+
+
+def _allocation_runs(*, targets=(("target", 400, ((16, 4, 50),)),), normal=None,
+                     size=96, paired=True, object_size=40):
+    runs = []
+    populations = [(case, "target_crash", width, fields) for case, width, fields in targets]
+    if normal is not None:
+        populations.append(("normal", "normal", 0, normal))
+    for case, outcome, width, fields in populations:
+        for perturb in ((85, 170) if paired else (85,)):
+            stack = _region(0x800000, size=size, fields=fields, kind="stack")
+            patch = _patch([_region(size=object_size), stack])
+            events = [] if outcome == "normal" else [_fault(
+                regs=[7], fault_kind="heap-buffer-overflow", hit_id=0, access_width=width,
+                access_addr=BASE, object_id=1, generation=1, object_base=BASE,
+                requested_size=object_size, tracked_offset=0, quality="tagged")]
+            runs.append(_run(case, outcome, perturb, patch, events))
+    return runs
+
+
+def _allocation_plan(runs=None, **kwargs):
+    report = {}
+    plan = _plan(_allocation_runs() if runs is None else runs, allocation_aware_stack=True,
+                 allocator_returns={0x403000}, allocation_report=report, **kwargs)
+    return plan, report
+
+
+def _allocation_sources(plan):
+    return [(slot["offsets"][0], slot["width"]) for slot in plan["slots"]
+            if slot.get("label") == "inferred allocation size context"]
+
+
+def test_allocation_exact_width_recovers_count_without_changing_baseline(tmp_path):
+    from binradar.observation_plan import load_observation_plan
+    runs = _allocation_runs(normal=((16, 4, 50),))
+    baseline = _plan(runs, allocator_returns={0x403000})
+    plan, report = _allocation_plan(runs)
+    assert plan["slots"][:len(baseline["slots"])] == baseline["slots"]
+    assert _allocation_sources(plan) == [(16, 4)]
+    assert plan["cooccurrence_groups"] == baseline["cooccurrence_groups"]
+    assert plan["alloc_hooks"] == baseline["alloc_hooks"]
+    slot = plan["slots"][-1]
+    assert slot["signed"] is False and "slice_role" not in slot
+    assert "population_score" not in slot and "scale" not in slot
+    selected, = report["selected"]
+    assert selected["scale"] == 8
+    match = next(row for row in report["matches"] if row["selected"])
+    assert match["support"] == match["eligible_cases"] == 1
+    contrast = next(row for row in match["contrast"] if row["partner_slot"] == selected["partner_slot"])
+    assert contrast["target_fires"] == contrast["normal_fires"] == 1
+    assert contrast["target_known"] == contrast["normal_known"] == 1 and contrast["available"]
+    assert report["cells_scanned"] == 36
+    path = tmp_path / "allocation.json"
+    path.write_text(json.dumps(plan))
+    assert load_observation_plan(path)[0] == plan
+
+
+@pytest.mark.parametrize("field,value", [
+    ("fault_kind", "heap-use-after-free"), ("fault_kind", "syscall-request"),
+    ("fault_kind", "signal-11"), ("hit_id", 1), ("hit_id", True),
+    ("access_width", None), ("access_width", True), ("access_width", 0),
+    ("access_width", -1), ("access_width", 1 << 64), ("access_width", 8),
+    ("tracked_offset", -1), ("tracked_offset", 41), ("tracked_offset", True),
+    ("access_addr", BASE + 1), ("object_base", BASE + 1),
+    ("requested_size", None), ("quality", None), ("quality", "guessed"),
+    ("generation", 2), ("object_id", 2)])
+def test_allocation_invalid_local_fault_metadata_is_noop(field, value):
+    runs = _allocation_runs()
+    for run in runs:
+        run["records"][-2][field] = value
+    baseline = _plan(runs, allocator_returns={0x403000})
+    plan, report = _allocation_plan(runs)
+    assert json.dumps(plan, sort_keys=True) == json.dumps(baseline, sort_keys=True)
+    assert not report["selected"]
+
+
+@pytest.mark.parametrize("missing", ["access_width", "hit_id", "tracked_offset", "quality",
+                                      "requested_size", "object_base", "access_addr"])
+def test_allocation_missing_optional_fields_preserve_ordinary_discovery(missing):
+    runs = _allocation_runs()
+    for run in runs:
+        del run["records"][-2][missing]
+    baseline = _plan(runs, allocator_returns={0x403000})
+    plan, report = _allocation_plan(runs)
+    assert plan == baseline and plan["analysis_status"] == "ok"
+    assert report["exclusions"]
+
+
+def test_allocation_separates_fault_and_patch_remainders_without_requiring_violation():
+    runs = _allocation_runs(targets=(("target", 2048, ((32, 4, 2048),)),), object_size=4096)
+    for run in runs:
+        run["records"][1]["regs"][7] = BASE + 8
+        run["records"][-2].update(access_addr=BASE + 16, tracked_offset=16, quality="fallback")
+    plan, report = _allocation_plan(runs)
+    assert _allocation_sources(plan) == [(32, 4)]
+    row, = report["eligibility"]
+    assert row["quality"] == "fallback" and row["fault_time"]["remaining"] == 4080
+    assert row["patch_time"][0]["remaining"] == 4088
+    match = next(row for row in report["matches"] if row["selected"])
+    assert all(row["target_fires"] == 0 and not row["available"] for row in match["contrast"])
+
+
+def _allocation_unknown(*, lifetime=False):
+    return {"kind": "unknown", "pc": PATCH + 2, "reason": "caller-saved-clobber",
+            "regs": [] if lifetime else [0], "mem": [], "all_regs": False,
+            "all_mem": lifetime, "lifetime": lifetime}
+
+
+@pytest.mark.parametrize("width", [1, 2, 4, 8])
+def test_allocation_narrow_unresolved_access_never_inverts_instruction_width(width):
+    fields = ((16, 4, 1), (24, 4, 2), (32, 4, 4), (40, 4, 8))
+    runs = _allocation_runs(targets=(("unresolved", width, fields), ("resolved", width, fields)),
+                            object_size=476, normal=fields)
+    for run in runs:
+        if run["outcome"] == "target_crash":
+            run["records"][-2].update(access_addr=BASE + 476, tracked_offset=476)
+        if run["case_id"] == "unresolved":
+            run["records"][-2]["regs"].append(0)
+            run["records"].insert(-2, _allocation_unknown())
+    baseline = _plan(runs, allocator_returns={0x403000})
+    plan, report = _allocation_plan(runs)
+    assert plan == baseline and plan["unresolved_origins"]
+    assert all(row["reason"] == "non_bulk_access" and row["trigger"] is None
+               for row in report["eligibility"])
+    assert report["cells_scanned"] == 0 and not report["selected"]
+
+
+@pytest.mark.parametrize("defect", ["future_object", "lifetime", "unhooked", "no_evidence", "k0", "full"])
+def test_allocation_needs_retained_bound_live_identity_and_capacity(defect):
+    runs = _allocation_runs()
+    kwargs = {}
+    for run in runs:
+        if defect == "future_object":
+            run["records"][-2].update(object_id=2, generation=2)
+            run["records"].insert(-2, {"kind": "alloc", "pc": PATCH + 3, "addr": BASE,
+                                     "size": 40, "object_id": 2, "generation": 2, "src": []})
+        elif defect == "lifetime":
+            run["records"].insert(-2, _allocation_unknown(lifetime=True))
+        elif defect == "unhooked":
+            run["records"][1]["regions"][0]["alloc_pc"] = 0x999999
+    if defect in ("k0", "full"):
+        kwargs["max_slots"] = int(defect == "full")
+    returns = None if defect == "no_evidence" else {0x403000}
+    baseline = _plan(runs, allocator_returns=returns, **kwargs)
+    report = {}
+    plan = _plan(runs, allocation_aware_stack=True, allocation_report=report,
+                 allocator_returns=returns, **kwargs)
+    assert plan == baseline and not report["selected"]
+
+
+@pytest.mark.parametrize("defect", ["uninitialized", "paired_value", "normal_gap", "target_gap", "pointer_tag",
+                                    "pointer_fragment", "code_fragment", "short_prefix", "hole"])
+def test_allocation_requires_whole_initialized_nonpointer_values_at_every_visit(defect):
+    runs = _allocation_runs(normal=((16, 4, 50),))
+    options = {}
+    for run in runs:
+        stack = run["records"][1]["regions"][1]
+        if defect == "uninitialized" and run["outcome"] == "normal":
+            stack["init"] = "00" * 12
+        elif defect == "paired_value" and run["perturb"] == 170:
+            stack["data"] = _region(size=96, fields=[(16, 4, 51)])["data"]
+        elif ((defect == "normal_gap" and run["outcome"] == "normal") or
+              (defect == "target_gap" and run["outcome"] == "target_crash" and run["perturb"] == 170)):
+            run["records"][1]["regions"][1] = _region(0x800000, kind="stack", size=16)
+        elif defect == "pointer_tag":
+            stack["pointer_offsets"] = [16]
+        elif defect in ("pointer_fragment", "code_fragment"):
+            pointer = (1 << 32) + 50
+            stack["data"] = _region(size=96, fields=[(16, 8, pointer)])["data"]
+            if defect == "pointer_fragment":
+                run["records"][1]["regions"].append(_region(pointer, object_id=2))
+            else:
+                options["executable_ranges"] = [(1 << 32, (1 << 32) + 100)]
+        elif defect == "short_prefix":
+            run["records"][1]["regions"][1] = _region(0x800000, kind="stack", size=19,
+                                                                        fields=[(16, 3, 50)])
+        elif defect == "hole":
+            stack["segments"] = [{"offset": 0, "data": "00" * 8, "init": "ff"},
+                                   {"offset": 16, "data": "3200000000000000", "init": "ff"}]
+            del stack["data"], stack["init"]
+            run["records"][1]["capture_complete"] = False
+    baseline = _plan(runs, allocator_returns={0x403000})
+    plan, report = _allocation_plan(runs, _allocation_options=options)
+    assert plan == baseline and not report["selected"]
+
+
+def test_allocation_case_support_requires_one_scale_without_inequality_fallback():
+    runs = _allocation_runs(targets=(("a", 400, ((16, 4, 50), (32, 4, 200))),
+                                     ("b", 800, ((16, 4, 100), (32, 4, 200))),
+                                     ("c", 402, ((16, 4, 50), (32, 4, 201)))))
+    plan, report = _allocation_plan(runs)
+    match = next(row for row in report["matches"] if (row["offset"], row["width"], row["scale"]) == (16, 4, 8))
+    assert match["support_cases"] == ["a", "b"] and match["eligible_cases"] == 3
+    assert match["contradictory_cases"] == ["c"]
+    assert not any(row["offset"] == 16 and row["scale"] == 4 for row in report["matches"])
+    assert _allocation_sources(plan)[0] == (16, 4)
+    negative = _allocation_runs(targets=(("negative", 1172, ((16, 4, 50), (32, 8, (1 << 64) - 1))),))
+    assert _allocation_plan(negative)[0] == _plan(negative, allocator_returns={0x403000})
+
+
+def test_allocation_deterministic_caps_prefer_distinct_sources_and_keep_high_bits():
+    fields = ((16, 4, 50), (24, 4, 50), (32, 4, 100), (48, 4, 200), (64, 4, 400))
+    runs = _allocation_runs(targets=(("b", 400, fields), ("a", 400, fields)))
+    plan, report = _allocation_plan(runs)
+    assert _allocation_sources(plan) == [(16, 4), (32, 4)]
+    reverse, reordered_report = _allocation_plan(list(reversed(runs)))
+    assert reverse == plan and reordered_report == report
+    four, _ = _allocation_plan(runs, _allocation_options={"max_additional_slots": 4, "contrast": False})
+    assert _allocation_sources(four) == [(16, 4), (32, 4), (48, 4), (64, 4)]
+    high = _allocation_runs(targets=(("high", (1 << 32) + 50, ((16, 8, (1 << 32) + 50),)),))
+    assert _allocation_sources(_allocation_plan(high)[0]) == [(16, 8)]
+
+
+def test_allocation_disabled_bytes_and_target_only_contrast():
+    runs = _allocation_runs(paired=False)
+    baseline = _plan(runs, allocator_returns={0x403000})
+    disabled = _plan(runs, allocator_returns={0x403000}, allocation_aware_stack=False,
+                     _allocation_options={"max_additional_slots": 4})
+    assert json.dumps(disabled, sort_keys=True) == json.dumps(baseline, sort_keys=True)
+    plan, report = _allocation_plan(runs)
+    assert _allocation_sources(plan) == [(16, 4)]
+    match = next(row for row in report["matches"] if row["selected"])
+    assert all(row["normal_known"] == 0 and not row["available"] for row in match["contrast"])
+
+
+@pytest.mark.parametrize("normal", [None, ((16, 4, 50),)])
+def test_allocation_reuses_existing_source_and_only_appends_after_nonseparating_filter(normal):
+    runs = _allocation_runs(normal=normal)
+    for run in runs:
+        if run["outcome"] == "target_crash":
+            run["records"].insert(-2, _load(0x800010, addr_regs=[4]))
+            run["records"][-2]["regs"].append(16)
+    baseline = _plan(runs, allocator_returns={0x403000})
+    plan, report = _allocation_plan(runs)
+    assert plan["rejected_candidates"] == baseline["rejected_candidates"]
+    if normal is None:
+        assert plan == baseline and not report["selected"]
+        assert any(row["reason"] == "existing_typed_source" for row in report["matches"])
+    else:
+        assert _allocation_sources(plan) == [(16, 4)]
+        assert any(row["reason"] == "non_separating_populations" for row in baseline["rejected_candidates"])
+
+
+def test_allocation_directional_contrast_and_repeated_visits_are_case_weighted():
+    runs = _allocation_runs(targets=(("target", 400, ((16, 4, 50), (32, 4, 100))),),
+                            normal=((16, 4, 50), (32, 4, 0)))
+    for run in runs:
+        first = deepcopy(run["records"][1])
+        second = deepcopy(first)
+        second["hit_id"] = 1
+        run["records"][1]["hit_id"] = 2
+        run["records"][1:1] = [first, second]
+        if run["outcome"] == "target_crash":
+            run["records"][-2]["hit_id"] = 2
+    plan, report = _allocation_plan(runs)
+    assert _allocation_sources(plan) == [(32, 4), (16, 4)]
+    plain, _ = _allocation_plan(runs, _allocation_options={"contrast": False})
+    assert _allocation_sources(plain) == [(16, 4), (32, 4)]
+    match = next(row for row in report["matches"] if row["selected"] and row["offset"] == 16)
+    assert match["support"] == 1
+    for contrast in match["contrast"]:
+        assert contrast["target_fires"] == contrast["normal_fires"] == 1
+        assert all(case["comparable_hits"] == 3 and case["gap_hits"] == 0 for case in contrast["cases"])
+
+
+@pytest.mark.parametrize("defect", ["earlier_missing", "partner_init", "unmatched_fault"])
+def test_allocation_missing_history_is_not_a_speculative_vote(defect):
+    runs = _allocation_runs()
+    for run in runs:
+        if defect == "partner_init" and run["perturb"] == 170:
+            run["records"][1]["regions"][1]["init"] = "00" * 12
+        elif defect in ("earlier_missing", "unmatched_fault"):
+            first = deepcopy(run["records"][1])
+            run["records"][1]["hit_id"] = 1
+            run["records"][-2]["hit_id"] = 1
+            run["records"].insert(1, first)
+            if defect == "earlier_missing":
+                first["regions"][1] = _region(0x800000, kind="stack", size=16)
+            elif run["perturb"] == 170:
+                run["stability_only"] = True
+                run["records"] = [run["records"][0], first, run["records"][-1]]
+    baseline = _plan(runs, allocator_returns={0x403000})
+    plan, report = _allocation_plan(runs)
+    assert plan == baseline and not report["selected"]
+
+
+def test_allocation_unresolved_earlier_hit_does_not_trigger_narrow_terminal_finding():
+    runs = _allocation_runs(targets=(("target", 8, ((16, 4, 1),)),))
+    for run in runs:
+        first = deepcopy(run["records"][1])
+        run["records"][1]["hit_id"] = 1
+        run["records"][-2]["hit_id"] = 1
+        run["records"][1:1] = [first, _allocation_unknown()]
+    baseline = _plan(runs, allocator_returns={0x403000})
+    plan, report = _allocation_plan(runs)
+    assert plan == baseline
+    assert report["eligibility"][0]["reason"] == "non_bulk_access"
+
+
+def test_allocation_unknown_bound_does_not_supply_a_normal_nonfire_vote():
+    runs = _allocation_runs(normal=((16, 4, 50),))
+    for run in runs:
+        if run["outcome"] == "normal":
+            run["records"][1]["regs"][7] = 0
+    plan, report = _allocation_plan(runs)
+    assert _allocation_sources(plan) == [(16, 4)]
+    slot_id = next(slot["id"] for slot in plan["slots"] if slot["kind"] == "heap_meta"
+                   and slot["meta_op"] == "obj_remaining"
+                   and slot["root"] == {"kind": "reg", "reg": "rdi"})
+    match = next(row for row in report["matches"] if row["selected"])
+    contrast = next(row for row in match["contrast"] if row["partner_slot"] == slot_id)
+    assert contrast["normal_known"] == 0 and contrast["normal_unknown"] == 1
+    assert contrast["normal_fires"] == 0 and not contrast["available"]
+    normal = next(case for case in contrast["cases"] if case["outcome"] == "normal")
+    assert normal == {"case_id": "normal", "outcome": "normal", "known": False,
+                      "fires": False, "comparable_hits": 0, "gap_hits": 1}
+
+
+def test_allocation_scan_stays_inside_full_window_and_final_whole_cell():
+    runs = _allocation_runs(size=4096, targets=(("target", 400, ((4092, 4, 50),)),))
+    plan, report = _allocation_plan(runs)
+    assert _allocation_sources(plan) == [(4092, 4)]
+    assert report["cells_scanned"] == 1536
+    assert report["exact_matches"] == 1
+
+
+def test_allocation_partial_checkpoint_never_exposes_half_checked_addition(monkeypatch):
+    import binradar.observation_analysis as analysis
+    real_evaluate = analysis._evaluate
+    runs = _allocation_runs(normal=((16, 4, 50),))
+    baseline = _plan(runs, allocator_returns={0x403000})
+    checkpoints = []
+    def interrupted(visit, slot):
+        if slot.get("root") == {"kind": "reg", "reg": "rsp"} and visit.case == "target":
+            raise analysis._BudgetExpired
+        return real_evaluate(visit, slot)
+    monkeypatch.setattr(analysis, "_evaluate", interrupted)
+    plan, report = _allocation_plan(runs, checkpoint=lambda plan: checkpoints.append(deepcopy(plan)))
+    assert plan["slots"] == baseline["slots"] and plan["analysis_completeness"] == "partial"
+    assert report["interrupted"] == "analysis_budget_exhausted"
+    assert checkpoints and all(not _allocation_sources(plan) for plan in checkpoints)
+
+
+def test_allocation_bulk_keeps_unresolved_origins_without_using_them_as_counts():
+    runs = _allocation_runs()
+    for run in runs:
+        run["records"][-2]["regs"].append(0)
+        run["records"].insert(-2, _allocation_unknown())
+    baseline = _plan(runs, allocator_returns={0x403000})
+    plan, report = _allocation_plan(runs)
+    assert _allocation_sources(plan) == [(16, 4)]
+    assert report["eligibility"][0]["trigger"] == "bulk"
+    assert plan["unresolved_origins"] == baseline["unresolved_origins"]
+    assert plan["analysis_completeness"] == baseline["analysis_completeness"]
+
+
+def test_allocation_missing_alternative_bound_cannot_erase_useful_contrast():
+    runs = _allocation_runs(targets=(("target", 400, ((16, 4, 50), (32, 4, 100))),),
+                            normal=((16, 4, 50), (32, 4, 0)))
+    expected, _ = _allocation_plan(runs)
+    for run in runs:
+        # The second route reaches the same target allocation, but is NULL
+        # on the normal. The first route still has complete contrast evidence.
+        run["records"][1]["regs"][6] = BASE if run["outcome"] == "target_crash" else 0
+    plan, report = _allocation_plan(runs)
+    assert _allocation_sources(plan) == _allocation_sources(expected) == [(32, 4), (16, 4)]
+    complete = next(slot["id"] for slot in plan["slots"] if slot["kind"] == "heap_meta"
+                    and slot["root"] == {"kind": "reg", "reg": "rdi"}
+                    and slot["meta_op"] == "obj_remaining")
+    incomplete = next(slot["id"] for slot in plan["slots"] if slot["kind"] == "heap_meta"
+                      and slot["root"] == {"kind": "reg", "reg": "rsi"}
+                      and slot["meta_op"] == "obj_remaining")
+    best = next(row for row in report["matches"] if row["selected"] and row["offset"] == 32)
+    assert best["contrast_rank"] == (-1, 0) and best["partner_slot"] == complete
+    known = next(row for row in best["contrast"] if row["partner_slot"] == complete)
+    gap = next(row for row in best["contrast"] if row["partner_slot"] == incomplete)
+    assert known["available"] and known["normal_known"] == 1 and known["normal_fires"] == 0
+    assert not gap["available"] and gap["normal_unknown"] == 1 and gap["normal_known"] == 0
+
+
+@pytest.mark.parametrize("expire_after", [2, 3], ids=["between-additions", "before-publication"])
+def test_allocation_deadline_discards_entire_pending_addition(monkeypatch, expire_after):
+    import binradar.observation_analysis as analysis
+    runs = _allocation_runs(targets=(("target", 400, ((16, 4, 50), (32, 4, 100))),),
+                            normal=((16, 4, 0), (32, 4, 0)))
+    baseline = _plan(runs, allocator_returns={0x403000})
+    checkpoints, admission_checks = [], []
+    original = analysis._allocation_stack
+
+    def interrupted(*args, **kwargs):
+        report, check = kwargs["report"], kwargs["check"]
+        def at_admission():
+            check()
+            # Start the controlled deadline after all candidates are ranked,
+            # allowing one or both slots to be prepared before expiry.
+            if report.get("matches") and all("rank" in row for row in report["matches"]):
+                admission_checks.append(True)
+                if len(admission_checks) == expire_after:
+                    raise analysis._BudgetExpired
+        kwargs["check"] = at_admission
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(analysis, "_allocation_stack", interrupted)
+    plan, report = _allocation_plan(runs, checkpoint=lambda value: checkpoints.append(deepcopy(value)))
+    assert len(admission_checks) == expire_after
+    assert plan["slots"] == baseline["slots"]
+    assert plan["cooccurrence_groups"] == baseline["cooccurrence_groups"]
+    assert plan["alloc_hooks"] == baseline["alloc_hooks"]
+    assert plan["analysis_completeness"] == "partial"
+    assert report["interrupted"] == "analysis_budget_exhausted" and report["selected"] == []
+    assert not any(row["selected"] or "slot_id" in row for row in report["matches"])
+    assert checkpoints and checkpoints[-1]["slots"] == baseline["slots"]
+    assert not any(slot.get("signedness_source") == "inferred-unsigned"
+                   for value in checkpoints for slot in value["slots"])
+
+
+@pytest.mark.parametrize("defect", ["absent", "hole", "uninitialized", "pointer"])
+def test_allocation_diagnostics_distinguish_missing_and_uninitialized_cells(defect):
+    runs = _allocation_runs(normal=((16, 4, 50),))
+    for run in runs:
+        if run["outcome"] != "normal":
+            continue
+        patch = run["records"][1]
+        stack = patch["regions"][1]
+        if defect == "absent":
+            patch["regions"].pop()
+        elif defect == "hole":
+            stack["segments"] = [{"offset": 0, "data": "00" * 8, "init": "ff"},
+                                 {"offset": 32, "data": "00" * 8, "init": "ff"}]
+            del stack["data"], stack["init"]
+            patch["capture_complete"] = False
+        elif defect == "uninitialized":
+            stack["init"] = "00" * 12
+        else:
+            stack["pointer_offsets"] = [16]
+    baseline = _plan(runs, allocator_returns={0x403000})
+    plan, report = _allocation_plan(runs)
+    assert plan == baseline and report["selected"] == []
+    reason = "speculative_uninitialized" if defect == "uninitialized" else "speculative_unavailable_or_pointer"
+    assert report["matches"] and all(row["reason"] == reason and row["missing_cases"] == ["normal"]
+                                      for row in report["matches"])
+
+
+def test_allocation_scale_duplicates_are_not_labelled_as_different_widths():
+    runs = _allocation_runs(targets=(("a", 400, ((16, 4, 50),)), ("b", 200, ((16, 4, 50),))))
+    plan, report = _allocation_plan(runs)
+    assert _allocation_sources(plan) == [(16, 4)]
+    rows = {(row["width"], row["scale"]): row for row in report["matches"]}
+    assert rows[4, 4]["selected"]
+    assert rows[4, 8]["reason"] == rows[8, 8]["reason"] == "duplicate_typed_source"
+    assert rows[8, 4]["reason"] == "redundant_overlapping_width"
