@@ -4,7 +4,8 @@ The orchestrator publishes ``<rundir>/replay.sock`` as a symlink to its short,
 private Unix-domain socket under ``/tmp``. Clients resolve it before connecting.
 Requests are newline-delimited JSON, one per connection. GPE endpoints also
 accept ``stop-generation``: request FINISH after the current complete attempt,
-without shutting down the resident or opening replay before READY.
+without shutting down the resident. Published retained prefixes are replayable
+while generation continues; only one native execution owner issues commands.
 
     {"op":"status"}
     {"op":"evaluate","patches":[{"id":1,"predicate":"rax <= 0"}]}
@@ -12,11 +13,12 @@ without shutting down the resident or opening replay before READY.
 
 A patch entry carries exactly ``id`` and ``predicate``. The endpoint selects
 the resident run. GPE clients can additionally pin ``execution_sha256`` when
-reusing a ready inventory. The native tracer checks the running grammar. The
-service maps caller IDs to request-local work and never lets a caller ID become
-a native index. Ready status reports ``mutation_ids``. An optional array of
-those IDs in ``evaluate`` restricts work to their intersection with the retained
-plans, preserving native order. Omitting it requests every retained plan.
+reusing a committed inventory. The native tracer checks the running grammar.
+The service maps caller IDs to request-local work and never lets a caller ID
+become a native index. Status reports ``mutation_ids`` and ``inventory_revision``.
+An explicit revision pins that prefix; selected IDs must belong to it. Without
+one, admission pins the current prefix and preserves selected-ID intersection
+semantics. Omitting IDs requests every plan in the pinned prefix.
 
 Guest execution stays in the existing tracer/solver runtime.  This module only
 frames requests, serializes evaluation admission, streams case rows from the
@@ -26,16 +28,20 @@ native parent and keeps a synchronized, host-owned progress view for status.
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import secrets
 import select
 import socket
 import stat
+import struct
 import tempfile
 import threading
+import time
+from collections import deque
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import binradar_runtime
@@ -55,6 +61,10 @@ MAX_STATES = ("starting", "generating", "ready", "evaluating", "stopping")
 
 class ReplayProtocolError(ValueError):
     """A client request the service refuses without touching tracer state."""
+
+
+class GenerationAdmissionClosed(TimeoutError):
+    """Generation closed while queued; no generation attempt was consumed."""
 
 
 @dataclass(frozen=True)
@@ -94,14 +104,40 @@ class CaseRow:
 @dataclass
 class _Evaluation:
     patches: list[Patch]
-    # Set by the serving thread when the client disconnects.
-    cancelled: bool = False
+    mutations: list[int]
+    revision: int
+    pinned: bool
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    lowered: list | None = None
+    validation: int = 0
+    slice_started: float = 0.0
+    slice_steps: int = 0
+    cursor: int = 0
+    total: int = 0
+    unavailable: int = 0
+    ignored: int = 0
+    rows: deque = field(default_factory=deque)
+    complete: bool = False
+
+
+@dataclass
+class _GenerationCall:
+    operation: str
+    done: bool = False
+    result: object = None
+    error: BaseException | None = None
 
 
 @dataclass
 class _CaseFailure:
     mutation: int
     reason: str
+
+
+def extend_inventory_digest(digest, ids: list[int]) -> None:
+    """Bind the exact ordered prefix independently of publication boundaries."""
+    if ids:
+        digest.update(struct.pack(f"<{len(ids)}I", *ids))
 
 
 def parse_request(data: bytes, *, gpe: bool = False) -> dict[str, object]:
@@ -122,8 +158,14 @@ def parse_request(data: bytes, *, gpe: bool = False) -> dict[str, object]:
     if not isinstance(op, str):
         raise ReplayProtocolError("request field 'op' must be a string")
     if op == "status":
-        _reject_extra_keys(request, {"op"})
-        return {"op": "status"}
+        _reject_extra_keys(request, {"op", "ready_only", "after_revision"})
+        if type(request.get("ready_only", False)) is not bool:
+            raise ReplayProtocolError("ready_only must be a boolean")
+        if "after_revision" in request:
+            after = request["after_revision"]
+            if type(after) is not int or not 0 <= after <= 0xffffffff:
+                raise ReplayProtocolError("after_revision must be a uint32")
+        return request
     if op == "shutdown":
         _reject_extra_keys(request, {"op"})
         return {"op": "shutdown"}
@@ -131,7 +173,11 @@ def parse_request(data: bytes, *, gpe: bool = False) -> dict[str, object]:
         _reject_extra_keys(request, {"op"})
         return {"op": "stop-generation"}
     if op == "evaluate":
-        allowed = {"op", "patches", "mutation_ids"}
+        allowed = {"op", "patches", "mutation_ids", "inventory_revision"}
+        if "inventory_revision" in request and (
+                type(request["inventory_revision"]) is not int
+                or not 0 <= request["inventory_revision"] <= 0xffffffff):
+            raise ReplayProtocolError("inventory_revision must be a uint32")
         if gpe:
             allowed.add("execution_sha256")
             if "execution_sha256" in request and not isinstance(request["execution_sha256"], str):
@@ -226,6 +272,11 @@ class ReplayServer:
     """Host listener with one evaluation owner and independent status reads."""
 
     control_timeout = 10.0
+    generation_slice_attempts = 16
+    generation_slice_seconds = 10.0
+    replay_slice_seconds = 30.0
+    replay_slice_steps: int | None = None
+    replay_buffer_rows = 32
 
     def __init__(self, run_dir: str, family: str, stack_size: int = 0, *,
                  gpe_generation=None):
@@ -235,7 +286,6 @@ class ReplayServer:
         self.resident_id = secrets.token_hex(32)
         self.execution_sha256: str | None = None
         self.model_sha256: str | None = None
-        self._mutation_order: dict[int, int] | None = None
         if gpe_generation is not None:
             if family != "GPE/1" or gpe_generation.binding is None:
                 raise ValueError("GPE replay requires an admitted BRGC generation")
@@ -245,6 +295,9 @@ class ReplayServer:
         self.stack_size = stack_size
         self.progress = GenerationProgress()
         self.shutdown_requested = threading.Event()
+        # Only a socket request can turn an interrupted CLI run into a normal exit.
+        self.client_shutdown = False
+        self._finish_requested = False
         # GPE collection closure never cancels a native attempt or its parent.
         self.generation_stop_requested = threading.Event()
         self._lock = threading.RLock()
@@ -264,6 +317,295 @@ class ReplayServer:
         self._running = False
         self._tracer: binradar_runtime.TracerExecutor | None = None
         self._mutation_ids: list[int] = []
+        self._digest_ids = self._mutation_ids
+        self._digest_revision = 0
+        self._inventory_digest = hashlib.sha256()
+        self._generation_retained = 0
+        self._generation_attempt = 0
+        self._inventory_published_at = time.monotonic()
+        self._generation_finished = False
+        self._condition = threading.Condition(self._lock)
+        self._owner: threading.Thread | None = None
+        self._generation_calls: deque[_GenerationCall] = deque()
+        self._evaluation: _Evaluation | None = None
+        self._active: tuple[str, _Evaluation | None] | None = None
+
+    def _stopping_error(self) -> Exception:
+        if self.progress.error is not None:
+            return RuntimeError(self.progress.error)
+        return InterruptedError("resident is stopping")
+
+    def _ensure_owner(self) -> None:
+        with self._condition:
+            if self.shutdown_requested.is_set():
+                raise self._stopping_error()
+            if self._owner is None:
+                self._owner = threading.Thread(
+                    target=self._execution_loop, name="replay-execution", daemon=True)
+                try:
+                    self._owner.start()
+                except BaseException:
+                    if self._owner.ident is None:
+                        self._owner = None
+                    raise
+
+    def _generation_call(self, tracer, operation: str):
+        if tracer is not self.tracer:
+            self.attach_tracer(tracer)
+        call = _GenerationCall(operation)
+        with self._condition:
+            self._ensure_owner()
+            if operation == "finish":
+                if self._finish_requested:
+                    raise RuntimeError("FINISH has already been requested")
+                self._finish_requested = True
+            elif self._finish_requested or self._generation_finished:
+                raise GenerationAdmissionClosed("generation is already finished")
+            self._generation_calls.append(call)
+            self._condition.notify_all()
+            self._condition.wait_for(lambda: call.done or self.shutdown_requested.is_set())
+            draining = not call.done
+        if draining:
+            # The generation caller may itself own PhaseSession teardown. Do not
+            # wait for a stalled SUMMARY/FINISH before starting the drain budget.
+            with self._lifecycle_lock:
+                self._join_owner()
+            if self.progress.error is not None:
+                raise RuntimeError(self.progress.error)
+        if call.error is not None:
+            raise call.error
+        return call.result
+
+    def run_generation_attempt(self, tracer) -> binradar_runtime.RunSummary:
+        """Execute exactly one caller-budgeted attempt through the native owner."""
+        return self._generation_call(tracer, "generate")
+
+    def finish_generation(self, tracer) -> dict:
+        """FINISH only after prior replies, publishing the final retained prefix."""
+        return self._generation_call(tracer, "finish")
+
+    def _publish_inventory(self, tracer, *, force: bool = False) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if self.shutdown_requested.is_set():
+                return
+            revision = len(self._mutation_ids)
+            due = (force or (not revision and self._generation_retained > 0)
+                   or self._generation_retained - revision >= 32
+                   or (self._generation_retained > revision
+                       and now - self._inventory_published_at >= 60.0))
+        if not due:
+            return
+        next_revision, ids = tracer.retained_inventory(revision, self.control_timeout)
+        with self._lock:
+            if next_revision != revision + len(ids):
+                raise RuntimeError("resident inventory revision disagrees with delta")
+            if ids and self._mutation_ids and ids[0] <= self._mutation_ids[-1]:
+                raise RuntimeError("resident inventory is not append-only")
+            self._mutation_ids.extend(ids)
+            self.progress.retained_mutations = next_revision
+            self._inventory_published_at = now
+
+    def _execution_loop(self) -> None:
+        # Zero commands means the next turn has not started. Replay counters
+        # belong to a batch, so a new batch cannot inherit the preceding turn.
+        generation_attempts = 0
+        generation_started = 0.0
+        try:
+            while True:
+                with self._condition:
+                    if self.shutdown_requested.is_set():
+                        return
+                    tracer = self._tracer
+                    if tracer is None:
+                        self._condition.wait(0.1)
+                        continue
+                    if tracer.process is None or tracer.process.poll() is not None:
+                        raise RuntimeError("Resident tracer parent exited")
+                    batch = self._evaluation
+                    if batch is not None and batch.cancelled.is_set():
+                        batch.complete = True
+                        self._condition.notify_all()
+                    replay_ready = (batch is not None and batch.lowered is not None
+                                    and not batch.complete and len(batch.rows) < self.replay_buffer_rows)
+                    now = time.monotonic()
+                    generation_due = bool(self._generation_calls)
+                    if (generation_due and replay_ready and not self._generation_finished
+                            and self._generation_calls[0].operation == "generate"):
+                        if batch.slice_steps:
+                            generation_due = (
+                                now - batch.slice_started >= self.replay_slice_seconds
+                                or (self.replay_slice_steps is not None
+                                    and batch.slice_steps >= self.replay_slice_steps))
+                        elif generation_attempts:
+                            generation_due = (generation_attempts < self.generation_slice_attempts
+                                              and now - generation_started < self.generation_slice_seconds)
+                    if (not self._finish_requested and self._generation_retained > len(self._mutation_ids)
+                            and now - self._inventory_published_at >= 60.0):
+                        call = _GenerationCall("inventory")
+                        self._active = ("inventory", None)
+                    elif generation_due:
+                        call = self._generation_calls.popleft()
+                        self._active = (call.operation, None)
+                    elif replay_ready:
+                        call = None
+                        generation_attempts = 0
+                        if not batch.slice_steps:
+                            batch.slice_started = now
+                        batch.slice_steps += 1
+                        self._active = ("validate" if batch.validation < len(batch.lowered)
+                                        else "case", batch)
+                    else:
+                        self._condition.wait(0.1)
+                        continue
+                try:
+                    if call is not None:
+                        try:
+                            if call.operation == "generate":
+                                if self._generation_finished:
+                                    raise GenerationAdmissionClosed("generation is already finished")
+                                deadline = getattr(tracer, "deadline", None)
+                                if deadline is not None and deadline.expired():
+                                    raise GenerationAdmissionClosed("generation deadline expired before admission")
+                                with self._lock:
+                                    if (self.generation_stop_requested.is_set()
+                                            and self._generation_attempt > 0):
+                                        raise GenerationAdmissionClosed(
+                                            "generation collection stopped before admission")
+                                if not generation_attempts:
+                                    generation_started = now
+                                generation_attempts += 1
+                                if batch is not None:
+                                    batch.slice_steps = 0
+                                call.result = tracer.run()
+                                with self._lock:
+                                    summary = call.result
+                                    self._generation_finished = summary.stop_reason != binradar_runtime.StopReason.CONTINUE
+                                    self._generation_attempt = summary.attempt
+                                    self._generation_retained = summary.retained_mutations
+                                    self.progress.remaining_plans = summary.remaining_plans
+                                    if self.progress.state == "starting":
+                                        self.progress.state = "generating"
+                                self._publish_inventory(tracer)
+                            elif call.operation == "finish":
+                                call.result = tracer.finish_generation()
+                                ids = call.result["mutation_ids"]
+                                with self._lock:
+                                    revision = len(self._mutation_ids)
+                                    if (len(ids) != self._generation_retained or len(ids) < revision
+                                            or any(old != new for old, new in zip(self._mutation_ids, ids))):
+                                        raise RuntimeError("FINISH inventory differs from committed prefix")
+                                    self._mutation_ids.extend(ids[revision:])
+                                    self.progress.retained_mutations = len(ids)
+                                    self._generation_finished = True
+                            else:
+                                self._publish_inventory(tracer, force=True)
+                        except GenerationAdmissionClosed as exc:
+                            call.error = exc
+                        except InterruptedError as exc:
+                            call.error = exc
+                            if not self.shutdown_requested.is_set():
+                                raise
+                        except BaseException as exc:
+                            call.error = exc
+                            raise
+                    else:
+                        assert batch is not None
+                        self._replay_step(tracer, batch)
+                finally:
+                    with self._condition:
+                        self._active = None
+                        if call is not None:
+                            call.done = True
+                        if (call is not None or batch.complete or batch.cancelled.is_set()
+                                or len(batch.rows) == 1):
+                            self._condition.notify_all()
+        except BaseException as exc:
+            self._fail(f"Resident execution failed: {exc}")
+        finally:
+            with self._condition:
+                for call in self._generation_calls:
+                    call.error = self._stopping_error()
+                    call.done = True
+                self._generation_calls.clear()
+                if self._evaluation is not None:
+                    self._evaluation.complete = True
+                self._condition.notify_all()
+
+    def _replay_step(self, tracer, batch: _Evaluation) -> None:
+        assert batch.lowered is not None
+        if batch.cancelled.is_set():
+            return
+        if batch.validation < len(batch.lowered):
+            patch, descriptor = batch.lowered[batch.validation]
+            if not tracer.validate_replay_descriptor(descriptor, self.control_timeout):
+                with self._condition:
+                    batch.rows.append({"error": f"patch {patch.id} exceeds native predicate or capture limits"})
+                    batch.complete = True
+                return
+            batch.validation += 1
+            return
+        if not batch.mutations:
+            with self._condition:
+                batch.rows.append({"error": "no retained mutations; zero coverage"})
+                batch.complete = True
+            return
+        patch, descriptor = batch.lowered[batch.cursor // len(batch.mutations)]
+        mutation = batch.mutations[batch.cursor % len(batch.mutations)]
+        try:
+            result = tracer.request_replay_case(
+                mutation, descriptor, self._case_timeout(tracer),
+                cancel_event=batch.cancelled)
+        except InterruptedError:
+            if batch.cancelled.is_set() or self.shutdown_requested.is_set():
+                return
+            raise
+        with self._condition:
+            if batch.cancelled.is_set() or self.shutdown_requested.is_set():
+                return
+            outcome = self._outcome_name(result)
+            batch.rows.append({
+                "mutation": result.mutation, "patch": patch.id,
+                "source": result.source, "outcome": outcome,
+                "reason": self._reason_name(result), "capture": result.capture,
+                **({"prefix_fired": True} if self.gpe_generation is not None
+                   and result.prefix_fired else {}),
+            })
+            batch.cursor += 1
+            batch.total += 1
+            batch.unavailable += outcome == "unavailable"
+            batch.ignored += outcome == "ignored"
+            # A completed batch needs no further native turn. The sender can
+            # drain both rows even if the next GENERATE takes minutes.
+            if batch.cursor == len(batch.lowered) * len(batch.mutations):
+                if tracer.process is None or tracer.process.poll() is not None:
+                    raise RuntimeError("Resident tracer parent exited")
+                batch.rows.append({
+                    "done": True, "cases": batch.total,
+                    "unavailable": batch.unavailable, "ignored": batch.ignored,
+                    "patches": len(batch.lowered), "mutations": len(batch.mutations),
+                    "coverage": "partial" if batch.unavailable or batch.ignored else "complete",
+                })
+                batch.complete = True
+
+    def _join_owner(self) -> None:
+        owner = self._owner
+        if owner is None or owner is threading.current_thread():
+            return
+        owner.join(self.control_timeout)
+        if owner.is_alive():
+            self._fail("Resident execution did not reach its shutdown boundary")
+            tracer = self.tracer
+            if tracer is not None:
+                tracer._cleanup_process_group(grace=0)
+            owner.join(self.control_timeout)
+            if owner.is_alive():
+                raise RuntimeError("Resident execution owner failed to drain")
+
+    def shutdown_tracer(self, tracer) -> None:
+        self.request_shutdown()
+        self._join_owner()
+        tracer.shutdown_replay(timeout=self.control_timeout)
 
     def start(self) -> None:
         with self._lifecycle_lock:
@@ -317,19 +659,19 @@ class ReplayServer:
 
     def request_shutdown(self) -> None:
         """Stop admission and interrupt only the current native request."""
-        with self._lock:
+        with self._condition:
             self.progress.state = "stopping"
             self.shutdown_requested.set()
             if self._batch_cancel is not None:
                 self._batch_cancel.set()
             tracer = self._tracer
             connection = self._evaluation_connection
-        if tracer is not None:
-            try:
-                tracer.cancel_replay_child()
-            except (OSError, RuntimeError):
-                # The execution owner propagates channel/parent failure.
-                pass
+            if tracer is not None and self._active is not None and self._active[0] in ("generate", "case"):
+                try:
+                    tracer.cancel_replay_child()
+                except (OSError, RuntimeError):
+                    pass  # The execution owner propagates channel/parent failure.
+            self._condition.notify_all()
         if connection is not None:
             try:
                 connection.shutdown(socket.SHUT_RDWR)
@@ -359,26 +701,31 @@ class ReplayServer:
                     connection.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
-            # PhaseSession owns native cleanup, including exceptional exits.
-            # Public and private ownership are independent: replacing the link
-            # must not prevent retirement of this server's actual socket.
-            public_identity, self._public_identity = self._public_identity, None
-            socket_identity, self._socket_identity = self._socket_identity, None
-            private_identity, self._private_identity = self._private_identity, None
+            # PhaseSession may close the native transport as soon as close
+            # returns, so no execution owner may survive endpoint retirement.
             try:
-                self._unlink_owned(
-                    self.path, public_identity, link_target=self._socket_path)
+                self._join_owner()
             finally:
-                try:
-                    self._unlink_owned(self._socket_path, socket_identity)
-                finally:
-                    if self._owns_path(self._private_dir, private_identity):
-                        try:
-                            os.rmdir(self._private_dir)
-                        except OSError as exc:
-                            # Never recurse into unexpected replacement data.
-                            if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
-                                raise
+                self._retire_endpoint()
+
+    def _retire_endpoint(self) -> None:
+        # Replacing the public link must not prevent retirement of our socket.
+        public_identity, self._public_identity = self._public_identity, None
+        socket_identity, self._socket_identity = self._socket_identity, None
+        private_identity, self._private_identity = self._private_identity, None
+        try:
+            self._unlink_owned(self.path, public_identity, link_target=self._socket_path)
+        finally:
+            try:
+                self._unlink_owned(self._socket_path, socket_identity)
+            finally:
+                if self._owns_path(self._private_dir, private_identity):
+                    try:
+                        os.rmdir(self._private_dir)
+                    except OSError as exc:
+                        # Never recurse into unexpected replacement data.
+                        if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                            raise
 
     @staticmethod
     def _owns_path(path: str | None, identity: tuple[int, int] | None) -> bool:
@@ -416,8 +763,10 @@ class ReplayServer:
                 setattr(self.progress, name, value)
 
     def attach_tracer(self, tracer: binradar_runtime.TracerExecutor) -> None:
+        with self._lock:
+            if self._tracer is not None and self._tracer is not tracer:
+                raise RuntimeError("resident execution owner already has a tracer")
         if self.gpe_generation is not None:
-            import hashlib
             from .native_exec import cached_sha256
             generation = getattr(tracer, "gpe_generation", None)
             if (generation is None or not getattr(tracer, "gpe_mode", False)
@@ -439,7 +788,11 @@ class ReplayServer:
         elif getattr(tracer, "gpe_mode", False):
             raise ValueError("Legacy replay cannot attach a GPE tracer")
         with self._lock:
+            if self._tracer is not None and self._tracer is not tracer:
+                raise RuntimeError("resident execution owner already has a tracer")
             self._tracer = tracer
+            self._generation_attempt = getattr(tracer, "iter", self._generation_attempt)
+            self._generation_retained = getattr(tracer, "retained_mutations", self._generation_retained)
             tracer.replay_cancel_event = self.shutdown_requested
 
     @property
@@ -447,7 +800,8 @@ class ReplayServer:
         with self._lock:
             return self._tracer
 
-    def _status(self) -> dict[str, object]:
+    def _status(self, *, ready_only: bool = False,
+                after_revision: int | None = None) -> dict[str, object]:
         with self._lock:
             status = self.progress.snapshot()
             if self.gpe_generation is not None:
@@ -460,8 +814,39 @@ class ReplayServer:
                     "execution_sha256": self.execution_sha256,
                     "model_sha256": self.model_sha256,
                 })
-            if self.progress.state in ("ready", "evaluating"):
-                status["mutation_ids"] = self._mutation_ids
+            revision = len(self._mutation_ids)
+            available = (not self.shutdown_requested.is_set() and self._tracer is not None
+                         and self.progress.state in ("generating", "ready", "evaluating")
+                         and revision > 0)
+            if self._evaluation is not None and self.progress.state == "ready":
+                status["state"] = "evaluating"
+            # Snapshot under the publication lock, encode after releasing it.
+            include_ids = not ready_only or status["state"] == "ready"
+            if after_revision is not None and after_revision > revision:
+                raise ReplayProtocolError("resident inventory changed: unknown after_revision")
+            if include_ids and after_revision is not None:
+                # A delta must also detect replacement of an earlier ID, not just
+                # a lower count. Only index newly published IDs on this owner.
+                if self._digest_ids is not self._mutation_ids:
+                    self._digest_ids = self._mutation_ids
+                    self._digest_revision = 0
+                    self._inventory_digest = hashlib.sha256()
+                ids = self._mutation_ids[after_revision:]
+                if self._digest_revision != revision:
+                    extend_inventory_digest(self._inventory_digest, ids if self._digest_revision == after_revision
+                                            else self._mutation_ids[self._digest_revision:])
+                    self._digest_revision = revision
+                status.update(after_revision=after_revision, mutation_ids=ids,
+                              inventory_sha256=self._inventory_digest.hexdigest())
+            elif include_ids:
+                status["mutation_ids"] = self._mutation_ids.copy()
+            status.update({
+                "retained_mutations": revision,
+                "inventory_revision": revision,
+                "replay_available": available,
+                "generation_attempt": self._generation_attempt,
+                "generation_retained_mutations": self._generation_retained,
+            })
             return status
 
     def _fail(self, message: str) -> None:
@@ -470,6 +855,10 @@ class ReplayServer:
                 self.progress.error = message
         logger.error(f"[REPLAY] {message}")
         self.request_shutdown()
+        tracer = self.tracer
+        transport = getattr(tracer, "transport", None)
+        if transport is not None:
+            transport.poison()
 
     def _accept_loop(self, listener: socket.socket) -> None:
         while self._running:
@@ -520,7 +909,8 @@ class ReplayServer:
             raise ReplayProtocolError("resident execution changed")
         operation = request["op"]
         if operation == "status":
-            self._send(connection, self._status())
+            self._send(connection, self._status(ready_only=request.get("ready_only", False),
+                                                after_revision=request.get("after_revision")))
         elif operation == "stop-generation":
             with self._lock:
                 if self.shutdown_requested.is_set():
@@ -529,6 +919,7 @@ class ReplayServer:
             self._send(connection, {"accepted": True})
         elif operation == "shutdown":
             with self._lock:
+                self.client_shutdown = True
                 self.progress.state = "stopping"
             try:
                 self._send(connection, {"accepted": True})
@@ -537,7 +928,8 @@ class ReplayServer:
         else:
             patches = request["patches"]
             assert isinstance(patches, list)
-            self._evaluate(connection, patches, request.get("mutation_ids"))
+            self._evaluate(connection, patches, request.get("mutation_ids"),
+                           request.get("inventory_revision"))
 
     @staticmethod
     def _send(connection: socket.socket, payload: dict[str, object]) -> None:
@@ -545,82 +937,103 @@ class ReplayServer:
                            .encode("utf-8") + b"\n")
 
     def _evaluate(self, connection: socket.socket, patches: list[Patch],
-                  selected: list[int] | None = None) -> None:
-        # Reservation covers both source/native validation and execution.  No
-        # second request can pass a stale ready check while lowering a batch.
-        with self._lock:
+                  selected: list[int] | None = None,
+                  revision: int | None = None) -> None:
+        # Freeze one append-only prefix and its explicit population at admission.
+        with self._condition:
             state = self.progress.state
             tracer = self._tracer
-            if state == "evaluating":
+            if self._evaluation is not None or state == "evaluating":
                 error = "busy"
-            elif state != "ready" or self.shutdown_requested.is_set():
+            elif self.shutdown_requested.is_set() or (state != "ready" and not (
+                    state == "generating" and self._mutation_ids)):
                 error = f"state {state} cannot evaluate"
             elif tracer is None:
                 error = "no resident snapshot"
+            elif revision is not None and revision > len(self._mutation_ids):
+                error = "unknown inventory_revision"
             else:
                 error = None
-                self.progress.state = "evaluating"
-                self._evaluation_idle.clear()
-                cancelled = threading.Event()
-                self._batch_cancel = cancelled
-                self._evaluation_connection = connection
-                mutation_ids = self._mutation_ids
+                limit = len(self._mutation_ids) if revision is None else revision
                 if selected is not None:
-                    if self._mutation_order is None:
-                        self._mutation_order = {item: i for i, item in enumerate(mutation_ids)}
-                    order = self._mutation_order
-                    mutation_ids = sorted((item for item in selected if item in order), key=order.__getitem__)
+                    from bisect import bisect_left
+                    mutations = []
+                    for item in sorted(selected):
+                        index = bisect_left(self._mutation_ids, item, 0, limit)
+                        if index < limit and self._mutation_ids[index] == item:
+                            mutations.append(item)
+                        elif revision is not None:
+                            error = "mutation_ids contains an ID outside inventory_revision"
+                            break
+                else:
+                    mutations = self._mutation_ids[:limit]
+                if error is None:
+                    self._ensure_owner()
+                    batch = _Evaluation(patches, mutations, limit, revision is not None)
+                    self._evaluation = batch
+                    self._batch_cancel = batch.cancelled
+                    self._evaluation_connection = connection
+                    self._evaluation_idle.clear()
         if error is not None:
             self._send(connection, {"error": error})
             return
         assert tracer is not None
         stopped = threading.Event()
 
+        def cancel() -> None:
+            with self._condition:
+                if stopped.is_set() or self._evaluation is not batch or batch.cancelled.is_set():
+                    return
+                batch.cancelled.set()
+                # Validation, queued generation and post-terminal closes have
+                # no child belonging to this evaluation to cancel.
+                if self._active == ("case", batch):
+                    try:
+                        tracer.cancel_replay_child()
+                    except (OSError, RuntimeError):
+                        pass
+                self._condition.notify_all()
+
         def watch_disconnect() -> None:
             poller = select.poll()
             poller.register(connection, select.POLLIN | select.POLLHUP |
                             select.POLLERR | select.POLLRDHUP)
             poller.poll()
-            # After the newline there is no more legal client input. A local
-            # read shutdown also wakes poll, but must never cancel another owner.
-            with self._lock:
-                if stopped.is_set() or self._batch_cancel is not cancelled:
-                    return
-                cancelled.set()
-                try:
-                    tracer.cancel_replay_child()
-                except (OSError, RuntimeError):
-                    pass
+            cancel()
 
-        monitor = threading.Thread(
-            target=watch_disconnect, name="replay-disconnect", daemon=True)
-        monitor.start()
+        monitor = None
 
         def release() -> None:
             if stopped.is_set():
                 return
             stopped.set()
-            # Wake the watcher immediately, leaving the terminal write open.
             try:
                 connection.shutdown(socket.SHUT_RD)
             except OSError:
-                pass  # Already disconnected.
-            monitor.join()
-            with self._lock:
-                if self._batch_cancel is cancelled:
+                pass
+            if monitor is not None and monitor.ident is not None:
+                monitor.join()
+            with self._condition:
+                # Never retire ownership before an active reply is drained.
+                while self._active is not None and self._active[1] is batch:
+                    self._condition.wait()
+                if self._evaluation is batch:
+                    self._evaluation = None
                     self._batch_cancel = None
                     self._evaluation_connection = None
-                    if self.progress.state == "evaluating":
-                        self.progress.state = "ready"
                     self._evaluation_idle.set()
+                    self._condition.notify_all()
 
         def terminal(payload: dict[str, object]) -> None:
-            # The client may immediately submit another batch on its terminal
-            # row; retire this cancellation owner before advertising completion.
             release()
+            if batch.pinned:
+                payload["inventory_revision"] = batch.revision
             self._send(connection, payload)
 
         try:
+            monitor = threading.Thread(target=watch_disconnect,
+                                       name="replay-disconnect", daemon=True)
+            monitor.start()
             try:
                 if self.gpe_generation is not None:
                     from .general_patch import compile_patch
@@ -628,76 +1041,35 @@ class ReplayServer:
                                                      self.gpe_generation.plan))
                                for patch in patches]
                 else:
-                    lowered = [(patch, lower_predicate(self.family.value,
-                                                       patch.predicate))
+                    lowered = [(patch, lower_predicate(self.family.value, patch.predicate))
                                for patch in patches]
             except (ValueError, RecursionError) as exc:
                 terminal({"error": str(exc)})
                 return
-            for patch, descriptor in lowered:
-                if cancelled.is_set() or self.shutdown_requested.is_set():
+            with self._condition:
+                batch.lowered = lowered
+                self._condition.notify_all()
+            while True:
+                with self._condition:
+                    while (not batch.rows and not batch.complete
+                           and not batch.cancelled.is_set()
+                           and not self.shutdown_requested.is_set()):
+                        self._condition.wait()
+                    if batch.cancelled.is_set() or self.shutdown_requested.is_set():
+                        return
+                    if batch.rows:
+                        payload = batch.rows.popleft()
+                        if len(batch.rows) == self.replay_buffer_rows - 1:
+                            self._condition.notify_all()
+                    else:
+                        return
+                if "error" in payload or "done" in payload:
+                    terminal(payload)
                     return
-                try:
-                    accepted = tracer.validate_replay_descriptor(
-                        descriptor, self.control_timeout)
-                except (OSError, EOFError, RuntimeError) as exc:
-                    self._fail(f"Resident validation failed: {exc}")
-                    return
-                if not accepted:
-                    terminal({
-                        "error": f"patch {patch.id} exceeds native predicate "
-                                 "or capture limits"})
-                    return
-            if not mutation_ids:
-                terminal({
-                    "error": "no retained mutations; zero coverage"})
-                return
-            total = unavailable = ignored = 0
-            for patch, descriptor in lowered:
-                for mutation in mutation_ids:
-                    if cancelled.is_set() or self.shutdown_requested.is_set():
-                        return
-                    try:
-                        result = tracer.request_replay_case(
-                            mutation, descriptor, self._case_timeout(tracer),
-                            cancel_event=cancelled)
-                    except InterruptedError:
-                        if not cancelled.is_set() and not self.shutdown_requested.is_set():
-                            self._fail("Unexpected interruption of resident evaluation")
-                        return
-                    except (OSError, EOFError, RuntimeError) as exc:
-                        # A live parent does not prove the wire is synchronized.
-                        self._fail(f"Resident evaluation failed: {exc}")
-                        return
-                    if cancelled.is_set() or self.shutdown_requested.is_set():
-                        return
-                    outcome = self._outcome_name(result)
-                    self._send(connection, {
-                        "mutation": result.mutation, "patch": patch.id,
-                        "source": result.source, "outcome": outcome,
-                        "reason": self._reason_name(result),
-                        "capture": result.capture,
-                        **({'prefix_fired': True} if self.gpe_generation is not None and result.prefix_fired else {}),
-                    })
-                    total += 1
-                    unavailable += outcome == "unavailable"
-                    ignored += outcome == "ignored"
-            # Retire the watcher before advertising completion.  A normal
-            # client close after done must never cancel the next request.
-            release()
-            if not cancelled.is_set() and not self.shutdown_requested.is_set():
-                self._send(connection, {
-                    "done": True, "cases": total, "unavailable": unavailable,
-                    "ignored": ignored,
-                    "patches": len(lowered), "mutations": len(mutation_ids),
-                    "coverage": "partial" if unavailable or ignored else "complete",
-                })
+                # Socket backpressure never holds the native execution owner.
+                self._send(connection, payload)
         except OSError:
-            # Native I/O is handled at its call site; only the client send can
-            # fail here.  Completed cases stay reusable, with no batch marker.
-            pass
-        except Exception as exc:
-            self._fail(f"Resident evaluation failed: {exc}")
+            cancel()
         finally:
             release()
 
@@ -723,23 +1095,31 @@ class ReplayServer:
               remaining_plans: int | None) -> None:
         if tracer is not self._tracer:
             self.attach_tracer(tracer)
-        with self._lock:
-            self._mutation_ids = [int(value) for value in mutation_ids]
-            self._mutation_order = None
+        ids = mutation_ids if isinstance(mutation_ids, list) else list(mutation_ids)
+        with self._condition:
+            if self._finish_requested:
+                if ids != self._mutation_ids:
+                    raise RuntimeError("completed inventory differs from FINISH")
+            else:
+                revision = len(self._mutation_ids)
+                if len(ids) < revision or any(old != new for old, new in zip(self._mutation_ids, ids)):
+                    raise RuntimeError("completed inventory replaces a published prefix")
+                self._mutation_ids.extend(ids[revision:])
+                self._generation_retained = len(ids)
+                self._finish_requested = True
+            self._generation_finished = True
             if not self.shutdown_requested.is_set():
                 self.update_generation(
                     state="ready", generation_stop=generation_stop,
                     remaining_plans=remaining_plans,
                     retained_mutations=len(self._mutation_ids))
+                self._ensure_owner()
         logger.info(
-            f"[REPLAY] Ready: {len(self._mutation_ids)} retained mutation(s), "
+            f"[REPLAY] Ready: {len(ids)} retained mutation(s), "
             f"generation stop {generation_stop}")
         try:
-            while not self.shutdown_requested.wait(0.1):
-                if tracer.process is None or tracer.process.poll() is not None:
-                    self._fail("Resident tracer parent exited")
-            if not self._evaluation_idle.wait(self.control_timeout):
-                self._fail("Resident evaluation did not reach its shutdown boundary")
+            self.shutdown_requested.wait()
+            self._join_owner()
             with self._lock:
                 error = self.progress.error
             if error is not None:

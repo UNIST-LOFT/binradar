@@ -256,8 +256,10 @@ if mode == "wrong_ack":
     raise SystemExit(0)
 
 send(version)
-if version == 0x41464c0b:
+if version == 0x41464c0f:
     cancel = int(os.environ["BINRADAR_REPLAY_CANCEL_FD"])
+    generation_attempt = 0
+    retained_ids = []
     while True:
         header = read_exact(ctrl, 8)
         if len(header) != 8:
@@ -265,7 +267,15 @@ if version == 0x41464c0b:
         command, request_id = struct.unpack("<II", header)
         log("resident:%d:%d" % (command, request_id))
         if command == 0:
-            summary = struct.pack("<8I", 1, request_id, 1, 1, 0, 0, 1, 0)
+            generation_attempt += 1
+            if mode == "resident_inventory":
+                if generation_attempt > 1 and generation_attempt != 3:
+                    retained_ids.append(generation_attempt)
+                summary = struct.pack("<8I", 1, request_id, generation_attempt, 1,
+                    8 - generation_attempt, int(generation_attempt == 3), 0,
+                    len(retained_ids))
+            else:
+                summary = struct.pack("<8I", 1, request_id, 1, 1, 0, 0, 1, 0)
             if mode == "resident_partial_summary":
                 os.write(stat, summary[:11])
                 token = struct.unpack("<I", read_exact(cancel, 4))[0]
@@ -274,7 +284,9 @@ if version == 0x41464c0b:
             else:
                 os.write(stat, summary)
         elif command == 1:
-            os.write(stat, struct.pack("<6I", 2, request_id, 0, 4, request_id, 0))
+            import json
+            ids = json.loads(os.environ["FAKE_FINISH_IDS"]) if "FAKE_FINISH_IDS" in os.environ else retained_ids
+            os.write(stat, struct.pack("<%dI" % (6 + len(ids)), 2, request_id, 0, 4, request_id, len(ids), *ids))
         elif command in (2, 5):
             mutation, length = struct.unpack("<II", read_exact(ctrl, 8))
             descriptor = read_exact(ctrl, length)
@@ -300,6 +312,13 @@ if version == 0x41464c0b:
                 outcome = int(os.environ.get("FAKE_CASE_OUTCOME", "3"))
                 reason = int(os.environ.get("FAKE_CASE_REASON", "4"))
                 os.write(stat, struct.pack("<6I", 3, reply_id, source, outcome, reason, len(text)) + text)
+        elif command == 6:
+            import json
+            after, = struct.unpack("<I", read_exact(ctrl, 4))
+            words = json.loads(os.environ["FAKE_INVENTORY_WORDS"]) if "FAKE_INVENTORY_WORDS" in os.environ else [
+                5, request_id, len(retained_ids), len(retained_ids) - after,
+                *retained_ids[after:]]
+            os.write(stat, struct.pack("<%dI" % len(words), *words))
         elif command == 3:
             if mode == "resident_stall_shutdown":
                 time.sleep(3)
@@ -1888,6 +1907,11 @@ void prepare(char **environment) {
 #endif
     replay_entry(patch_fd, capture_fd, (void *)selector);
 }
+#ifdef REPLAY_INTERLEAVE
+#define REPLAY_ROW_BYTES "37"
+#else
+#define REPLAY_ROW_BYTES "28"
+#endif
 __asm__(
     ".text\n.globl _start, replay_entry\n"
     "_start:\n"
@@ -1941,12 +1965,19 @@ __asm__(
 #elif !defined(REPLAY_NO_ORACLE) && !defined(REPLAY_SHARED_BOUNDARY) && !defined(REPLAY_ABORT)
     "mov $110,%eax\nsyscall\n" /* real unsupported external-state observation */
 #endif
+#ifdef REPLAY_INTERLEAVE
+    /* Keep the independent branch channel exact past attempt 9. */
+    "mov 4(%r14),%eax\nlea patch_row+34(%rip),%rdi\nmov $10,%ecx\nmov $10,%esi\n"
+    "1:\nxor %edx,%edx\ndiv %ecx\nadd $48,%dl\nmov %dl,(%rdi)\n"
+    "dec %rdi\ndec %esi\njnz 1b\n"
+#else
     "mov 4(%r14),%eax\nadd $48,%al\nmov %al,patch_row+25(%rip)\n"
+#endif
 #ifdef REPLAY_MANY_HITS
     "mov $1024,%ebp\nreplay_emit_hit:\n"
 #endif
-    "mov $1,%eax\nmov %r12,%rdi\nlea patch_row(%rip),%rsi\nmov $28,%edx\nsyscall\n"
-    "cmp $28,%rax\njne replay_fail\n"
+    "mov $1,%eax\nmov %r12,%rdi\nlea patch_row(%rip),%rsi\nmov $" REPLAY_ROW_BYTES ",%edx\nsyscall\n"
+    "cmp $" REPLAY_ROW_BYTES ",%rax\njne replay_fail\n"
     "mov $1,%eax\nmov %r13,%rdi\nlea branch_record(%rip),%rsi\nmov $176,%edx\nsyscall\n"
     "cmp $176,%rax\njne replay_fail\n"
 #ifdef REPLAY_MANY_HITS
@@ -1958,10 +1989,16 @@ __asm__(
     "cmpl $" REPLAY_MARKER_ITER ",4(%r14)\njne marker_done\n"
     "cmpl $" REPLAY_MARKER_PATCH ",(%r14)\njne marker_done\n"
     "movq $0,branch_record+16(%rip)\nmovq $" REPLAY_MARKER ",branch_record+24(%rip)\n"
-    "mov $1,%eax\nmov %r12,%rdi\nlea patch_row(%rip),%rsi\nmov $28,%edx\nsyscall\n"
+    "mov $1,%eax\nmov %r12,%rdi\nlea patch_row(%rip),%rsi\nmov $" REPLAY_ROW_BYTES ",%edx\nsyscall\n"
     "mov $1,%eax\nmov %r13,%rdi\nlea branch_record(%rip),%rsi\nmov $40,%edx\nsyscall\n"
-    "mov $1,%eax\nmov %r12,%rdi\nlea patch_row(%rip),%rsi\nmov $28,%edx\nsyscall\n"
+    "mov $1,%eax\nmov %r12,%rdi\nlea patch_row(%rip),%rsi\nmov $" REPLAY_ROW_BYTES ",%edx\nsyscall\n"
     "marker_done:\n"
+#endif
+#ifdef REPLAY_INTERLEAVE
+    /* p2 diverges from neutral but never completes, so an admitted scoped
+     * cancel deterministically owns a real child, with no timer races. */
+    "cmpl $0,(%r14)\nje interleave_done\n"
+    "cmpb $50,17(%r14)\nje replay_spin\ninterleave_done:\n"
 #endif
 #ifdef REPLAY_TRAP
     "cmpl $0,(%r14)\nje replay_exit\n"
@@ -1971,7 +2008,7 @@ __asm__(
     "mov $1,%eax\nmov %r13,%rdi\nlea branch_record(%rip),%rsi\nmov $1,%edx\nsyscall\n"
 #elif defined(REPLAY_CORRUPT_TEXT)
     "movb $48,patch_row+12(%rip)\n"
-    "mov $1,%eax\nmov %r12,%rdi\nlea patch_row(%rip),%rsi\nmov $28,%edx\nsyscall\n"
+    "mov $1,%eax\nmov %r12,%rdi\nlea patch_row(%rip),%rsi\nmov $" REPLAY_ROW_BYTES ",%edx\nsyscall\n"
 #elif defined(REPLAY_LATE_TIMEOUT)
     "jmp replay_spin\n"
 #elif defined(REPLAY_LATE_UNSUPPORTED)
@@ -1993,7 +2030,11 @@ __asm__(
 #endif
     "replay_spin:\njmp replay_spin\n"
     "replay_fail:\nmov $92,%edi\nmov $60,%eax\nsyscall\n"
+#ifdef REPLAY_INTERLEAVE
+    ".data\npatch_row: .ascii \"[patch] [id 0] [br 0] [v 0000000000]\\n\"\n"
+#else
     ".data\npatch_row: .ascii \"[patch] [id 0] [br 0] [v 0]\\n\"\n"
+#endif
     ".balign 8\nbranch_record: .long 0x48435242,3,0,0\n.quad 8,0\n.long 0,0\n.zero 128\n"
     ".byte 0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17\n"
     ".section .note.GNU-stack,\"\",@progbits\n");
@@ -2018,7 +2059,9 @@ __asm__(
         command.insert(1, "-DREPLAY_SITE_MISS")
     if failure == "mutation-abort":
         command.insert(1, "-DREPLAY_ABORT")
-    if failure.startswith("marker-"):
+    if failure == "interleave":
+        command.insert(1, "-DREPLAY_INTERLEAVE")
+    if failure.startswith("marker-") or failure == "interleave":
         iteration = 1 if failure == "marker-baseline" else 3
         patch = int(failure == "marker-candidate")
         flags = 4 if failure == "marker-invalid" else 1
@@ -2086,6 +2129,142 @@ __asm__(
         env["BINRADAR_FORKSERVER_BASELINE_TIMEOUT"] = "8"
     (tmp_path / "feedback").mkdir()
     return guest, testcase, env
+
+
+def test_real_resident_rejects_future_inventory_revision(tmp_path):
+    guest, testcase, env = _resident_capture_guest(tmp_path, "marker-mutation")
+    with binradar_runtime.PhaseSession("binradar", 10) as session:
+        session.shared_memory(env, include_patch_key=True)
+        executor = session.start_tracer(
+            mode="binradar", env=env, workdir=str(tmp_path), rundir=str(tmp_path),
+            binary=str(guest), test_cmd="", testcase=str(testcase), replay_mode=True)
+        # Bypass admission intentionally: a malformed peer may not claim an
+        # inventory revision the append-only native queue has never published.
+        executor.transport.send_command(binradar_runtime.REPLAY_COMMAND_INVENTORY)
+        executor.transport.write_u32(1)
+        with pytest.raises(EOFError):
+            executor.transport.read(16, 3)
+        assert executor.process.wait(timeout=3) == 2
+
+
+def test_real_resident_interleaving_preserves_generation_queue(tmp_path, monkeypatch):
+    """Benign native replay cannot consume or replace a pending generation plan."""
+    from binradar import binradar_evidence
+
+    fixture = tmp_path / "fixture"
+    fixture.mkdir()
+    guest, testcase, source_env = _resident_capture_guest(fixture, "interleave")
+
+    def collect(name, interleave):
+        work = tmp_path / name
+        work.mkdir()
+        feedback = work / "feedback"
+        feedback.mkdir()
+        evidence = work / "binradar.br"
+        env = dict(source_env,
+                   BINRADAR_EVIDENCE_FILE=str(evidence),
+                   BINRADAR_FEEDBACK_DIR=str(feedback),
+                   BINRADAR_REPLAY_DIR=str(work / "replay"),
+                   BINRADAR_TRACER_LOG_FILE=str(work / "tracer.log"))
+        with binradar_runtime.PhaseSession("binradar", 20) as session:
+            session.shared_memory(env, include_patch_key=True)
+            executor = session.start_tracer(
+                mode="binradar", env=env, workdir=str(work), rundir=str(work),
+                binary=str(guest), test_cmd="", testcase=str(testcase), replay_mode=True)
+            if interleave:
+                assert executor.retained_inventory() == (0, [])
+                assert executor.validate_replay_descriptor("p1", 3)
+                unknown = executor.request_replay_case(999, "p0", 3)
+                assert unknown.reason == binradar_runtime.ReplayReason.UNKNOWN_MUTATION
+            baseline = executor.run()
+            assert baseline.success and not baseline.terminal
+            # A tiny fixed guest, not a subject corpus or slow generation run.
+            assert 3 <= baseline.remaining_plans <= 64
+            neutral_baseline = evidence.read_bytes()
+            summaries = []
+            revision, published = 0, []
+            cancelled = False
+            for index in range(baseline.remaining_plans):
+                summary = executor.run()
+                assert summary.attempt == index + 2
+                assert summary.remaining_plans == baseline.remaining_plans - index - 1
+                assert summary.terminal == (summary.remaining_plans == 0)
+                summaries.append((summary.attempt, summary.representative_runs,
+                                  summary.remaining_plans, summary.attempt_result,
+                                  summary.stop_reason, summary.retained_mutations))
+                if not interleave:
+                    continue
+                next_revision, delta = executor.retained_inventory(revision)
+                assert next_revision == summary.retained_mutations
+                assert delta == ([summary.attempt] if next_revision > revision else [])
+                published.extend(delta)
+                revision = next_revision
+                assert executor.retained_inventory(revision) == (revision, [])
+                assert evidence.read_bytes().startswith(neutral_baseline)
+                if not published:
+                    continue
+                mutation = published[0]
+                before_replay = evidence.read_bytes()
+                assert executor.validate_replay_descriptor("p1", 3)
+                assert not executor.validate_replay_descriptor("invalid", 3)
+                invalid = executor.request_replay_case(mutation, "invalid", 3)
+                assert invalid.reason == binradar_runtime.ReplayReason.INVALID_DESCRIPTOR
+                neutral = executor.request_replay_case(mutation, "p0", 3)
+                assert neutral.source == "cache"
+                assert neutral.outcome == binradar_runtime.ReplayOutcome.TARGET_CRASH
+                if not cancelled:
+                    cancel = threading.Event()
+                    send_case = executor.transport.send_replay_case
+
+                    def admit_then_cancel(*args):
+                        send_case(*args)
+                        cancel.set()
+
+                    with monkeypatch.context() as patch:
+                        patch.setattr(executor.transport, "send_replay_case", admit_then_cancel)
+                        interrupted = executor.request_replay_case(
+                            mutation, "p2", 3, cancel_event=cancel)
+                    assert interrupted.reason == binradar_runtime.ReplayReason.CANCELLED
+                    assert interrupted.outcome == binradar_runtime.ReplayOutcome.UNAVAILABLE
+                    assert interrupted.capture is None
+                    cancelled_id = executor.transport.request_id
+                    # An old cancellation cannot target the next generation request.
+                    os.write(executor.transport.cancel_w, struct.pack("<I", cancelled_id))
+                    divergent = executor.request_replay_case(mutation, "p1", 3)
+                    assert divergent.source == "executed"
+                    assert divergent.outcome == binradar_runtime.ReplayOutcome.NORMAL
+                    cancelled = True
+                cached = executor.request_replay_case(mutation, "p1", 3)
+                assert cached.source == "cache"
+                assert cached.outcome == binradar_runtime.ReplayOutcome.NORMAL
+                neutral = executor.request_replay_case(mutation, "p0", 3)
+                assert neutral.outcome == binradar_runtime.ReplayOutcome.TARGET_CRASH
+                assert evidence.read_bytes() == before_replay
+                assert executor.retained_inventory() == (revision, published)
+                if summary.remaining_plans:
+                    os.write(executor.transport.cancel_w, struct.pack("<I", cancelled_id))
+            ready = executor.finish_generation()
+            if interleave:
+                assert cancelled
+                assert ready["mutation_ids"] == published
+                assert executor.retained_inventory(1) == (revision, published[1:])
+            executor.shutdown_replay()
+            assert executor.process.wait(timeout=3) == 0
+        retained = re.findall(r'\[replay\] \[retain\] \[mutation (\d+)\] \[retained (\d+)\]',
+                              (work / 'tracer.log').read_text())
+        assert [(int(m), int(n)) for m, n in retained] == [
+            (mutation, n) for n, mutation in enumerate(ready['mutation_ids'], 1)]
+        frames = list(binradar_evidence.read_binradar(evidence))
+        assert [frame.iteration for frame in frames] == [1, 2, *range(4, baseline.remaining_plans + 2)]
+        assert all(frame.groups[0].branches == [0] for frame in frames)
+        assert all(frame.groups[0].outcome == "crash" for frame in frames)
+        mutations = {
+            path.name: [line for line in path.read_text().splitlines()
+                        if line.startswith("[binradar-mutation]")]
+            for path in feedback.glob("*.sbsv")}
+        return summaries, ready["mutation_ids"], mutations, frames
+
+    assert collect("generation-only", False) == collect("interleaved", True)
 
 
 def test_real_resident_finding_stop_baseline_and_candidate_completion(tmp_path):
@@ -2467,8 +2646,111 @@ def test_real_generation_mutation_timeout_scales_with_baseline(tmp_path):
 def make_resident_executor(tmp_path, monkeypatch, fake_script, mode="resident"):
     executor, log_path = make_executor(tmp_path, monkeypatch, fake_script, mode=mode)
     executor.replay_mode = True
-    executor.env["FAKE_VERSION"] = "0x41464c0b"
+    executor.env["FAKE_VERSION"] = "0x41464c0f"
     return executor, log_path
+
+
+@pytest.mark.parametrize('available', [0, 16, 19, 24])
+def test_resident_inventory_zero_budget_reads_only_ready_bytes(
+        tmp_path, monkeypatch, fake_script, available):
+    executor, _ = make_resident_executor(tmp_path, monkeypatch, fake_script)
+    transport = binradar_runtime.ForkserverTransport({}, 'binradar', replay_mode=True)
+    transport.setup()
+    try:
+        executor.transport = transport
+        executor.iter = 4
+        executor.retained_mutations = 2
+        reply = struct.pack('<6I', binradar_runtime.REPLAY_REPLY_INVENTORY, 1, 2, 2, 2, 4)
+        os.write(transport.stat_w, reply[:available])
+        if available == len(reply):
+            assert executor.retained_inventory(timeout=0) == (2, [2, 4])
+            assert not transport.poisoned
+        else:
+            with pytest.raises(TimeoutError, match='forkserver response'):
+                executor.retained_inventory(timeout=0)
+            assert transport.poisoned
+    finally:
+        transport.cleanup()
+
+
+@pytest.mark.parametrize('ids', ['[1, 4]', '[2, 2]', '[4, 2]', '[2, 5]'])
+def test_resident_inventory_rejects_invalid_finish_ids(tmp_path, monkeypatch, fake_script, ids):
+    executor, _ = make_resident_executor(tmp_path, monkeypatch, fake_script, 'resident_inventory')
+    executor.env['FAKE_FINISH_IDS'] = ids
+    try:
+        executor.start()
+        for _ in range(4):
+            executor.run()
+        with pytest.raises(RuntimeError, match='FINISH IDs'):
+            executor.finish_generation()
+        assert executor.transport.poisoned
+    finally:
+        stop_executor(executor)
+
+
+def test_resident_inventory_delta_keeps_generation_cursor(
+        tmp_path, monkeypatch, fake_script):
+    executor, _ = make_resident_executor(
+        tmp_path, monkeypatch, fake_script, "resident_inventory")
+    try:
+        executor.start()
+        assert executor.run().attempt == 1
+        assert executor.retained_inventory() == (0, [])
+        assert executor.run().attempt == 2
+        assert executor.retained_inventory() == (1, [2])
+        assert executor.retained_inventory(1) == (1, [])
+        assert executor.validate_replay_descriptor("p0", 0.5)
+        assert executor.request_replay_case(2, "p0", 0.5).capture is None
+        discarded = executor.run()
+        assert discarded.attempt == 3
+        assert discarded.attempt_result == binradar_runtime.AttemptResult.NO_OBSERVATION
+        assert executor.retained_inventory(1) == (1, [])
+        assert executor.run().attempt == 4
+        assert executor.retained_inventory(1) == (2, [4])
+        assert executor.retained_inventory() == (2, [2, 4])
+        assert executor.iter == 4 and executor.retained_mutations == 2
+        for invalid in (-1, 3, True, 1.0):
+            request_id = executor.transport.request_id
+            with pytest.raises(ValueError, match="revision"):
+                executor.retained_inventory(invalid)
+            assert executor.transport.request_id == request_id
+            assert not executor.transport.poisoned
+        executor.shutdown_replay(0.5)
+    finally:
+        stop_executor(executor)
+
+
+@pytest.mark.parametrize("words,error", [
+    ([4, 5, 2, 2, 2, 4], RuntimeError),  # wrong reply kind
+    ([5, 6, 2, 2, 2, 4], RuntimeError),  # wrong request identity
+    ([5, 5, 1, 1, 2], RuntimeError),     # regressed revision
+    ([5, 5, 3, 3, 2, 4, 5], RuntimeError),  # uncommitted revision
+    ([5, 5, 2, 0xffffffff], RuntimeError),   # count before allocation/read
+    ([5, 5, 2, 2, 4, 2], RuntimeError),  # unordered IDs
+    ([5, 5, 2, 2, 2, 2], RuntimeError),  # duplicate IDs
+    ([5, 5, 2, 2, 1, 4], RuntimeError),  # baseline is never retained
+    ([5, 5, 2, 2, 2, 5], RuntimeError),  # future generation attempt
+    ([5, 5, 2, 2, 2], TimeoutError),     # truncated delta must poison
+])
+def test_resident_inventory_malformed_reply_poisons_channel(
+        tmp_path, monkeypatch, fake_script, words, error):
+    import json
+    executor, _ = make_resident_executor(
+        tmp_path, monkeypatch, fake_script, "resident_inventory")
+    executor.env["FAKE_INVENTORY_WORDS"] = json.dumps(words)
+    try:
+        executor.start()
+        for _ in range(4):
+            executor.run()
+        with pytest.raises(error):
+            executor.retained_inventory(timeout=0.05)
+        assert executor.transport.poisoned
+        request_id = executor.transport.request_id
+        with pytest.raises(RuntimeError, match="poisoned"):
+            executor.retained_inventory()
+        assert executor.transport.request_id == request_id
+    finally:
+        stop_executor(executor)
 
 
 @pytest.mark.parametrize("invalid", [None, "mutation", "selector", "path", "digest", "reuse", "malformed", "observation", "missing-observation", "missing-finding-stop", "finding-stop-type", "normal-finding-stop"])
@@ -2620,7 +2902,7 @@ def test_resident_rejects_invalid_ignored_contract(
         stop_executor(executor)
 
 
-@pytest.mark.parametrize("version", ["0x41464c04", "0x41464c05", "0x41464c06", "0x41464c07", "0x41464c08", "0x41464c09", "0x41464c0a"])
+@pytest.mark.parametrize("version", ["0x41464c04", "0x41464c05", "0x41464c06", "0x41464c07", "0x41464c08", "0x41464c09", "0x41464c0a", "0x41464c0b", "0x41464c0c", "0x41464c0e", "0x41464c10"])
 def test_old_resident_peer_is_rejected(tmp_path, monkeypatch, fake_script, version):
     executor, _ = make_resident_executor(tmp_path, monkeypatch, fake_script)
     executor.env["FAKE_VERSION"] = version

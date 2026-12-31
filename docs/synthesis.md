@@ -243,7 +243,10 @@ resident `--replay-socket`; only eligible retained mutation IDs can replay.
 A socket does not recreate missing plans, restore a process from BRCH, or authorize
 a new corpus. Offline mode, `execute=False` and `evaluate_predicate` never access
 replay. Missing retained evidence leaves a divergent function case unavailable.
-See [replay.md](replay.md).
+The ordinary and paired runners still wait for the closed inventory before
+freezing their datasets. Live replay availability during generation does not
+satisfy that wait. The bridge accepts earlier status records without the
+incremental progress fields. See [replay.md](replay.md).
 
 Actual activity is `fired`, `not_fired`, `zero_hits`, `trapped` or `unknown`.
 Only a complete empty capture proves zero hits. Branch values 0/1/2 mean original

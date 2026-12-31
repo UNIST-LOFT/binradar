@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
+import hashlib
 import json
 import math
 import os
@@ -17,7 +18,7 @@ from typing import cast
 
 from . import binradar_config as config, binradar_runtime as runtime, binradar_setup as setup
 from . import binradar_utils, binradar_verifier as verifier, observation_plan, paths
-from .binradar_replay import ReplayServer
+from .binradar_replay import GenerationAdmissionClosed, ReplayServer, extend_inventory_digest
 from .gpe_capture import encode_binding
 from .gpe_generation import Generation, _output_lock, _source, load_generation
 from .native_exec import native_environment, run_native
@@ -29,6 +30,10 @@ class ResidentInventory:
     execution_sha256: str
     mutation_ids: tuple[int, ...]
     retained: frozenset[int]
+
+    @property
+    def inventory_revision(self) -> int:
+        return len(self.mutation_ids)
 
 
 class GPEReplayClient:
@@ -43,6 +48,8 @@ class GPEReplayClient:
         self.timeout = timeout
         self.resident_id = resident_id
         self._inventory: ResidentInventory | None = None
+        self._inventory_digest = hashlib.sha256()
+        self.inventory_closed = False
         self._binding = encode_binding(generation.binding).hex()
 
     def _request(self, request: dict) -> list[dict]:
@@ -63,8 +70,23 @@ class GPEReplayClient:
                     rows.append(row)
             return rows
 
-    def status(self) -> dict:
-        rows = self._request({'op': 'status'})
+    def status(self, *, ready_only: bool = False) -> dict:
+        """Return full status, or omit the growing ID list until READY."""
+        status = self._status(ready_only=ready_only)
+        if 'after_revision' in status:
+            status.pop('after_revision')
+            status.pop('inventory_sha256')
+            status['mutation_ids'] = list(self._inventory.mutation_ids)
+        return status
+
+    def _status(self, *, ready_only: bool = False) -> dict:
+        previous = self._inventory
+        request = {'op': 'status'}
+        if previous is not None:
+            request['after_revision'] = previous.inventory_revision
+        if ready_only:
+            request['ready_only'] = True
+        rows = self._request(request)
         if len(rows) != 1:
             raise ValueError('resident status must have one row')
         status = rows[0]
@@ -79,31 +101,56 @@ class GPEReplayClient:
         if self.resident_id is not None and resident_id != self.resident_id:
             raise ValueError('resident snapshot changed')
         self.resident_id = resident_id
-        if status.get('state') in ('ready', 'evaluating'):
-            ids = status.get('mutation_ids')
-            execution = status.get('execution_sha256')
-            if (not isinstance(ids, list) or len(ids) != status.get('retained_mutations')
-                    or any(type(value) is not int or not 0 < value <= 0xffffffff for value in ids)
-                    or not isinstance(execution, str) or not execution):
-                raise ValueError('resident inventory or execution identity is incomplete')
-            if self._inventory is None:
-                retained = frozenset(ids)
-                if len(retained) != len(ids):
-                    raise ValueError('resident inventory contains duplicate mutations')
-                if status['state'] == 'ready':
-                    self._inventory = ResidentInventory(resident_id, execution, tuple(ids), retained)
-            elif (execution != self._inventory.execution_sha256
-                  or tuple(ids) != self._inventory.mutation_ids):
+        closed = status.get('state') in ('ready', 'evaluating')
+        if ready_only and status.get('state') != 'ready':
+            if previous is not None and status.get('execution_sha256') != previous.execution_sha256:
                 raise ValueError('resident execution or retained inventory changed')
+            return status
+        if not closed and not status.get('replay_available'):
+            if previous is not None:
+                raise ValueError('resident inventory changed or is no longer available')
+            return status
+        ids = status.get('mutation_ids')
+        execution = status.get('execution_sha256')
+        revision = status.get('inventory_revision')
+        after = request.get('after_revision', 0)
+        if (not isinstance(ids, list) or type(revision) is not int
+                or type(status.get('retained_mutations')) is not int
+                or revision != status['retained_mutations'] or revision != after + len(ids)
+                or not isinstance(execution, str) or not execution):
+            raise ValueError('resident inventory or execution identity is incomplete')
+        if previous is not None and (execution != previous.execution_sha256
+                or revision < previous.inventory_revision
+                or (self.inventory_closed and revision != previous.inventory_revision)):
+            raise ValueError('resident execution or retained inventory changed')
+        if previous is not None:
+            if type(status.get('after_revision')) is not int or status['after_revision'] != after:
+                raise ValueError('resident inventory changed: wrong delta boundary')
+        elif 'after_revision' in status:
+            raise ValueError('resident returned an unsolicited inventory delta')
+        last = previous.mutation_ids[-1] if previous and previous.mutation_ids else 1
+        for mutation in ids:
+            if type(mutation) is not int or not last < mutation <= 0xffffffff:
+                raise ValueError('resident retained inventory changed: invalid mutation order')
+            last = mutation
+        digest = self._inventory_digest.copy()
+        extend_inventory_digest(digest, ids)
+        if 'after_revision' in request and status.get('inventory_sha256') != digest.hexdigest():
+            raise ValueError('resident retained inventory changed')
+        if previous is None or ids:
+            prefix = previous.mutation_ids if previous else ()
+            retained = previous.retained.union(ids) if previous else frozenset(ids)
+            self._inventory = ResidentInventory(resident_id, execution, prefix + tuple(ids), retained)
+            self._inventory_digest = digest
+        self.inventory_closed = closed
         return status
 
-    def inventory(self) -> ResidentInventory:
-        """FINISH freezes the inventory. Each batch still pins the live execution."""
-        if self._inventory is None:
-            state = self.status().get('state')
-            if state != 'ready':
+    def inventory(self, *, refresh: bool = False) -> ResidentInventory:
+        """Pin a committed prefix; refresh explicitly to admit later retentions."""
+        if refresh or self._inventory is None:
+            state = self._status().get('state')
+            if self._inventory is None:
                 raise ValueError(f'resident state {state} cannot evaluate')
-        assert self._inventory is not None
         return self._inventory
 
     def evaluate(self, patches: list[dict], *, mutation_ids: list[int] | None = None) -> list[dict]:
@@ -113,15 +160,17 @@ class GPEReplayClient:
         descriptors = {patch.id: compile_patch(patch.predicate, self.generation.plan)
                        for patch in proposals}
         inventory = self.inventory()
-        request = {'op': 'evaluate', 'patches': patches, 'execution_sha256': inventory.execution_sha256}
+        request = {'op': 'evaluate', 'patches': patches,
+                   'execution_sha256': inventory.execution_sha256,
+                   'inventory_revision': inventory.inventory_revision}
         selected_ids = inventory.retained
         if mutation_ids is not None:
+            request['mutation_ids'] = mutation_ids
             if any(type(value) is not int or value not in inventory.retained for value in mutation_ids):
                 raise ValueError('evaluation needs distinct retained mutations')
             selected_ids = frozenset(mutation_ids)
             if len(selected_ids) != len(mutation_ids):
                 raise ValueError('evaluation needs distinct retained mutations')
-            request['mutation_ids'] = mutation_ids
         if not selected_ids:
             raise ValueError('evaluation needs distinct retained mutations; zero cases give zero coverage')
         rows = self._request(request)
@@ -182,7 +231,8 @@ class GPEReplayClient:
                     or (reuse in ('fresh', 'exact-descriptor') and raw != descriptors[identity[0]])):
                 raise ValueError('resident representative selection is inconsistent')
         terminal = rows[-1]
-        if (len(observed) != expected_count or terminal.get('cases') != expected_count
+        if (terminal.get('inventory_revision') != inventory.inventory_revision
+                or len(observed) != expected_count or terminal.get('cases') != expected_count
                 or terminal.get('patches') != len(proposals) or terminal.get('mutations') != len(selected_ids)
                 or terminal.get('unavailable') != unavailable or terminal.get('ignored') != ignored
                 or terminal.get('coverage') != ('partial' if unavailable or ignored else 'complete')):
@@ -342,14 +392,22 @@ def resident(generation: Generation, source: Path, concrete_run: Path, output: P
                     while not session.deadline.expired():
                         if service.shutdown_requested.is_set():
                             raise InterruptedError('GPE resident shutdown during generation')
-                        # Complete baseline/current attempt before FINISH. No replay
-                        # is admitted until the existing READY transition below.
+                        # Collection closure leaves the committed replay prefix alive.
                         if tracer.iter and service.generation_stop_requested.is_set():
                             stop_reason = 'collection-stopped'
                             break
-                        summary = tracer.run()
-                        service.update_generation(remaining_plans=summary.remaining_plans,
-                                                  retained_mutations=summary.retained_mutations)
+                        try:
+                            summary = service.run_generation_attempt(tracer)
+                        except GenerationAdmissionClosed:
+                            if tracer.iter and service.generation_stop_requested.is_set():
+                                stop_reason = 'collection-stopped'
+                            elif not session.deadline.expired():
+                                raise
+                            break
+                        except TimeoutError:
+                            if not session.deadline.expired():
+                                raise
+                            break
                         if summary.stop_reason == runtime.StopReason.BASELINE_UNAVAILABLE:
                             raise RuntimeError('GPE generation has no usable committed baseline')
                         if not summary.success:
@@ -363,7 +421,7 @@ def resident(generation: Generation, source: Path, concrete_run: Path, output: P
                             break
                     if tracer.iter == 0:
                         raise RuntimeError('GPE deadline reached before a committed baseline')
-                    inventory = tracer.finish_generation()
+                    inventory = service.finish_generation(tracer)
                     service.update_generation(generation_stop=stop_reason)
                     (output / 'gpe-run.json').write_text(json.dumps({
                         'schema_version': 1, 'generation_id': generation.generation_id,
@@ -375,7 +433,7 @@ def resident(generation: Generation, source: Path, concrete_run: Path, output: P
                         'generation_stop': stop_reason, **inventory, 'verified': False,
                     }, sort_keys=True, indent=2) + '\n')
                     yield Resident(service, tracer, inventory, stop_reason)
-                    tracer.shutdown_replay(timeout=service.control_timeout)
+                    service.shutdown_tracer(tracer)
                 finally:
                     service.close()
 

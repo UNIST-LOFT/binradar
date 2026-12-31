@@ -32,8 +32,9 @@ uses the matching `binradar.gpe_replay` path, not a legacy BRCH artifact. The
 coordinator does not launch a second copy of the concrete producer's inner
 schedule. Four bounded warm workers are the default. An independent persistent
 search worker retains its artifact, archive and private evaluation cache across
-epochs. This is concrete-first scheduling, **not** native generation/replay
-interleaving: FUNCTION replay still waits for READY.
+epochs. Although the [resident](replay.md) supports live replay, the coordinator
+polls progress without transferring growing ID lists. It still imports FUNCTION
+evidence only from the full inventory returned at READY.
 
 To consume an explicitly existing live producer and frozen generation:
 

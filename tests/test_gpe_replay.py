@@ -41,17 +41,116 @@ def test_large_retained_inventory_has_no_unrelated_line_limit(service):
     assert 111999 in client.inventory().retained
 
 
-def test_large_inventory_is_admitted_once_and_each_batch_pins_execution(service, monkeypatch):
+def _evaluator(generation):
     from hashlib import sha256
-    from binradar.gpe_evaluation import Evaluator, Oracle, NATIVE_POLICY
-    server, generation = service
+    from binradar.gpe_evaluation import Evaluator, NATIVE_POLICY
     generation.artifact.write_bytes(b'local offline artifact')
     generation = replace(generation, manifest={
         'brgc_version': 1, 'selector_version': 1, 'policy': NATIVE_POLICY,
         'files': {generation.artifact.name: sha256(generation.artifact.read_bytes()).hexdigest()},
         'run': {'identity': {'invocation': []}},
     })
-    evaluator = Evaluator(generation)
+    return Evaluator(generation)
+
+
+def test_only_future_live_ids_may_refresh_and_only_new_ids_cross_socket(service, monkeypatch):
+    from binradar.gpe_evaluation import Oracle
+    server, generation = service
+    server._tracer = object()
+    server._mutation_ids = [2, 5]
+    server.update_generation(state='generating', generation_stop=None, remaining_plans=4)
+    evaluator = _evaluator(generation)
+    calls = []
+    request = GPEReplayClient._request
+
+    def observed(client, payload):
+        rows = request(client, payload)
+        calls.append((payload.get('after_revision'), rows[0].get('mutation_ids')))
+        return rows
+
+    def case(mutation):
+        return evaluator.function_case(Path(server.path), mutation, oracle=Oracle('resident-normal', None))
+
+    monkeypatch.setattr(GPEReplayClient, '_request', observed)
+    assert case(2).mutation_id == 2
+    with pytest.raises(ValueError, match='does not retain'):
+        case(4)
+    assert calls == [(None, [2, 5])]
+    server._mutation_ids.extend([7, 10])
+    assert case(7).mutation_id == 7
+    assert calls[-1] == (2, [7, 10])
+    server.update_generation(state='ready', generation_stop='exhausted', remaining_plans=0)
+    for mutation in (11, 12, 9):
+        with pytest.raises(ValueError, match='does not retain'):
+            case(mutation)
+    assert calls == [(None, [2, 5]), (2, [7, 10]), (4, [])]
+
+
+def test_compact_poll_only_includes_inventory_at_ready(service):
+    server, generation = service
+    server._tracer = object()
+    server.update_generation(state='generating', generation_stop=None, remaining_plans=4)
+    client = GPEReplayClient(Path(server.path), generation)
+    progress = client.status(ready_only=True)
+    assert progress['inventory_revision'] == 12000 and 'mutation_ids' not in progress
+    server.update_generation(state='ready', generation_stop='exhausted', remaining_plans=0)
+    status = client.status(ready_only=True)
+    assert status['mutation_ids'] == server._mutation_ids
+    assert client.inventory().mutation_ids == tuple(status['mutation_ids'])
+
+
+def test_ready_poll_after_replay_defers_delta_until_closure(service, monkeypatch):
+    server, generation = service
+    server._tracer = object()
+    server.update_generation(state='generating', generation_stop=None, remaining_plans=10)
+    client = GPEReplayClient(Path(server.path), generation)
+    pinned = client.inventory()
+    received = []
+    request = client._request
+
+    def observe(payload):
+        rows = request(payload)
+        received.append(rows[0].get('mutation_ids'))
+        return rows
+
+    monkeypatch.setattr(client, '_request', observe)
+    for mutation in (112003, 112007):
+        server._mutation_ids.append(mutation)
+        progress = client.status(ready_only=True)
+        assert progress['inventory_revision'] == len(server._mutation_ids)
+        assert 'mutation_ids' not in progress and client.inventory() is pinned
+    server.update_generation(state='ready', generation_stop='exhausted', remaining_plans=0)
+    closed = client.status(ready_only=True)
+    assert received == [None, None, [112003, 112007]]
+    assert closed['mutation_ids'] == server._mutation_ids
+    assert client.inventory().mutation_ids == pinned.mutation_ids + (112003, 112007)
+
+
+def test_invalid_delta_does_not_advance_admitted_prefix(service, monkeypatch):
+    server, generation = service
+    server._tracer = object()
+    server.update_generation(state='generating', generation_stop=None, remaining_plans=4)
+    client = GPEReplayClient(Path(server.path), generation)
+    before = client.inventory()
+    server._mutation_ids.append(112003)
+    request = client._request
+    with monkeypatch.context() as patch:
+        def changed(payload):
+            rows = request(payload)
+            rows[0]['mutation_ids'] = [112004]
+            return rows
+        patch.setattr(client, '_request', changed)
+        with pytest.raises(ValueError, match='inventory changed'):
+            client.inventory(refresh=True)
+    assert client.inventory() is before
+    assert client.inventory(refresh=True).mutation_ids[-1] == 112003
+    assert before.mutation_ids[-1] == 111999
+
+
+def test_large_inventory_is_admitted_once_and_each_batch_pins_execution(service, monkeypatch):
+    from binradar.gpe_evaluation import Oracle
+    server, generation = service
+    evaluator = _evaluator(generation)
     counts = {'status': 0, 'evaluate': 0}
     request = GPEReplayClient._request
 
@@ -78,6 +177,62 @@ def test_large_inventory_is_admitted_once_and_each_batch_pins_execution(service,
     assert refreshed.execution_sha256 == server.execution_sha256
     assert refreshed.identity != cases[0].identity
     assert counts == {'status': 2, 'evaluate': 1}
+
+
+def test_generating_client_pins_prefix_until_explicit_refresh(service, monkeypatch):
+    server, generation = service
+    server._tracer = object()  # Status-only live-parent fixture; no native calls.
+    server.update_generation(state='generating', generation_stop=None, remaining_plans=8)
+    client = GPEReplayClient(Path(server.path), generation)
+    pinned = client.inventory()
+    assert pinned.inventory_revision == 12000
+    # Publication replaces the prefix; an admitted client does not silently grow.
+    server._mutation_ids = [*server._mutation_ids, 112001]
+    server.update_generation(retained_mutations=12001)
+    request = client._request
+    submitted = []
+
+    def reply(payload):
+        if payload['op'] == 'status':
+            return request(payload)
+        submitted.append(payload)
+        ids = payload.get('mutation_ids', pinned.mutation_ids)
+        return [{'mutation': mutation, 'patch': 1, 'source': 'executed',
+                 'outcome': 'unavailable', 'reason': 'incomplete-observation', 'capture': None}
+                for mutation in ids] + [{'done': True, 'cases': len(ids), 'patches': 1,
+                    'mutations': len(ids), 'unavailable': len(ids), 'ignored': 0,
+                    'coverage': 'partial', 'inventory_revision': payload['inventory_revision']}]
+
+    monkeypatch.setattr(client, '_request', reply)
+    client.evaluate([{'id': 1, 'predicate': 'if (false) goto error_handling;'}])
+    assert 'mutation_ids' not in submitted[0]
+    assert submitted[0]['inventory_revision'] == 12000
+    expanded = client.inventory(refresh=True)
+    assert expanded.inventory_revision == 12001 and expanded.mutation_ids[-1] == 112001
+    assert pinned.mutation_ids[-1] == 111999 and len(pinned.retained) == 12000
+    client.evaluate([{'id': 1, 'predicate': 'if (false) goto error_handling;'}],
+                    mutation_ids=[112001])
+    assert submitted[-1]['inventory_revision'] == 12001
+
+
+@pytest.mark.parametrize('change', ['shrink', 'reorder', 'replace', 'duplicate'])
+def test_client_rejects_non_append_only_inventory(service, change):
+    server, generation = service
+    client = GPEReplayClient(Path(server.path), generation)
+    client.inventory()
+    ids = list(server._mutation_ids)
+    if change == 'shrink':
+        ids.pop()
+    elif change == 'reorder':
+        ids[0], ids[1] = ids[1], ids[0]
+    elif change == 'replace':
+        ids[-1] = 123456
+    else:
+        ids.append(ids[0])
+    server._mutation_ids = ids
+    server.update_generation(retained_mutations=len(ids))
+    with pytest.raises(ValueError, match='inventory changed|duplicate mutations'):
+        client.inventory(refresh=True)
 
 
 @pytest.mark.parametrize('change', ['generation', 'binding', 'resident'])
@@ -250,7 +405,8 @@ def test_generation_diagnostic_distinguishes_resource_failure(service, tmp_path,
                               shared_memory=lambda *args, **kwargs: None,
                               start_tracer=lambda **kwargs: tracer)
     closed = []
-    listener = SimpleNamespace(start=lambda: None, update_generation=lambda **kwargs: None,
+    listener = SimpleNamespace(run_generation_attempt=lambda tracer: tracer.run(),
+                               start=lambda: None, update_generation=lambda **kwargs: None,
                                attach_tracer=lambda tracer: None, close=lambda: closed.append(True),
                                shutdown_requested=SimpleNamespace(is_set=lambda: False),
                                generation_stop_requested=SimpleNamespace(is_set=lambda: False))

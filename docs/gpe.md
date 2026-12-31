@@ -151,7 +151,7 @@ The opt-in formats are separate from BRCH, GPH and the legacy SBSV manifest:
 | BRGM/1 runtime manifest | 16-byte header (`BRGM`, version, total bytes, candidate count), 256-byte binding, 2200-byte plan, then `(uint32 ID, uint32 length, descriptor)` entries; ID 0 is implicit neutral |
 | BRGC/1 capture | 256-byte binding, then length-delimited pre-action hits; a zero-length marker or partial record makes the capture incomplete |
 | Selector v1 | Four little-endian uint32 fields: ID, publication iteration, descriptor length and capacity, followed by raw bytes; publish the nonzero iteration last |
-| Native negotiation | GPE ordinary `0x41464C0C`, resident `0x41464C0E`; rebuild the tracer before starting a resident, since earlier resident peers are rejected |
+| Native negotiation | GPE ordinary `0x41464C0C`, resident `0x41464C10`; rebuild the tracer before starting a resident, since earlier resident peers are rejected |
 
 All integers are little-endian. The capture binding records version/header/frame
 sizes, site, action, provider/alignment/capacity/quarantine policy, plan and
@@ -255,12 +255,13 @@ tracer models are independent of any allocator facts offered to GPE guards.
 generation or resident writer. This path owns its scratch input/output, native
 parent and `replay.sock`; `gpe-run.json` records the model digest, effective
 limits, audit setting, execution identity and `verified=false`. It retains the
-existing ready barrier and single execution owner. There is no interleaved
-generation/replay scheduler. GPE endpoints additionally accept
-`{"op":"stop-generation"}`: finish the baseline/current complete native attempt,
-then FINISH and transition to READY while retaining the replay parent. This
-idempotent collection-close request does not cancel an active attempt, authorize
-replay while generating, or change ordinary non-GPE endpoints.
+single native execution owner and [bounded interleaving](replay.md): committed
+retained cases become replayable during generation. GPE endpoints additionally
+accept `{"op":"stop-generation"}`: finish the baseline/current complete native
+attempt, then FINISH and transition to READY while retaining the replay parent.
+This idempotent collection-close request does not cancel an active attempt or
+change ordinary non-GPE endpoints. `gpe-run.json` remains a generation-closure
+record; streaming replay availability comes from status, not that file.
 
 Use `binradar.gpe_replay.GPEReplayClient(endpoint, generation)` for status and
 evaluation. The socket has the ordinary request shape, but its `predicate` is
@@ -298,9 +299,17 @@ iteration or restore a process from BRGC. Divergence without the matching live
 parent remains unavailable. For many cases, use
 `engine.evaluate_functions(cases, proposal)` to submit bounded batches and get
 results in the original case order. Repeated mutation IDs can have distinct
-oracles. An empty scope is not an evaluation. The client admits a ready inventory
-once, pins `execution_sha256` on each batch and requires a matching complete
-terminal. An explicit `status()` still fetches the live state. Failed requests
+oracles. An empty scope is not an evaluation. The client admits a committed
+inventory prefix once, even while generation is active. Every batch pins
+`execution_sha256` and `inventory_revision` and requires a matching complete
+terminal. Omitting `mutation_ids` selects that whole prefix without uploading an
+ID list. Explicit subsets must belong to it. `inventory(refresh=True)` checks
+only appended IDs and the cumulative prefix digest. Previously returned inventories
+remain immutable. `status()` returns the full list; `status(ready_only=True)`
+omits IDs until READY even after a prefix is pinned. At READY the client checks
+the missing suffix and returns the full list in that same poll.
+`function_case` refreshes only for an ID beyond the last
+published attempt in a growing inventory, never for a hole or after closure. Failed requests
 invalidate the evaluator's client admission, so subsequent new cases can bind
 a restarted resident. After a known restart at the same endpoint, use
 `function_case(..., refresh=True)` once to re-admit without waiting for a failed
@@ -313,9 +322,10 @@ needs an actual guest-mapping provider. Artifacts with E9 B0 loader traps also
 remain unsupported. Other scalar/observation/scoped allocator capabilities need
 no such restriction. A missing target oracle, timeout, incomplete capture or
 unretained case never becomes a successful repair. The opt-in
-[subject coordinator](coordinator.md) supplies concrete-first scheduling around
-this READY boundary. UAF provider coverage, native interleaving and independent
-FINAL remain separate gates.
+[subject coordinator](coordinator.md) still imports FUNCTION evidence from a
+closed generation record; the live replay interface does not change that import
+contract or ordinary campaign entry points. Provider coverage, campaign adoption
+and independent FINAL remain separate gates.
 
 ## Incremental evidence pools
 

@@ -558,7 +558,10 @@ int main(int argc, char **argv, char **envp) {
             summary = executor.run()
             if summary.retained_mutations >= (2 if misses else 1) or summary.terminal:
                 break
-        ready = executor.finish_generation()
+        revision, ids = executor.retained_inventory()
+        assert not summary.terminal and revision == len(ids)
+        ready = {'mutation_ids': ids, 'remaining_plans': summary.remaining_plans}
+        generation_attempt = executor.iter
         assert ready['mutation_ids']
         if misses:
             assert len(ready['mutation_ids']) >= 2 and ready['mutation_ids'][0] > misses + 1
@@ -570,7 +573,7 @@ int main(int argc, char **argv, char **envp) {
                 service.attach_tracer(executor)
                 with service._lock:
                     service._mutation_ids = list(ready['mutation_ids'])
-                    service.update_generation(state='ready', generation_stop='attempt-budget',
+                    service.update_generation(state='generating', generation_stop=None,
                         remaining_plans=ready['remaining_plans'], retained_mutations=len(ready['mutation_ids']))
                 evaluator = Evaluator(generation)
                 case = evaluator.function_case(Path(service.path), mutation,
@@ -581,9 +584,14 @@ int main(int argc, char **argv, char **envp) {
                     assert result.prefix_fired and result.resident_capture is result.outcome is None
                 neutral = evaluator.evaluate(case, evaluator.selection(statement('false'), id=0))
                 assert not neutral.prefix_fired and neutral.verdict == 'fail'
+                assert executor.iter == generation_attempt
+                following = service.run_generation_attempt(executor)
+                assert following.attempt == generation_attempt + 1
+                assert following.remaining_plans == summary.remaining_plans - 1
+                assert service.finish_generation(executor)['mutation_ids'][:revision] == ids
             finally:
                 service.close()
-                executor.shutdown_replay()
+            executor.shutdown_replay()
             return
         for expression, source_name, expected in (
             ('false', 'cache', binradar_runtime.ReplayOutcome.TARGET_CRASH),
@@ -602,7 +610,7 @@ int main(int argc, char **argv, char **envp) {
             service.attach_tracer(executor)
             with service._lock:
                 service._mutation_ids = list(ready['mutation_ids'])
-                service.update_generation(state='ready', generation_stop='attempt-budget',
+                service.update_generation(state='generating', generation_stop=None,
                     remaining_plans=ready['remaining_plans'],
                     retained_mutations=len(ready['mutation_ids']))
             endpoint = Path(service.path)
@@ -659,6 +667,11 @@ int main(int argc, char **argv, char **envp) {
             unavailable = evaluator.evaluate(stale_case, evaluator.selection(statement('true'), id=74))
             assert unavailable.verdict == 'unavailable'
             assert 'resident' in unavailable.reason
+            assert executor.iter == generation_attempt
+            following = service.run_generation_attempt(executor)
+            assert following.attempt == generation_attempt + 1
+            assert following.remaining_plans == summary.remaining_plans - 1
+            assert service.finish_generation(executor)['mutation_ids'][:revision] == ids
         finally:
             service.close()
         missing = evaluator.evaluate(case, evaluator.selection(statement('true'), id=75))

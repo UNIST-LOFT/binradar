@@ -1669,7 +1669,7 @@ class BinRadarExecutor:
                 yield service
             except Exception:
                 with service._lock:
-                    requested = service.shutdown_requested.is_set()
+                    requested = service.client_shutdown
                     failed = service.progress.error is not None
                 if not requested or failed:
                     raise
@@ -1695,7 +1695,7 @@ class BinRadarExecutor:
         self._run_resident_binradar()
 
     def _run_resident_binradar(self) -> None:
-        """Generate, then keep the same snapshot alive as a replay server.
+        """Interleave generation and replay, then retain the same snapshot.
 
         One PhaseSession owns the tracer, solver, channels and mappings across
         generation and every replay request.  Generation deadlines bound only
@@ -1720,7 +1720,7 @@ class BinRadarExecutor:
                     "Generation ended without a usable baseline; the replay "
                     "server was not started")
             service.update_generation(generation_stop=stop_reason)
-            info = tracer.finish_generation()
+            info = service.finish_generation(tracer)
             coverage = " [coverage zero]" if info["retained_mutations"] == 0 else ""
             self.save_progress(
                 f"[generate-binradar] [done] [prefix {self.run_prefix}] "
@@ -1729,13 +1729,16 @@ class BinRadarExecutor:
             service.serve(tracer, info["mutation_ids"], stop_reason,
                           info["remaining_plans"])
             try:
-                tracer.shutdown_replay(timeout=service.control_timeout)
+                service.shutdown_tracer(tracer)
             except (OSError, EOFError, RuntimeError) as exc:
                 service._fail(f"Resident shutdown failed: {exc}")
                 raise
         finally:
-            # Tracer/solver/channels/mappings live until the service ends.
-            session.close()
+            # No connection/owner may touch the native channels after teardown.
+            try:
+                service.close()
+            finally:
+                session.close()
 
     def _run_binradar_generation(self, resident_session=None):
         self._check_replay_shutdown()
@@ -1924,11 +1927,14 @@ class BinRadarExecutor:
                         active_attempt = (
                             tracer.iter + 1 if tracer.forkserver_mode else 0)
                         attempted += 1
-                        summary = tracer.run()
-                        if self._replay_service is not None:
-                            self._replay_service.update_generation(
-                                remaining_plans=summary.remaining_plans,
-                                retained_mutations=summary.retained_mutations)
+                        try:
+                            summary = (self._replay_service.run_generation_attempt(tracer)
+                                       if self._replay_service is not None else tracer.run())
+                        except binradar_replay.GenerationAdmissionClosed:
+                            # Replay used the remaining phase time, not a plan.
+                            attempted -= 1
+                            active_attempt = None
+                            raise
                         # Forkserver attempts > 1 retire symbolic collection and unlink
                         # the sidecar, so an absent (unknown) status on mutation attempts
                         # must not overwrite the baseline attempt's completeness.

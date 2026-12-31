@@ -379,9 +379,13 @@ class Evaluator:
         if type(mutation_id) is not int or not 0 < mutation_id < 2**32:
             raise ValueError('invalid resident mutation ID')
         endpoint = Path(endpoint).resolve(strict=True)
-        inventory = self._resident(endpoint, timeout, refresh=refresh).inventory()
+        client = self._resident(endpoint, timeout, refresh=refresh)
+        inventory = client.inventory()
+        if (not client.inventory_closed and inventory.mutation_ids
+                and mutation_id > inventory.mutation_ids[-1]):
+            inventory = client.inventory(refresh=True)
         if mutation_id not in inventory.retained:
-            raise ValueError('resident does not retain this ready function case')
+            raise ValueError('resident does not retain this committed function case')
         resident_id, execution = inventory.resident_id, inventory.execution_sha256
         identity = _identity([self.context, 'FUNCTION', resident_id, execution, mutation_id,
                               oracle.identity, timeout])

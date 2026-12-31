@@ -985,6 +985,39 @@ def test_binradar_inflight_deadline_does_not_reuse_stale_queue_count(
         assert "[collection-reason expr-capacity]" in stop
 
 
+def test_replay_turn_deadline_does_not_count_an_unstarted_generation_attempt(tmp_path, monkeypatch):
+    from binradar.binradar_replay import GenerationAdmissionClosed
+    tracer = _RecordingTracer([
+        _summary(1, 2, binradar_runtime.AttemptResult.COMPLETED,
+                 binradar_runtime.StopReason.CONTINUE),
+    ])
+    expired = False
+    deadline = SimpleNamespace(expired=lambda: expired)
+    _install_binradar_loop_fakes(monkeypatch, tracer, deadline=deadline)
+    executor = _binradar_loop_executor(tmp_path)
+    rows = []
+    executor.save_progress = rows.append
+
+    def generation_turn(attached):
+        nonlocal expired
+        assert attached is tracer
+        if tracer.iter == 0:
+            return tracer.run()
+        expired = True
+        raise GenerationAdmissionClosed('deadline while replay owned execution')
+
+    executor._replay_service = SimpleNamespace(
+        shutdown_requested=SimpleNamespace(is_set=lambda: False),
+        attach_tracer=lambda attached: None, run_generation_attempt=generation_turn)
+    executor._run_binradar_generation()
+    stop = next(row for row in rows if '[binradar] [stop]' in row)
+    assert '[reason wall-time-reached]' in stop
+    assert '[planned 2] [attempted 1]' in stop
+    assert '[mutation-attempted 0]' in stop and '[mutation-pending 0]' in stop
+    assert '[attempt 1] [remaining 2]' in stop
+    assert tracer.iter == 1
+
+
 def test_binradar_loop_continues_after_a_discarded_attempt(
         tmp_path, monkeypatch):
     """P2 regression: one unusable attempt must not end the queued sweep."""

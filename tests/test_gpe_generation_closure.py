@@ -54,6 +54,9 @@ def test_collection_stop_finishes_attempt_freezes_inventory_and_keeps_parent(
             return SimpleNamespace(remaining_plans=3, retained_mutations=int(self.iter > 1),
                                    stop_reason=gpe_replay.runtime.StopReason.CONTINUE,
                                    success=True, attempt=self.iter)
+        def retained_inventory(self, after_revision=0, timeout=10):
+            ids = [2] if self.iter > 1 else []
+            return len(ids), ids[after_revision:]
         def finish_generation(self):
             sequence.append('finish')
             ids = [2] if self.iter > 1 else []

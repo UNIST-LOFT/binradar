@@ -84,19 +84,65 @@ expression passed to the synthesis API. These ordinary endpoints do not accept
 GPE statements. The separate [GPE resident command](gpe.md#opt-in-resident-command)
 uses full GPE statements, BRGC captures and distinct native handshakes; it does
 not migrate or relabel an existing resident snapshot. Its client can pin a
-ready execution across batches. Ordinary requests have no extra identity field
+committed execution across batches. Ordinary requests have no extra identity field
 and retain their existing descriptor-alias semantics.
-The service validates the whole batch before running any case. Only one
-evaluation owns execution; a competing evaluation receives `busy`.
+The service validates the whole batch before running any case. One native
+execution owner schedules generation and replay; a competing evaluation receives
+`busy`. After the baseline, retained mutations can be replayed while generation
+continues. Generation yields only after a complete attempt, with its pending plan
+and neutral reference preserved. Replay never consumes a generation attempt.
+
+`inventory_revision` identifies an append-only retained prefix (its count, not an
+attempt number). An optional evaluation field of that name pins the prefix seen
+in status; combine it with explicit `mutation_ids` to select committed cases.
+IDs outside that revision are rejected. Without a revision, admission pins the
+current prefix and preserves ordinary intersection semantics for selected IDs.
+Later retentions cannot enlarge an admitted batch. GPE clients also pin the
+execution identity. A pinned terminal echoes its `inventory_revision`. For the whole prefix, omit
+`mutation_ids` and send just the revision alongside the patches.
+
+Plain `status` includes the full published ID list. For lightweight polling,
+`{"op":"status","ready_only":true}` omits it until `state=ready`, then returns
+the complete inventory in that same response. For live updates, use
+`{"op":"status","after_revision":32}` instead: `mutation_ids` contains only the
+suffix after the echoed count, while `inventory_revision` and `retained_mutations`
+remain totals. `inventory_sha256` covers **all** published IDs packed in order as
+little-endian uint32 words. An unchanged prefix has an empty suffix. Reject a
+changed prefix, future revision or different execution; do not reuse the cursor
+across residents. Combine `ready_only` and `after_revision` to receive progress
+without IDs while waiting, then just the missing suffix in the READY response.
+
+Under competing work, generation gets up to 16 attempts or 10 seconds from
+the first attempt of its turn. Replay gets one batch or 30 seconds, checked at
+command boundaries. A slow in-flight child can exceed a turn's target; its
+existing watchdog still applies. Validation and cached cases have no separate
+command-count limit. The service buffers up to 32 unsent case rows plus the
+terminal; a full buffer lets generation advance while the client catches up.
+Long batches resume across turns. Even a short batch returns the next turn to
+queued generation.
+The first retention is published immediately; later publication batches 32 new
+retentions or 60 seconds and flushes at generation closure. Status reads only
+host-owned data; publication fetches newly retained IDs, not the whole native
+inventory. The last CASE and terminal are delivered without waiting for another
+generation turn. Disconnect cancels only that evaluation's active CASE. Shutdown
+stops admission and drains the execution owner before closing native channels.
+An unresponsive owner during generation or FINISH is subject to the same bounded
+shutdown as replay. Failure to drain, a failed startup or an unusable baseline is
+an error, not a successful shutdown. Cleanup removes the server's own socket and
+link even after drain failure. A restarted server owns a new snapshot.
 
 ### What `ready` does and does not mean
 
-`status` reports `state`, `generation_stop`, `remaining_plans` and
-`retained_mutations`. Read them together:
+`status` reports `state`, `generation_stop`, `generation_attempt`,
+`remaining_plans`, `replay_available`, `inventory_revision` and the published
+`retained_mutations`/`mutation_ids`. `generation_retained_mutations` is the latest
+native count, which can lead the published prefix. Read them together:
 
 | Observation | Interpretation |
 |---|---|
-| `starting` or `generating` | Not ready to evaluate. A null remaining count is unknown, not zero. |
+| `starting`, or `generating` without `replay_available` | No published replay population yet. A null remaining count is unknown, not zero. |
+| `generating` with `replay_available` | Committed retained cases can be evaluated without waiting for generation to end. |
+| `evaluating` | Generation has closed and one replay batch is admitted. While generation is open, status stays `generating` even during replay. |
 | `ready`, `exhausted`, zero remaining | The finite queue was consumed. Inspect how many useful cases were retained. |
 | `ready` after a deadline or a representative budget | Generation ended early. Only the retained cases can be replayed. |
 | `missing-artifact-oracle` | The baseline supplied no typed target fault. Later mutations cannot create that reference. |
@@ -113,14 +159,16 @@ the **actual** representative. A missing capture cannot prove inactivity.
 `prefix_fired: true` on an executed gap even when `capture` is null; this is
 positive activity only, not permission to reuse an outcome. Rebuild the tracer
 for the [current GPE handshake](gpe.md#capture-and-replay) before restarting a
-GPE resident. Ordinary resident framing is unchanged. A disconnected response
+GPE resident. Both resident peers require the new interleaving handshake. A disconnected response
 without its terminal row is not a completed batch.
 
 The public socket is different from the internal Python/tracer pipe protocol.
 The ordinary v6 handshake word is `0x41464C05`; the resident handshake uses
-`0x41464C0B`. The ordinary five-word reply contains attempt ID, representative
+`0x41464C0F`. The ordinary five-word reply contains attempt ID, representative
 runs, remaining plans, attempt result and stop reason. Resident commands have
-request IDs for matching replies and cancellation. Upgrade both peers together;
+request IDs for matching replies and cancellation. The new INVENTORY command
+returns a revision and only IDs appended since the supplied revision. Existing
+SUMMARY, LIST and FINISH payloads keep their shapes. Upgrade both peers together;
 an unexpected reply or EOF is not a recoverable way to discover the protocol.
 
 ## What survives shutdown?

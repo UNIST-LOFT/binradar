@@ -55,6 +55,9 @@ def send(sock_path: Path, payload, timeout: float = 10.0):
     "payload, message",
     [
         ({"op": "status", "extra": 1}, "unexpected request field"),
+        ({"op": "status", "after_revision": True}, "after_revision"),
+        ({"op": "status", "after_revision": -1}, "after_revision"),
+        ({"op": "status", "ready_only": 1}, "ready_only"),
         ({"op": "unknown"}, "unknown op"),
         ({"op": "evaluate"}, "'patches' must be a non-empty array"),
         ({"op": "evaluate", "patches": []}, "non-empty array"),
@@ -131,6 +134,7 @@ class FakeTracer:
 
 def test_ready_status_reports_generation_stop_and_retention(tmp_path):
     server = binradar_replay.ReplayServer(str(tmp_path), "generic-erm", 0)
+    server.attach_tracer(FakeTracer([]))
     server.start()
     try:
         with server._lock:
@@ -139,7 +143,10 @@ def test_ready_status_reports_generation_stop_and_retention(tmp_path):
                                      remaining_plans=0, retained_mutations=7)
             assert server._status() == {
                 "state": "ready", "generation_stop": "exhausted",
-                "remaining_plans": 0, "retained_mutations": 7, "mutation_ids": list(range(2, 9))}
+                "remaining_plans": 0, "retained_mutations": 7,
+                "inventory_revision": 7, "replay_available": True,
+                "generation_attempt": 0, "generation_retained_mutations": 0,
+                "mutation_ids": list(range(2, 9))}
     finally:
         server.close()
 
@@ -445,6 +452,27 @@ def test_startup_failure_rolls_back_all_owned_resources(
     assert list(tmp_path.glob(".replay-*")) == []
 
 
+def test_failed_owner_drain_releases_endpoint_for_restart(tmp_path, monkeypatch):
+    server = binradar_replay.ReplayServer(str(tmp_path), 'generic-erm')
+    server.start()
+    endpoint = Path(server.path).resolve(strict=True)
+
+    def fail_drain():
+        raise RuntimeError('Resident execution owner failed to drain')
+
+    monkeypatch.setattr(server, '_join_owner', fail_drain)
+    with pytest.raises(RuntimeError, match='failed to drain'):
+        server.close()
+    assert not os.path.lexists(server.path)
+    assert not endpoint.exists() and not endpoint.parent.exists()
+    replacement = binradar_replay.ReplayServer(str(tmp_path), 'generic-erm')
+    replacement.start()
+    try:
+        assert send(Path(replacement.path), {'op': 'status'})[0]['state'] == 'starting'
+    finally:
+        replacement.close()
+
+
 def test_competing_publication_is_not_overwritten_and_private_socket_is_removed(
         tmp_path, monkeypatch):
     server = binradar_replay.ReplayServer(str(tmp_path), "generic-erm", 0)
@@ -540,7 +568,7 @@ def test_private_socket_replacement_is_not_deleted(tmp_path, kind):
         actual.parent.rmdir()
 
 
-def test_cli_watchdog_start_failure_releases_published_listener(tmp_path, monkeypatch):
+def _cli_replay_executor(tmp_path):
     from types import SimpleNamespace
 
     from binradar import cli
@@ -556,6 +584,38 @@ def test_cli_watchdog_start_failure_releases_published_listener(tmp_path, monkey
     executor.config = {"BINRADAR_PATCH_KIND": "generic-erm"}
     executor.artifacts = SimpleNamespace(
         select_tracer=lambda *args, **kwargs: SimpleNamespace(path=artifact))
+    executor.timeout = 5
+    return executor
+
+
+@pytest.mark.parametrize('failure', ['baseline-unavailable', 'resource-failure', 'startup'])
+def test_cli_cleanup_does_not_acknowledge_failed_generation(tmp_path, failure):
+    executor = _cli_replay_executor(tmp_path)
+
+    def generate(session):
+        if failure == 'baseline-unavailable':
+            return FakeTracer([]), failure
+        raise RuntimeError(failure)
+
+    executor._run_binradar_generation = generate
+    with pytest.raises(RuntimeError, match='usable baseline' if failure == 'baseline-unavailable' else failure):
+        with executor._replay_listener():
+            executor.run_binradar()
+    assert not os.path.lexists(Path(executor.run_dir) / 'replay.sock')
+
+
+def test_cli_explicit_shutdown_can_interrupt_startup(tmp_path):
+    executor = _cli_replay_executor(tmp_path)
+    with executor._replay_listener() as service:
+        assert send(Path(service.path), {'op': 'shutdown'}) == [{'accepted': True}]
+        assert service.shutdown_requested.wait(2)
+        executor._check_replay_shutdown()
+        pytest.fail('requested shutdown must interrupt startup')
+    assert not os.path.lexists(service.path)
+
+
+def test_cli_watchdog_start_failure_releases_published_listener(tmp_path, monkeypatch):
+    executor = _cli_replay_executor(tmp_path)
     started = []
     original_start = threading.Thread.start
 
@@ -598,6 +658,65 @@ def _ready_server(tmp_path, tracer, mutations=(2,)):
 def _normal_cases(count):
     return [(binradar_runtime.ReplayOutcome.NORMAL,
              binradar_runtime.ReplayReason.NONE, "executed")] * count
+
+
+@pytest.mark.parametrize('worker', ['replay-execution', 'replay-disconnect'])
+@pytest.mark.parametrize('started', [False, True])
+def test_evaluation_worker_start_failure_does_not_leak_admission(tmp_path, monkeypatch, worker, started):
+    tracer = FakeTracer(_normal_cases(1))
+    server = _ready_server(tmp_path, tracer)
+    original = threading.Thread.start
+
+    def fail(thread):
+        if thread.name != worker:
+            return original(thread)
+        if started:
+            original(thread)
+        raise RuntimeError('injected worker start failure')
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(threading.Thread, 'start', fail)
+            assert send(Path(server.path), _evaluation_request()) == []
+        assert server._evaluation_idle.is_set() and not tracer.requests
+        assert send(Path(server.path), _evaluation_request())[-1]['cases'] == 1
+        assert len(tracer.requests) == 1 and not tracer.cancelled
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize('failure', [BrokenPipeError, RuntimeError])
+def test_failed_send_and_closed_cancel_pipe_still_drain_current_case(tmp_path, monkeypatch, failure):
+    server, tracer = _generating_server(tmp_path)
+    entered, cancelled = threading.Event(), threading.Event()
+
+    def second_case():
+        if len(tracer.requests) == 1:
+            entered.set()
+            assert cancelled.wait(5)
+
+    def failed_send(connection, payload):
+        assert entered.wait(5)
+        raise BrokenPipeError('client gone')
+
+    def failed_cancel():
+        cancelled.set()
+        raise failure('cancel channel closed')
+
+    tracer.on_case = second_case
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(server, '_send', failed_send)
+            patch.setattr(tracer, 'cancel_replay_child', failed_cancel)
+            conn, peer = socket.socketpair()
+            with conn, peer:
+                server._evaluate(conn, [binradar_replay.Patch(i, 'rax') for i in (1, 2, 3)])
+        assert cancelled.is_set() and server._evaluation_idle.is_set()
+        assert len(tracer.requests) == 2
+        assert send(Path(server.path), _evaluation_request())[-1]['cases'] == 1
+    finally:
+        cancelled.set()
+        server.close()
 
 
 def test_mutation_filter_requests_only_retained_intersection(tmp_path):
@@ -796,4 +915,777 @@ def test_disconnect_retires_cancel_owner_before_next_batch(tmp_path):
     finally:
         client.close()
         tracer.reply_ready.set()
+        server.close()
+
+
+class GeneratingTracer(FakeTracer):
+    """Benign event-driven peer that detects overlapping native operations."""
+
+    def __init__(self):
+        super().__init__(_normal_cases(512))
+        self.attempt = 0
+        self.retained = []
+        self.operations = []
+        self.native_threads = set()
+        self.native_active = False
+        self.guard = threading.Lock()
+        self.on_generate = None
+        self.on_validate = None
+        self.on_case = None
+        self.cancel_seen = threading.Event()
+
+    def enter(self, operation):
+        with self.guard:
+            assert not self.native_active, "overlapping native operations"
+            self.native_active = True
+            self.native_threads.add(threading.get_ident())
+            self.operations.append(operation)
+
+    def leave(self):
+        with self.guard:
+            self.native_active = False
+
+    def run(self):
+        self.enter("generate")
+        try:
+            if self.on_generate is not None:
+                self.on_generate(self.attempt + 1)
+            self.attempt += 1
+            self.retained.append(self.attempt + 1)
+            return binradar_runtime.RunSummary(
+                elapsed_ms=0, success=True, attempt=self.attempt,
+                representative_runs=1, remaining_plans=1000 - self.attempt,
+                attempt_result=binradar_runtime.AttemptResult.COMPLETED,
+                stop_reason=binradar_runtime.StopReason.CONTINUE,
+                retained_mutations=len(self.retained))
+        finally:
+            self.leave()
+
+    def retained_inventory(self, after_revision=0, timeout=10.0):
+        self.enter(("inventory", after_revision))
+        try:
+            return len(self.retained), self.retained[after_revision:]
+        finally:
+            self.leave()
+
+    def finish_generation(self):
+        self.enter("finish")
+        try:
+            return {"mutation_ids": self.retained.copy(),
+                    "retained_mutations": len(self.retained),
+                    "remaining_plans": 1000 - self.attempt}
+        finally:
+            self.leave()
+
+    def validate_replay_descriptor(self, descriptor, timeout):
+        self.enter("validate")
+        try:
+            if self.on_validate is not None:
+                self.on_validate()
+            return True
+        finally:
+            self.leave()
+
+    def request_replay_case(self, mutation, descriptor, timeout, *, cancel_event=None):
+        self.enter("case")
+        try:
+            if self.on_case is not None:
+                self.on_case()
+            return super().request_replay_case(
+                mutation, descriptor, timeout, cancel_event=cancel_event)
+        finally:
+            self.leave()
+
+    def cancel_replay_child(self):
+        super().cancel_replay_child()
+        self.cancel_seen.set()
+
+
+def _generating_server(tmp_path):
+    tracer = GeneratingTracer()
+    server = binradar_replay.ReplayServer(str(tmp_path), "generic-erm")
+    server.start()
+    server.run_generation_attempt(tracer)
+    return server, tracer
+
+
+def _evaluation_request(**fields):
+    return {"op": "evaluate", "patches": [{"id": 1, "predicate": "rax"}], **fields}
+
+
+def _wait_queued_generation(server):
+    with server._condition:
+        assert server._condition.wait_for(lambda: bool(server._generation_calls), timeout=5)
+
+
+def test_generation_inventory_publishes_first_then_deltas_and_forced_finish(tmp_path):
+    server, tracer = _generating_server(tmp_path)
+    try:
+        first = server._status()
+        assert first["state"] == "generating"
+        assert first["replay_available"] is True
+        assert first["mutation_ids"] == [2]
+        for _ in range(31):
+            server.run_generation_attempt(tracer)
+        assert server._status()["inventory_revision"] == 1
+        assert server._status()["generation_retained_mutations"] == 32
+        server.run_generation_attempt(tracer)
+        assert server._status()["inventory_revision"] == 33
+        server.run_generation_attempt(tracer)
+        info = server.finish_generation(tracer)
+        assert server._status()["mutation_ids"] == info["mutation_ids"] == list(range(2, 36))
+        assert first["mutation_ids"] == [2]
+        assert [op for op in tracer.operations if isinstance(op, tuple)] == [
+            ("inventory", 0), ("inventory", 1)]
+        assert tracer.operations[-1] == "finish"
+        assert tracer.attempt == 34
+        assert len(tracer.native_threads) == 1
+    finally:
+        server.close()
+
+
+def test_finish_cannot_replace_live_prefix(tmp_path):
+    server, tracer = _generating_server(tmp_path)
+    try:
+        server.run_generation_attempt(tracer)
+        tracer.retained[0] = 1
+        with pytest.raises(RuntimeError, match='FINISH inventory'):
+            server.finish_generation(tracer)
+        assert server.shutdown_requested.wait(2)
+        assert server._status()['mutation_ids'] == [2]
+        assert not server._status()['replay_available']
+    finally:
+        server.close()
+
+
+def test_pending_inventory_delta_publishes_on_time_without_another_attempt(tmp_path):
+    server, tracer = _generating_server(tmp_path)
+    try:
+        server.run_generation_attempt(tracer)
+        assert server._status()["inventory_revision"] == 1
+        with server._condition:
+            server._inventory_published_at -= 61.0
+            server._condition.notify_all()
+            assert server._condition.wait_for(
+                lambda: server._status()["inventory_revision"] == 2, timeout=5)
+        assert server._status()["mutation_ids"] == [2, 3]
+        assert tracer.attempt == 2
+        assert [op for op in tracer.operations if isinstance(op, tuple)] == [
+            ("inventory", 0), ("inventory", 1)]
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("revision", [True, -1, 2 ** 32, None, "1"])
+def test_invalid_inventory_revision_is_rejected_before_native_work(revision):
+    with pytest.raises(binradar_replay.ReplayProtocolError, match="inventory_revision"):
+        binradar_replay.parse_request(request_bytes(
+            _evaluation_request(inventory_revision=revision)).rstrip(b"\n"))
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_admitted_population_never_expands_when_inventory_appends(tmp_path, monkeypatch, pinned):
+    server, tracer = _generating_server(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+    lower = binradar_replay.lower_predicate
+
+    def hold_lower(family, predicate):
+        entered.set()
+        assert release.wait(5)
+        return lower(family, predicate)
+
+    monkeypatch.setattr(binradar_replay, "lower_predicate", hold_lower)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            evaluation = pool.submit(send, Path(server.path), _evaluation_request(
+                **({"inventory_revision": 1, "mutation_ids": [2]} if pinned else {})))
+            try:
+                assert entered.wait(5)
+                for _ in range(32):
+                    server.run_generation_attempt(tracer)
+                assert server._status()["inventory_revision"] == 33
+            finally:
+                release.set()
+            rows = evaluation.result(timeout=5)
+        assert [row["mutation"] for row in rows if "mutation" in row] == [2]
+        assert rows[-1]["cases"] == 1
+        if pinned:
+            assert rows[-1]["inventory_revision"] == 1
+        before = len(tracer.operations)
+        rejected = send(Path(server.path), _evaluation_request(
+            inventory_revision=1, mutation_ids=[3]))
+        assert "outside inventory_revision" in rejected[0]["error"]
+        assert len(tracer.operations) == before
+        old = send(Path(server.path), _evaluation_request(inventory_revision=1))
+        assert old[-1]["inventory_revision"] == old[-1]["cases"] == 1
+        assert tracer.attempt == 33  # Replay never consumes the generation cursor.
+    finally:
+        release.set()
+        server.close()
+
+
+def test_last_case_terminal_does_not_wait_for_next_generation(tmp_path):
+    server, tracer = _generating_server(tmp_path)
+    case, release_case = threading.Event(), threading.Event()
+    generating, release_generation = threading.Event(), threading.Event()
+
+    def hold_case():
+        case.set()
+        assert release_case.wait(5)
+
+    def hold_generation(attempt):
+        generating.set()
+        assert release_generation.wait(5)
+
+    tracer.on_case = hold_case
+    tracer.on_generate = hold_generation
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            evaluation = pool.submit(send, Path(server.path), _evaluation_request(inventory_revision=1))
+            try:
+                assert case.wait(2)
+                generation = pool.submit(server.run_generation_attempt, tracer)
+                _wait_queued_generation(server)
+                release_case.set()
+                assert generating.wait(2)
+                rows = evaluation.result(timeout=2)
+                assert rows[0]['mutation'] == 2 and rows[-1]['done']
+                assert rows[-1]['cases'] == rows[-1]['inventory_revision'] == 1
+                assert not generation.done()
+            finally:
+                release_case.set()
+                release_generation.set()
+            assert generation.result(timeout=2).attempt == 2
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize('terminal', [False, True])
+def test_generation_admission_closes_at_finish_or_terminal_summary(tmp_path, terminal):
+    from dataclasses import replace
+    server, tracer = _generating_server(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+    run = tracer.run
+
+    def blocked():
+        entered.set()
+        assert release.wait(5)
+        result = run()
+        return (replace(result, remaining_plans=0, stop_reason=binradar_runtime.StopReason.EXHAUSTED)
+                if terminal else result)
+
+    tracer.run = blocked
+    try:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            first = pool.submit(server.run_generation_attempt, tracer)
+            try:
+                assert entered.wait(2)
+                if terminal:
+                    pending = pool.submit(server.run_generation_attempt, tracer)
+                    _wait_queued_generation(server)
+                else:
+                    finish = pool.submit(server.finish_generation, tracer)
+                    _wait_queued_generation(server)
+                    with pytest.raises(binradar_replay.GenerationAdmissionClosed):
+                        server.run_generation_attempt(tracer)
+            finally:
+                release.set()
+            assert first.result(timeout=2).attempt == 2
+            if terminal:
+                with pytest.raises(binradar_replay.GenerationAdmissionClosed):
+                    pending.result(timeout=2)
+                finish = pool.submit(server.finish_generation, tracer)
+            assert finish.result(timeout=2)['mutation_ids'] == [2, 3]
+        with pytest.raises(binradar_replay.GenerationAdmissionClosed):
+            server.run_generation_attempt(tracer)
+        with pytest.raises(RuntimeError, match='FINISH'):
+            server.finish_generation(tracer)
+        assert tracer.operations.count('generate') == 2
+        assert tracer.operations.count('finish') == 1
+        assert send(Path(server.path), _evaluation_request())[-1]['cases'] == 2
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize('operation', ['generate', 'finish'])
+def test_socket_shutdown_bounds_stalled_generation_caller(tmp_path, operation):
+    server, tracer = _generating_server(tmp_path)
+    server.control_timeout = .2
+    entered, killed = threading.Event(), threading.Event()
+
+    def stall():
+        entered.set()
+        assert killed.wait(5)
+        raise EOFError('parent was reaped')
+
+    def reap(*, grace):
+        assert grace == 0
+        killed.set()
+
+    tracer._cleanup_process_group = reap
+    if operation == 'generate':
+        tracer.run = stall
+        call = server.run_generation_attempt
+    else:
+        tracer.finish_generation = stall
+        call = server.finish_generation
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            waiting = pool.submit(call, tracer)
+            try:
+                assert entered.wait(2)
+                assert send(Path(server.path), {'op': 'shutdown'}) == [{'accepted': True}]
+                with pytest.raises(RuntimeError, match='shutdown boundary'):
+                    waiting.result(timeout=2)
+                assert killed.is_set() and not server._owner.is_alive()
+                assert not tracer.shut_down
+            finally:
+                killed.set()
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize('limit,expected', [('elapsed', 3), ('commands', 4)])
+def test_replay_and_queued_generation_each_receive_bounded_turns(tmp_path, monkeypatch, limit, expected):
+    from types import SimpleNamespace
+    clock = SimpleNamespace(now=0.)
+    monkeypatch.setattr(binradar_replay, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    server, tracer = _generating_server(tmp_path)
+    if limit == 'commands':
+        server.replay_slice_steps = 134  # 130 validations, then four cases.
+    case_entered, case_release = threading.Event(), threading.Event()
+    generation_entered, generation_release = threading.Event(), threading.Event()
+    generation_case_counts = []
+
+    def hold_first_case():
+        if not case_entered.is_set():
+            case_entered.set()
+            assert case_release.wait(5)
+        if limit == 'elapsed':
+            clock.now += 10
+
+    def hold_second_generation(attempt):
+        if attempt == 2:
+            generation_case_counts.append(len(tracer.requests))
+            generation_entered.set()
+            assert generation_release.wait(5)
+
+    tracer.on_case = hold_first_case
+    tracer.on_generate = hold_second_generation
+    request = {"op": "evaluate", "patches": [
+        {"id": i, "predicate": "rax"} for i in range(1, 131)]}
+    try:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            evaluation = pool.submit(send, Path(server.path), request)
+            assert case_entered.wait(5)
+            generation = pool.submit(server.run_generation_attempt, tracer)
+            try:
+                _wait_queued_generation(server)
+                case_release.set()
+                assert generation_entered.wait(5)
+                assert generation_case_counts == [expected]
+                assert not evaluation.done()
+                following = pool.submit(server.run_generation_attempt, tracer)
+                _wait_queued_generation(server)
+            finally:
+                generation_release.set()
+                case_release.set()
+            assert generation.result(timeout=5).attempt == 2
+            assert following.result(timeout=5).attempt == 3
+            assert evaluation.result(timeout=5)[-1]["cases"] == 130
+        assert len(tracer.native_threads) == 1
+        assert tracer.attempt == 3
+    finally:
+        case_release.set()
+        generation_release.set()
+        server.close()
+
+
+def test_fast_validations_and_cached_cases_do_not_yield_at_64_commands(tmp_path):
+    server, tracer = _generating_server(tmp_path)
+    server.replay_buffer_rows = 160  # Isolate turn accounting from slow socket writes.
+    tracer.outcomes = [(binradar_runtime.ReplayOutcome.NORMAL,
+                        binradar_runtime.ReplayReason.NONE, 'cache')] * 130
+    validating, release = threading.Event(), threading.Event()
+    completed = []
+
+    def first_validation():
+        if not validating.is_set():
+            validating.set()
+            assert release.wait(5)
+
+    tracer.on_validate = first_validation
+    tracer.on_generate = lambda attempt: completed.append(len(tracer.requests))
+    request = {'op': 'evaluate', 'patches': [{'id': i, 'predicate': 'rax'} for i in range(1, 131)]}
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            evaluation = pool.submit(send, Path(server.path), request)
+            try:
+                assert validating.wait(5)
+                generation = pool.submit(server.run_generation_attempt, tracer)
+                _wait_queued_generation(server)
+            finally:
+                release.set()
+            assert generation.result(timeout=5).attempt == 2
+            rows = evaluation.result(timeout=5)
+        assert completed == [130]
+        assert rows[-1]['cases'] == 130 and all(row['source'] == 'cache' for row in rows[:-1])
+    finally:
+        release.set()
+        server.close()
+
+
+@pytest.mark.parametrize('by_time', [False, True])
+def test_each_short_batch_returns_a_fresh_generation_turn(tmp_path, monkeypatch, by_time):
+    from types import SimpleNamespace
+    clock = SimpleNamespace(now=0.)
+    monkeypatch.setattr(binradar_replay, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    server = binradar_replay.ReplayServer(str(tmp_path), 'generic-erm')
+    server.generation_slice_attempts = 16 if by_time else 3
+    server.start()
+    tracer = GeneratingTracer()
+    clock.now = 1200.  # Startup before admission must not age the first turn.
+    gates = {n: (threading.Event(), threading.Event()) for n in (2, 4, 7)}
+    turns = []
+
+    def generate(attempt):
+        if attempt in gates:
+            entered, release = gates[attempt]
+            entered.set()
+            assert release.wait(5)
+        if by_time:
+            clock.now += 4  # Three complete attempts cross ten seconds.
+
+    tracer.on_generate = generate
+    tracer.on_case = lambda: turns.append(tracer.attempt)
+    try:
+        server.run_generation_attempt(tracer)
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            calls = [pool.submit(server.run_generation_attempt, tracer) for _ in range(9)]
+            try:
+                with server._condition:
+                    assert server._condition.wait_for(lambda: len(server._generation_calls) == 8, timeout=5)
+                for entered, release in gates.values():
+                    assert entered.wait(5)
+                    response = pool.submit(send, Path(server.path), _evaluation_request(inventory_revision=1))
+                    with server._condition:
+                        assert server._condition.wait_for(lambda: server._evaluation is not None
+                            and server._evaluation.lowered is not None, timeout=5)
+                    release.set()
+                    assert response.result(timeout=5)[-1]['cases'] == 1
+            finally:
+                for _, release in gates.values():
+                    release.set()
+            assert sorted(call.result(timeout=5).attempt for call in calls) == list(range(2, 11))
+        assert turns == [3, 6, 9]
+    finally:
+        server.close()
+
+
+def test_continuous_budgeted_generation_yields_before_replay_starves(tmp_path):
+    server, tracer = _generating_server(tmp_path)
+    generation_entered, generation_release = threading.Event(), threading.Event()
+    case_entered, case_release = threading.Event(), threading.Event()
+    attempts_at_replay = []
+
+    def hold_generation(attempt):
+        if attempt == 2:
+            generation_entered.set()
+            assert generation_release.wait(5)
+
+    def hold_case():
+        attempts_at_replay.append(tracer.attempt)
+        case_entered.set()
+        assert case_release.wait(5)
+
+    tracer.on_generate = hold_generation
+    tracer.on_case = hold_case
+    try:
+        with ThreadPoolExecutor(max_workers=21) as pool:
+            generations = [pool.submit(server.run_generation_attempt, tracer)]
+            assert generation_entered.wait(5)
+            generations.extend(pool.submit(server.run_generation_attempt, tracer)
+                               for _ in range(18))
+            with server._condition:
+                assert server._condition.wait_for(
+                    lambda: len(server._generation_calls) == 18, timeout=5)
+            evaluation = pool.submit(send, Path(server.path), _evaluation_request())
+            try:
+                with server._condition:
+                    assert server._condition.wait_for(
+                        lambda: server._evaluation is not None
+                        and server._evaluation.lowered is not None, timeout=5)
+                generation_release.set()
+                assert case_entered.wait(5)
+                assert attempts_at_replay[0] <= 17
+                assert any(not future.done() for future in generations)
+            finally:
+                generation_release.set()
+                case_release.set()
+            assert evaluation.result(timeout=5)[-1]["cases"] == 1
+            attempts = [future.result(timeout=5).attempt for future in generations]
+        assert sorted(attempts) == list(range(2, 21))
+        assert tracer.attempt == 20
+        assert len(tracer.native_threads) == 1
+    finally:
+        generation_release.set()
+        case_release.set()
+        server.close()
+
+
+def test_client_send_backpressure_never_holds_generation_owner(tmp_path, monkeypatch):
+    server, tracer = _generating_server(tmp_path)
+    server.replay_buffer_rows = 3
+    entered, release = threading.Event(), threading.Event()
+    second, resume = threading.Event(), threading.Event()
+    original_send = server._send
+
+    def hold_second_case():
+        if len(tracer.requests) == 1:
+            assert entered.wait(5)
+            second.set()
+            assert resume.wait(5)
+
+    tracer.on_case = hold_second_case
+
+    def hold_case_send(connection, payload):
+        if "mutation" in payload and not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        original_send(connection, payload)
+
+    monkeypatch.setattr(server, "_send", hold_case_send)
+    request = {"op": "evaluate", "patches": [
+        {"id": i, "predicate": "rax"} for i in range(1, 9)]}
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            evaluation = pool.submit(send, Path(server.path), request)
+            try:
+                assert second.wait(5)
+                generation = pool.submit(server.run_generation_attempt, tracer)
+                _wait_queued_generation(server)
+                resume.set()
+                assert generation.result(timeout=5).attempt == 2
+                # One blocked write plus a full buffer, not one row per turn.
+                assert len(tracer.requests) == 1 + server.replay_buffer_rows
+                assert not evaluation.done()
+            finally:
+                resume.set()
+                release.set()
+            rows = evaluation.result(timeout=5)
+            assert rows[-1]["cases"] == 8
+            assert [row['patch'] for row in rows[:-1]] == list(range(1, 9))
+    finally:
+        release.set()
+        server.close()
+
+
+@pytest.mark.parametrize("phase", ["generation", "validation"])
+def test_disconnect_cannot_cancel_generation_or_descriptor_validation(tmp_path, phase):
+    server, tracer = _generating_server(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+
+    def hold():
+        entered.set()
+        assert release.wait(5)
+
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.connect(str(Path(server.path).resolve(strict=True)))
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            if phase == "generation":
+                tracer.on_generate = lambda attempt: hold()
+                generation = pool.submit(server.run_generation_attempt, tracer)
+                assert entered.wait(5)
+                status = send(Path(server.path), {"op": "status"})[0]
+                assert status["generation_attempt"] == 1
+                assert status["mutation_ids"] == [2]
+                assert status["state"] == "generating"
+            else:
+                tracer.on_validate = hold
+            client.sendall(request_bytes(_evaluation_request()))
+            with server._condition:
+                assert server._condition.wait_for(
+                    lambda: server._evaluation is not None
+                    and server._evaluation.lowered is not None, timeout=5)
+                batch = server._evaluation
+            if phase == "validation":
+                assert entered.wait(5)
+                generation = pool.submit(server.run_generation_attempt, tracer)
+                _wait_queued_generation(server)
+            client.close()
+            assert batch.cancelled.wait(5)
+            assert tracer.cancelled == 0
+            assert not generation.done()
+            release.set()
+            assert generation.result(timeout=5).attempt == 2
+            assert server._evaluation_idle.wait(5)
+        tracer.on_generate = tracer.on_validate = None
+        assert send(Path(server.path), _evaluation_request())[-1]["cases"] == 1
+        assert tracer.cancelled == 0
+    finally:
+        client.close()
+        release.set()
+        server.close()
+
+
+@pytest.mark.parametrize("closure", ["deadline", "collection-stop"])
+def test_closed_queued_generation_never_consumes_an_attempt(tmp_path, closure):
+    server, tracer = _generating_server(tmp_path)
+    entered, release, expired = threading.Event(), threading.Event(), threading.Event()
+    tracer.deadline = type("Deadline", (), {"expired": staticmethod(expired.is_set)})()
+
+    def hold_case():
+        entered.set()
+        assert release.wait(5)
+
+    tracer.on_case = hold_case
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            evaluation = pool.submit(send, Path(server.path), _evaluation_request())
+            try:
+                assert entered.wait(5)
+                generation = pool.submit(server.run_generation_attempt, tracer)
+                _wait_queued_generation(server)
+                if closure == "deadline":
+                    expired.set()
+                else:
+                    server.generation_stop_requested.set()
+            finally:
+                release.set()
+            assert evaluation.result(timeout=5)[-1]["cases"] == 1
+            with pytest.raises(binradar_replay.GenerationAdmissionClosed):
+                generation.result(timeout=5)
+        assert tracer.attempt == 1
+        assert not server.shutdown_requested.is_set()
+        assert send(Path(server.path), _evaluation_request())[-1]["cases"] == 1
+    finally:
+        release.set()
+        server.close()
+
+
+def test_collection_stop_still_allows_initial_baseline_but_no_later_attempt(tmp_path):
+    tracer = GeneratingTracer()
+    server = binradar_replay.ReplayServer(str(tmp_path), "generic-erm")
+    server.generation_stop_requested.set()
+    try:
+        assert server.run_generation_attempt(tracer).attempt == 1
+        with pytest.raises(binradar_replay.GenerationAdmissionClosed, match="collection stopped"):
+            server.run_generation_attempt(tracer)
+        assert tracer.attempt == 1
+        assert server.finish_generation(tracer)["mutation_ids"] == [2]
+        assert not server.shutdown_requested.is_set()
+    finally:
+        server.close()
+
+
+def test_shutdown_drains_generation_before_owner_and_native_cleanup(tmp_path):
+    server, tracer = _generating_server(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+
+    def hold_generation(attempt):
+        entered.set()
+        assert release.wait(5)
+
+    tracer.on_generate = hold_generation
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            generation = pool.submit(server.run_generation_attempt, tracer)
+            assert entered.wait(5)
+            closing = pool.submit(server.shutdown_tracer, tracer)
+            try:
+                assert tracer.cancel_seen.wait(5)
+                assert not closing.done()
+                assert not tracer.shut_down
+            finally:
+                release.set()
+            generation.result(timeout=5)
+            closing.result(timeout=5)
+            assert tracer.shut_down
+            assert not server._owner.is_alive()
+    finally:
+        release.set()
+        server.close()
+
+
+def test_shutdown_before_generate_admission_does_not_poison_healthy_boundary(tmp_path):
+    server, tracer = _generating_server(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+
+    def cancelled_before_command(attempt):
+        entered.set()
+        assert release.wait(5)
+        raise InterruptedError('Resident generation cancelled before admission')
+
+    tracer.on_generate = cancelled_before_command
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            generation = pool.submit(server.run_generation_attempt, tracer)
+            try:
+                assert entered.wait(5)
+                server.request_shutdown()
+            finally:
+                release.set()
+            with pytest.raises(InterruptedError):
+                generation.result(timeout=5)
+        server.shutdown_tracer(tracer)
+        assert server.progress.error is None
+        assert tracer.attempt == 1 and tracer.shut_down
+    finally:
+        release.set()
+        server.close()
+
+
+def test_client_shutdown_interrupts_queued_generation_without_consuming_it(tmp_path):
+    server, tracer = _generating_server(tmp_path)
+    entered = threading.Event()
+
+    def hold_case():
+        entered.set()
+        assert tracer.cancel_seen.wait(5)
+
+    tracer.on_case = hold_case
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            evaluation = pool.submit(send, Path(server.path), _evaluation_request())
+            assert entered.wait(5)
+            generation = pool.submit(server.run_generation_attempt, tracer)
+            _wait_queued_generation(server)
+            assert send(Path(server.path), {'op': 'shutdown'}) == [{'accepted': True}]
+            with pytest.raises(InterruptedError, match='stopping'):
+                generation.result(timeout=5)
+            assert not any(row.get('done') for row in evaluation.result(timeout=5))
+        with pytest.raises(InterruptedError, match='stopping'):
+            server.run_generation_attempt(tracer)
+        assert server.progress.error is None and tracer.attempt == 1
+    finally:
+        server.close()
+
+
+def test_parent_loss_stops_pending_replay_and_generation(tmp_path):
+    server, tracer = _generating_server(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+
+    def hold_case():
+        entered.set()
+        assert release.wait(5)
+
+    tracer.on_case = hold_case
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            evaluation = pool.submit(send, Path(server.path), _evaluation_request())
+            try:
+                assert entered.wait(5)
+                generation = pool.submit(server.run_generation_attempt, tracer)
+                _wait_queued_generation(server)
+                tracer.process = type("Exited", (), {"poll": staticmethod(lambda: 1)})()
+            finally:
+                release.set()
+            with pytest.raises(RuntimeError, match="parent exited"):
+                generation.result(timeout=5)
+            assert not any(row.get("done") for row in evaluation.result(timeout=5))
+        assert server.shutdown_requested.is_set()
+        assert tracer.attempt == 1
+    finally:
+        release.set()
         server.close()

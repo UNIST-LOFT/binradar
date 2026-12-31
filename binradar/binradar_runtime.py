@@ -39,7 +39,7 @@ FORKSERVER_SUMMARY_WORDS = 5
 # the command/reply words in tracer/linux-user/binradar-forkserver.h.  The
 # resident handshake word is distinct so a generation-only tracer never
 # interprets a replay command as was-killed.
-REPLAY_HANDSHAKE_EXPECTED = 0x41464C0B
+REPLAY_HANDSHAKE_EXPECTED = 0x41464C0F
 REPLAY_SUMMARY_WORDS = 8
 REPLAY_COMMAND_GENERATE = 0
 REPLAY_COMMAND_FINISH = 1
@@ -47,14 +47,16 @@ REPLAY_COMMAND_CASE = 2
 REPLAY_COMMAND_SHUTDOWN = 3
 REPLAY_COMMAND_LIST = 4
 REPLAY_COMMAND_VALIDATE = 5
+REPLAY_COMMAND_INVENTORY = 6
 REPLAY_DESCRIPTOR_MAX = 4095
 GPE_HANDSHAKE_EXPECTED = 0x41464C0C
-GPE_REPLAY_HANDSHAKE_EXPECTED = 0x41464C0E
+GPE_REPLAY_HANDSHAKE_EXPECTED = 0x41464C10
 GPE_DESCRIPTOR_MAX = 4096
 REPLAY_REPLY_SUMMARY = 1
 REPLAY_REPLY_ACK = 2
 REPLAY_REPLY_CASE = 3
 REPLAY_REPLY_LIST = 4
+REPLAY_REPLY_INVENTORY = 5
 # Bounded capture identity JSON; BRCH state bytes never cross the pipe.
 REPLAY_CASE_TEXT_MAX = 32768
 
@@ -559,10 +561,9 @@ class ForkserverTransport:
         while len(data) < size:
             wait = None
             if expires_at is not None:
-                wait = expires_at - time.monotonic()
-                if wait <= 0:
-                    raise TimeoutError(
-                        f"[TRACER] [{self.mode}] Timeout while waiting for forkserver response")
+                # Header decoding can exhaust the budget with the payload
+                # already in the pipe. Poll it without extending the deadline.
+                wait = max(0.0, expires_at - time.monotonic())
             try:
                 readable, _, _ = select.select([self.stat_r], [], [], wait)
             except InterruptedError:
@@ -1298,12 +1299,47 @@ class TracerExecutor:
         ids = self.transport.read_replay_list(self.forkserver_response_timeout())
         if len(ids) != self.retained_mutations:
             raise RuntimeError("Resident FINISH count disagrees with generation summary")
+        previous = 1
+        for mutation in ids:
+            if not previous < mutation <= self.iter:
+                raise RuntimeError("Resident FINISH IDs are not strictly ordered attempts")
+            previous = mutation
         info: Dict[str, object] = {
             "mutation_ids": ids,
             "retained_mutations": len(ids),
             "remaining_plans": self.last_remaining_plans,
         }
         return info
+
+    @_resident_operation
+    def retained_inventory(
+            self, after_revision: int = 0, timeout: float = 10.0
+    ) -> Tuple[int, List[int]]:
+        """Read only retained IDs appended after an admitted inventory revision."""
+        if not self.replay_mode:
+            raise RuntimeError("Retained inventory requires a resident session")
+        if (type(after_revision) is not int or
+                not 0 <= after_revision <= self.retained_mutations):
+            raise ValueError("Inventory revision is outside the retained prefix")
+        assert self.transport is not None
+        expires = time.monotonic() + timeout
+        self.transport.send_command(REPLAY_COMMAND_INVENTORY)
+        self.transport.write_u32(after_revision)
+        kind, request_id, revision, count = struct.unpack(
+            "<4I", self.transport.read(16, timeout))
+        self.transport._check_reply(kind, request_id, REPLAY_REPLY_INVENTORY)
+        if (revision != self.retained_mutations or revision < after_revision or
+                count != revision - after_revision):
+            raise RuntimeError("Resident inventory revision/count is inconsistent")
+        ids = list(struct.unpack(
+            f"<{count}I", self.transport.read(
+                4 * count, max(0, expires - time.monotonic())))) if count else []
+        previous = after_revision + 1
+        for mutation in ids:
+            if not previous < mutation <= self.iter:
+                raise RuntimeError("Resident inventory IDs are not strictly ordered attempts")
+            previous = mutation
+        return revision, ids
 
     @property
     def last_remaining_plans(self) -> Optional[int]:
