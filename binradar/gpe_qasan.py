@@ -38,6 +38,7 @@ class GpeQasan(PrivateQemuRunner):
         if e9.get('num_traps'):
             raise ValueError('QASAN does not support the E9 B0 loader')
         self.artifact = artifact
+        self._requires_shadow = generation.binding is not None and generation.binding.provider == 3
         super().__init__(str(source), identity['binary'], shlex.join(identity['invocation']),
                          hex(manifest['site']['address']), limits=qasan_execution.Limits(),
                          e9_metadata={'brgpatched': (e9['exclude_ranges'],
@@ -63,6 +64,8 @@ class GpeQasan(PrivateQemuRunner):
         env = native_environment()
         env.update(HOME=str(work), TMPDIR=str(work), LC_ALL='C', AFL_USE_QASAN='1',
                    AFL_PATH=str(paths.qasan_library_dir()), PATCH_ID='0')
+        if self._requires_shadow:
+            env['BINRADAR_GPE_QASAN'] = '1'
         with tempfile.TemporaryFile(dir=work) as errors, tempfile.TemporaryFile(dir=work) as branches:
             fds = []
             if selection is not None:
@@ -100,6 +103,7 @@ class GpeQasan(PrivateQemuRunner):
 
     def _result(self, binary, errors, text):
         controls = {}
+        ready = False
         prefixes = (b'[patch-info]', b'[main-image]', b'[exit]', b'[qemu-exit]',
                     b'[patch-cov]', b'[patch-func]', b'[fault-addr]')
         for line in iter(lambda: errors.readline(65536), b''):
@@ -107,11 +111,17 @@ class GpeQasan(PrivateQemuRunner):
                 return None, text, 'qasan-preload-unavailable'
             if line.startswith((b'[gpe-error]', b'[gpe-capture-error]')):
                 return None, text, 'gpe-runtime-error'
+            if self._requires_shadow and line.startswith(b'[qasan-runtime]'):
+                if ready or line != b'[qasan-runtime] [ready 1]\n':
+                    return None, text, 'qasan-runtime-ambiguous'
+                ready = True
             if line.startswith(prefixes):
                 key = line.split(b' ', 1)[0]
                 if key == b'[main-image]' and key in controls:
                     return None, text, 'qasan-ambiguous-main-image'
                 controls[key] = line
+        if self._requires_shadow and not ready:
+            return None, text, 'qasan-runtime-not-initialized'
         probe = verifier.BinRadarProbeResult.from_log(b''.join(controls.values()).decode(errors='replace'))
         if probe is not None and probe.exit_info == 'timeout':
             return probe, text, 'timeout'

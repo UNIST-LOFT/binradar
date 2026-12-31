@@ -98,6 +98,30 @@ def test_masks_and_existing_zero_width_access_are_distinct_from_missing_memory()
     assert fixed_templates('CWE-416', g) == ()
 
 
+@pytest.mark.parametrize('allocator', [None, 'main-libc-plt', 'trace-ring'])
+def test_qasan_direct_templates_do_not_depend_on_bounds_provider(allocator):
+    g = memory_generation(allocator=allocator, lifetime='qasan-heap-freed-shadow-v1')
+    assert fixed_templates('CWE-416', g) == (
+        'if (freed(mem[0])) goto error_handling;',
+        'if (freed(mem[1])) goto error_handling;')
+    assert bool(fixed_templates('CWE-805', g)) is (allocator is not None)
+    assert fixed_templates('CWE-416', replace(g, plan=replace(g.plan, freed_mask=0))) == ()
+
+
+@pytest.mark.parametrize('allocator,lifetime', [
+    (None, 'requested-bytes'), ('trace-ring', 'requested-bytes'),
+    ('unknown', 'requested-bytes'), ('main-libc-plt', None),
+    ('main-libc-plt', 'unknown'), ('trace-ring', 'qasan-heap-freed-shadow-v2'),
+])
+def test_unsupported_lifetime_metadata_does_not_authorize_direct_or_wrapper(allocator, lifetime):
+    g = memory_generation(allocator=allocator, lifetime=lifetime)
+    assert fixed_templates('CWE-416', g) == ()
+    wrapper = replace(g, plan=Plan(ranges=(('rdi', 'rdx'),)), manifest={
+        **g.manifest, 'site': {'callee': 'memset', 'ranges': [['rdi', 'rdx']]}})
+    assert fixed_templates('CWE-416', wrapper) == ()
+    assert fixed_templates('CWE-617', g) == (TRUE,)
+
+
 def test_unsupported_provider_excludes_only_its_dependent_guards():
     g = memory_generation(allocator='trace-ring')
     assert fixed_templates('CWE-416', g) == ()
@@ -110,12 +134,18 @@ def test_unsupported_provider_excludes_only_its_dependent_guards():
     assert fixed_templates('CWE-617', g) == (TRUE,)
 
 
-def test_wrapper_uses_complete_authorized_access_order_not_plan_query_order():
+@pytest.mark.parametrize('allocator,lifetime', [
+    ('main-libc-plt', 'requested-bytes'),
+    (None, 'qasan-heap-freed-shadow-v1'),
+    ('main-libc-plt', 'qasan-heap-freed-shadow-v1'),
+    ('trace-ring', 'qasan-heap-freed-shadow-v1'),
+])
+def test_wrapper_uses_complete_authorized_access_order_not_plan_query_order(allocator, lifetime):
     source, destination = ('rsi', 'rdx'), ('rdi', 'rdx')
     g = generation(Plan(ranges=(destination, source)), site={
         'mnemonic': 'call', 'callee': 'memcpy', 'memory_count': 0,
         'ranges': [list(source), list(destination)]}, providers={
-            'allocator': 'main-libc-plt', 'lifetime': 'requested-bytes'})
+            'allocator': allocator, 'lifetime': lifetime})
     assert fixed_templates('CWE-416', g) == (
         'if (freed_range(rsi, rdx) || freed_range(rdi, rdx)) goto error_handling;',)
     indirect = replace(g, plan=replace(g.plan, memory_count=1, freed_mask=1), manifest={

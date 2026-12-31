@@ -555,10 +555,17 @@ class Evaluator:
         return result
 
     def evaluate(self, case: Case, candidate: Selection, *, evidence: Recording | None = None,
-                 execute: bool = True) -> Evaluation:
-        """Compare one explicit representative, then execute an eligible gap/divergence."""
+                 execute: bool = True, capture: bool = True) -> Evaluation:
+        """Compare evidence, then execute; fixed QASAN trials may omit reusable scalars.
+
+        Decision-only execution still requires independent branches and the exact
+        QASAN outcome. Its recording is never eligible for full-vector reuse.
+        """
         self._bound(case, evidence)
         self._program(candidate)
+        if not capture and (case.kind != 'SYSTEM' or case.oracle.kind != 'qasan-normal'
+                            or candidate.descriptor == NEUTRAL):
+            raise ValueError('decision-only execution requires a nonneutral QASAN SYSTEM candidate')
         if evidence is not None:
             result = self.compare(case, candidate, evidence)
             if result.verdict != 'unavailable' or not execute:
@@ -572,10 +579,13 @@ class Evaluator:
             return self.evaluate_functions([case], candidate)[0]
         key = ('execution', self.context, case.identity, case.oracle.identity,
                candidate.descriptor, candidate.iteration)
+        if not capture:
+            key += ('decision-only',)
         cached = self._cache.get(key)
         if cached is not None:
             return cached
-        result = self._execute_system(case, candidate)
+        result = (self._execute_system(case, candidate) if capture else
+                  self._execute_system(case, candidate, capture=False))
         # A transient execution gap must remain retryable. Successful outcomes
         # and independently known rejections can reuse their result directly,
         # without authenticating/evaluating the actual vector again.
@@ -584,7 +594,7 @@ class Evaluator:
             self._cache.put(key, cached, _evaluation_bytes(cached))
         return result
 
-    def _execute_system(self, case: Case, candidate: Selection) -> Evaluation:
+    def _execute_system(self, case: Case, candidate: Selection, *, capture: bool = True) -> Evaluation:
         def execution_deadline():
             source = self.execution_deadline
             return source() if callable(source) else source
@@ -618,7 +628,8 @@ class Evaluator:
                 if digest.hexdigest() != case.input_sha256:
                     return Evaluation('unavailable', 'unavailable', 'input-changed-after-admission')
                 if case.oracle.kind == 'qasan-normal':
-                    return self._execute_qasan(case, candidate, work, staged)
+                    return (self._execute_qasan(case, candidate, work, staged) if capture else
+                            self._execute_qasan(case, candidate, work, staged, capture=False))
                 command = [str(self.artifact), *(arg.replace('@@', input_name) for arg in self._invocation)]
                 env = native_environment()
                 env.update(HOME=str(work), TMPDIR=str(work), LC_ALL='C',
@@ -683,18 +694,21 @@ class Evaluator:
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             return Evaluation('unavailable', 'unavailable', f'native-execution-unavailable: {exc}')
 
-    def _execute_qasan(self, case, candidate, work, staged):
+    def _execute_qasan(self, case, candidate, work, staged, *, capture=True):
+        from contextlib import nullcontext
         from .gpe_qasan import GpeQasan
         try:
             if self._qasan is None:
                 source = Path(self.generation.manifest['qasan_system']['source'])
                 self._qasan = GpeQasan(self.generation, source, self.artifact)
-            with tempfile.TemporaryFile(dir=work) as capture:
+            with (tempfile.TemporaryFile(dir=work) if capture else nullcontext()) as channel:
                 probe, text, gap = self._qasan.probe(
                     staged, work, case.timeout, case.memory_mb, selection=candidate,
-                    capture=capture, deadline=self.execution_deadline)
-                capture.seek(0)
-                raw = capture.read()
+                    capture=channel, deadline=self.execution_deadline)
+                raw = None
+                if channel is not None:
+                    channel.seek(0)
+                    raw = channel.read()
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             return Evaluation('unavailable', 'unavailable', f'qasan-execution-unavailable: {exc}')
         completed = gap is None
@@ -712,7 +726,19 @@ class Evaluator:
             log, gap = exc.log, str(exc)
         record = self.recording(case, candidate, capture=raw, branch_log=log,
                                 completed=completed, outcome=outcome, gap=gap)
-        result = self.compare(case, candidate, record)
+        if capture:
+            result = self.compare(case, candidate, record)
+        elif 2 in log.branches:
+            # An actual trap remains a veto even after timeout/channel failure.
+            result = Evaluation('rejected', 'executed', 'authenticated-semantic-trap',
+                                representative=candidate)
+        elif gap is not None or not log.complete or not completed or outcome is None:
+            result = Evaluation('unavailable', 'executed', gap or 'incomplete-outcome',
+                                representative=candidate)
+        else:
+            # Exact-selector execution is not a scalar recording or vector alias.
+            result = Evaluation('pass' if outcome.matches(case.oracle) else 'fail',
+                                'executed', representative=candidate)
         reason = (gap or result.reason) if result.verdict == 'unavailable' else result.reason
         return replace(result, source='executed', reason=reason, outcome=outcome, recording=record)
 

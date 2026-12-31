@@ -123,6 +123,29 @@ def test_backend_follows_real_frontend_not_ambient_path(tmp_path, monkeypatch, b
             paths.e9patch()
 
 
+@pytest.mark.parametrize('layout', ['sibling', 'guix'])
+def test_relative_qasan_override_survives_changed_cwd(tmp_path, monkeypatch, layout):
+    from pathlib import Path
+    import runpy
+
+    executable = tmp_path / 'selected/bin/afl-qemu-trace'
+    executable.parent.mkdir(parents=True)
+    executable.write_bytes(b'engine identity only')
+    library = (executable.with_name('libqasan.so') if layout == 'sibling'
+               else tmp_path / 'selected/lib/afl/libqasan.so')
+    library.parent.mkdir(parents=True, exist_ok=True)
+    library.write_bytes(b'runtime identity only')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('BINRADAR_QASAN_QEMU', 'selected/bin/afl-qemu-trace')
+    selected = runpy.run_path(paths.__file__)
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    monkeypatch.chdir(scratch)
+    assert Path(selected['QASAN_QEMU_BIN']) == executable
+    assert selected['qasan_library']() == library
+    assert selected['qasan_library_dir']() == library.parent
+
+
 def test_missing_store_executable_does_not_use_path(tmp_path, monkeypatch):
     ambient = tmp_path / "ambient"
     ambient.mkdir()

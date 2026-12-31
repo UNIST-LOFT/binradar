@@ -20,6 +20,8 @@ SOLVER_FUZZY_BIN = str(_CHECKOUT / "solver/build/solver-fuzzy")
 AFL_FUZZ_BIN = str(_CHECKOUT / "utils/binradar-aflplusplus/afl-fuzz")
 AFL_SUPPORT_DIR = str(_CHECKOUT / "utils/binradar-aflplusplus")
 QASAN_QEMU_BIN = os.environ.get("BINRADAR_QASAN_QEMU") or str(_CHECKOUT / "utils/binradar-aflplusplus/afl-qemu-trace")
+if not os.path.isabs(QASAN_QEMU_BIN):
+    QASAN_QEMU_BIN = os.path.abspath(QASAN_QEMU_BIN)
 TARGETED_FUZZER_BIN = str(_CHECKOUT / "LibAFL/fuzzers/binary_only/qemu_targeted_simple/target/release/qemu_targeted_simple")
 LEGACY_AFL_SUPPORT_DIR = str(_CHECKOUT.parent / "AFLplusplus")
 

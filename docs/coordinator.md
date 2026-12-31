@@ -80,8 +80,10 @@ even when the remaining budget cannot start another destination.
 
 For a fresh generation, the frozen init `weakness` selects only the relevant
 provider: `CWE-805` enables PLT heap bounds and candidate projection (`fits` guards),
-`CWE-416` enables PLT lifetime
-tracking, and `CWE-823` enables mapping permissions. Other/missing weaknesses
+`CWE-416` enables standalone-capable PLT lifetime tracking,
+and `CWE-823` enables mapping permissions. To use QASAN freed-shadow facts,
+explicitly build with `--lifetime --lifetime-source qasan` and supply the resulting
+`--generation` with its `--concrete-run`. Other/missing weaknesses
 add no providers. `--weakness` overrides this selection as well as the search
 hint. A staged init `stack-size` supplies a decimal byte extent from 0 to
 1,048,576 (missing means 0); later changes to the source snapshot are not imported.
@@ -94,7 +96,10 @@ main-image fault PC for target alignment, and retain QASAN-normal outcomes and
 normal firing separately. Missing QASAN evidence remains unavailable, never a
 silent native fallback. Historical manifests without that binding keep their
 native category-only semantics; create a fresh generation for QASAN SYSTEM.
-This does not add FUNCTION lifetime-provider parity or establish FINAL.
+The QASAN lifetime source additionally enables the matching runtime in the native
+FUNCTION tracer. Its committed patch-0 attempt still supplies an independent
+typed reference; a concrete fault PC never substitutes for it. This does not
+establish universal allocator coverage, corpus parity or FINAL.
 
 Planning starts when eight targets and eight normals are available, at 300 seconds
 of concrete collection, or at collection closure, always requiring the reproduced
@@ -328,7 +333,17 @@ uv run binradar-verify-gpe --publication "$SUBJECT_RESULT" \
 `binradar-verify-gpe` emits `gpe-final.json` (`gpe-verification-v1`) and
 `gpe-final.sbsv` into the fresh `--output` directory, leaving `result.json` and
 `candidate.json` untouched (`verified=false`). Use `--held-out DIR` for optional
-held-out inputs and `--concrete-engine qasan|native` (default `qasan`).
+held-out inputs and `--concrete-engine qasan|native` (default `qasan`). Normal
+preservation, held-out normal completion and repairs require usable evaluated
+evidence; runtime errors and incomplete channels remain gaps, not successes.
+Authenticated firing/traps remain separately visible. A runtime error cannot be
+made normal by selecting its exit code with `--normal-exit`.
+
+Set `BINRADAR_QASAN_QEMU` before starting the host to select a QASAN executable.
+Relative overrides resolve against that host's initial working directory before
+private worker directories are entered. Concrete, planning, generation and search
+children inherit the same absolute selection; its resolved `libqasan.so` supplies
+both preload identity and `AFL_PATH`.
 
 To run an opt-in incremental GPE campaign alongside the existing staged default,
 pass `--workflow gpe` (with optional `--paired`, `--subject-timeout`,

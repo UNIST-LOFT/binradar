@@ -226,24 +226,34 @@ def test_generation_rejects_mixed_capture_contract(scalar_generation, tmp_path, 
 
 
 @pytest.mark.parametrize('audit', [False, True])
-def test_native_generation_resident_zero_inventory(original, e9_tools, tmp_path, monkeypatch, audit):
+@pytest.mark.parametrize('lifetime_source', [None, 'qasan'])
+def test_native_generation_resident_zero_inventory(original, e9_tools, tmp_path, monkeypatch,
+                                                    audit, lifetime_source):
     from binradar.gpe_replay import GPEReplayClient, resident
     if not os.access(paths.TRACER_BIN, os.X_OK):
         pytest.skip('rebuilt native tracer required')
-    source, concrete_run, _ = prepared(tmp_path, original, streamed=False)
+    site = 'memory_site' if lifetime_source else 'scalar_site'
+    mode = 'm' if lifetime_source else 's'
+    source, concrete_run, _ = prepared(tmp_path, original, site=site, streamed=False)
     env_path = source / 'generate-concrete.env'
-    setup.save_env({**setup.load_env(env_path), 'TEST_CMD': 's @@'}, env_path)
+    setup.save_env({**setup.load_env(env_path), 'TEST_CMD': f'{mode} @@'}, env_path)
     identity_path = concrete_run / 'original-identity.json'
     identity = json.loads(identity_path.read_bytes())
-    identity['invocation'] = ['s', '@@']
+    identity['invocation'] = [mode, '@@']
     identity_path.write_text(json.dumps(identity))
-    generation = gpe.build_generation(source, concrete_run, tmp_path / 'generation',
-                                      inputs=gpe.Inputs(registers_only=True))
+    inputs = (gpe.Inputs(lifetime=True, lifetime_source=lifetime_source) if lifetime_source
+              else gpe.Inputs(registers_only=True))
+    generation = gpe.build_generation(source, concrete_run, tmp_path / 'generation', inputs=inputs)
     output = tmp_path / 'resident'
     monkeypatch.setenv('BINRADAR_REPLAY_STRICT_AUDIT', '1' if audit else '0')
     with resident(generation, source, concrete_run, output, timeout=180,
-                  child_timeout=120, attempts=1, entrypoint=original[1]['scalar']) as active:
+                  child_timeout=120, attempts=1,
+                  entrypoint=original[1]['memory' if lifetime_source else 'scalar']) as active:
         assert active.inventory['mutation_ids'] == []
+        assert (active.tracer.env.get('BINRADAR_GPE_QASAN') == '1') is bool(lifetime_source)
+        if lifetime_source:
+            assert generation.binding.provider == 3
+            assert active.tracer.env['BINRADAR_GPE_QASAN_LIBRARY_SHA256'] == generation.manifest['qasan_system']['runtime']
         assert (active.tracer.env.get('BINRADAR_REPLAY_STRICT_AUDIT') == '1') is audit
         assert active.tracer.env['BINRADAR_FORKSERVER_CHILD_TIMEOUT'] == '120'
         assert active.tracer.env['BINRADAR_REPLAY_CHILD_TIMEOUT'] == '120'
@@ -253,9 +263,14 @@ def test_native_generation_resident_zero_inventory(original, e9_tools, tmp_path,
         with pytest.raises(ValueError, match='active writer'):
             gpe.build_generation(source, concrete_run, output, overwrite=True)
         assert active.inventory['retained_mutations'] == 0
-        # This benign original supplies no target oracle. No capture or baseline
-        # can be relabelled as a useful retained mutation.
-        assert active.stop_reason in ('missing-artifact-oracle', 'exhausted')
+        # Runtime allocator metadata must not become a false target finding.
+        # A normal baseline can leave pending plans at the one-attempt limit.
+        if lifetime_source:
+            from binradar.binradar_evidence import read_binradar
+            baseline, = read_binradar(output / 'binradar.br')
+            assert baseline.iteration == 1
+            assert baseline.groups[0].outcome == 'normal'
+            assert baseline.groups[0].source is None
         client = GPEReplayClient(output / 'replay.sock', generation)
         assert client.status()['state'] == 'generating'
         metadata = json.loads((output / 'gpe-run.json').read_bytes())
@@ -267,6 +282,47 @@ def test_native_generation_resident_zero_inventory(original, e9_tools, tmp_path,
         assert metadata['execution_sha256'] == client.status()['execution_sha256']
     assert not (output / 'replay.sock').exists()
     assert generation.artifact.exists() and (source / 'poc').read_bytes() == POC
+
+
+def test_shadow_runtime_activation_in_concrete_and_resident(original, e9_tools, tmp_path, monkeypatch):
+    from binradar.gpe_evaluation import Selection
+    from binradar.gpe_qasan import GpeQasan
+    from binradar.gpe_replay import resident
+
+    if not all(os.access(p, os.X_OK) for p in (paths.TRACER_BIN, paths.QASAN_QEMU_BIN,
+                                                paths.qasan_library())):
+        pytest.skip('requires both rebuilt engines and guest runtime')
+    source, run, _ = prepared(tmp_path, original, site='memory_site', streamed=False)
+    (source / 'fixture.orig').chmod(0o755)
+    inputs = gpe.Inputs(lifetime=True, lifetime_source='qasan')
+    generation = gpe.build_generation(source, run, tmp_path / 'generation', inputs=inputs)
+    runner = GpeQasan(generation, source, generation.artifact)
+    descriptor = compile_patch('if (freed(mem[0])) goto error_handling;', generation.plan)
+    for selection in (None, Selection(descriptor)):
+        probe, branches, gap = runner.probe(source / 'poc', tmp_path, 10, 6144, selection=selection)
+        assert gap is None and probe.exit_info == 'ok' and probe.patch_hit_cnt == 1
+        if selection is not None:
+            assert b'[br 0]' in branches
+
+    # This preload passes the bound file check and loads, but never initializes
+    # QASAN. The scalar entry returns without ever reaching the memory hook.
+    library = tmp_path / 'libqasan.so'
+    command(['cc', '-shared', '-fPIC', '-x', 'c', '/dev/null', '-o', library], tmp_path)
+    monkeypatch.setattr(paths, 'qasan_library', lambda *args: library)
+    env_path = source / 'generate-concrete.env'
+    setup.save_env({**setup.load_env(env_path), 'TEST_CMD': 's @@'}, env_path)
+    identity_path = run / 'original-identity.json'
+    identity = json.loads(identity_path.read_bytes())
+    identity['invocation'] = ['s', '@@']
+    identity_path.write_text(json.dumps(identity))
+    inactive = gpe.build_generation(source, run, tmp_path / 'inactive', inputs=inputs)
+    runner = GpeQasan(inactive, source, inactive.artifact)
+    probe, _, gap = runner.probe(source / 'poc', tmp_path, 10, 6144, selection=Selection(descriptor))
+    assert probe is None and gap == 'qasan-runtime-not-initialized'
+    with pytest.raises(RuntimeError, match='no usable committed baseline'):
+        with resident(inactive, source, run, tmp_path / 'resident', timeout=60, child_timeout=20,
+                      attempts=1, entrypoint=original[1]['scalar']):
+            pytest.fail('uninitialized preload supplied a resident baseline')
 
 
 def test_neutral_missing_positive_descriptor_and_trap(scalar_generation):
@@ -655,6 +711,49 @@ def test_mixed_allocator_entries_preserve_proved_capabilities(tmp_path, monkeypa
             compile_patch('if (freed(mem[0])) goto error_handling;', plan)
         assert providers['lifetime'] is None
         assert any('no proved free or realloc' in gap for gap in providers['capability_gaps'])
+
+
+@pytest.mark.parametrize('heap', [None, 'plt', 'ring'])
+def test_qasan_lifetime_generation_keeps_exact_artifact_and_profile(original, e9_tools, tmp_path,
+                                                                    heap):
+    from binradar.gpe_selection import fixed_templates
+    source, run, _ = prepared(tmp_path, original, site='memory_site', streamed=False)
+    symbols = original[1]
+    if heap == 'ring':
+        trace = source / 'trace'
+        trace.mkdir()
+        (trace / 'malloc.calls').write_text(
+            f"0 {symbols['allocation_call']:x}\n1 {symbols['allocation_outer']:x}\n")
+        (trace / 'malloc.returns').write_text(f"{symbols['allocation_return']:x}\n")
+    built = gpe.build_generation(source, run, tmp_path / 'shadow-generation',
+        inputs=gpe.Inputs(lifetime=True, lifetime_source='qasan', heap=heap,
+                          projection=heap is not None))
+    saved = gpe.load_generation(built.artifact.parent, run)
+    assert saved.manifest == built.manifest and saved.binding == built.binding
+    assert saved.binding.provider == 3
+    assert not any((saved.binding.alignment, saved.binding.lifetime_capacity,
+                    saved.binding.quarantine_bytes, saved.binding.quarantine_slots))
+    assert saved.manifest['providers']['lifetime'] == 'qasan-heap-freed-shadow-v1'
+    assert saved.manifest['providers']['allocator'] == {
+        None: None, 'plt': 'main-libc-plt', 'ring': 'trace-ring'}[heap]
+    assert saved.plan.freed_mask == 1
+    assert saved.plan.heap_mask == int(heap is not None)
+    assert saved.plan.projection is (heap is not None)
+    assert fixed_templates('CWE-416', saved) == ('if (freed(mem[0])) goto error_handling;',)
+    hooks = dict(saved.manifest['instrumentation']['entries'])
+    if heap is None:
+        assert len(hooks) == 1
+    else:
+        assert hex(symbols['allocation_return']) in hooks
+        assert ('cwe805_alloc_leave(' if heap == 'plt' else 'set_base(') in hooks[
+            hex(symbols['allocation_return'])]
+    if heap is None:
+        # Native execution cannot silently fall back to main-PLT lifetime history.
+        result = execute(saved, mode='m', selection=saved.selection(1,
+            'if (freed(mem[0])) goto error_handling;'))
+        assert result.returncode == 125 and b'required input unavailable' in result.stderr
+        assert execute(saved, mode='m', selection=saved.selection(1,
+            'if (false && freed(mem[0])) goto error_handling;')).returncode == 7
 
 
 def test_contradictory_provider_policy_is_explicit():

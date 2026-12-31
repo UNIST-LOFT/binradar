@@ -64,18 +64,23 @@ class Inputs:
     heap: str | None = None
     projection: bool = False
     lifetime: bool = False
+    lifetime_source: str = 'plt'
     permissions: bool = False
     quarantine_bytes: int = 0
 
     def resolve(self, site: Site, slots: list[dict]) -> Plan:
         if self.heap not in (None, 'plt', 'ring'):
             raise ValueError('unknown heap provider')
+        if self.lifetime_source not in ('plt', 'qasan'):
+            raise ValueError('unknown lifetime provider')
+        if self.lifetime_source == 'qasan' and (not self.lifetime or self.quarantine_bytes):
+            raise ValueError('QASAN lifetime requires --lifetime and engine-owned quarantine')
         if self.registers_only:
             if (self.stack_size or slots or self.heap or self.projection or self.lifetime
                     or self.permissions or self.quarantine_bytes):
                 raise ValueError('registers-only plan cannot request extra inputs')
             return Plan()
-        if self.heap == 'ring' and self.lifetime:
+        if self.heap == 'ring' and self.lifetime and self.lifetime_source != 'qasan':
             raise ValueError('trace ring cannot supply lifetime queries')
         if (type(self.quarantine_bytes) is not int or not 0 <= self.quarantine_bytes < 2**64
                 or (self.quarantine_bytes and not self.lifetime)):
@@ -201,7 +206,14 @@ def _instrument(work: Path, original: Path, location: int, plan: Plan, inputs: I
     providers = {'version': 1, 'allocator': None, 'quarantine_bytes': 0,
                  'permissions': 'native-linux-proc-self-maps' if plan.denied_mask else None,
                  'capability_gaps': gaps}
-    needs_allocator = bool(plan.heap_mask or plan.projection or plan.freed_mask or plan.ranges)
+    qasan_lifetime = inputs.lifetime_source == 'qasan' and bool(plan.freed_mask or plan.ranges)
+    if qasan_lifetime:
+        defines.append('-DGPE_LIFETIME_QASAN=1')
+        providers.update(lifetime='qasan-heap-freed-shadow-v1', free_alignment=0,
+                         lifetime_scope='libqasan-interposed routes, including observed DSO calls',
+                         lifetime_query_abi=1, quarantine_policy='bound-libqasan')
+    needs_allocator = bool(plan.heap_mask or plan.projection or
+                           (plan.freed_mask or plan.ranges) and not qasan_lifetime)
     if needs_allocator and inputs.heap == 'ring':
         trace = parse_allocator_trace(original.parent / 'trace')
         if trace is None or not any(bit == 1 for bit, _ in trace.calls[1:]):
@@ -236,10 +248,12 @@ def _instrument(work: Path, original: Path, location: int, plan: Plan, inputs: I
         supported = calls and any(kind != 3 for _, kind in entries)
         if not supported:
             gaps.append('allocator: no supported main-libc PLT and return map')
-            plan = replace(plan, heap_mask=0, freed_mask=0, ranges=(), projection=False)
+            plan = replace(plan, heap_mask=0, projection=False,
+                           freed_mask=plan.freed_mask if qasan_lifetime else 0,
+                           ranges=plan.ranges if qasan_lifetime else ())
         else:
             releases = sum(kind == 3 for _, kind in entries)
-            if (plan.freed_mask or plan.ranges) and not (
+            if not qasan_lifetime and (plan.freed_mask or plan.ranges) and not (
                     releases or any(kind == 2 for _, kind in entries)):
                 gaps.append('lifetime: no proved free or realloc entry')
                 plan = replace(plan, freed_mask=0, ranges=())
@@ -259,8 +273,9 @@ def _instrument(work: Path, original: Path, location: int, plan: Plan, inputs: I
                 (work / 'cwe805_rets.csv').unlink(missing_ok=True)
                 providers.update(allocator='main-libc-plt', capacity=65536, frame_depth=32,
                                  scope='proved main-image libc PLT routes, not process-wide',
-                                 lifetime='requested-bytes' if plan.freed_mask or plan.ranges else None,
-                                 free_alignment=1, realloc_zero='linux-glibc',
+                                 lifetime=('qasan-heap-freed-shadow-v1' if qasan_lifetime else
+                                           'requested-bytes' if plan.freed_mask or plan.ranges else None),
+                                 free_alignment=0 if qasan_lifetime else 1, realloc_zero='linux-glibc',
                                  quarantine_bytes=quarantine,
                                  quarantine_slots=4096 if quarantine else 0)
                 spec = observations.plt_instrumentation(work, entries, returns, sites, site, action,
@@ -284,12 +299,13 @@ def _check_hooks(work: Path, metadata: Path, spec: InstrumentationSpec, location
 
 def _capture_binding(plan: Plan, location: int, destination: int, observation: dict,
                      providers: dict, execution_id: str) -> Binding:
-    lifetime = bool(plan.freed_mask or plan.ranges)
+    qasan_lifetime = providers.get('lifetime') == 'qasan-heap-freed-shadow-v1'
+    lifetime = bool(plan.freed_mask or plan.ranges) and not qasan_lifetime
     return Binding(
         plan=plan, location=location, destination=destination,
         plan_sha256=plan_digest(plan), observation_sha256=observation['plan_sha256'],
         execution_sha256=execution_id,
-        provider={None: 0, 'main-libc-plt': 1, 'trace-ring': 2}[providers['allocator']],
+        provider=3 if qasan_lifetime else {None: 0, 'main-libc-plt': 1, 'trace-ring': 2}[providers['allocator']],
         alignment=providers.get('free_alignment', 1) if lifetime else 0,
         lifetime_capacity=65536 if lifetime else 0,
         quarantine_bytes=providers['quarantine_bytes'] if lifetime else 0,
@@ -514,7 +530,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--projection', action='store_true', default=None,
                         help='offer ordered clamps (default provider: PLT)')
     parser.add_argument('--lifetime', action='store_true', default=None,
-                        help='requested-byte main PLT lifetime facts')
+                        help='offer freed memory and supported range facts')
+    parser.add_argument('--lifetime-source', choices=('plt', 'qasan'), default=None,
+                        help='PLT requested-byte tracking (default) or QASAN freed shadow')
     parser.add_argument('--permissions', action='store_true', default=None,
                         help='native Linux mapping permissions')
     parser.add_argument('--quarantine-bytes', type=int, default=None)

@@ -21,8 +21,8 @@ choose a separate pool and a private candidate-cache directory.
 | Generation | Original run, artifact, plan, action, providers, execution policy and explicit semantic versions | Evidence cases |
 | Case | Input digest or resident/snapshot/mutation identity, invocation and oracle | Append-only neutral observation revisions |
 | Epoch | Ordered SYSTEM/FUNCTION IDs, exact observation revisions, watermark, residents, oracles, exclusions and policy digest | Nothing |
-| Case execution cache | Generation/context, case, oracle, descriptor bytes, iteration and evaluator version | Results for new cases/candidates |
-| Report cache | Case context plus exact epoch/scope/policy and host/offline mode | Reports for new epochs |
+| Case execution cache | Generation/context, case, oracle, descriptor bytes, iteration, capture requirement and evaluator version | Results for new cases/candidates |
+| Report cache | Case context plus exact epoch/scope/policy, capture requirement and host/offline mode | Reports for new epochs |
 
 A local candidate ID is not a cache key. New inputs do not rebuild the artifact
 or invalidate already evaluated cases. Native executions and resident replies
@@ -93,6 +93,18 @@ gap; another exact target can still start synthesis. Candidate outcomes distingu
 QASAN normal completion, the original target and other crashes. Normal completion
 is not functional-preservation proof.
 
+Fixed-first SYSTEM trials, including early destination sampling, may omit a new
+scalar/stack capture for a nonneutral QASAN candidate. They still require the
+actual selected descriptor's independent branch log, exact outcome, matching hit
+count and complete channels. Observed traps remain vetoes even when the outcome
+is missing; zero hits never demonstrate a fired repair. Neutral warming and the
+sample's neutral alignment retain full authenticated BRGC evidence. Nonfixed
+proposals, FUNCTION replay and historical native execution keep their existing
+capture requirements. Decision-only recordings cannot predict another predicate
+or supply full-vector reuse, and their outcome/report/unfinished-assessment cache
+identities cannot satisfy a full-capture request. This avoids unnecessary capture
+work, not provider queries needed to evaluate the guard or independent FINAL.
+
 Native-origin generations without a QASAN request, and historical generations
 without a saved QASAN binding, retain the [native evaluator](gpe.md#native-case-evaluation).
 `--normal-exit` sets their exact native exit oracle; it does not constrain QASAN's
@@ -100,8 +112,12 @@ normal-completion classification. Native/QASAN matching crash categories still
 provide only `crash-outcome-only` alignment, **not exact fault equivalence**.
 Rebuild historical generations into a fresh directory to enable QASAN SYSTEM
 evidence; saved generations, labels and caches are not relabelled.
-FUNCTION cases retain their separately bound native resident oracle. Other
-original faults remain diagnostic exclusions, never new target labels. A usable
+FUNCTION cases retain their separately bound native resident oracle. A generation
+using the QASAN lifetime source enables compatible shadow checking in that tracer
+and pins the same guest library, while its native binary and policy remain part
+of the resident execution identity. Attempt 1 must establish its own typed fault;
+a concrete QASAN target or a saved capture cannot provide that missing reference.
+Other original faults remain diagnostic exclusions, never new target labels. A usable
 neutral target can fail the candidate oracle: this is evidence, not a failed
 warm operation. None of these outcomes replaces independent FINAL.
 

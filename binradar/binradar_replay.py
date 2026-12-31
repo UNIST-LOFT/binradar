@@ -775,7 +775,16 @@ class ReplayServer:
                 raise ValueError("Resident tracer belongs to another GPE generation")
             models = tracer.env.get("PLT_INFO_FILE")
             self.model_sha256 = cached_sha256(Path(models)) if models else None
+            qasan_policy = {}
+            if tracer.env.get("BINRADAR_GPE_QASAN") == "1":
+                qasan_policy = {
+                    "qasan_policy": "native-libqasan-shadow-v2",
+                    "qasan_enabled": True,
+                    "qasan_library_sha256": tracer.env.get("BINRADAR_GPE_QASAN_LIBRARY_SHA256"),
+                    "qasan_guest_environment": tracer.env.get("QEMU_SET_ENV"),
+                }
             self.execution_sha256 = hashlib.sha256(json.dumps({
+                **qasan_policy,
                 "generation_id": generation.generation_id,
                 "tracer_sha256": cached_sha256(Path(tracer.command[0])),
                 "model_sha256": self.model_sha256,

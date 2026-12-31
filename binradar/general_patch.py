@@ -502,6 +502,7 @@ def render_plan(source: str, plan: Plan) -> str:
     lifetime = bool(plan.freed_mask or plan.ranges)
     macros = [f"#define GPE_NEEDS_LIFETIME {int(lifetime)}",
               f"#define GPE_NEEDS_HEAP {int(bool(plan.heap_mask or plan.projection or lifetime))}",
+              f"#define GPE_NEEDS_BOUNDS {int(bool(plan.heap_mask or plan.projection))}",
               f"#define GPE_NEEDS_PROBE {int(bool(plan.stack_size or any(op.kind == 'mem' for op in plan.operands)))}",
               f"#define GPE_STACK_BYTES {plan.stack_size}",
               f"#define GPE_OPERAND_COUNT {len(plan.operands)}",

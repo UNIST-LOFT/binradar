@@ -59,6 +59,51 @@ an ordered BRCH stream with an SBSV sidecar for the applied changes. Baseline
 attempt 1 emits no mutation pair. Match pairs to commits and the execution
 identity; a file left on disk by an interrupted writer is not a commit.
 
+## QASAN-backed FUNCTION replay
+
+GPE generations with the QASAN lifetime provider opt into the analysis tracer's
+host-owned QASAN shadow and preload the **same `libqasan.so` content** bound at
+generation. The launcher checks that runtime's SHA-256 before starting; a missing,
+changed or incompatible preload is unavailable execution, never permission to
+fall back to PLT lifetime tracking. Other providers keep their existing policy.
+Rebuild `tracer/build/x86_64-linux-user/qemu-x86_64` after upgrading this support,
+and restart residents. Execution identities bind the actual native tracer binary,
+the guest preload and the QASAN policy; saved residents are not migrated.
+The tracer requires an initialization acknowledgment from the verified guest
+library, not just the presence of a configured file. If the snapshot precedes
+initialization, each forked child must establish readiness before publishing
+an outcome. This also applies when the patch site is never reached.
+
+Supported scalar translated accesses are checked before access, and explicit
+runtime check requests use the same shadow. Automatic checking honors the
+runtime's per-thread disable state; explicit requests do not. Shadow pages and
+allocation/free metadata are private to each forked child. This is the existing
+single-threaded FUNCTION replay contract, not new concurrent-guest support.
+Helper-only and atomic instruction paths are not implied by scalar coverage.
+The bound sanitizer image is treated as allocator runtime, so its private
+metadata/redzone accesses are not mistaken for application payload violations.
+This exemption requires its verified content hash, not a library filename;
+explicit shadow checks still apply.
+
+The additive Linux guest syscall `0xa2a5` accepts operation, address and byte
+length. Operation 1 returns ABI version 1. Operation 0 returns 0 for a clear or
+empty range, 1 only for overlap with freed-heap shadow (`0xfd`), 2 for an
+unrepresentable final byte, and 3 when shadow is unavailable for the range.
+Operation 2 advertises registration support, not readiness. Before the guest
+runtime initializes, a nonempty representable range is unavailable. Redzones and
+user poison are not freed storage. Queries never read application bytes; a
+missing syscall/old engine is an explicit unavailable provider.
+
+A native shadow violation uses the tracer's existing typed memory-finding and
+instruction-admission rules, with fallback addressability evidence rather than a
+pointer-provenance claim. An unadmitted shadow violation (for example before
+the snapshot entry) refuses execution without inventing an artifact reference;
+it does not resume the rejected access. Its identity is resolved independently,
+not copied from a concrete QASAN PC. The selected artifact's committed neutral
+attempt 1 remains the FUNCTION reference; a concrete original fault cannot replace it. QASAN's
+allocator/runtime and scalar-coverage limits still apply; see the independent
+[concrete oracle](concrete-oracle.md).
+
 ## Keep the snapshot alive
 
 For a new generation run, add `--replay-server` to the second command. The

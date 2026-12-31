@@ -298,7 +298,8 @@ def test_paired_llm_final_uses_full_shared_corpus_and_reaches_fresh_mutation(
         # the normal corpus member. PoC-only verification would miss rejection.
         outcome = evaluation.Outcome('signal', 11) if candidate.id == 0 or not target else evaluation.Outcome('normal', 0)
         branch = int(candidate.id != 0 and target)
-        return SimpleNamespace(outcome=outcome, verdict='not_rejected', reason=None,
+        return SimpleNamespace(outcome=outcome, verdict='pass' if outcome.kind == 'normal' else 'fail',
+                               reason=None,
                                recording=SimpleNamespace(branch_log=evaluation.BranchLog(candidate, (branch,), True)))
 
     @contextmanager
@@ -546,6 +547,151 @@ def test_mutation_verification_with_resident_peer_handles_rejection_and_empty_in
         assert res2["rejections"] == [{"mutation": 3, "reason": "introduced-crash"}]
     finally:
         server2.close()
+
+
+@pytest.mark.parametrize('evidence_state', [
+    'complete', 'normal-fire', 'runtime-stderr', 'runtime-branch',
+    'capture-error', 'missing-capture', 'incomplete-branch', 'trap',
+])
+def test_native_final_requires_usable_evidence_even_for_normal_exit_125(
+    inert_publication, tmp_path, monkeypatch, evidence_state
+):
+    from contextlib import contextmanager
+    import os
+    from types import SimpleNamespace
+    from binradar import gpe_evaluation as evaluation
+
+    selection = verify.load_published_selection(inert_publication['publication'])
+    generation = selection.generation
+    cases, _, _, _ = verify._load_concrete_cases(
+        selection, inert_publication['concrete_run'], inert_publication['source'], None)
+    normal = next(case for case in cases if case.scope == 'normal')
+    held_out = [verify._ConcreteCase('held-out:control', normal.path, normal.sha256, 'held-out')]
+
+    @contextmanager
+    def spawn(command, *, env, stderr, **kwargs):
+        identifier = int(env['PATCH_ID'])
+        target = (kwargs['cwd'] / '.gpe-input.bin').read_bytes() == b'B'
+        branch = int(identifier != 0 and (target or evidence_state == 'normal-fire'))
+        damaged = identifier != 0
+        if damaged and evidence_state == 'trap':
+            branch = 2
+        frame = codec.Frame(generation.plan, id=identifier, iteration=0, branch=branch,
+                            regs=(66 if branch else 0,) + (0,) * 15)
+        text = f'[patch] [id {identifier}] [br {branch}] [v 0]\n'.encode()
+        diagnostic = b'[gpe-error] unsupported native lifetime provider\n'
+        if damaged and evidence_state in ('runtime-branch', 'trap'):
+            text += diagnostic
+        elif damaged and evidence_state == 'incomplete-branch':
+            text += b'truncated branch event'
+        os.write(int(env['PATCH_FD']), text)
+        if not (damaged and evidence_state in ('missing-capture', 'trap')):
+            os.write(int(env['PATCH_CACHED_FD']), codec.encode_capture(generation.binding, [frame]))
+        if damaged and evidence_state == 'runtime-stderr':
+            stderr.write(diagnostic)
+        elif damaged and evidence_state == 'capture-error':
+            stderr.write(b'[gpe-capture-error] incomplete capture\n')
+        yield SimpleNamespace(process=SimpleNamespace(wait=lambda timeout: 125 if identifier else -11),
+                              failure=None)
+
+    monkeypatch.setattr(evaluation.qasan_execution, 'spawn', spawn)
+    result = verify._verify_concrete_native(
+        selection, cases, held_out, tmp_path / 'scratch', workers=1,
+        case_timeout=1, memory_mb=64, normal_exit=125, deadline=None)
+    complete = evidence_state in ('complete', 'normal-fire')
+    assert result['fault_reference']['valid'] is True
+    assert result['counts']['repairs'] == int(complete)
+    assert result['counts']['normal_preserved'] == int(evidence_state == 'complete')
+    assert result['held_out']['normal'] == int(complete)
+    assert result['counts']['normal_fires'] == int(evidence_state == 'normal-fire')
+    if evidence_state == 'trap':
+        assert result['status'] == 'rejected'
+        assert result['counts']['traps'] == 2
+        assert result['held_out']['traps'] == 1
+    elif complete:
+        assert result['coverage'] == 'complete'
+    else:
+        assert result['status'] == 'unavailable'
+        assert result['counts']['gaps'] == 2
+        assert result['held_out']['gaps'] == 1
+        assert result['cases'][0]['fired'] is True
+        assert all(row['reason'] for row in result['cases'])
+
+
+@pytest.mark.parametrize('channel', ['stderr', 'branch'])
+def test_native_final_does_not_authenticate_failed_neutral_signal(
+    inert_publication, tmp_path, monkeypatch, channel
+):
+    from contextlib import contextmanager
+    import os
+    from types import SimpleNamespace
+    from binradar import gpe_evaluation as evaluation
+
+    selection = verify.load_published_selection(inert_publication['publication'])
+    cases, _, _, _ = verify._load_concrete_cases(
+        selection, inert_publication['concrete_run'], inert_publication['source'], None)
+
+    @contextmanager
+    def spawn(command, *, env, stderr, **kwargs):
+        diagnostic = b'[gpe-error] unsupported native lifetime provider\n'
+        if channel == 'branch':
+            os.write(int(env['PATCH_FD']), diagnostic)
+        else:
+            stderr.write(diagnostic)
+        yield SimpleNamespace(process=SimpleNamespace(wait=lambda timeout: -11), failure=None)
+
+    monkeypatch.setattr(evaluation.qasan_execution, 'spawn', spawn)
+    result = verify._verify_concrete_native(
+        selection, cases, [], tmp_path / 'scratch', workers=1,
+        case_timeout=1, memory_mb=64, normal_exit=125, deadline=None)
+    assert result['fault_reference']['valid'] is False
+    assert result['status'] == 'unavailable'
+    assert result['counts']['target_crashes'] == 0
+    assert result['rejections'] == []
+
+
+@pytest.mark.parametrize('evidence_state', [
+    'complete', 'missing-branch', 'count-mismatch', 'malformed-branch', 'runtime-error', 'trap',
+])
+def test_qasan_final_gaps_do_not_count_as_normal_preservation(tmp_path, evidence_state):
+    from types import SimpleNamespace
+    from binradar import gpe_evaluation as evaluation
+
+    path = tmp_path / 'control.bin'
+    path.write_bytes(b'benign input')
+    candidate = evaluation.Selection(evaluation.NEUTRAL, id=1, iteration=0)
+    case = verify._ConcreteCase('control', path, _sha(path.read_bytes()), 'normal')
+    branches = b'[patch] [id 1] [br 0] [v 0]\n'
+    hits = 1
+    error = None
+    if evidence_state == 'missing-branch':
+        branches = b''
+    elif evidence_state == 'count-mismatch':
+        hits = 2
+    elif evidence_state == 'malformed-branch':
+        branches += b'truncated branch event'
+    elif evidence_state == 'runtime-error':
+        branches = b'[patch] [id 1] [br 1] [v 0]\n'
+        error = 'gpe-runtime-error'
+    elif evidence_state == 'trap':
+        branches = b'[patch] [id 1] [br 2] [v 0]\n[gpe-capture-error] incomplete capture\n'
+        error = 'gpe-runtime-error'
+    probe = SimpleNamespace(exit_info='ok', patch_hit_cnt=hits, concrete_fault_addr=None)
+    runner = SimpleNamespace(probe=lambda *a, **kw: (probe, branches, error))
+    row = verify._run_qasan_case(runner, case, candidate, '.bin', 0x1000, tmp_path, None, 64, 1)
+    held_out = {**row, 'id': 'held-out:control', 'scope': 'held-out'}
+    result = verify._summarize_concrete('qasan', {}, [row], [held_out])
+    complete = evidence_state == 'complete'
+    assert result['counts']['normal_preserved'] == int(complete)
+    assert result['held_out']['normal'] == int(complete)
+    if evidence_state == 'trap':
+        assert result['status'] == 'rejected'
+        assert result['counts']['traps'] == result['held_out']['traps'] == 1
+    elif not complete:
+        assert result['counts']['gaps'] == result['held_out']['gaps'] == 1
+    if evidence_state == 'runtime-error':
+        assert row['fired'] is True
+        assert result['held_out']['fired'] == 1
 
 
 def test_cli_help_and_invocation(native_fixture, tmp_path):

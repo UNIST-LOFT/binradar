@@ -75,8 +75,9 @@ def fixed_templates(weakness: str | None, generation: Generation) -> tuple[str, 
             expressions.append('op[0] == 0')
     elif weakness in ('CWE-416', 'CWE-805', 'CWE-823'):
         if weakness == 'CWE-416':
-            supported = (providers.get('allocator') == 'main-libc-plt'
-                         and providers.get('lifetime') == 'requested-bytes')
+            supported = (providers.get('lifetime') == 'qasan-heap-freed-shadow-v1'
+                         or (providers.get('allocator') == 'main-libc-plt'
+                             and providers.get('lifetime') == 'requested-bytes'))
             mask, predicate = plan.freed_mask, 'freed'
         elif weakness == 'CWE-805':
             supported = providers.get('allocator') in ('main-libc-plt', 'trace-ring')

@@ -28,6 +28,7 @@ def controls(*, outcome='ok', fault=None, hits=1):
 ])
 def test_qasan_unmapped_fault_is_gap_not_other_crash(fault, canonical, source, gap):
     runner = object.__new__(qasan.GpeQasan)
+    runner._requires_shadow = False
     runner.patch_loc = '0x1000'
     runner.concrete_fault_identity = lambda fault_addr, binary=None: (canonical, source)
     probe, branches, reason = runner._result('fixture.brgpatched',
@@ -46,6 +47,7 @@ def test_qasan_unmapped_fault_is_gap_not_other_crash(fault, canonical, source, g
 ])
 def test_qasan_missing_or_failed_channels_never_pass(damage, reason):
     runner = object.__new__(qasan.GpeQasan)
+    runner._requires_shadow = False
     runner.patch_loc = '0x1000'
     raw = controls()
     if damage in ('coverage', 'acknowledgement'):
@@ -59,6 +61,22 @@ def test_qasan_missing_or_failed_channels_never_pass(damage, reason):
         raw += b'ERROR: libqasan.so cannot be preloaded\n'
     probe, _, gap = runner._result('fixture.orig', BytesIO(raw), b'')
     assert probe is None and gap == reason
+
+
+@pytest.mark.parametrize('marker,expected', [
+    (b'', 'qasan-runtime-not-initialized'),
+    (b'[qasan-runtime] [ready 0]\n', 'qasan-runtime-ambiguous'),
+    (b'[qasan-runtime] [ready 1]\n' * 2, 'qasan-runtime-ambiguous'),
+    (b'[qasan-runtime] [ready 1]\n', None),
+])
+def test_shadow_zero_hit_requires_initialized_runtime(marker, expected):
+    runner = object.__new__(qasan.GpeQasan)
+    runner._requires_shadow = True
+    runner.patch_loc = '0x1000'
+    runner._normalize_probe = lambda probe, binary: None
+    probe, _, gap = runner._result('fixture.orig', BytesIO(marker + controls(hits=0)), b'')
+    assert gap == expected
+    assert (probe is not None) == (expected is None)
 
 
 def test_qasan_binding_prefers_producer_peers_and_pins_legacy_peers(tmp_path, monkeypatch):
@@ -81,6 +99,7 @@ def test_qasan_instrumented_neutral_uses_capture_and_bounded_wait(tmp_path, monk
     import os
 
     runner = object.__new__(qasan.GpeQasan)
+    runner._requires_shadow = True
     runner.artifact = tmp_path / 'fixture.brgpatched'
     runner.patch_loc = '0x1000'
     runner._observation = {}
@@ -105,6 +124,7 @@ def test_qasan_instrumented_neutral_uses_capture_and_bounded_wait(tmp_path, monk
         seen.append(command)
         env = kwargs['env']
         assert env['PATCH_ID'] == '0' and env['TAOSC_PRED'] == NEUTRAL.hex()
+        assert env['BINRADAR_GPE_QASAN'] == '1'
         assert env['AFL_QEMU_INST_RANGES'] == '0x9000-0xa000'
         branch_fd, capture_fd = kwargs['pass_fds']
         os.write(branch_fd, b'[patch] [id 0] [br 0] [v 0]\n')

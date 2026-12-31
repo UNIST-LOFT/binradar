@@ -21,7 +21,7 @@ from . import binradar_utils, binradar_verifier as verifier, observation_plan, p
 from .binradar_replay import GenerationAdmissionClosed, ReplayServer, extend_inventory_digest
 from .gpe_capture import encode_binding
 from .gpe_generation import Generation, _output_lock, _source, load_generation
-from .native_exec import native_environment, run_native
+from .native_exec import cached_sha256, native_environment, run_native
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,12 +252,29 @@ class _GenerationRunner(verifier.BinRadarQemuRunner):
         return '', []
 
 
+def _qasan_environment(generation: Generation) -> dict[str, str]:
+    if generation.binding is None or generation.binding.provider != 3:
+        return {}
+    peers = (generation.manifest or {}).get('qasan_system') or {}
+    library = paths.qasan_library().resolve()
+    if not library.is_file() or cached_sha256(library) != peers.get('runtime'):
+        raise ValueError('QASAN runtime missing or changed since admission')
+    if any(c.isspace() or c in ',:' for c in str(library)):
+        raise ValueError('QASAN runtime path cannot be represented in guest LD_PRELOAD')
+    # QEMU owns the guest loader environment. Never preload libqasan into
+    # the host Python/tracer process, and never silently use another library.
+    return {'BINRADAR_GPE_QASAN': '1',
+            'BINRADAR_GPE_QASAN_LIBRARY_SHA256': peers['runtime'],
+            'QEMU_SET_ENV': f'LD_PRELOAD={library}'}
+
+
 def _environment(generation: Generation, source: Path, concrete_run: Path,
                  output: Path, scratch: Path, *, timeout: float, child_timeout: int,
                  entrypoint: int | None) -> tuple[dict, Path, str, Path]:
     manifest = generation.manifest
     if generation.binding is None or manifest is None:
         raise ValueError('resident replay requires a BRGC generation; rebuild native-only generations')
+    qasan_environment = _qasan_environment(generation)
     if generation.plan.denied_mask:
         raise ValueError('native /proc/self/maps permissions have no guest-mapping provider in this tracer')
     traps = manifest['e9'].get('num_traps')
@@ -334,6 +351,9 @@ def _environment(generation: Generation, source: Path, concrete_run: Path,
         'BINRADAR_REPLAY_SERVER': '1', 'BINRADAR_REPLAY_DIR': str(output / 'replay'),
         'BINRADAR_FEEDBACK_DIR': str(output / 'binradar-feedback'),
     })
+    environment.pop('BINRADAR_GPE_QASAN', None)
+    environment.pop('BINRADAR_GPE_QASAN_LIBRARY_SHA256', None)
+    environment.update(qasan_environment)
     (output / 'binradar-feedback').mkdir()
     return environment, binary, invocation, testcase
 

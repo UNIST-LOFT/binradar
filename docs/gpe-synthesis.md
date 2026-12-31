@@ -43,8 +43,20 @@ Templates include assertion (`CWE-617`), decoded zero divisor (`CWE-369`),
 tracked freed storage (`CWE-416`), allocation bounds (`CWE-805`) and mapping
 permissions (`CWE-823`). Missing capabilities remove dependent templates only.
 Proved UAF wrappers use their complete ordered approved ranges, never a call
-pointer's memory operand. Requested-byte PLT lifetime coverage is not QASAN UAF
-provider parity.
+pointer's memory operand; partial approved coverage offers no wrapper template.
+CWE-416 fixed templates accept either requested-byte main-image PLT lifetime
+tracking or explicitly built QASAN lifetime provider 3. The latter remains
+eligible with no bounds provider, PLT bounds or trace-ring bounds/projection;
+the ring itself supplies no lifetime history. Missing spatial routes remove
+only their dependent spatial/projection proposals, not available shadow queries.
+Requested-byte PLT lifetime coverage is not QASAN UAF provider parity. The QASAN
+source evaluates only engine freed poison (`0xfd`), using the same bound source
+for neutral capture and candidate execution. It requires the matching active
+engine and preloaded `libqasan.so`, not standalone execution. Missing query
+support remains unavailable; unknown lifetime providers and scalar guards are
+not authority to invent lifetime facts. Automatic CWE-416 preparation and direct
+`--lifetime` retain the standalone-capable PLT default. Neither provider establishes
+corpus repair or stale-pointer detection after an address has been reused.
 
 ## Ordered destination trials
 

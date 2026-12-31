@@ -442,8 +442,6 @@ def _run_qasan_case(
 
         trapped = 2 in branches
         fired = 1 in branches
-        if err is not None and not trapped:
-            return {"id": case.case_id, "scope": case.scope, "status": "gap", "reason": err}
         cand_fault = probe.concrete_fault_addr if (probe is not None and probe.exit_info == "crash") else None
         if probe is None or err is not None:
             outcome = None
@@ -515,7 +513,8 @@ def _verify_concrete_native(
             admitted_sha256=poc_case.sha256,
         )
         neutral_res = ev._execute_system(ecase, neutral_sel)
-        if neutral_res.outcome is not None and neutral_res.outcome.kind == "signal":
+        if (neutral_res.verdict in ("pass", "fail") and neutral_res.outcome is not None
+                and neutral_res.outcome.kind == "signal"):
             poc_signal = neutral_res.outcome.value
             fault_ref = {
                 "engine": "native",
@@ -556,6 +555,7 @@ def _verify_concrete_native(
         else:
             outcome = None
 
+        usable = outcome is not None and branch_complete and res.verdict in ("pass", "fail")
         row: dict[str, Any] = {
             "id": case.case_id,
             "scope": case.scope,
@@ -564,8 +564,8 @@ def _verify_concrete_native(
             "hits": len(branches) if branch_complete else None,
             "fired": fired,
             "trapped": trapped,
-            "status": "evaluated" if outcome is not None and (branch_complete or trapped) else "gap",
-            "reason": res.reason if (outcome is None or not branch_complete) else None,
+            "status": "evaluated" if usable or trapped else "gap",
+            "reason": None if usable else res.reason,
         }
         if trapped:
             row["rejection"] = "predicate-trap"
@@ -719,7 +719,8 @@ def _summarize_held_out(rows: list[dict]) -> dict[str, Any]:
     return {
         "total": len(rows),
         "evaluated": sum(r.get("status") == "evaluated" for r in rows),
-        "normal": sum(r.get("outcome") == "normal" for r in rows),
+        "normal": sum(r.get("status") == "evaluated" and r.get("outcome") == "normal"
+                      and not r.get("trapped") for r in rows),
         "target_crashes": sum(r.get("outcome") == "target" for r in rows),
         "other_crashes": sum(r.get("outcome") == "other-crash" for r in rows),
         "fired": sum(bool(r.get("fired")) for r in rows),
@@ -760,13 +761,14 @@ def _summarize_concrete(
                 counts["introduced_crashes"] += 1
         elif outcome == "other-crash":
             counts["other_crashes"] += 1
-        elif outcome == "normal":
-            if scope == "target" and row.get("fired") and not row.get("trapped") and row.get("hits") is not None:
+        elif outcome == "normal" and not row.get("trapped"):
+            if (scope == "target" and row.get("status") == "evaluated"
+                    and row.get("fired") and row.get("hits") is not None):
                 counts["repairs"] += 1
             elif scope == "normal":
                 if row.get("fired"):
                     counts["normal_fires"] += 1
-                else:
+                elif row.get("status") == "evaluated":
                     counts["normal_preserved"] += 1
         if "rejection" in row:
             rejections.append({"case_id": row["id"], "scope": scope, "reason": row["rejection"]})

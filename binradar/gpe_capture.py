@@ -119,8 +119,11 @@ class Binding:
             value = getattr(self, name)
             if type(value) is not int or not 0 <= value <= 0xffffffff:
                 raise ValueError('invalid binding integer')
-        if self.provider > 2:
+        if self.provider > 3:
             raise ValueError('unknown GPE provider')
+        if self.provider == 3 and (not (self.plan.freed_mask or self.plan.ranges)
+                or self.alignment or self.lifetime_capacity or self.quarantine_bytes or self.quarantine_slots):
+            raise ValueError('QASAN lifetime uses an engine-owned shadow profile')
         for name in ('plan_sha256', 'observation_sha256', 'execution_sha256'):
             value = getattr(self, name)
             if not isinstance(value, str) or not _HEX.fullmatch(value):

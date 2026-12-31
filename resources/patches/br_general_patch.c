@@ -38,13 +38,18 @@ _Static_assert(sizeof(struct gpe_operand) == 16 && sizeof(struct gpe_ref) == 16 
                "BRGM plan layout");
 #include "br_general_plan.inc"
 
+#ifndef GPE_LIFETIME_QASAN
+#define GPE_LIFETIME_QASAN 0
+#endif
+#define GPE_NEEDS_LOCAL_HEAP (GPE_NEEDS_HEAP && (!GPE_LIFETIME_QASAN || GPE_NEEDS_BOUNDS))
+_Static_assert(!GPE_LIFETIME_QASAN || GPE_NEEDS_LIFETIME, "QASAN requires lifetime queries");
 #if GPE_NEEDS_PROBE
 #define BROBS_REQUIRE_PROBE
 #endif
-#if GPE_NEEDS_HEAP
+#if GPE_NEEDS_LOCAL_HEAP
 #define BRPATCH_CWE805
 #ifdef GPE_TRACE_RING
-#if GPE_NEEDS_LIFETIME
+#if GPE_NEEDS_LIFETIME && !GPE_LIFETIME_QASAN
 #error "The allocation ring has no free events; use a lifetime provider"
 #endif
 #else
@@ -63,7 +68,7 @@ static int gpe_heap_lost;
 #ifndef GPE_QUARANTINE_BYTES
 #define GPE_QUARANTINE_BYTES 0u
 #endif
-#if GPE_NEEDS_LIFETIME
+#if GPE_NEEDS_LIFETIME && !GPE_LIFETIME_QASAN
 #include "br-lifetime.h"
 _Static_assert(GPE_FREE_ALIGNMENT > 0 && !(GPE_FREE_ALIGNMENT & (GPE_FREE_ALIGNMENT - 1)),
                "freed extent alignment must be a power of two");
@@ -92,11 +97,11 @@ static void gpe_extent(uint64_t address, uint64_t size, int released)
 #define init gpe_base_init
 #include "brpatch.c"
 #undef init
-#if !GPE_NEEDS_HEAP
+#if !GPE_NEEDS_LOCAL_HEAP
 struct clamp { uint64_t begin, end; };
 #endif
 
-#if GPE_NEEDS_LIFETIME
+#if GPE_NEEDS_LIFETIME && !GPE_LIFETIME_QASAN
 /* For allocator integrations that know the actual backing extent. These hooks
  * take exact byte ranges (no second alignment adjustment) and no payload. */
 void gpe_release(uint64_t base, uint64_t size)
@@ -421,7 +426,7 @@ struct gpe_hit {
 	int fault;
 };
 
-#if GPE_NEEDS_HEAP
+#if GPE_NEEDS_LOCAL_HEAP
 static int gpe_heap_ready(void)
 {
 #ifdef GPE_TRACE_RING
@@ -500,7 +505,7 @@ static unsigned gpe_scalar(struct gpe_hit *h, struct gpe_ref ref, uint64_t *out)
 			int status = brobs_slot_value(h->state, bias, slot, &v);
 			if ((slot->kind == BROBS_DEREF_CHAIN || slot->kind == BROBS_HEAP_META) &&
 			    (brobs_tracker_failed || brobs_call_overflow || brobs_pending_allocations
-#if GPE_NEEDS_HEAP
+#if GPE_NEEDS_LOCAL_HEAP
 			     || !gpe_heap_ready()
 #endif
 			    )) status = GP_NO_DATA;
@@ -596,7 +601,7 @@ static int gpe_memory_test(struct gpe_hit *h, unsigned tag, unsigned i)
 		struct gpe_memory m = h->mem[i];
 		int result;
 		if (tag == GP_DENIED) result = gpe_denied(m);
-#if GPE_NEEDS_HEAP
+#if GPE_NEEDS_LOCAL_HEAP
 		else if (!m.size) result = 0;
 		else if (gpe_heap_ready()) result = gpe_outside(m);
 #endif
@@ -609,6 +614,28 @@ static int gpe_memory_test(struct gpe_hit *h, unsigned tag, unsigned i)
 }
 
 #if GPE_NEEDS_LIFETIME
+#if GPE_LIFETIME_QASAN
+/* Additive read-only ABI: unsupported native kernels/old peers return ENOSYS.
+ * Query guest addresses as integers; neither the plugin nor this syscall
+ * dereferences the queried bytes. Only engine HEAP_FREED poison counts. */
+static long gpe_qasan_request(uint64_t operation, uint64_t address, uint64_t size)
+{
+	long result;
+	__asm__ volatile("syscall" : "=a"(result)
+	                 : "a"(0xa2a5ul), "D"(operation), "S"(address), "d"(size)
+	                 : "rcx", "r11", "memory");
+	return result;
+}
+
+static int gpe_qasan_freed(uint64_t address, uint64_t size)
+{
+	static int supported;
+	if (!supported) supported = gpe_qasan_request(1, 0, 0) == 1 ? 1 : -1;
+	if (supported < 0) return GP_UNAVAILABLE;
+	long result = gpe_qasan_request(0, address, size);
+	return result >= GP_CONTINUE && result <= GP_UNAVAILABLE ? (int)result : GP_UNAVAILABLE;
+}
+#endif
 static int gpe_query(struct gpe_hit *h, unsigned fact)
 {
 	uint64_t a, n;
@@ -627,10 +654,14 @@ static int gpe_query(struct gpe_hit *h, unsigned fact)
 	}
 	if (!n) return 0;
 	if (n - 1 > UINT64_MAX - a) return GP_TRAP;
+#if GPE_LIFETIME_QASAN
+	return gpe_qasan_freed(a, n);
+#else
 	brobs_lock();
 	int result = gpe_heap_ready() ? gpe_query_freed(a, n) : GP_UNAVAILABLE;
 	mutex_unlock(&brobs_mutex);
 	return result;
+#endif
 }
 
 static unsigned gpe_lifetime_fact(struct gpe_hit *h, unsigned fact)
@@ -652,7 +683,7 @@ static unsigned gpe_lifetime_fact(struct gpe_hit *h, unsigned fact)
 static int gpe_projection(struct gpe_hit *h)
 {
 	if (h->clamps) return 0;
-#if GPE_NEEDS_HEAP
+#if GPE_NEEDS_LOCAL_HEAP
 	if (h->state && gpe_heap_ready()) {
 #ifdef BRPATCH_CWE805_PLT
 		cwe805_sync_live_buffers(h->state);
@@ -825,12 +856,14 @@ static const struct gpe_binding gpe_binding = {
 #endif
 	.frame_size = sizeof(struct gpe_frame),
 	.location = BROBS_PATCH_LOCATION, .destination = TAOSC_DEST,
-#ifdef BRPATCH_CWE805_PLT
+#if GPE_LIFETIME_QASAN
+	.provider = 3,
+#elif defined(BRPATCH_CWE805_PLT)
 	.provider = 1,
 #elif defined(GPE_TRACE_RING)
 	.provider = 2,
 #endif
-#if GPE_NEEDS_LIFETIME
+#if GPE_NEEDS_LIFETIME && !GPE_LIFETIME_QASAN
 	.alignment = GPE_FREE_ALIGNMENT, .lifetime_capacity = GPE_LIFETIME_CAPACITY,
 #if GPE_QUARANTINE_BYTES > 0
 	.quarantine_bytes = GPE_QUARANTINE_BYTES, .quarantine_slots = GPE_QUARANTINE_SLOTS,

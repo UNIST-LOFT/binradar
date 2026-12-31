@@ -126,9 +126,21 @@ relabelled by a source update.
 | `--heap plt` | Whole-access bounds over the main-image libc PLT live table |
 | `--heap ring` | Bounds from the supplied allocator trace ring; not lifetime history |
 | `--projection` | Ordered allocation projection using the selected provider (PLT by default) |
-| `--lifetime` | Requested-byte freed-range facts from observed main-image PLT lifetimes |
+| `--lifetime` | Offer freed-access/range facts from the selected lifetime source |
+| `--lifetime-source plt` | Requested-byte main-image PLT tracking; the direct-builder default |
+| `--lifetime-source qasan` | Engine-owned `0xfd` freed-shadow facts, including observed interposed DSO/aligned allocation routes; requires rebuilt QASAN peers |
 | `--permissions` | Current native Linux mapping permissions, without writes to guest bytes |
 | `--quarantine-bytes N` | Optional delayed free at a proved supported entry; requires lifetime tracking |
+
+`--heap ring --lifetime --lifetime-source qasan` combines trace-scoped spatial
+bounds/projection with independent engine lifetime queries. The ring supplies
+no free history; `--heap ring --lifetime` with the default PLT lifetime source
+remains invalid. PLT bounds may likewise be combined with QASAN lifetime.
+Missing spatial routes remove bounds/projection only, preserving available
+shadow facts and approved wrapper ranges. The mixed capture binding remains
+provider 3; generation metadata separately records the spatial provider scope.
+CWE-416 fixed templates accept explicit provider 3 for direct accesses and
+complete proved wrapper ranges, independently of the spatial provider.
 
 Missing capabilities are reported as gaps, not invented facts. Unrelated scalar
 guards remain eligible. Proven libc PLT entries are retained even when other
@@ -144,19 +156,32 @@ memory accesses. Memory scalar values use the fault-contained
 probe, not an eagerly dereferenced E9 argument. Declared stack/observation limits
 and contradictory provider requests still need to be valid.
 
-These artifacts target **native Linux AMD64, one guest thread**. PLT monitoring
-is not process-wide interception; requested-byte lifetime tracking is not QASAN
-padding/quarantine parity. Neutral and active candidates use the same hooks and
-allocator policy. Automatic routes cover proved main-image `malloc`, `calloc`,
-`realloc`, `free` PLT entries and their supported libc aliases, not calls made
-inside DSOs or aligned-allocation APIs. `free_alignment=1` tracks requested bytes;
-do not round to 16 without a provider that knows the actual backing extent.
-Quarantine is optional and off by default. Its byte budget is not evidence of
-QASAN-equivalent reuse timing or memory cost. Automatic CWE-805 projection and
-QASAN-bound SYSTEM execution do not add DSO-internal or aligned-allocation hooks,
-recover unobserved lifetimes, or make reused addresses retain a freed fact.
-Unsupported routes and provider losses remain explicit gaps, not native or
-trace-ring fallbacks.
+These artifacts target **Linux AMD64, one guest thread**. Neutral and active
+candidates use the same frozen provider and allocator policy. The PLT source
+remains standalone-capable and scoped to proved main-image `malloc`, `calloc`,
+`realloc`, `free` entries and supported libc aliases. Its `free_alignment=1`
+tracks requested bytes; optional GPE quarantine remains off unless requested.
+Do not round those extents to 16 or infer DSO/aligned-allocation coverage.
+
+The QASAN lifetime source queries the engine's actual freed shadow without
+reading guest payload bytes or installing main-image allocator return hooks for
+lifetime alone. Only `0xfd` counts: redzone and user poison are not freed facts.
+The engine's padded free extent is queried directly, not reconstructed from a
+requested size. Reuse/unpoison clears the corresponding answer. Coverage includes
+calls from DSOs that reach libqasan's interposed allocator APIs, but not hidden or
+custom allocator lifetimes the runtime did not observe. It cannot distinguish a
+stale pointer from a new allocation at the same reused address.
+
+This source requires the rebuilt concrete QASAN engine or QASAN-enabled native
+FUNCTION tracer and their bound `libqasan.so`. It is **not a standalone native
+lifetime guard**. Unsupported engines return unavailable; there is no silent PLT
+fallback. `--quarantine-bytes` configures only the PLT source and cannot override
+the QASAN runtime's own bounded quarantine. Engine/library identities bind that
+policy. Switching source or rebuilding either peer requires fresh generations
+and observations, not relabelled captures. Automatic CWE-416 generation and
+explicit builder `--lifetime` retain the standalone-capable PLT default. Build
+with `--lifetime --lifetime-source qasan`, then supply that frozen `--generation`
+and its `--concrete-run` to the coordinator to opt into the shadow source.
 
 Before broader rollout, count original QASAN targets, provider-trackable targets,
 exact neutral reproductions, guard activations, post-action normal completions,
@@ -175,6 +200,18 @@ contains E9 or observation sidecars. Synthesis and FINAL are separate integratio
 ## Capture and replay
 
 Use the same generation for the guest, Python and a rebuilt native tracer.
+BRGC provider `3` denotes the engine-owned QASAN lifetime source; alignment,
+local lifetime capacity and local quarantine fields are zero. Existing provider
+IDs and record layouts are unchanged; old readers that do not know provider `3`
+reject it. Its read-only Linux query uses syscall `0xa2a5`: operation `1` returns
+ABI version `1`; operation `2` returns `1` when QASAN registration is supported
+and enabled. Neither version nor registration capability proves activation:
+any nonempty query requires runtime readiness after the matching preloaded
+`libqasan.so` initializes. Operation `0` takes an address and byte length,
+returning clear/freed/overflow/unavailable as `0/1/2/3`. Empty ranges are clear;
+nonempty queries before readiness are unavailable, never inferred clear. The
+query does not dereference the queried memory, and unsupported native kernels
+remain unavailable rather than becoming an alternative provider.
 The opt-in formats are separate from BRCH, GPH and the legacy SBSV manifest:
 
 | Format | Contract |
@@ -387,7 +424,9 @@ prerequisites for using the ordinary CLI.
 - A register-only callback uses `dest(state)`. For one memory access use
   `dest_mem(state,&mem[0],mem[0].size,mem[0].access)`; `dest_mem2` takes two
   such triples. Supplying an address does not supply allocation history.
-  Lifetime checks require matching allocation and release instrumentation.
+  Standalone local lifetime checks require matching allocation and release
+  instrumentation. Explicit QASAN lifetime queries instead require the active
+  bound engine/library and no local lifetime hooks.
 - `PATCH_ID=0` selects the neutral control. For an alternative positive ID,
   provide `TAOSC_PRED` as lowercase descriptor hex. The reserved selector ID
   `123456` uses a shared-memory header of four little-endian uint32 fields:
@@ -397,7 +436,7 @@ prerequisites for using the ordinary CLI.
   above 2. A plugin error (`[gpe-error]`, exit 125) is neither a semantic trap
   nor a successful repair.
 - `Plan` declares operand recipes (up to eight), memory ordinals (up to two), heap/permission/lifetime masks, projection, stack bytes, observation count and signedness, and up to 64 explicit range pairs. `compile_patch(statement, plan)` returns binary GPE/1; `render_plan(statement, plan)` produces `br_general_plan.inc` with the same embedded candidate, no pointer relocations. The separate `brobs_plan.inc` must agree. See [standalone implementation](#standalone-implementation).
-- A single guest thread owns the hit, provider caches and PLT frame stack. Use the main-image PLT entry/return hooks for full live-table checks and projection. `GPE_TRACE_RING` plus the actual `BRPATCH_ALLOC_*` define selects trace-only spatial bounds instead; it cannot supply UAF queries. `access_denied` reads current Linux `/proc/self/maps` on demand without writing guest bytes. Do not enable it on engines that cannot supply the actual guest mapping or authorize this operation. A memory operand value or stack scalar uses the private probe, not a load from an unchecked guest pointer.
+- A single guest thread owns the hit, provider caches and PLT frame stack. Use the main-image PLT entry/return hooks for full live-table checks and projection. `GPE_TRACE_RING` plus the actual `BRPATCH_ALLOC_*` define selects trace-only spatial bounds instead; it cannot supply local UAF history. It may coexist with independent engine queries under `GPE_LIFETIME_QASAN=1`, never with local PLT lifetime tracking. `access_denied` reads current Linux `/proc/self/maps` on demand without writing guest bytes. Do not enable it on engines that cannot supply the actual guest mapping or authorize this operation. A memory operand value or stack scalar uses the private probe, not a load from an unchecked guest pointer.
 - The PLT provider observes known `malloc`/`calloc`/`realloc` returns and `free` entries, assumes Linux/glibc zero-size realloc semantics, and maintains a separate ordered index of marked byte ranges. `GPE_FREE_ALIGNMENT=1` uses requested bytes; only set e.g. `16` with allocator backing and alignment evidence. `gpe_release(base,n)` and `gpe_replace(base,n)` accept exact provider extents, including backing/redzone replacements. `gpe_lost()` invalidates missing history. The index holds up to 65,536 disjoint runs by default; capacity loss is sticky, never eviction. Main PLT monitoring is not automatic process-wide interposition. The host must establish hook coverage; missing DSO-internal events cannot be detected from a table lookup.
 - Optional `GPE_QUARANTINE_BYTES` uses `gpe_quarantine(&rdi)` **instead of** the kind-3 callback at one proved `free` entry. It retires the original block, passing NULL or the oldest delayed block to that call. The FIFO has `GPE_QUARANTINE_SLOTS` entries (default 4096); zero-size, oversized and multiple-eviction requests bypass delay. No forced drain at shutdown. This changes allocator reuse and memory cost, does not intercept `realloc`'s internal physical release, and is **not** a claim of matching QASAN's quarantine. Keep it identical for neutral and candidate trials.
 - Without `GPE_BRGC`, standalone `PATCH_CACHED_FD` writes **GPH/1**, never BRCH or BRGC. The native generation builder explicitly enables `GPE_BRGC`. The fixed binding includes input-plan and observation digests, site, action, provider and capacity policy. Each record has byte length, actual ID/iteration/branch, count, reserved zero, a plan-sized frame and sparse ordered clamp entries. Zero record length invalidates the prefix. `gpe_replay` is the C frozen-input evaluator in the same translation unit; it does not restore a process, authenticate artifacts or transfer outcomes. The caller must bind actual program, artifact, execution and case independently. No existing verifier or resident peer is a GPH consumer.
@@ -536,7 +575,7 @@ The plan binds the actual provider: full live PLT table, including free/realloc 
 
 ### Freed storage and CWE-416
 
-**Target:** catch the address-based heap use-after-free (UAF) that the pinned [QASAN allocator and shadow checker](concrete-oracle.md) can observe, **before** the offending instruction or call. This is a condition on a selected access, not a process-wide sanitizer. The deployed patch must work without QEMU, `libqasan.so`, a QASAN shadow address or a crash log. QASAN is the differential oracle, never an expression input.
+**Target:** catch the address-based heap use-after-free (UAF) that the pinned [QASAN allocator and shadow checker](concrete-oracle.md) can observe, **before** the offending instruction or call. This is a condition on a selected access, not a process-wide sanitizer. The default standalone PLT patch must work without QEMU, `libqasan.so`, a QASAN shadow address or a crash log; QASAN is its differential oracle, not its expression input. The explicitly selected QASAN lifetime provider is a separate engine-dependent capability: it queries current freed shadow through the bound engine with matching `libqasan.so` actively preloaded. It is not a standalone deployment or a fallback for unsupported engines.
 
 #### Query semantics
 
@@ -563,7 +602,7 @@ The site plan enumerates each permitted query by operand ordinal or the exact or
 
 #### Lifetime provider
 
-The plan binds the allocator domains, hook routes, target ABI, poison alignment and granularity, quarantine/reuse policy, capacity limits and provider version. Initialize before relevant allocations; update at **lifetime events**, even when the guard is disabled, skipped or neutral. Keep the state coherent with guest snapshot/restore and private to the execution. A decision uses one consistent generation; do not reuse cached hits or misses after a lifetime change.
+The plan binds the allocator domains, hook routes, target ABI, poison alignment and granularity, quarantine/reuse policy, capacity limits and provider version. Initialize before relevant allocations; update at **lifetime events**, even when the guard is disabled, skipped or neutral. Keep the state coherent with guest snapshot/restore and private to the execution. A decision uses one consistent generation; do not reuse cached hits or misses after a lifetime change. For the local PLT source, the guard's hooks maintain this state. For the QASAN source, the bound engine/library maintains shadow and quarantine; the guard reads current freed facts rather than duplicating that event stream in a local index. Spatial PLT or ring hooks in a mixed plan do not supply its lifetime facts.
 
 | Observed event | Required transition |
 |---|---|
@@ -711,6 +750,6 @@ Use the [existing QASAN guest](../tests/fixtures/qasan_runtime.c) and [reference
 | Lifetime sequences | `free(NULL)`, aligned allocation, failed/moved/in-place/zero-size realloc, split reuse, pressure beyond retired-cache capacity, quarantine bypass/drain and allocator activity within a DSO. Missing events must not silently produce clear. |
 | Evaluation | Direct operand, both copy arms, guarded unavailable argument, zero length, last address, wrap trap, undeclared pair and lost provider. Verify neutral capture, short-circuit, ordered replay, plan mismatch and fork isolation. |
 
-For each reference UAF, pair the original QASAN report with the same input, site, dynamic access and allocation-relative range. Check the unpatched reference, neutral instrumented run, active guard under QASAN and standalone guard **without** QASAN. Require activation before the matched UAF, a normal outcome at the chosen destination and no activation on matched normal controls. Separate missed events, earlier reuse, instrumentation drift, unsupported sites, false fires and fired-but-still-crashing trials. Report total reference UAFs, comparable events, detections and actual repairs separately. Do not claim full coverage with a miss or gap, or count disappearance of the fault under a changed allocator as a repair.
+For each reference UAF, pair the original QASAN report with the same input, site, dynamic access and allocation-relative range. Check the unpatched reference, neutral instrumented run and active guard under QASAN. A standalone PLT deployment additionally requires the guard **without** QASAN; this is not a requirement or capability of explicit provider 3. For provider 3, neutral and active execution must use the bound supported engine and actively preloaded matching library, with independent SYSTEM/FUNCTION evidence and unsupported-peer gaps preserved. Require activation before the matched UAF, a normal outcome at the chosen destination and no activation on matched normal controls. Separate missed events, earlier reuse, instrumentation drift, unsupported sites, false fires and fired-but-still-crashing trials. Report total reference UAFs, comparable events, detections and actual repairs separately. Do not claim full coverage with a miss or gap, or count disappearance of the fault under a changed allocator as a repair.
 
 Promote this specification only after cross-engine conformance, supported-provider parity, measured cost and independent acceptance; a language cutover alone closes none of those gates.

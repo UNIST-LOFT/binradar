@@ -68,9 +68,16 @@ artifact-bound exact E9 instruction map; signal attribution starts at the
 original ELF entrypoint, not the rewritten loader. A relocated instruction
 maps only to its recorded original PC. An unmapped E9/helper or other
 unattributed crash remains unavailable, never a successful repair or an
-identified different fault. A candidate reproducing the reference fault or
-trapping in its predicate is rejected. Normal-to-normal branch differences reduce
-confidence but are not by themselves hard concrete rejections. That differs
+identified different fault. GPE FINAL counts normal preservation, held-out normal
+completion and fired target-to-normal repairs only from evaluated cases, never
+from branch/capture gaps or runtime errors. A native `[gpe-error]` (including an
+unsupported provider) remains a gap even when its process exit is the requested
+normal exit. Exit 125 is not reserved: a legitimate completed execution with
+usable evidence still counts. Authenticated firing and traps remain visible even
+when other evidence is unavailable; a trap never counts as normal preservation.
+A candidate reproducing the reference fault or trapping in its predicate is
+rejected. Normal-to-normal branch differences reduce confidence but are not by
+themselves hard concrete rejections. That differs
 from [fixed selection](workflow.md), which rejects any observed normal repair
 activation. See [concrete comparisons](concrete-oracle.md).
 

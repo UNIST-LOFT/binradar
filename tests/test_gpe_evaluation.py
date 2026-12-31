@@ -1006,6 +1006,115 @@ def test_qasan_oracle_requires_new_generation_binding(evaluator, tmp_path):
             Oracle('qasan-normal', value, 'qasan-main-v2')
 
 
+@pytest.mark.parametrize('fault', [None, 0x1234, 0x5678])
+def test_qasan_decision_only_keeps_exact_outcome_without_scalar_capture(
+        evaluator, tmp_path, monkeypatch, fault):
+    from types import SimpleNamespace
+    from binradar import gpe_evaluation as native
+
+    evaluator.generation.manifest['qasan_system'] = {'source': str(tmp_path)}
+    case = system_case(evaluator, tmp_path, oracle=native.system_oracle(evaluator.generation, Oracle()))
+    candidate = evaluator.selection(statement('rax == 1'))
+    calls = []
+
+    def probe(staged, work, timeout, memory_mb, *, selection, capture, deadline):
+        calls.append(capture is not None)
+        if capture is not None:
+            frame = codec.Frame(evaluator.generation.plan, id=selection.id, branch=1,
+                                regs=(1,) + (0,) * 15)
+            capture.write(codec.encode_capture(evaluator.binding, [frame]))
+        return (SimpleNamespace(exit_info='ok' if fault is None else 'crash',
+                                concrete_fault_addr=fault, patch_hit_cnt=1),
+                f'[patch] [id {selection.id}] [br 1] [v 0]\n'.encode(), None)
+
+    evaluator._qasan = SimpleNamespace(probe=probe)
+    monkeypatch.setattr(native.qasan_execution, 'spawn',
+                        lambda *a, **kw: pytest.fail('control fixture cannot execute'))
+    # No scalar file is even created for a decision-only run.
+    with monkeypatch.context() as scoped:
+        scoped.setattr(native.tempfile, 'TemporaryFile',
+                       lambda **kw: pytest.fail('unneeded scalar capture channel'))
+        result = evaluator.evaluate(case, candidate, capture=False)
+    assert result.verdict == ('pass' if fault is None else 'fail')
+    assert result.outcome == (Outcome('qasan-normal') if fault is None else Outcome('qasan-crash', fault))
+    assert result.recording.capture is None and result.recording.branch_log.branches == (1,)
+    assert evaluator.evaluate(case, replace(candidate, id=9), capture=False).source == 'reuse'
+    assert calls == [False]
+    # Exact execution outcomes are cached, but never fabricated as scalar/vector reuse.
+    offline = evaluator.evaluate(case, candidate, evidence=result.recording, execute=False)
+    assert offline.verdict == 'unavailable' and offline.reason == 'missing-capture'
+    different = evaluator.selection(statement('rax != 0'))
+    assert evaluator.compare(case, different, result.recording).reason == 'missing-capture'
+    full = evaluator.evaluate(case, candidate)
+    assert full.verdict == result.verdict and full.recording.capture is not None
+    assert calls == [False, True]
+
+
+@pytest.mark.parametrize('damage', ['timeout', 'runtime', 'foreign-id', 'foreign-iteration',
+                                   'count', 'missing-branches', 'diagnostic'])
+def test_qasan_decision_only_gaps_remain_retryable(evaluator, tmp_path, damage):
+    from types import SimpleNamespace
+    from binradar.gpe_evaluation import system_oracle
+
+    evaluator.generation.manifest['qasan_system'] = {'source': str(tmp_path)}
+    case = system_case(evaluator, tmp_path, oracle=system_oracle(evaluator.generation, Oracle()))
+    candidate = evaluator.selection(statement('true'))
+    calls = []
+
+    def probe(*args, selection, capture, **kwargs):
+        assert capture is None
+        calls.append(selection)
+        text = b'[patch] [id 1] [br 1] [v 0]\n'
+        if damage == 'foreign-id':
+            text = text.replace(b'id 1', b'id 9')
+        elif damage == 'foreign-iteration':
+            text = text.replace(b'v 0', b'v 1')
+        elif damage == 'missing-branches':
+            text = b''
+        elif damage == 'diagnostic':
+            text += b'[gpe-capture-error] failed\n'
+        gap = {'timeout': 'timeout', 'runtime': 'gpe-runtime-error'}.get(damage)
+        return (None if gap else SimpleNamespace(exit_info='ok', concrete_fault_addr=None,
+                                                patch_hit_cnt=2 if damage == 'count' else 1), text, gap)
+
+    evaluator._qasan = SimpleNamespace(probe=probe)
+    for _ in range(2):
+        result = evaluator.evaluate(case, candidate, capture=False)
+        assert result.verdict == 'unavailable' and result.reason
+        assert not result.recording.branch_log.complete
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize('gap', [None, 'timeout', 'gpe-runtime-error'])
+def test_qasan_decision_only_trap_survives_outcome_and_channel_gaps(evaluator, tmp_path, gap):
+    from types import SimpleNamespace
+    from binradar.gpe_evaluation import system_oracle
+
+    evaluator.generation.manifest['qasan_system'] = {'source': str(tmp_path)}
+    case = system_case(evaluator, tmp_path, oracle=system_oracle(evaluator.generation, Oracle()))
+    candidate = evaluator.selection(statement('1 / rax == 1'))
+    evaluator._qasan = SimpleNamespace(probe=lambda *args, **kwargs:
+        (None if gap else SimpleNamespace(exit_info='ok', concrete_fault_addr=None, patch_hit_cnt=1),
+         b'[patch] [id 1] [br 2] [v 0]\n', gap))
+    result = evaluator.evaluate(case, candidate, capture=False)
+    assert result.verdict == 'rejected' and result.reason == 'authenticated-semantic-trap'
+    assert result.recording.capture is None and result.recording.branch_log.branches == (2,)
+
+
+@pytest.mark.parametrize('kind', ['neutral', 'native', 'function'])
+def test_decision_only_cannot_weaken_other_capture_requirements(evaluator, tmp_path, kind):
+    from binradar.gpe_evaluation import system_oracle
+
+    evaluator.generation.manifest['qasan_system'] = {'source': str(tmp_path)}
+    oracle = Oracle() if kind == 'native' else system_oracle(evaluator.generation, Oracle())
+    case = system_case(evaluator, tmp_path, oracle=oracle)
+    candidate = evaluator.selection(statement('false' if kind == 'neutral' else 'true'))
+    if kind == 'function':
+        case = replace(case, kind='FUNCTION')
+    with pytest.raises(ValueError, match='nonneutral QASAN SYSTEM'):
+        evaluator.evaluate(case, candidate, capture=False)
+
+
 def test_wire_only_selection_stays_unavailable_to_resident(evaluator, tmp_path):
     case = replace(system_case(evaluator, tmp_path), kind='FUNCTION',
                    oracle=Oracle('resident-normal', None), mutation_id=1)

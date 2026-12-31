@@ -70,6 +70,21 @@ provides. A preload or loader failure is unavailable execution, not evidence
 that the patch failed or succeeded. Never silently drop QASAN or switch QEMU
 implementations to obtain an apparently usable result.
 
+For an already configured checkout build, rebuild and deploy both components:
+
+```sh
+ninja -C utils/binradar-aflplusplus/qemu_mode/qemuafl/build -j2 qemu-x86_64
+cp utils/binradar-aflplusplus/qemu_mode/qemuafl/build/qemu-x86_64 utils/binradar-aflplusplus/afl-qemu-trace
+make -B -C utils/binradar-aflplusplus/qemu_mode/libqasan CC=cc
+uv run --locked python -m pytest -q --tb=short tests/test_qasan_lifetime.py
+```
+
+These focused checks use benign allocations, shadow-only queries and a
+metadata-only FIFO harness; they do not require invalid guest accesses. Preserve
+local nested-QEMU edits when selecting/configuring a build: the upstream support
+script's default checkout path can stash changes. Rebuilding does not update
+package pins or an installed engine/library pair.
+
 After changing engines, regenerate affected setup artifacts and collect fresh
 observations. Do not relabel saved observations as having run under the new
 engine.
@@ -131,11 +146,40 @@ The action numbers are a wire contract:
 | 2 / 3 / 4 / 5 | Poison / user poison / unpoison / query poison |
 | 6 / 7 | Register allocation / register deallocation |
 | 8 / 9 / 10 | Enable / disable / swap state |
+| 11 | Acknowledge completed guest runtime initialization (negotiated once) |
 
 On x86-64 the transport is exactly `0f 3a f2`, with **no ModRM byte**. The action
 and return value use `rax`; up to three arguments use `rdi`, `rsi` and `rdx`.
 Other supported transport code uses fake syscall number `0xa2a4`, intercepted
 only when QASAN is enabled.
+
+A separate Linux guest syscall, **`0xa2a5`**, provides read-only lifetime queries
+without dereferencing the queried guest bytes. Argument 1 selects the operation:
+`1` returns ABI version `1`; `0` queries address/byte length in arguments 2/3.
+The query returns `0` for an empty range or no freed-shadow overlap, `1` for
+any overlapping `0xfd` (`HEAP_FREED`) shadow byte, `2` when the last byte
+`address + length - 1` overflows uint64, and `3` when QASAN or any part of the
+range's shadow is unavailable. Zero length is handled before overflow or
+availability. The entire nonempty shadow span is validated before scanning.
+Redzones, partial-addressability values, user poison and stack-freed poison are
+**not** heap-freed results. A clear result is not a mapped-memory or
+addressability test. Operation `2` returns `1` when registration is supported
+and enabled. Unknown operations return `3`. Neither version nor capability
+establishes that the guest loaded the runtime. After installing its hooks,
+libqasan negotiates operation `2` before sending action `11` with ABI version `1`.
+Until then, a nonempty representable query returns unavailable, not clear.
+Old engines/kernel `ENOSYS` means provider unavailable, never permission to
+substitute PLT tracking.
+
+For the explicit GPE shadow provider the concrete engine also reports
+`[qasan-runtime] [ready 1]`. SYSTEM and independent FINAL require exactly one
+such acknowledgment even on the original or a zero-hit run. An ignored preload
+cannot qualify silently. Rebuild both engines and the library together and
+regenerate shadow-backed evidence; other providers do not require the new row.
+
+The independent tracer implements this same query ABI when its opt-in QASAN
+mode is selected. Sharing a lifetime query and the selected guest library does
+not merge the two engines' fault identities or reference observations.
 
 Thread-local `qasan_disabled` suppresses automatic translated access helpers,
 not explicit check-load/check-store dispatch. Allocator internals temporarily
@@ -151,27 +195,51 @@ payloads are zero-filled directly. **The fill is not undefined-byte tracking.**
 Reading an addressable but uninitialized payload is not a QASAN finding merely
 because its value is undefined at the language level.
 
-On free, the runtime validates metadata and the payload, quarantines the chunk
-or returns it to the backend, poisons the payload, and records deallocation
-context. Allocation intervals and allocation/free contexts remain available for
-reports. This is not an exhaustive generation-aware lifetime model.
+Allocation requests reserve a naturally aligned metadata header, a checked
+rounded payload extent and a complete right redzone. Aligned routes reserve
+alignment slack before rounding the user address; invalid alignments and size
+arithmetic overflow fail without publishing an allocation. `posix_memalign`
+leaves the output pointer and `errno` unchanged on failure. `calloc` checks
+multiplication overflow; failed `realloc`/`reallocarray` retain the old allocation.
+On the supported Linux runtime, `realloc(nonnull, 0)` frees and returns null.
+`malloc_usable_size` reports requested payload bytes, not private backing slack.
+
+On free, the runtime validates metadata, payload and exact allocation base,
+records deallocation, poisons the payload rounded **up to `alignof(max_align_t)`
+(16 bytes on supported AMD64)**, then
+quarantines the chunk or returns its original backing pointer to the backend.
+That represented tail padding is reserved by allocation arithmetic; it does not
+include the remaining right redzone or all aligned/backing slack. A zero-byte
+allocation has no freed payload extent, but its deallocation is still recorded.
+Allocation intervals and allocation/free contexts remain available for reports.
+This is not an exhaustive generation-aware lifetime model.
 
 | Situation | Detection boundary |
 |---|---|
 | Heap out-of-bounds access | Checked access reaches poisoned redzone bytes; a larger access that bypasses poison is not inherently caught. |
 | Heap use after free | Freed-region poison remains observable; reuse and coverage boundaries still matter. |
 | Invalid free | Dispatcher requires an existing allocation interval and its exact base. |
-| Ordinary double free | Typically detected by poisoned-access validation; the deallocation dispatcher itself does not reject an already recorded free context. |
+| Repeated free | Poisoned-access validation and the deallocation dispatcher's existing-free-context check reject it, including zero-byte allocations. |
 | Wild or untracked pointer | Detected only if it reaches poisoned shadow or produces a reported guest fatal signal. Unknown memory is not automatically poisoned. |
 | Stack/global bounds or stack lifetime | Do not infer compiler-ASan-style stack/global instrumentation from the existence of shadow poison constants. This runtime's heap coverage does not establish those guarantees. |
 | Uninitialized read or memory leak | Not established by this checker. |
 
-The quarantine constant is 52,428,800 bytes (50 MiB), and chunks at least that
-large or a failed quarantine try-lock bypass it. **Do not treat 50 MiB as an
-enforced FIFO retention or memory bound:** the current insertion routine does
-not increment its byte counter or initialize the tail on insertion. Consequently
-neither an exact UAF detection window nor bounded quarantine memory follows from
-that constant. The host execution memory policy remains separate.
+The quarantine enforces a **52,428,800-byte (50 MiB)** FIFO budget, charged by
+each retained allocation's actual backend usable bytes (`malloc_usable_size`
+or its bundled-backend equivalent), including runtime metadata, redzones,
+rounding and alignment slack. This excludes backend-private headers, allocator
+arenas and host shadow/context metadata; it is **not a process RSS bound**.
+Even zero-payload entries consume backing bytes. An entry exactly equal to the
+cap is retained; larger entries and failed try-locks bypass retention and free
+the original backing pointer. Insertion evicts as many oldest entries as needed,
+updating both links and byte accounting under the lock.
+
+FIFO retention delays reuse, but gives no time-based lifetime guarantee.
+Eviction does not clear freed shadow; reuse unpoisons the new backing extent.
+When a new allocation replaces an old interval, the concrete engine also releases
+the displaced report metadata, including both saved call stacks.
+Once an address is reused, a stale pointer is not distinguished from a pointer
+to the new allocation. The host execution memory policy remains separate.
 
 ### Libc interception has its own boundaries
 
@@ -188,6 +256,12 @@ Do not equate an intercepted symbol with an exact pre-access check:
 | `strlen` | Checks computed length plus terminator **after** its internal scan. |
 | `memchr` | Checks after scanning: all `n` bytes on a miss, but only the bytes before the hit on a match; the matched byte is omitted. |
 | `strchr` | Computes length and checks the entire string plus terminator before searching, even if the match would be early. |
+
+The interposed allocation routes include `malloc`, `calloc`, `realloc`,
+`reallocarray`, `free`, `posix_memalign`, `memalign`, `aligned_alloc`,
+`valloc`, `pvalloc`, `strdup` and `strndup`. Ordinary externally bound calls
+from shared libraries can use these routes too; this is not a claim that hidden
+libc calls, custom allocators or all DSO-internal allocations are observed.
 
 Libc-internal optimized calls can bypass preload symbols. With `AFL_INST_LIBS`,
 the runtime additionally redirects selected optimized libc entries, temporarily
