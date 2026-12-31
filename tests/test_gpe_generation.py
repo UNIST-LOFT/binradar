@@ -1,6 +1,6 @@
 """Native generation/selection contracts on tiny, non-vulnerable originals."""
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import fcntl
 import hashlib
 import json
@@ -42,6 +42,7 @@ __asm__(
 ".globl stack_observe\n.type stack_observe,@function\nstack_observe:\n"
 "sub $4120,%rsp\nlea stack_value(%rip),%rax\n"
 "mov %rax,4088(%rsp)\nmov %rax,4096(%rsp)\nmov $7,%eax\n"
+"movb $0,(%rsp)\nmovw $-2,131(%rsp)\nmovl $-1,320(%rsp)\nmovq $73,4079(%rsp)\n"
 ".globl stack_site\nstack_site:\nadd $0,%eax\nadd $4120,%rsp\nret\n"
 ".size stack_observe,.-stack_observe\n");
 int main(int argc, char **argv) {
@@ -612,6 +613,134 @@ def test_completed_source_observation_binding(original, tmp_path):
     assert gpe._observations(work, path, bound, boundary, original[1]['scalar_site'])[1]['count'] == 1
 
 
+def _stack_generation(work, original, slots):
+    source, run, _ = prepared(work, original, site='stack_site', streamed=False)
+    env_path = source / 'generate-concrete.env'
+    setup.save_env({**setup.load_env(env_path), 'TEST_CMD': 't @@'}, env_path)
+    identity_path = run / 'original-identity.json'
+    identity = json.loads(identity_path.read_bytes())
+    identity['invocation'] = ['t', '@@']
+    identity_path.write_text(json.dumps(identity))
+    path = work / 'plan.json'
+    path.write_text(json.dumps(observation(identity['original_sha256'], original[1]['stack_site'],
+                                           slots=slots)))
+    generation = gpe.build_generation(source, run, work / 'generation', observation_plan=path)
+    return source, run, generation
+
+
+def _rsp_slot(index, offset, width, signed=False):
+    return {'id': index, 'kind': 'deref_chain', 'root': {'kind': 'reg', 'reg': 'rsp'},
+            'offsets': [offset], 'width': width, 'signed': signed}
+
+
+@pytest.fixture(scope='module')
+def selected_stack(tmp_path_factory, original, e9_tools):
+    slots = [_rsp_slot(0, 0, 1), _rsp_slot(1, 131, 2, True), _rsp_slot(2, 320, 4),
+             _rsp_slot(3, 4079, 8)]
+    return _stack_generation(tmp_path_factory.mktemp('stack-scalars'), original, slots)
+
+
+@pytest.mark.parametrize('engine', ['native', 'qasan'])
+@pytest.mark.parametrize('active', [False, True])
+def test_selected_stack_captures_only_frozen_scalars(selected_stack, engine, active, tmp_path):
+    from types import SimpleNamespace
+    from binradar.gpe_capture import decode_program, evaluate_program, read_capture, frame_layout
+    from binradar.gpe_qasan import GpeQasan
+    source, run, built = selected_stack
+    generation = gpe.load_generation(built.artifact.parent, run)
+    assert generation.observation_slots == built.observation_slots
+    assert [s['width'] for s in generation.observation_slots] == [1, 2, 4, 8]
+    assert len(generation.manifest['instrumentation']['entries']) == 1
+    assert not generation.plan.stack_size
+    assert frame_layout(generation.plan)['size'] - frame_layout(replace(
+        generation.plan, observation_count=0, signed_observations=0))['size'] == 40
+    statement = ('if (obs[0] == 0 && obs[1] == -2 && obs[2] == 4294967295 && obs[3] == 73) '
+                 'goto error_handling;')
+    candidate = compile_patch(statement, generation.plan)
+    identity = int(active)
+    selected = statement if active else NEUTRAL
+    with (tmp_path / 'stack.brgc').open('w+b') as capture:
+        if engine == 'native':
+            selection = generation.selection(identity, selected)
+            proc = subprocess.run([str(generation.artifact), 't'], capture_output=True, timeout=5,
+                env={'PATH': os.defpath, 'PATCH_CACHED_FD': str(capture.fileno()), **selection},
+                pass_fds=(capture.fileno(),))
+            assert proc.returncode == (128 if active else 7), proc.stderr
+        else:
+            runner = GpeQasan(generation, source, generation.artifact)
+            try:
+                staged = tmp_path / 'input'
+                shutil.copyfile(source / 'poc', staged)
+                choice = SimpleNamespace(id=identity, descriptor=compile_patch(selected, generation.plan))
+                probe, branches, failure = runner.probe(staged, tmp_path, 10, 6144,
+                                                        selection=choice, capture=capture)
+                assert failure is None and probe.exit_info == 'ok', (failure, branches)
+            finally:
+                runner.close()
+        capture.seek(0)
+        recorded = read_capture(capture.read(), generation.binding, identity, 0)
+    assert recorded.complete and recorded.branches == (identity,)
+    hit, = recorded.records
+    assert hit.stack == b'' and hit.observation_status == (0, 0, 0, 0)
+    assert hit.observations == (0, (1 << 64) - 2, 0xffffffff, 73)
+    assert evaluate_program(decode_program(candidate, generation.plan), hit) == 1
+    with pytest.raises(ValueError, match='stack'):
+        generation.selection(1, 'if (true || stack(0, 1) == 0) goto error_handling;')
+
+
+@pytest.mark.parametrize('brgc', [False, True], ids=['standalone', 'brgc'])
+def test_stack_observation_is_independent_of_tracker_and_adjacent_bytes(selected_stack, tmp_path, brgc):
+    # Exercise the generated rows on a private readable page with a gap before
+    # the final slot. Decision-only must not touch the unvisited fields.
+    _, _, generation = selected_stack
+    work = generation.artifact.parent
+    source = tmp_path / 'stack.c'
+    source.write_text(r'''
+#define TAOSC_DEST 0
+#include "br_general_patch.c"
+int main(int argc, char **argv, char **envp) {
+    init(argc, (const char *const *)argv, envp);
+    static unsigned char pages[8192] __attribute__((aligned(4096)));
+    pages[4096] = 73;
+    struct STATE state = {.rsp=(uintptr_t)pages + 17, .rip=BROBS_PATCH_LOCATION};
+    if (mprotect(pages, 4096, PROT_NONE)) return 10;
+    brobs_tracker_failed = 1;
+    struct gpe_hit h = {.state=&state, .frame=&gpe_record.frame};
+    if (gpe_evaluate(&gpe_selected, &h) != GP_REPAIR) return 11;
+    if (gpe_collect(&h, &gpe_record) || h.frame->obs.status[0] != BR_OBS_UNMAPPED ||
+        h.frame->obs.status[3] || h.frame->obs.values[3] != 73) return 12;
+    if (gpe_evaluate(&gpe_selected, &h) != GP_REPAIR) return 13;
+    if (gpe_hex("475045012006000200") || gpe_evaluate(&gpe_selected, &h) != GP_TRAP) return 14;
+    /* Force EBADF on write after successful validation and drain. An earlier
+     * EFAULT on the protected page must not have disabled the channel. */
+    brobs_pipe[1] = brobs_pipe[0];
+    brobs_pipe_flags[1] = brobs_pipe_flags[0];
+    if (!brobs_validate_channel()) return 15;
+    state.rsp = (uintptr_t)pages + 4096;
+    h = (struct gpe_hit){.state=&state, .frame=&gpe_record.frame};
+    if (gpe_evaluate(&gpe_selected, &h) != GP_UNAVAILABLE || brobs_channel_live) return 16;
+    return 0;
+}
+''')
+    binary = tmp_path / 'stack'
+    flags = ['-DGPE_BRGC'] if brgc else []
+    command(['cc', '-O2', '-fno-builtin', *flags, '-I' + str(work),
+             '-I' + str(paths.BR_GENERAL_SOURCE.parents[2] / 'utils/e9patch/examples'), source, '-o', binary], tmp_path)
+    statement = 'if (obs[3] == 73 || obs[0] == 0) goto error_handling;'
+    result = subprocess.run([binary], env={**os.environ, **generation.selection(1, statement)},
+                            capture_output=True, timeout=5)
+    assert result.returncode == 0, result.stderr
+
+
+def test_stack_root_and_direct_leaf_coexist(original, e9_tools, tmp_path):
+    direct = _rsp_slot(0, 4088, 8)
+    pointer = dict(direct, id=1, root={'kind': 'stack', 'offset': 4088}, offsets=[0])
+    _, _, generation = _stack_generation(tmp_path, original, [direct, pointer])
+    assert len(generation.manifest['instrumentation']['entries']) > 1
+    statement = 'if (obs[0] != 7 && obs[1] == 7) goto error_handling;'
+    assert execute(generation, 't', generation.selection(1, statement)).returncode == 128
+
+
 @pytest.mark.parametrize('offset', [4088, 4096], ids=['collector-minimum', 'explicit-extent'])
 def test_stack_observation_plan_boundary(original, e9_tools, tmp_path, offset):
     source, run, _ = prepared(tmp_path, original, site='stack_site', streamed=False)
@@ -646,7 +775,7 @@ def test_capability_gaps_leave_scalar_guards_eligible(tmp_path, monkeypatch):
         raise AssertionError('absent memory queries must not install provider dependencies')
     monkeypatch.setattr(gpe.observations, '_allocator_routes', unexpected)
     plan, spec, defines, providers = gpe._instrument(tmp_path, tmp_path / 'unused', 0x1000,
-                                                   plan, inputs, [])
+                                                   plan, inputs, gpe.observations.ObservationLayout())
     assert compile_patch('if (rax == 0) goto error_handling;', plan)
     for expr in ('heap_oob(mem[0])', 'freed(mem[0])', 'access_denied(mem[0])'):
         with pytest.raises(ValueError):
@@ -661,7 +790,7 @@ def test_unavailable_allocator_preserves_memory_and_scalar_inputs(tmp_path, monk
     monkeypatch.setattr(gpe.observations, '_allocator_routes', lambda *args, **kwargs: ([], []))
     monkeypatch.setattr(gpe, 'libc_plt_symbols', lambda *args: {})
     plan, spec, _, providers = gpe._instrument(tmp_path, tmp_path / 'unused', 0x1000,
-                                              inputs.resolve(site, []), inputs, [])
+                                              inputs.resolve(site, []), inputs, gpe.observations.ObservationLayout())
     assert plan.memory_count == plan.denied_mask == 1
     assert not (plan.heap_mask or plan.freed_mask or plan.projection)
     assert compile_patch('if (mem[0].size == 4 && rax == 0) goto error_handling;', plan)
@@ -685,8 +814,9 @@ def test_mixed_allocator_entries_preserve_proved_capabilities(tmp_path, monkeypa
                         lambda *args: (entries, calls[:2]))
     slots = [{'id': 0, 'kind': 'heap_meta', 'signed': False,
               'root': {'kind': 'alloc_site', 'site_pc': '0x2015'}}]
+    layout = gpe.observations.observation_layout(tmp_path / 'unused', slots, gpe=True)
     plan, spec, _, providers = gpe._instrument(tmp_path, tmp_path / 'unused', 0x1000,
-                                              inputs.resolve(site, slots), inputs, slots)
+                                              inputs.resolve(site, slots), inputs, layout)
     hooks = dict(spec.entries)
     assert plan.heap_mask == 1 and plan.projection
     assert plan.freed_mask == int(proved_free)
@@ -820,7 +950,7 @@ def test_build_records_extracted_native_traps(original, tmp_path, monkeypatch, c
     monkeypatch.setattr(setup, '_build_e9_and_extract_metadata', synthetic_backend)
     monkeypatch.setattr(gpe, '_check_hooks', lambda *args: None)
     manifest = gpe._build(work, binary, symbols['scalar_site'], 0, site,
-                          inputs.resolve(site, []), inputs, [],
+                          inputs.resolve(site, []), inputs, gpe.observations.ObservationLayout(),
                           gpe.observations.zero_observation_binding(),
                           {'identity': {'original_sha256': digest(binary.read_bytes())}})
     assert len(parser_calls) == 1
@@ -867,9 +997,9 @@ def test_new_generation_manifest_matches_saved_json_without_reread(tmp_path, mon
     monkeypatch.setattr(gpe, '_destinations', lambda path: [0])
     monkeypatch.setattr(gpe, 'decode_site', lambda *args: site)
     monkeypatch.setattr(gpe, '_observations', lambda *args: (None, observation))
-    monkeypatch.setattr(gpe.observations, 'emit_observation_plan', lambda *args: None)
+    monkeypatch.setattr(gpe.observations, 'emit_observation_plan', lambda *args, **kwargs: None)
 
-    def build(work, original, location, destination, site, plan, inputs, slots, observation, run,
+    def build(work, original, location, destination, site, plan, inputs, layout, observation, run,
               *, require_qemu_compatible):
         assert require_qemu_compatible is qasan
         artifact = work / 'benign.brgpatched'
@@ -975,7 +1105,6 @@ def plt_builder(tmp_path, monkeypatch):
             'root': {'kind': 'reg', 'reg': 'rdi'}, 'meta_op': 'obj_size',
             'allocator_ret_pcs': ['0x2025']}
     site = Site(b'\x90', (), 0, None, (), 'nop')
-    observation = {**gpe.observations.zero_observation_binding(), 'count': 1}
     run = {'run_id': 'benign', 'identity': {'original_sha256': digest(original.read_bytes())}}
 
     for name in ('e9compile', 'e9tool', 'e9patch'):
@@ -1039,8 +1168,10 @@ def plt_builder(tmp_path, monkeypatch):
 
         monkeypatch.setattr(setup, '_build_e9_and_extract_metadata', backend)
         inputs = gpe.Inputs(projection=True)
+        _, observation = gpe.observations.load_observation_plan(work / 'observation-plan.json')
+        layout = gpe.observations.observation_layout(original, [slot], gpe=True)
         return gpe._build(work, original, 0x1000, 0, site, inputs.resolve(site, [slot]),
-                          inputs, [slot], observation, run,
+                          inputs, layout, observation, run,
                           require_qemu_compatible=require_qemu_compatible)
 
     return build, work, attempts, compiled

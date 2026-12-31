@@ -59,9 +59,14 @@ declares the `stack(off,n)` byte extent (default 0). The init workdir's
 existing `max(N, 4096)` extent, independently of `stack(off,n)`; a root needing
 more than 4 KiB requires an explicit sufficient `--stack-size`. An imported
 observation plan does not automatically enlarge it. The [subject coordinator](coordinator.md)
-separately preserves a supplied stack extent or measures a missing one with the
-installed Taosc helper in owned preparation, then forwards it to every action.
-It also selects providers from the weakness, including PLT heap bounds **and
+builds with zero raw extent and uses [selected stack values](observations.md#stack-values-in-gpe)
+through `obs[]`. A direct RSP-relative scalar within the discovery window does
+not need allocator tracking. A failed probe channel makes the input unavailable
+in both standalone and recorded execution; it is not a negative `valid()` test.
+For manual `stack(off,n)` access, build with an
+explicit `--stack-size N` and supply that generation. Recording then copies
+all N bytes on every captured hit, even for neutral guards. The coordinator
+also selects providers from the weakness, including PLT heap bounds **and
 projection** for fresh CWE-805 generations; these defaults do not change this
 direct builder command.
 

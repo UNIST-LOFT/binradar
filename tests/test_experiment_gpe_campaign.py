@@ -83,8 +83,18 @@ def _install_verifier(monkeypatch, callback=None):
 
 
 @pytest.mark.parametrize("mode", ["independent", "paired"])
-def test_named_receipt_never_imports_stale_sibling(helper, tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("prepared", [None, 'gpe-shared-preparation-v1', 'gpe-shared-preparation-v2'])
+def test_named_receipt_never_imports_stale_sibling(helper, tmp_path, monkeypatch, mode, prepared):
     receipt = _attempt(helper, tmp_path / "selected", ("no-llm",), mode=mode)
+    source = tmp_path
+    if prepared:
+        source = tmp_path / 'shared/workdir'
+        source.mkdir(parents=True)
+        manifest = source.parent / 'preparation.json'
+        manifest.write_text(json.dumps({'format': prepared, 'workdir': source.name}))
+        data = helper._load_attempt(receipt)
+        data['preparation'] = helper._reference(manifest, receipt.parent)
+        helper._atomic(receipt, data)
     stale = tmp_path / "selected/llm/result.json"
     stale.parent.mkdir()
     stale.write_text(json.dumps(_result()))
@@ -94,9 +104,23 @@ def test_named_receipt_never_imports_stale_sibling(helper, tmp_path, monkeypatch
     assert list(summary["arms"]) == ["no-llm"]
     assert [call[0] for call in calls] == [receipt.parent / "no-llm/result.json"]
     assert calls[0][2]["overwrite"] is False
+    assert calls[0][2]["source"] == source
     assert calls[0][2]["expected_publication_sha256"] == hashlib.sha256(calls[0][0].read_bytes()).hexdigest()
     assert summary["arms"]["no-llm"]["verified"] is True
     assert helper._referenced(summary["source"], tmp_path / "verification").name == "source-attempt.json"
+
+
+def test_unknown_preparation_never_falls_back_to_callers_workdir(helper, tmp_path, monkeypatch):
+    receipt = _attempt(helper, tmp_path / 'attempt')
+    manifest = tmp_path / 'preparation.json'
+    helper._atomic(manifest, {'format': 'unknown', 'workdir': 'different'})
+    saved = helper._load_attempt(receipt)
+    saved['preparation'] = helper._reference(manifest, receipt.parent)
+    helper._atomic(receipt, saved)
+    calls = _install_verifier(monkeypatch)
+    with pytest.raises(ValueError, match='unsupported shared preparation'):
+        helper._verify(tmp_path, receipt, tmp_path / 'verification')
+    assert not calls and not (tmp_path / 'verification').exists()
 
 
 def test_verification_preserves_admitted_scope_and_named_controls(helper, tmp_path, monkeypatch):
@@ -308,14 +332,18 @@ if stage == 'taosc-init':
 if stage == 'gpe-prepare':
     out = Path(rest[1]); out.mkdir(parents=True)
     path = out / 'preparation.json'
-    path.write_text(json.dumps(dict(format='gpe-preparation-v1', status='ready', identity='original-1')))
+    prepared = dict(format='gpe-shared-preparation-v2', status='ready', identity='original-1',
+                    workdir=os.path.relpath(Path(subject) / rest[0], out),
+                    execution_policy=json.loads(Path(rest[rest.index('--execution-policy') + 1]).read_bytes()))
+    path.write_text(json.dumps(prepared))
     event('original-start')
     stopped = [False]
     signal.signal(signal.SIGTERM, lambda *args: stopped.__setitem__(0, True))
     end = time.monotonic() + settings.get('owner_seconds', .3)
     while not stopped[0] and time.monotonic() < end:
         time.sleep(.005)
-    path.write_text(json.dumps(dict(format='gpe-preparation-v1', status='closed', identity='original-1')))
+    prepared['status'] = 'closed'
+    path.write_text(json.dumps(prepared))
     event('original-stop')
     print(json.dumps(dict(status='closed')))
     sys.exit(settings.get('owner_exit', 0))
@@ -573,6 +601,24 @@ def test_provider_free_attempts_use_ordinary_job_capacity(tmp_path, options):
         assert 'verification_summary' not in jobs['gpe-verify']
 
 
+@pytest.mark.parametrize('version', ['v1', 'v3'])
+def test_incompatible_preparation_rejected_before_new_attempt(tmp_path, helper, version):
+    bench, env, events = _campaign_fixture(tmp_path)
+    attempts = bench / 'proj/bug/init-gpe/attempts'
+    source = _attempt(helper, attempts / 'old')
+    saved = helper._load_attempt(source)
+    manifest = source.parent / 'preparation.json'
+    helper._atomic(manifest, {'format': f'gpe-shared-preparation-{version}',
+                              'execution_policy': saved['execution_policy'], 'status': 'closed'})
+    saved['preparation'] = helper._reference(manifest, source.parent)
+    helper._atomic(source, saved)
+    result, _, state = _run_campaign(bench, env, '--from-stage', 'gpe-no-llm', '--reuse-attempt', 'old')
+    assert result.returncode != 0
+    assert 'gpe-shared-preparation-v2' in state['subjects']['proj/bug']['gpe-no-llm']['error']
+    assert list(attempts.iterdir()) == [source.parent]
+    assert not events.exists() and helper._load_attempt(source) == saved
+
+
 def test_preparation_only_and_named_reuse_do_not_start_second_original(tmp_path):
     bench, env, events = _campaign_fixture(tmp_path)
     initial, root, state = _run_campaign(bench, env, "--prepare-only")
@@ -621,7 +667,9 @@ if args[3] == 'python':
         sys.exit(gpe_campaign.main())
     os.execv(sys.executable, [sys.executable, *args[4:]])
 assert args[3] == 'taosc-llm-gpe', args
-assert Path(os.environ['TAOSC_GUARD']) == Path(__file__).with_name('taosc-guard')
+assert 'TAOSC_GUARD' not in os.environ
+source = Path(args[args.index('--source') + 1])
+assert not (source / 'stack-size').exists()
 from binradar.gpe_policy import load_execution_policy
 from binradar.qasan_execution import execute, Limits
 out = Path(args[args.index('--output') + 1]); out.mkdir(parents=True, exist_ok=True)
@@ -678,11 +726,8 @@ def test_actual_recipes_freeze_policy_and_enforce_benign_guest_limits(tmp_path, 
               'TAOSC_LLM_OBSERVATION_TIMEOUT="1800"\nBRCACHE_MAX_CAPTURE_BYTES="67108864"\n')
     (subject / "config.env").write_text(config)
     (work / "config.env").write_text(config)
-    guard = tools / 'taosc-guard'
-    guard.write_text('#!/bin/sh\nexit 1\n')
-    guard.chmod(0o755)
     guix = tools / 'guix'
-    guix.write_text('#!/bin/sh\n[ "$1 $2 $3" = "shell taosc --" ] || exit 1\nshift 3\nexec "$@"\n')
+    guix.write_text('#!/bin/sh\necho "unexpected GPE helper resolution" >&2\nexit 97\n')
     guix.chmod(0o755)
     uv = tools / "uv"; uv.write_text(f"#!{sys.executable}\n" + _RECIPE_UV); uv.chmod(0o755)
     setup = tools / "binradar-setup"
@@ -729,7 +774,6 @@ def test_prepared_launch_enters_real_consumer_without_original_setup(
     work.mkdir(parents=True)
     concrete.mkdir()
     (work / 'destinations').write_text('0x401010\n0x401020\n')
-    (work / 'stack-size').write_text('0\n')
     plan = prepared / 'plan.json'
     plan.write_text(json.dumps({'schema_version': 1, 'analysis_status': 'no_additional_separating_slot',
         'slots': [], 'artifact_orig_sha256': hashlib.sha256(b'original').hexdigest(), 'patch_location': '0x401000'}))
@@ -743,7 +787,7 @@ def test_prepared_launch_enters_real_consumer_without_original_setup(
     binding, _ = _run_binding(concrete)
     policy = _policy(memory_mb=32)
     manifest = prepared / 'preparation.json'
-    manifest.write_text(json.dumps({'format': 'gpe-shared-preparation-v1', 'status': 'closed',
+    manifest.write_text(json.dumps({'format': 'gpe-shared-preparation-v2', 'status': 'closed',
         'owner': {'pid': os.getpid()}, 'workdir': 'workdir', 'concrete_run': 'concrete',
         'plan': plan.name, 'plan_sha256': hashlib.sha256(plan.read_bytes()).hexdigest(),
         'run': binding, 'execution_policy': policy}))
@@ -1017,7 +1061,6 @@ def _launch_fixture(tmp_path, monkeypatch, helper):
         path = work / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('benign frozen input\n')
-    (work / 'stack-size').write_text('0\n')
     (work / 'generate-concrete.env').write_text('BINRADAR_QEMU_MEMORY_MB="6144"\n')
     monkeypatch.chdir(tmp_path)
     for key in tuple(os.environ):
@@ -1085,14 +1128,30 @@ def test_direct_journal_resume_and_overwrite_use_frozen_consumer_policy(helper, 
     assert (out / 'execution-policy.json').read_bytes() == old_policy
 
 
-def test_direct_launch_rejects_nonexecutable_exported_guard(helper, tmp_path, monkeypatch):
+@pytest.mark.parametrize('subcommand', ['prepare', 'coordinate', 'coordinate-paired'])
+@pytest.mark.parametrize('guard_state', ['absent', 'missing', 'nonexecutable'])
+@pytest.mark.parametrize('stack', [None, '0\n', '8192\n', 'not measured\n'])
+def test_direct_launch_needs_neither_guard_nor_stack_metadata(
+        helper, tmp_path, monkeypatch, subcommand, guard_state, stack):
     work, commands = _launch_fixture(tmp_path, monkeypatch, helper)
-    guard = tmp_path / 'taosc-guard'
-    guard.write_text('not executable\n')
-    monkeypatch.setenv('TAOSC_GUARD', str(guard))
-    with pytest.raises(ValueError, match='TAOSC_GUARD.*executable'):
-        helper._launch(work, tmp_path / 'out', tmp_path, 'coordinate', [])
-    assert commands == []
+    if stack is not None:
+        (work / 'stack-size').write_text(stack)
+    if guard_state != 'absent':
+        guard = tmp_path / 'taosc-guard'
+        if guard_state == 'nonexecutable':
+            guard.write_text('not executable\n')
+        monkeypatch.setenv('TAOSC_GUARD', str(guard))
+    monkeypatch.setattr(helper.subprocess, 'check_output',
+                        lambda *args, **kwargs: pytest.fail('GPE resolved an unused Taosc helper'))
+    helper._launch(work, tmp_path / 'out', tmp_path, subcommand, [])
+    command, = commands
+    assert command[5] == subcommand
+    assert command[command.index('--source') + 1] == str(work)
+    assert '--stack-size' not in command
+    if stack is None:
+        assert not (work / 'stack-size').exists()
+    else:
+        assert (work / 'stack-size').read_text() == stack
 
 
 def test_sigterm_unwinds_final_and_restores_handler(helper, tmp_path, monkeypatch):
@@ -1216,7 +1275,8 @@ def test_combined_gpe_joblogs_keep_cohort_relative_justfiles(tmp_path):
     assert 'loftix/proj/a/Justfile' in combined and 'arvo/proj/b/Justfile' in combined
 
 
-def test_ordinary_campaign_resolves_and_exports_helper_once(tmp_path):
+@pytest.mark.parametrize('paired', [False, True])
+def test_ordinary_campaign_starts_arms_without_resolving_stack_helper(tmp_path, paired):
     native_just = shutil.which('just')
     if native_just is None:
         pytest.skip('just is not installed')
@@ -1232,18 +1292,17 @@ def test_ordinary_campaign_resolves_and_exports_helper_once(tmp_path):
     uv = tools / 'uv'
     uv.write_text('#!/bin/sh\nshift 3\nexec "$@"\n')
     uv.chmod(0o755)
-    guard = tools / 'taosc-guard'
-    guard.write_text('#!/bin/sh\nexit 0\n')
-    guard.chmod(0o755)
     guix = tools / 'guix'
     calls = tools / 'guix-calls'
-    guix.write_text(f'#!/bin/sh\necho resolve >> "{calls}"\nprintf "%s\\n" "{guard}"\n')
+    guix.write_text(f'#!/bin/sh\necho unexpected >> "{calls}"\nexit 97\n')
     guix.chmod(0o755)
-    result = subprocess.run([native_just, '--justfile', str(justfile), 'experiment-gpe', 'init',
+    recipe = 'experiment-gpe-paired' if paired else 'experiment-gpe'
+    result = subprocess.run([native_just, '--justfile', str(justfile), recipe, 'init',
         '--jobs', '2', '--llm-jobs', '1', '--no-gpe-verify'], cwd=bench, env=env,
         capture_output=True, text=True, timeout=5)
     assert result.returncode == 0, result.stderr
-    assert calls.read_text().splitlines() == ['resolve']
+    assert not calls.exists()
     arms = [json.loads(line) for line in events.read_text().splitlines() if json.loads(line)['kind'] == 'gpe-run']
-    assert len(arms) == 2 and all(row['guard'] == str(guard) for row in arms)
+    assert sorted(row['args'][0] for row in arms) == (['paired'] if paired else ['llm', 'no-llm'])
+    assert all(row['guard'] is None for row in arms)
 

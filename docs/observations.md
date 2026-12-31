@@ -141,6 +141,31 @@ If normal and target visits still have the same available inputs, more
 expression search alone cannot distinguish those visits. Check the site and
 when the needed data becomes available before increasing analysis budgets.
 
+## Stack values in GPE
+
+The planner samples up to 4 KiB starting at the pre-instruction `rsp`. It looks
+for values the fault depends on, not every word in that window. For example,
+a four-byte field at `rsp + 40` can become a `deref_chain` with register root
+`rsp`, `offsets: [40]` and `width: 4`. A `stack` **root** instead means the
+stack cell holds a pointer that the observation follows. The planner also
+checks indirect paths to a stack field: their targets can move between visits
+even when the registers do not. Missing snapshot bytes are not evidence that
+a guest read failed.
+
+A useful local value need not occur in the dependency trace. For example, a
+caller may retain a dimension that an external library does not read from the
+caller's stack. If no captured dependency reaches that field, the planner
+cannot offer it merely because it was present. Inspect `unresolved_origins`
+and the actual slots before attributing a missed guard to synthesis.
+
+The [coordinator](coordinator.md) records only the selected values and statuses
+in the ordinary `obs[]` slots, not the sampled window. If the field above is
+unsigned slot 3, `if (valid(obs[3]) && rdx > obs[3]) goto error_handling;`
+branches only when a known capacity is smaller than the request. If the slot
+is unreadable, this guard leaves the original flow unchanged. Nearby bytes
+cannot be queried later. A new observation requires a new generation and new
+evidence. An empty raw stack does not imply an empty observation plan.
+
 ## Read `observation-plan.json`
 
 | Field or result | Interpretation |

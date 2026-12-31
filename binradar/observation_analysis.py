@@ -13,6 +13,8 @@ import re
 from time import monotonic
 from typing import Callable
 
+from .observation_plan import rsp_scalar_offset
+
 
 _REGS = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
          "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15")
@@ -1180,7 +1182,7 @@ def _pointer_cells(visit, region, check=lambda: None):
 
 def _path_rank(slot):
     kind = slot["kind"]
-    if kind in ("global", "reg"):
+    if kind in ("global", "reg") or rsp_scalar_offset(slot) is not None:
         return 0, 0
     root = slot["root"]["kind"]
     depth = len(slot["offsets"])
@@ -1304,9 +1306,17 @@ def _paths(visit, target, width, signed, *, metadata=False, allocator_returns=No
         return
     if metadata and region.kind != "heap":
         return
+    # Offer the cheap direct read first. Even identical GPR layouts say nothing
+    # about where pointers stored in a stack cell or another object lead.
+    direct = region.kind == "stack" and 0 <= target - visit.regs[4] <= 4096 - width
+    if direct:
+        yield {"kind": "deref_chain", "root": {"kind": "reg", "reg": "rsp"},
+               "offsets": [target - visit.regs[4]], "width": width, "signed": signed}
     if visit._access_paths is None:
         visit._access_paths = _AccessPaths(visit, allocator_returns, check)
     for root, pointer, offsets in visit._access_paths.paths(region):
+        if direct and not offsets and root.get("reg") == "rsp":
+            continue
         if metadata:
             for operation in ("obj_size", "obj_remaining", "is_live"):
                 yield {"kind": "heap_meta", "root": root, "offsets": list(offsets),
@@ -1387,6 +1397,13 @@ def _evaluate(visit, slot):
     else:
         if kind == "global":
             addr = visit.bias + int(slot["rva"], 16)
+        elif (offset := rsp_scalar_offset(slot)) is not None:
+            addr = visit.regs[4] + offset
+            stack = visit.region(addr)
+            # The discovery snapshot can stop before the end of the window.
+            # Its missing suffix is not evidence of a failed guest read.
+            if stack is None or stack.kind != "stack" or addr + width > stack.base + stack.size:
+                return "UNCAPTURED", None, None
         else:
             steps = slot["offsets"] if kind == "heap_meta" else slot["offsets"][:-1]
             status, pointer = _resolve_pointer(visit, slot["root"], steps)
@@ -1872,7 +1889,7 @@ def plan_observations(runs: list[dict], *, artifact_orig_sha256: str,
         unique = []
         remaining_families = set()
         for entry in accepted:
-            identity = entry["identity"]
+            identity = entry["identity"], entry["slot"]["signed"]
             if identity in seen:
                 seen[identity]["origins"].update(entry["origins"])
                 rejected.append({"candidate": entry["slot"], "reason": "canonical_duplicate"})

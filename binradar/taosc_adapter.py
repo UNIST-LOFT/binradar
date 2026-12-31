@@ -291,74 +291,6 @@ def _diagnostic(stdout: Path, stderr: Path) -> str:
     return "\n".join(parts)[-_DIAGNOSTIC_LIMIT:].strip()
 
 
-def measure_stack(workdir: Path, timeout: float, environment: dict) -> dict:
-    """Prepare only stack-size in a caller-owned private upstream-init copy.
-
-    Existing measurements are validated without loading installed tools. Only
-    an absent file invokes the helper; failed attempts never leave their output
-    available for reuse. No selection or trace is rewritten.
-    """
-    if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
-        raise TaoscError("stage timeout must be finite and positive")
-    deadline = time.monotonic() + timeout
-    workdir = Path(workdir).resolve(strict=True)
-    output = workdir / "stack-size"
-
-    def receipt(value: int) -> dict:
-        return {"kind": "upstream-taosc-stack", "status": "prepared",
-                "stack_size": value, "verified": False}
-
-    if os.path.lexists(output):
-        _record(output, limit=64)
-        return receipt(read_stack_size(output))
-
-    invocation = _text(workdir / "args")
-    binary, separator, _ = invocation.partition(" ")
-    if not separator or binary in (".", "..") or not binary or "/" in binary:
-        raise TaoscError("invalid upstream args binary/invocation")
-    original_path = workdir / f"{binary}.orig"
-    original = _record(original_path, executable=True)
-    _address(_text(workdir / "patch-location"))
-    _, helpers, _ = _installation(environment)
-    with tempfile.TemporaryDirectory(prefix=".upstream-stage-", dir=workdir) as temporary:
-        temporary = Path(temporary)
-        child_environment = _helper_environment(environment, temporary)
-        bash = shutil.which("bash", path=child_environment.get("PATH", os.defpath))
-        if bash is None:
-            raise TaoscError("Bash is required by upstream Taosc helpers")
-        stdout, stderr = temporary / "stdout", temporary / "stderr"
-        completed = False
-        try:
-            with Supervisor(min(1, timeout)) as supervisor:
-                if time.monotonic() >= deadline:
-                    raise TaoscError("upstream Taosc stack measurement exceeded its timeout")
-                try:
-                    job = supervisor.start(
-                        [bash, "--noprofile", "--norc", "-c", _STACK, "taosc-stack",
-                         str(helpers), str(timeout), str(workdir), binary],
-                        cwd=workdir, env=child_environment, stdout=stdout, stderr=stderr,
-                        name="upstream-taosc-stack")
-                    status = supervisor.wait(job, timeout=max(0.001, deadline - time.monotonic()))
-                except RunnerTimeout as error:
-                    raise TaoscError("upstream Taosc stack measurement exceeded its timeout") from error
-                except (OSError, RuntimeError) as error:
-                    raise TaoscError(f"upstream Taosc stack measurement could not complete: {error}") from error
-                if status != 0:
-                    raise TaoscError(f"upstream Taosc stack measurement failed ({status}): "
-                                     f"{_diagnostic(stdout, stderr)}")
-            _record(output, limit=64)
-            value = read_stack_size(output)
-            if _record(original_path, executable=True) != original:
-                raise TaoscError("upstream stack measurement changed the frozen original")
-            completed = True
-            return receipt(value)
-        finally:
-            # Supervisor drains descendants before deleting even a valid-looking
-            # partial output, so a late child cannot recreate reusable evidence.
-            if not completed:
-                output.unlink(missing_ok=True)
-
-
 def stage(workdir: Path, format_text: str, location: str, destination: str,
           timeout: float, environment: dict) -> dict:
     """Complete one private upstream-init site/action, under one wall deadline.
@@ -522,29 +454,3 @@ def stage(workdir: Path, format_text: str, location: str, destination: str,
         result["guard_status"] = guard_status
     return result
 
-
-def _main() -> int:
-    import argparse
-    import sys
-
-    from .native_exec import native_environment
-
-    parser = argparse.ArgumentParser(description="Prepare upstream Taosc stack metadata only")
-    parser.add_argument("--measure-stack", type=Path, required=True, metavar="WORKDIR")
-    parser.add_argument("--timeout", type=float, required=True, metavar="SECONDS")
-    arguments = parser.parse_args()
-    environment = native_environment()
-    for name in ("TAOSC_GUARD", "OMP_NUM_THREADS"):
-        if name in os.environ:
-            environment[name] = os.environ[name]
-    try:
-        result = measure_stack(arguments.measure_stack, arguments.timeout, environment)
-    except (OSError, ValueError, RuntimeError) as error:
-        print(f"Taosc stack preparation failed: {error}", file=sys.stderr)
-        return 1
-    print(json.dumps(result, sort_keys=True))
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(_main())

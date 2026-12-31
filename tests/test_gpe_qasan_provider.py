@@ -22,7 +22,8 @@ def test_qasan_lifetime_does_not_depend_on_main_plt_routes(tmp_path, monkeypatch
         raise AssertionError('QASAN lifetime must not require a main-image allocator route')
     monkeypatch.setattr(generation.observations, '_allocator_routes', unneeded)
     plan, spec, defines, providers = generation._instrument(
-        tmp_path, tmp_path / 'unused', 0x1000, inputs.resolve(site, []), inputs, [])
+        tmp_path, tmp_path / 'unused', 0x1000, inputs.resolve(site, []), inputs,
+        generation.observations.ObservationLayout())
     assert plan.freed_mask == 1 and plan.heap_mask == 0
     compile_patch('if (freed(mem[0])) goto error_handling;', plan)
     assert providers['lifetime'] == 'qasan-heap-freed-shadow-v1'
@@ -47,7 +48,8 @@ def test_missing_heap_route_does_not_erase_qasan_lifetime(tmp_path, monkeypatch,
     monkeypatch.setattr(generation, 'libc_plt_symbols', lambda *a: {})
     monkeypatch.setattr(generation, 'parse_allocator_trace', lambda *a: None)
     plan, spec, defines, providers = generation._instrument(
-        tmp_path, tmp_path / 'unused', 0x1000, inputs.resolve(site, []), inputs, [])
+        tmp_path, tmp_path / 'unused', 0x1000, inputs.resolve(site, []), inputs,
+        generation.observations.ObservationLayout())
     assert plan.freed_mask == int(not wrapper) and plan.ranges == site.ranges
     assert not plan.heap_mask and not plan.projection
     assert providers['allocator'] is None

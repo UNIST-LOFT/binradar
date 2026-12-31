@@ -102,10 +102,6 @@ _experiment-taosc-llm-tmp taosc_mode recipe *args:
     afl_qemu=$(sed -n 's/.* \([^ ]*afl-qemu-trace\) -singlestep.*/\1/p' "$taosc_prefix/libexec/taosc/helpers" | head -n 1)
     test -x "$afl_qemu"
     export BINRADAR_QASAN_QEMU="$afl_qemu"
-    if [[ "$recipe" == experiment-gpe* ]]; then
-        export TAOSC_GUARD="$taosc_prefix/bin/taosc-guard"
-        test -x "$TAOSC_GUARD"
-    fi
     just --justfile {{quote(justfile())}} "$recipe" "$@"
 
 # New streaming campaign: [WORKDIR [PATCHDIR [PLAN]]] [--llm-jobs 10] [--llm-slots 3] [--from-stage STAGE] [--exp-list PATH] ...
@@ -136,11 +132,6 @@ experiment-gpe-paired *args:
 _experiment-gpe *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    if [[ -z "${TAOSC_GUARD:-}" ]]; then
-        TAOSC_GUARD=$(guix shell taosc -- sh -c 'readlink -f "$(command -v taosc-guard)"')
-    fi
-    test -f "$TAOSC_GUARD" && test -x "$TAOSC_GUARD" || { echo 'TAOSC_GUARD must name an executable Taosc stack helper' >&2; exit 2; }
-    export TAOSC_GUARD=$(readlink -f "$TAOSC_GUARD")
     exec uv run --project {{quote(source_directory() / "../..")}} python {{quote(source_directory() / "experiment.py")}} run {{experiment_scope}} --workflow gpe "$@"
 
 # Compare declared budgets and measured resource accounting between two saved campaigns.

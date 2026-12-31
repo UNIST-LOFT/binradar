@@ -1258,6 +1258,94 @@ def test_zero_hop_global_preferred_and_signedness_preserved():
     assert scalar["signed"] is True
 
 
+@pytest.mark.parametrize('offset,width', [(0, 1), (131, 2), (320, 4), (4088, 8)])
+def test_stack_dependency_uses_pre_hit_rsp_without_duplicate_aliases(offset, width):
+    def builder(crash, perturb):
+        regs = [0] * 16
+        regs[4] = regs[5] = regs[7] = 0x800000 + perturb * 4096
+        stack = _region(regs[4], size=4096, kind='stack', fields=[(offset, width, -1 if crash else 0)])
+        return _patch([stack], regs=regs), [_load(regs[4] + offset, size=width, signed=True)]
+
+    runs = _corpus(builder)
+    plan = _plan(runs)
+    slot, = plan['slots']
+    assert slot['root'] == {'kind': 'reg', 'reg': 'rsp'} and slot['offsets'] == [offset]
+    assert slot['signed'] and slot['width'] == width and slot['separated_pair_count'] == 1
+    assert plan['alloc_hooks'] == []
+    assert _plan(runs, max_slots=0)['slots'] == []
+    assert _plan(runs[:2])['slots'][0]['offsets'] == [offset]
+
+
+@pytest.mark.parametrize('missing', ['hole', 'short', 'absent'])
+def test_missing_stack_sample_is_not_an_availability_contrast(missing):
+    def builder(crash, perturb):
+        regs = [0] * 16
+        regs[4] = 0x800000
+        regions = [_region(regs[4], kind='stack', fields=[(40, 4, 7)])]
+        if not crash:
+            if missing == 'hole':
+                regions = [_sparse_region(regs[4], kind='stack', segments=[_segment(40, b'\x07\x00')])]
+            elif missing == 'short':
+                regions = [_region(regs[4], kind='stack', size=42)]
+            else:
+                regions = []
+        return _sparse_patch(regions, regs=regs), [_load(regs[4] + 40, addr_regs=[4])]
+
+    plan = _plan(_corpus(builder))
+    assert plan['slots'] == []
+    assert 'uncaptured_snapshot_bytes' in _reasons(plan)
+
+
+def test_moving_stack_frame_retains_separating_rbp_path():
+    def builder(crash, perturb):
+        regs = [0] * 16
+        regs[4] = 0x800000
+        regs[5] = regs[4] + (8 if crash else 16)
+        stack = _region(regs[4], kind='stack', fields=[(24, 4, 0 if crash else 1), (32, 4, 8)])
+        return _patch([stack], regs=regs), [_load(regs[5] + 16, addr_regs=[5])]
+
+    slots = _plan(_corpus(builder))['slots']
+    assert {(slot['root']['reg'], tuple(slot['offsets'])) for slot in slots} == {
+        ('rsp', (24,)), ('rbp', (16,))}
+
+
+@pytest.mark.parametrize('via', ['heap', 'stack'])
+@pytest.mark.parametrize('contrast', ['target-only', 'population', 'collision'])
+def test_direct_stack_leaf_does_not_hide_moving_indirect_reference(via, contrast):
+    # Identical register pointers do not imply identical pointees. At the
+    # colliding visits the indirect path can be the only separating source.
+    runs = []
+    cases = [('target-a', 0, 24, 10), ('target-b', 1, 24 if contrast != 'target-only' else 32, 20)]
+    if contrast != 'target-only':
+        cases.append(('normal', 0, 32, 10 if contrast == 'population' else 11))
+    for case, group, off, direct in cases:
+        target = case != 'normal'
+        for perturb in (85, 170):
+            regs = [0] * 16
+            sp = regs[4] = 0x800000
+            regs[0] = group
+            fields = [(24, 4, direct), (32, 4, 30)]
+            regions = []
+            if via == 'heap':
+                regs[7] = BASE
+                regions.append(_region(fields=[(0, 8, sp + off)], pointer_offsets=[0], site=None))
+            else:
+                fields.append((8, 8, sp + off))
+            regions.append(_region(sp, kind='stack', fields=fields,
+                                   pointer_offsets=[8] if via == 'stack' else []))
+            events = [_load(sp + off, addr_regs=[]), _fault()] if target else []
+            runs.append(_run(case, 'target_crash' if target else 'normal', perturb,
+                             _patch(regions, regs=regs), events))
+    slots = _plan(runs)['slots']
+    assert any(s['root'].get('reg') == 'rsp' and s['offsets'] == [24] for s in slots)
+    root = {'kind': 'reg', 'reg': 'rdi'} if via == 'heap' else {'kind': 'stack', 'offset': 8}
+    offsets = [0, 0] if via == 'heap' else [0]
+    indirect = next(s for s in slots if s['root'] == root and s['offsets'] == offsets)
+    assert indirect['ranking_tier'] == (3 if contrast == 'target-only' else 1)
+    if contrast == 'population':
+        assert _plan(runs, max_slots=1)['slots'][0]['root'] == root
+
+
 def test_stack_pointer_root_and_allocator_last_resort():
     def stack_builder(crash, perturb):
         stack = _region(0x800000, fields=[(24, 8, BASE)], kind="stack", pointer_offsets=[24])

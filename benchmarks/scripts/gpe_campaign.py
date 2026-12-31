@@ -276,8 +276,10 @@ def _verify(work: Path, receipt_path: Path, out: Path, *, mode: str | None = Non
     if receipt.get("preparation"):
         manifest = _referenced(receipt["preparation"], receipt_path.parent)
         prepared = json.loads(manifest.read_bytes())
-        if prepared.get('format') == 'gpe-shared-preparation-v1':
-            work = (manifest.parent / prepared['workdir']).resolve(strict=True)
+        # FINAL reads the original source; it never builds another action.
+        if prepared.get('format') not in ('gpe-shared-preparation-v1', 'gpe-shared-preparation-v2'):
+            raise ValueError('unsupported shared preparation for verification')
+        work = (manifest.parent / prepared['workdir']).resolve(strict=True)
     if out.exists():
         raise ValueError(f"verification output must be fresh: {out}")
     if deadline_monotonic is None:
@@ -461,21 +463,7 @@ def _launch(work: Path, out: Path, project: Path, subcommand: str, arguments: li
             path = work / name
             if not path.is_file() or path.is_symlink() or not path.stat().st_size:
                 raise ValueError(f"Incomplete taosc-init: {path}")
-        guard = os.environ.get('TAOSC_GUARD')
-        if guard:
-            resolved_guard = Path(guard).resolve(strict=True)
-            if not resolved_guard.is_file() or not os.access(resolved_guard, os.X_OK):
-                raise ValueError('TAOSC_GUARD must name an executable installed Taosc stack helper')
-            os.environ['TAOSC_GUARD'] = str(resolved_guard)
         _setup(work)
-        if not (work / "stack-size").exists() and not guard:
-            # Use the same package selection as taosc-init, not an incidental
-            # installation on the consumer's PATH. Temporary recipes pin it.
-            guard = subprocess.check_output(["guix", "shell", "taosc", "--", "sh", "-c",
-                                             'readlink -f "$(command -v taosc-guard)"'], text=True).strip()
-            if not guard or not Path(guard).is_file() or not os.access(guard, os.X_OK):
-                raise ValueError("installed Taosc stack helper is unavailable")
-            os.environ["TAOSC_GUARD"] = guard
         command += ["--source", str(work.resolve(strict=True))]
     else:
         command += ["--preparation", str(preparation.resolve(strict=True))]

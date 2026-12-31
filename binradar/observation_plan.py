@@ -11,6 +11,7 @@ import json
 import re
 import shutil
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 from elftools.elf.elffile import ELFFile
@@ -387,6 +388,39 @@ def _runtime_allocator_routes(original: Path, slots: list[dict]):
     return allocators, calls
 
 
+def rsp_scalar_offset(slot: dict) -> int | None:
+    """Recognize a validated direct stack read, never a stack pointer root."""
+    if slot['kind'] == 'deref_chain' and len(slot['offsets']) == 1:
+        root = slot['root']
+        offset = slot['offsets'][0]
+        if (root['kind'] == 'reg' and root['reg'] == 'rsp'
+                and 0 <= offset <= 4096 - slot['width']):
+            return offset
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class ObservationLayout:
+    """Build-time rows and allocator routes shared by codegen and every hook pass."""
+    rsp_mask: int = 0
+    entries: tuple = ()
+    calls: tuple = ()
+
+
+def observation_layout(original: Path, slots: list[dict], *, gpe: bool = False) -> ObservationLayout:
+    rsp_mask = 0
+    needs_allocator = False
+    for i, slot in enumerate(slots):
+        if gpe and rsp_scalar_offset(slot) is not None:
+            rsp_mask |= 1 << i
+        elif slot['kind'] in ('deref_chain', 'heap_meta'):
+            needs_allocator = True
+    if not needs_allocator:
+        return ObservationLayout(rsp_mask)
+    entries, calls = _runtime_allocator_routes(original, slots)
+    return ObservationLayout(rsp_mask, tuple(entries), tuple(calls))
+
+
 def prepare_observation_plan(workdir: Path, original: Path, patch_location: int,
                              *, configdir: Path | None = None) -> dict:
     """Write the mandatory generated table and shared guest runtime header."""
@@ -406,7 +440,7 @@ def prepare_observation_plan(workdir: Path, original: Path, patch_location: int,
 
 
 def emit_observation_plan(workdir: Path, original: Path, patch_location: int,
-                          plan: dict | None, binding: dict) -> dict:
+                          plan: dict | None, binding: dict, *, layout: ObservationLayout | None = None) -> dict:
     """Emit the exact validated plan and binding returned by load_observation_plan."""
     slots = plan["slots"] if plan is not None else []
     stack_path = workdir / "stack-size"
@@ -418,8 +452,9 @@ def emit_observation_plan(workdir: Path, original: Path, patch_location: int,
     executable, globals_ = _elf_regions(original) if slots else ([], [])
     if slots and not any(lo <= patch_location < hi for lo, hi in executable):
         raise ValueError("observation patch site is outside main executable text")
-    needs_allocator = any(slot["kind"] in ("deref_chain", "heap_meta") for slot in slots)
-    calls = _runtime_allocator_routes(original, slots)[1] if needs_allocator else []
+    if layout is None:
+        layout = observation_layout(original, slots)
+    calls = layout.calls
     # Tracer alloc_pc/site_pc names the return boundary, not the CALL.
     # Alloc_site roots and heap metadata visibility name exact return hooks.
     # Other indirect calls need no arm/leave pair. Allocator-entry frames still
@@ -449,7 +484,8 @@ def emit_observation_plan(workdir: Path, original: Path, patch_location: int,
                 raise ValueError("observation allocator root lacks a proved hook")
             root_index = sites[site]
         offsets = slot.get("offsets", [])
-        fields = (_KIND[kind], _ROOT[root_kind], slot["width"], int(slot["signed"]),
+        tag = "BROBS_RSP_SCALAR" if layout.rsp_mask & (1 << slot["id"]) else _KIND[kind]
+        fields = (tag, _ROOT[root_kind], slot["width"], int(slot["signed"]),
                   len(offsets), _META.get(slot.get("meta_op"), 0), root_index)
         rows.append("    {" + ",".join(map(str, fields)) + f",0x{root_rva:x}ull,{{"
                     + ",".join(map(str, [*offsets, *([0] * (4 - len(offsets)))])) + "}},\n")
@@ -473,26 +509,30 @@ def emit_observation_plan(workdir: Path, original: Path, patch_location: int,
     return binding
 
 
-def observation_instrumentation(workdir: Path, original: Path, spec, plugin_name: str):
-    """Add bounded allocator entry/return hooks before the existing ordered spec."""
-    from .binradar_taosc_predicates import InstrumentationSpec
+def _workdir_layout(workdir: Path, original: Path) -> ObservationLayout:
     path = Path(workdir) / "observation-plan.json"
     if not path.exists():
+        return ObservationLayout()
+    return observation_layout(original, _validate_plan(_read_json(path)))
+
+
+def observation_instrumentation(workdir: Path, original: Path, spec, plugin_name: str,
+                                *, layout: ObservationLayout | None = None):
+    """Add bounded allocator entry/return hooks before the existing ordered spec."""
+    from .binradar_taosc_predicates import InstrumentationSpec
+    if layout is None:
+        layout = _workdir_layout(workdir, original)
+    if not layout.entries and not layout.calls:
         return spec
-    plan = _read_json(path)
-    slots = _validate_plan(plan)
-    if not any(slot["kind"] in ("deref_chain", "heap_meta") for slot in slots):
-        return spec
-    allocators, calls = _runtime_allocator_routes(Path(original), slots)
     entries = [(hex(pc), f"brobs_alloc_entry({kind},rdi,rsi,rsp)@{plugin_name}")
-               for pc, kind in allocators]
-    for index, (pc, ret, _) in enumerate(calls):
+               for pc, kind in layout.entries]
+    for index, (pc, ret, _) in enumerate(layout.calls):
         entries.append((hex(pc), f"brobs_alloc_arm({index},rsp)@{plugin_name}"))
         entries.append((hex(ret), f"brobs_alloc_leave({index},rax,rsp)@{plugin_name}"))
     return InstrumentationSpec(tuple([*entries, *spec.entries]), o0=True, plt=True)
 
 
-def _cwe805_plt_plan(workdir: Path, original: Path, allocator):
+def _cwe805_plt_plan(workdir: Path, original: Path, allocator, *, observation_calls=None):
     """Resolve PLT allocator routes, observation site bindings, and return sets.
 
     With no trace (``allocator=None``), classify the observed PLT routes without
@@ -522,15 +562,10 @@ def _cwe805_plt_plan(workdir: Path, original: Path, allocator):
     elif not calls or not any(kind != 3 for _, kind in allocators):
         return None
 
-    sites = {}
-    plan_path = workdir / "observation-plan.json"
-    if plan_path.exists():
-        slots = _validate_plan(_read_json(plan_path))
-        if any(slot["kind"] in ("deref_chain", "heap_meta") for slot in slots):
-            _, obs_calls = _runtime_allocator_routes(original, slots)
-            # Preserve the indices emitted in brobs_plan.inc. Extra CWE-805
-            # returns update the shared heap, not an unrelated alloc_site root.
-            sites = {ret: index for index, (_, ret, _) in enumerate(obs_calls)}
+    if observation_calls is None:
+        observation_calls = _workdir_layout(workdir, original).calls
+    # Preserve the indices emitted in brobs_plan.inc, not the full PLT order.
+    sites = {ret: index for index, (_, ret, _) in enumerate(observation_calls)}
 
     trace_returns = {int(addr, 16) for addr in allocator.returns} if allocator is not None else set()
     direct_returns = {ret for _, ret, kind in calls if kind >= 0}
@@ -541,14 +576,14 @@ def _cwe805_plt_plan(workdir: Path, original: Path, allocator):
 
 
 def cwe805_optional_indirect_returns(
-    workdir: Path, original: Path, allocator
+    workdir: Path, original: Path, allocator, *, observation_calls=None
 ) -> frozenset[int]:
     """Return indirect main-image return PCs that are optional for CWE-805.
 
     Direct/wrapper allocator returns, PoC trace returns, and active
     observation-plan returns are excluded so required hooks are never pruned.
     """
-    resolved = _cwe805_plt_plan(workdir, original, allocator)
+    resolved = _cwe805_plt_plan(workdir, original, allocator, observation_calls=observation_calls)
     if resolved is None:
         return frozenset()
     return resolved[4]

@@ -43,6 +43,7 @@ _Static_assert(sizeof(struct gpe_operand) == 16 && sizeof(struct gpe_ref) == 16 
 #endif
 #define GPE_NEEDS_LOCAL_HEAP (GPE_NEEDS_HEAP && (!GPE_LIFETIME_QASAN || GPE_NEEDS_BOUNDS))
 _Static_assert(!GPE_LIFETIME_QASAN || GPE_NEEDS_LIFETIME, "QASAN requires lifetime queries");
+#define BROBS_STRICT_CHANNEL
 #if GPE_NEEDS_PROBE
 #define BROBS_REQUIRE_PROBE
 #endif

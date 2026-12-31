@@ -1398,6 +1398,7 @@ def prune_cwe805_b0_optional_returns(
     original_binary: Path,
     allocator,
     already_excluded: Set[int],
+    *, observation_calls=None,
 ) -> Set[int]:
     """Return B0 trap PCs only when every trap is an optional CWE-805 return.
 
@@ -1407,7 +1408,8 @@ def prune_cwe805_b0_optional_returns(
     traps = set(error.trap_addrs)
     if not error.num_traps or len(traps) != error.num_traps:
         return set()
-    optional = cwe805_optional_indirect_returns(workdir, original_binary, allocator)
+    optional = cwe805_optional_indirect_returns(workdir, original_binary, allocator,
+                                                observation_calls=observation_calls)
     if traps <= (optional - already_excluded):
         return traps
     return set()

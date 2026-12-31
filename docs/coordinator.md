@@ -95,22 +95,15 @@ including each lazily selected action. Alternatively, build with
 with its `--concrete-run`. Selecting QASAN as the SYSTEM or FINAL oracle alone
 does not select shadow lifetime. Other/missing weaknesses add no providers;
 a lifetime override on a nonapplicable subject is reported as such. `--weakness` overrides this selection as well as the search
-hint. `taosc-init` itself does not measure `stack-size`. If the source already
-contains that file, its decimal byte extent from 0 to 1,048,576 is copied and
-preserved, including explicit zero. Otherwise owned preparation invokes the
-installed Taosc `measure_stack_size` helper once in its private workdir, before
-building any generation or publishing shared preparation. Fresh campaign recipes
-resolve the helper from the Taosc package used for init. For direct runs, put
-that package on `PATH` or set `TAOSC_GUARD` to its installed guard executable.
-Measurement is bounded
-by `--case-timeout` and the remaining collection allowance. Failure, missing or
-invalid output is a preparation gap, never an implicit zero-byte stack. It does
-not run the selector, guard synthesis or allocator tracing.
+hint.
 
-The frozen extent reaches every action and arm, including lazy builds and
-prepared reuse; later source changes do not alter it. A shared preparation pins
-the extent and rejects a changed file. The init snapshot is not modified.
-Existing `--generation` artifacts are never rebuilt or enlarged by these hints.
+Fresh GPE preparation uses [selected stack observations](observations.md#stack-values-in-gpe)
+only. It neither measures the stack nor imports an init `stack-size` file.
+The first action, later destinations and both arms use the same frozen slots
+with zero raw stack bytes per hit. No `taosc-guard` executable is needed for
+this step. Start a new preparation and journal rather than resuming one created
+with stack measurement. A supplied `--generation` keeps its own plan, including
+any explicit raw stack extent; it is never rebuilt or enlarged by these hints.
 Provider scopes and native-engine limits remain those of [GPE](gpe.md#provider-choices-and-limits).
 Fresh lifetime/`CWE-416`/`CWE-805` generations and generations from a
 `qasan-main-v2` concrete producer bind `qasan_system`: SYSTEM neutral and
@@ -432,8 +425,11 @@ variants).
 live stream, but preparation succeeds only after the owner closes it cleanly.
 If the owner fails, inspect the retained prefix and the separate preparation
 failure. Use `--reuse-attempt ID` to consume the preparation in a **fresh**
-independent or paired attempt, even if the previous mode was different. This
-starts a new warm clock. Prepared consumers and campaign verification use the
+independent or paired attempt, even if the previous mode was different. Reuse
+requires `gpe-shared-preparation-v2`; incompatible preparation is rejected before
+a new attempt is created. Read-only `--from-stage gpe-verify --source-attempt ID`
+uses the saved workdir for both v1 and v2. It does not upgrade the source.
+A new synthesis attempt starts a new warm clock. Prepared consumers and campaign verification use the
 saved workdir, original stream, plan and execution policy; they do not require
 the old init directory, rerun setup or resolve policy from the current shell.
 An explicit policy receipt must agree on execution semantics (case timeout,
@@ -466,8 +462,7 @@ an additional foreground slot, so `--jobs 1` can still run a ready consumer. Eac
 reserves bounded teardown/save grace inside its allowance; a committed verdict
 survives a late host return, with the overrun recorded separately. Scoped SIGTERM
 handling unwinds owned work, and campaign locks release when the subject settles.
-Ordinary recipes resolve, validate and export `TAOSC_GUARD` once before owned
-stack preparation. Reporting and measured comparison remain in
+Reporting and measured comparison remain in
 [campaign comparison](campaign-comparison.md).
 
 `--source-attempt ID` is only valid with `--from-stage gpe-verify`: it selects

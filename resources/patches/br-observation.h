@@ -3,7 +3,7 @@
 #define BINRADAR_BR_OBSERVATION_H
 
 enum brobs_status { BR_OBS_OK, BR_OBS_NULL, BR_OBS_UNMAPPED, BR_OBS_FREED, BR_OBS_OOB };
-enum brobs_kind { BROBS_REG, BROBS_GLOBAL, BROBS_DEREF_CHAIN, BROBS_HEAP_META };
+enum brobs_kind { BROBS_REG, BROBS_GLOBAL, BROBS_DEREF_CHAIN, BROBS_HEAP_META, BROBS_RSP_SCALAR };
 enum brobs_root { BROBS_ROOT_REG, BROBS_ROOT_STACK, BROBS_ROOT_GLOBAL, BROBS_ROOT_ALLOC_SITE };
 enum brobs_meta { BROBS_OBJ_SIZE, BROBS_OBJ_REMAINING, BROBS_IS_LIVE, BROBS_OBJ_OFFSET };
 struct brobs_slot {
@@ -706,7 +706,7 @@ static int brobs_read(uint64_t address, unsigned width, uint64_t *value)
 	if (!brobs_validate_channel() || !brobs_drain()) return BR_OBS_UNMAPPED;
 	long sent = brobs_probe_syscall(SYS_write, brobs_pipe[1], (long)address, width);
 	if (sent != (long)width) {
-#ifdef BROBS_REQUIRE_PROBE
+#ifdef BROBS_STRICT_CHANNEL
 		if (sent != -EFAULT) brobs_channel_live = 0;
 #endif
 		(void)brobs_drain();
@@ -818,6 +818,13 @@ static int brobs_slot_value(const struct STATE *state, uint64_t bias,
 	if (slot->kind == BROBS_REG) {
 		if (slot->root_index > 15) return BR_OBS_UNMAPPED;
 		value = brobs_register(state, slot->root_index);
+	} else if (slot->kind == BROBS_RSP_SCALAR) {
+		/* A single pre-hit RSP displacement, not a pointer read from the stack. */
+		uint64_t address;
+		if (brobs_add((uint64_t)state->rsp, slot->offsets[0], &address) ||
+		    !brobs_stack_range(state, address, slot->width)) return BR_OBS_OOB;
+		status = brobs_read(address, slot->width, &value);
+		if (status) return status;
 	} else if (slot->kind == BROBS_GLOBAL) {
 		if (bias > UINT64_MAX - slot->root_rva) return BR_OBS_UNMAPPED;
 		uint64_t address = bias + slot->root_rva;

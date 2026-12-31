@@ -4,11 +4,10 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 
 import pytest
 
-from binradar.taosc_adapter import TaoscError, _e9_json, measure_stack, read_stack_size, stage
+from binradar.taosc_adapter import TaoscError, _e9_json, read_stack_size, stage
 
 
 _HELPERS = r'''
@@ -178,94 +177,9 @@ def test_read_stack_size_never_defaults_missing_or_invalid_values_to_zero(tmp_pa
         read_stack_size(path)
 
 
-@pytest.mark.parametrize('text', ['0\n', '0000032\n', '1048576\n'])
-def test_measure_stack_reuses_valid_measurement_without_tools(installed, text):
-    work, environment, prefix = installed
-    (work / 'stack-size').write_text(text)
-    shutil.rmtree(prefix)
-    (work / 'args').unlink()
-    (work / 'fixture.orig').unlink()
-    result = measure_stack(work, 3, environment)
-    assert result['stack_size'] == int(text)
-    assert result['verified'] is False
-    assert (work / 'stack-size').read_text() == text
-    assert not (work / 'events').exists()
-    assert not list(work.glob('.upstream-stage-*'))
-
-
-@pytest.mark.parametrize('location', ['10\n', '0x10\n'])
-@pytest.mark.parametrize('stack', ['0', '32', '1048576'])
-def test_measure_stack_only_measures_and_preserves_all_inputs(installed, location, stack):
-    work, environment, _ = installed
-    (work / 'patch-location').write_text(location)
-    (work / 'patch-format').write_text('Single CWE-617\n')
-    (work / 'patch-destination').write_text('20\n30\n')
-    (work / 'trace/crash.log').write_text('#0 0x10\n#1 0x40\n')
-    (work / 'trace/malloc.calls').write_text('0 20\n')
-    (work / 'trace/malloc.returns').write_text('30\n')
-    before = {path: path.read_bytes() for path in work.rglob('*') if path.is_file()}
-    settings = {**environment, 'STACK_SIZE': stack}
-    result = measure_stack(work, 3, settings)
-    assert result['stack_size'] == int(stack) and result['verified'] is False
-    assert (work / 'events').read_text() == f'measure:{work}/fixture.orig:0x10\n'
-    assert {path: path.read_bytes() for path in before} == before
-    assert not (work / 'fixture.patched').exists()
-    # A second preparation is a cache hit, even with a helper configured to fail.
-    assert measure_stack(work, 3, {**settings, 'MODE': 'stack-error'}) == result
-    assert (work / 'events').read_text() == f'measure:{work}/fixture.orig:0x10\n'
-    assert not list(work.glob('.upstream-stage-*'))
-
-
-@pytest.mark.parametrize('initial', ['', 'not known\n', '1048577\n'])
-def test_measure_stack_rejects_invalid_existing_measurement_without_replacing_it(installed, initial):
-    work, environment, _ = installed
-    (work / 'stack-size').write_text(initial)
-    with pytest.raises(TaoscError, match='stack-size'):
-        measure_stack(work, 3, environment)
-    assert (work / 'stack-size').read_text() == initial
-    assert not (work / 'events').exists()
-
-
-@pytest.mark.parametrize('stack', ['', '-1', '1048577', '00000000', 'not known'])
-def test_measure_stack_invalid_output_is_removed_before_retry(installed, stack):
-    work, environment, _ = installed
-    with pytest.raises(TaoscError, match='stack-size'):
-        measure_stack(work, 3, {**environment, 'STACK_SIZE': stack})
-    assert not (work / 'stack-size').exists()
-    assert measure_stack(work, 3, environment)['stack_size'] == 32
-    assert (work / 'events').read_text().splitlines() == [
-        f'measure:{work}/fixture.orig:0x10'] * 2
-
-
-@pytest.mark.parametrize(('mode', 'message'), [
-    ('stack-missing', 'stack-size'), ('stack-error', r'failed \(9\)'),
-    ('stack-partial-error', r'failed \(9\)'),
-    ('stack-timeout', 'exceeded its timeout'),
-    ('stack-partial-timeout', 'exceeded its timeout'),
-    ('stack-trap-timeout', 'exceeded its timeout'),
-    ('stack-symlink', 'regular stage file'),
-])
-def test_measure_stack_failure_drains_and_removes_only_measurement_output(installed, mode, message):
-    work, environment, _ = installed
-    before = {path: path.read_bytes() for path in work.rglob('*') if path.is_file()}
-    with pytest.raises(TaoscError, match=message):
-        measure_stack(work, 0.5 if 'timeout' in mode else 3, {**environment, 'MODE': mode})
-    assert not (work / 'stack-size').exists()
-    assert not (work / 'stack-size').is_symlink()
-    assert {path: path.read_bytes() for path in before} == before
-    marker = work / 'child.pid'
-    if marker.exists():
-        with pytest.raises(ProcessLookupError):
-            os.kill(int(marker.read_text()), 0)
-    assert not list(work.glob('.upstream-stage-*'))
-    # A valid-looking partial file from a failed helper cannot hide the retry.
-    assert measure_stack(work, 3, environment)['stack_size'] == 32
-    assert (work / 'events').read_text().splitlines() == [
-        f'measure:{work}/fixture.orig:0x10'] * 2
-
-
+@pytest.mark.parametrize('format_text', ['Single CWE-617', 'ERM generic', 'ERM CWE-805'])
 @pytest.mark.parametrize('configured', [None, '', '4,2'])
-def test_measure_stack_uses_sanitized_private_environment(installed, tmp_path, configured):
+def test_stage_uses_sanitized_private_environment(installed, tmp_path, format_text, configured):
     work, environment, prefix = installed
     hook = tmp_path / 'hook'
     marker = tmp_path / 'unexpected-hook'
@@ -285,51 +199,12 @@ test -z "${BASH_ENV:-}${ENV:-}"
     helpers = prefix / 'libexec/taosc/helpers'
     helpers.write_text(_HELPERS + checks + f'\ntest "$OMP_NUM_THREADS" = "{expected}"\n')
     before = dict(environment)
-    assert measure_stack(work, 3, environment)['stack_size'] == 32
+    result = stage(work, format_text, '0x10', '0', 3, environment)
+    assert result['status'] == ('built' if format_text.startswith('Single') else 'prepared')
+    if format_text.startswith('ERM'):
+        assert read_stack_size(work / 'stack-size') == 32
     assert environment == before
     assert not marker.exists()
-
-
-@pytest.mark.parametrize('failure', [False, True])
-def test_measure_stack_module_cli_uses_installed_helper_and_nonsecret_environment(installed, failure):
-    work, environment, prefix = installed
-    helpers = prefix / 'libexec/taosc/helpers'
-    checks = r'''
-test -z "${EXAMPLE_API_KEY:-}${BASH_ENV:-}${MODE:-}"
-test "$OMP_NUM_THREADS" = 4
-'''
-    if failure:
-        checks += r'''
-measure_stack_size() {
-  printf '32\n' > "$wd/stack-size"
-  return 9
-}
-'''
-    helpers.write_text(_HELPERS + checks)
-    result = subprocess.run(
-        [sys.executable, '-m', 'binradar.taosc_adapter', '--measure-stack', str(work),
-         '--timeout', '3'], capture_output=True, text=True, timeout=10,
-        env={**environment, 'OMP_NUM_THREADS': '4', 'EXAMPLE_API_KEY': 'fixture-not-a-secret',
-             'BASH_ENV': '/not-a-hook', 'MODE': 'stack-error'})
-    if failure:
-        assert result.returncode != 0
-        assert 'failed (9)' in result.stderr
-        assert not result.stdout.strip()
-        assert not (work / 'stack-size').exists()
-    else:
-        assert result.returncode == 0, result.stderr
-        receipt = json.loads(result.stdout)
-        assert receipt['stack_size'] == 32 and receipt['verified'] is False
-        assert (work / 'events').read_text() == f'measure:{work}/fixture.orig:0x10\n'
-    assert not (work / 'fixture.patched').exists()
-
-
-@pytest.mark.parametrize('timeout', [0, -1, float('nan'), float('inf'), True])
-def test_measure_stack_requires_finite_positive_timeout(installed, timeout):
-    work, environment, _ = installed
-    with pytest.raises(TaoscError, match='finite and positive'):
-        measure_stack(work, timeout, environment)
-    assert not (work / 'events').exists()
 
 
 @pytest.fixture(scope='module')

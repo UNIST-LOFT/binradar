@@ -45,6 +45,7 @@ class Generation:
     destination: int
     binding: Binding | None = None
     manifest: dict | None = field(default=None, compare=False, repr=False)
+    observation_slots: tuple[dict, ...] = field(default=(), compare=False, repr=False)
 
     def selection(self, candidate_id: int, statement: str) -> dict[str, str]:
         """Compile against the built plan, not a newly discovered set of inputs."""
@@ -199,7 +200,7 @@ def _observations(work: Path, path: Path | None, run: dict, boundary: dict, loca
 
 
 def _instrument(work: Path, original: Path, location: int, plan: Plan, inputs: Inputs,
-                slots: list[dict], *, exclude_optional_returns: frozenset[int] = frozenset()
+                layout: observations.ObservationLayout, *, exclude_optional_returns: frozenset[int] = frozenset()
                 ) -> tuple[Plan, InstrumentationSpec, list[str], dict]:
     site = hex(location)
     callback = ('dest', 'dest_mem', 'dest_mem2')[plan.memory_count]
@@ -215,6 +216,8 @@ def _instrument(work: Path, original: Path, location: int, plan: Plan, inputs: I
     providers = {'version': 1, 'allocator': None, 'quarantine_bytes': 0,
                  'permissions': 'guest-mapping-query-v1' if plan.denied_mask else None,
                  'capability_gaps': gaps}
+    if layout.rsp_mask:
+        providers['stack_scalars'] = 'pre-hit-rsp-v1'
     if plan.denied_mask:
         from .gpe_mapping import mapping_binding
         providers['permissions_binding'] = mapping_binding()
@@ -246,7 +249,7 @@ def _instrument(work: Path, original: Path, location: int, plan: Plan, inputs: I
             defines.extend(('-DGPE_TRACE_RING', f'-DBRPATCH_ALLOC_{trace.kind.upper()}'))
             spec = build_instrumentation_spec(trace, site, action, _PLUGIN)
             return plan, observations.observation_instrumentation(
-                work, original, spec, _PLUGIN), defines, providers
+                work, original, spec, _PLUGIN, layout=layout), defines, providers
     elif needs_allocator:
         entries, calls = observations._allocator_routes(original, max_calls=None)
         names = libc_plt_symbols(original, {pc for pc, _ in entries})
@@ -278,10 +281,7 @@ def _instrument(work: Path, original: Path, location: int, plan: Plan, inputs: I
                     if releases != 1:
                         raise ValueError('quarantine requires exactly one proved free entry')
                     defines.append(f'-DGPE_QUARANTINE_BYTES={quarantine}ULL')
-                sites = {}
-                if any(s['kind'] in ('heap_meta', 'deref_chain') for s in slots):
-                    _, observed = observations._runtime_allocator_routes(original, slots)
-                    sites = {ret: index for index, (_, ret, _) in enumerate(observed)}
+                sites = {ret: index for index, (_, ret, _) in enumerate(layout.calls)}
                 returns = sorted({ret for _, ret, _ in calls} - exclude_optional_returns)
                 # Rebuilding can move below the CSV matcher's threshold. Never
                 # leave a stale table in the final hook or execution binding.
@@ -297,7 +297,8 @@ def _instrument(work: Path, original: Path, location: int, plan: Plan, inputs: I
                                                        _PLUGIN, quarantine=bool(quarantine))
                 return plan, spec, defines, providers
     spec = InstrumentationSpec(((site, action),), o0=True)
-    return plan, observations.observation_instrumentation(work, original, spec, _PLUGIN), defines, providers
+    return plan, observations.observation_instrumentation(
+        work, original, spec, _PLUGIN, layout=layout), defines, providers
 
 
 def _check_hooks(work: Path, metadata: Path, spec: InstrumentationSpec, location: int,
@@ -329,7 +330,7 @@ def _capture_binding(plan: Plan, location: int, destination: int, observation: d
 
 
 def _build(work: Path, original: Path, location: int, destination: int, site: Site,
-           plan: Plan, inputs: Inputs, slots: list[dict], observation: dict, run: dict,
+           plan: Plan, inputs: Inputs, layout: observations.ObservationLayout, observation: dict, run: dict,
            *, require_qemu_compatible: bool = False) -> dict:
     for path in (paths.BR_GENERAL_SOURCE, paths.BRPATCH_SOURCE, paths.BR_LIFETIME_SOURCE):
         shutil.copyfile(path, work / path.name)
@@ -343,7 +344,7 @@ def _build(work: Path, original: Path, location: int, destination: int, site: Si
     excluded = frozenset()
     for attempt in range(4):
         plan, spec, defines, providers = _instrument(
-            work, original, location, plan, inputs, slots, exclude_optional_returns=excluded)
+            work, original, location, plan, inputs, layout, exclude_optional_returns=excluded)
         returns = work / 'cwe805_rets.csv'
         return_sites_sha256 = sha256(returns) if returns.exists() else None
         # Recompile after pruning: both the guest and BRGM must bind the final
@@ -380,7 +381,7 @@ def _build(work: Path, original: Path, location: int, destination: int, site: Si
                 raise
             allocator = parse_allocator_trace(original.parent / 'trace')
             pruned = setup.prune_cwe805_b0_optional_returns(
-                error, work, original, allocator, excluded)
+                error, work, original, allocator, excluded, observation_calls=layout.calls)
             if not pruned:
                 raise
             if attempt == 3:
@@ -468,10 +469,12 @@ def build_generation(source: Path, run: Path, output: Path, *, observation_plan:
             analysis, binding = _observations(work, observation_plan, producer, boundary, location)
             slots = analysis['slots'] if analysis else []
             plan = inputs.resolve(site, slots)
-            (work / 'stack-size').write_text(f'{plan.stack_size}\n')
-            observations.emit_observation_plan(work, original, location, analysis, binding)
+            layout = observations.observation_layout(original, slots, gpe=True)
+            if plan.stack_size:
+                (work / 'stack-size').write_text(f'{plan.stack_size}\n')
+            observations.emit_observation_plan(work, original, location, analysis, binding, layout=layout)
             manifest = _build(work, original, location, destination, site, plan, inputs,
-                              slots, binding, producer, require_qemu_compatible=qasan)
+                              layout, binding, producer, require_qemu_compatible=qasan)
             if (_run_binding(run)[0] != producer
                     or _source(source, producer['identity']) != (original, location)
                     or _destinations(source / 'destinations') != admitted):
@@ -490,10 +493,10 @@ def build_generation(source: Path, run: Path, output: Path, *, observation_plan:
             manifest = json.loads(serialized)
             (work / _MANIFEST).write_text(serialized)
             _publish_directory(work, output, overwrite=overwrite)
-    return _generation(output, manifest)
+    return _generation(output, manifest, slots=slots)
 
 
-def _generation(output: Path, manifest: dict) -> Generation:
+def _generation(output: Path, manifest: dict, *, slots: list[dict] | None = None) -> Generation:
     if 'execution_policy' in manifest:
         from .gpe_policy import validate_execution_identity
         validate_execution_identity(manifest['execution_policy'])
@@ -519,8 +522,16 @@ def _generation(output: Path, manifest: dict) -> Generation:
         table = decode_manifest((output / runtime).read_bytes())
         if table['binding'] != binding or table['candidates']:
             raise ValueError('GPE generation requires its bound neutral runtime manifest')
+    if slots is None and plan.observation_count:
+        analysis, observed = observations.load_observation_plan(
+            output / 'observation-plan.json', original_sha256=manifest['run']['identity']['original_sha256'],
+            patch_location=manifest['site']['address'])
+        slots = analysis['slots']
+        if (observed != manifest['observation'] or len(slots) != plan.observation_count or
+                sum(1 << s['id'] for s in slots if s['signed']) != plan.signed_observations):
+            raise ValueError('observation recipes disagree with frozen GPE plan')
     return Generation(manifest['generation_id'], output / manifest['artifact'], plan,
-                      manifest['destination'], binding, manifest)
+                      manifest['destination'], binding, manifest, tuple(slots or ()))
 
 
 def load_generation(output: Path, run: Path) -> Generation:

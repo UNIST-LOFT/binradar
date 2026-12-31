@@ -114,7 +114,11 @@ trials as executions or absent evidence as repair.
 ## Search, epochs and ranking
 
 No-LLM search constructs typed atoms from declared operands, observations,
-bounded stack sources, registers and provider facts. Ordered Boolean composition
+registers and provider facts. In coordinator-built generations, stack fields are
+[ordinary observation slots](observations.md#stack-values-in-gpe). A narrow
+unsigned slot can be sign-extended at its recorded width, for example
+`sext(obs[0], 16)` for two bytes. Only an explicitly built raw window enables
+additional `stack()` sources. Ordered Boolean composition
 uses truth/trap masks, not eager Boolean algebra. Quantifiers evaluate the whole
 body on one projected slot, in native order including empty slots. Trap-prone
 parts can form a safe guarded expression; a witnessed trap in the complete
@@ -202,10 +206,10 @@ Only these GPE tools are exposed:
 
 | Tool | Authority |
 |---|---|
-| `get_gpe_context` | Frozen plan, grammar, counts, incumbent and bounded same-epoch host feedback |
+| `get_gpe_context` | Frozen plan including selected stack offsets, widths and signs, grammar, counts, incumbent and bounded same-epoch host feedback |
 | `get_gpe_analysis` | Bounded frozen procedure views; absent/failed static analysis stays explicit |
 | `list_gpe_cases` | Up to 64 scoped cases per query-bound page |
-| `get_gpe_case` | Neutral evidence: three hits, or 256 stack bytes / 16 exact projection slots per detail page |
+| `get_gpe_case` | Neutral evidence: three hits, or 16 exact projection slots per detail page; 256-byte stack pages only for a nonempty raw window |
 | `evaluate_gpe` | Offline canonical evaluation; no target execution or resident access |
 | `get_gpe_result` | Issued result feedback, without rerunning evaluation |
 

@@ -481,7 +481,16 @@ class Campaign:
                 policy = resolve_execution_policy(policy_source, options=self.policy_options)
             if self.reuse_attempt:
                 from binradar.gpe_policy import execution_identity
-                if execution_identity(policy) != execution_identity(previous['execution_policy']):
+                reference = previous.get('preparation')
+                if reference is None:
+                    raise ValueError('named source attempt has no shared preparation')
+                preparation = _referenced(reference, source.parent)
+                prepared = json.loads(preparation.read_bytes())
+                if prepared.get('format') != 'gpe-shared-preparation-v2':
+                    raise ValueError('--reuse-attempt requires gpe-shared-preparation-v2; create a fresh preparation')
+                requested_identity = execution_identity(policy)
+                if (requested_identity != execution_identity(previous['execution_policy']) or
+                        requested_identity != execution_identity(prepared['execution_policy'])):
                     raise ValueError('shared preparation execution semantics differ; create a fresh preparation instead of --reuse-attempt')
             data = _new_attempt(receipt_path, attempt_id=self.output.run_id,
                                 mode="paired" if self.paired else "independent", requested_arms=requested_arms,
@@ -497,6 +506,9 @@ class Campaign:
         self.attempts[subject], self.clocks[subject] = receipt_path, clock
         if not self.resume_attempt:
             data["dispatch"] = self.dispatch[subject]
+            if self.reuse_attempt:
+                self.preparations[subject] = preparation
+                data['preparation'] = {**reference, 'path': os.path.relpath(preparation, receipt_path.parent)}
             if self.held_out_inputs and clock.requested['verification_enabled']:
                 # Resolve once per attempt. A changed or missing control is a
                 # verification gap, not a reason to suppress synthesis.
@@ -524,20 +536,7 @@ class Campaign:
             _atomic(policy_path, data["execution_policy"])
         if self.resume_attempt and data.get("status") == "completed":
             self.completed_resumes.add(subject)
-        if self.reuse_attempt:
-            reference = previous.get("preparation")
-            if reference is None:
-                raise ValueError("named source attempt has no shared preparation")
-            preparation = _referenced(reference, source.parent)
-            prepared = json.loads(preparation.read_bytes())
-            if prepared.get('format') == 'gpe-shared-preparation-v1':
-                from binradar.gpe_policy import execution_identity
-                if execution_identity(prepared['execution_policy']) != execution_identity(data['execution_policy']):
-                    raise ValueError('shared preparation execution semantics differ; create a fresh preparation instead of --reuse-attempt')
-            self.preparations[subject] = preparation
-            data["preparation"] = _reference(preparation, receipt_path.parent)
-            _atomic(receipt_path, data)
-        elif self.resume_attempt and "preparation" in data:
+        if self.resume_attempt and "preparation" in data:
             self.preparations[subject] = _referenced(data["preparation"], receipt_path.parent)
         verification_root = ((Path(subject) / self.verification_base).resolve() / receipt_path.parent.name
                              if self.verification_base else receipt_path.parent / "verification")
