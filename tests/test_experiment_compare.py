@@ -267,3 +267,174 @@ def test_cli_missing_manifest_is_an_error_not_equal(tmp_path):
     assert result.returncode == 1
     assert 'manifest.json' in result.stderr
     assert not result.stdout
+
+
+def frozen_campaign(root, manifest, *, cutoff=900, omit=(), no_llm=False):
+    summary = {'source_binding': 'a' * 64, 'time_basis': 'minimizer-result-ms-v1',
+               'cutoff_ms': cutoff, 'input_digest': 'b' * 64, 'view_id': 'c' * 64,
+               'offered_count': 3, 'excluded_count': 1, 'source': '/never/read/source'}
+    for key in omit:
+        summary.pop(key)
+    save(root, {**manifest, 'subjects': ['p/one'], 'workflow': 'gpe', 'cohort': 'fixture',
+                'input_mode': 'frozen', 'budget_scope': 'frozen-consumer',
+                'verify_frozen_tail': False, 'no_llm': no_llm,
+                'requested_arms': {'p/one': ['no-llm'] if no_llm else ['no-llm', 'llm']}})
+    cell = {'status': 'failed', 'error': 'fixture failed before publication',
+            'input_mode': 'frozen', 'frozen_inputs': summary, 'attempt_id': 'retry-A',
+            'budget_scope': 'frozen-consumer', 'execution_policy': {'case_timeout': 10}}
+    (root / 'state.json').write_text(json.dumps({'subjects': {'p/one': {'gpe-no-llm': cell}}}))
+    return str(root)
+
+
+@pytest.mark.parametrize('cutoff,omit,expected', [
+    (900, (), 'equal'), (901, (), 'different'), (None, (), 'different'),
+    (900, ('source_binding',), 'unknown'), (900, ('time_basis',), 'unknown'),
+    (900, ('cutoff_ms',), 'unknown'), (900, ('input_digest',), 'unknown'),
+])
+def test_frozen_inputs_are_independent_of_configured_parity_and_membership(
+        tmp_path, comparison, manifest, cutoff, omit, expected):
+    baseline = frozen_campaign(tmp_path / 'baseline', manifest)
+    candidate = frozen_campaign(tmp_path / 'candidate', manifest, cutoff=cutoff, omit=omit)
+    result = comparison.compare(baseline, candidate)
+    assert result['same_frozen_inputs'] == expected
+    assert result['configured_parity'] == 'equal'
+    subject, = result['frozen_subjects']
+    assert subject['same_frozen_inputs'] == expected
+    if cutoff != 900:
+        checks = {entry['field']: entry for entry in subject['checks']}
+        assert checks['input_digest']['status'] == 'equal'
+        assert checks['cutoff_ms']['status'] == 'different'
+    assert result['matched_evidence'] == 'not_assessed' and result['cutover'] == 'not_authorized'
+    for side in ('baseline', 'candidate'):
+        row, = result['saved_evidence'][side]['rows']
+        assert row['synthesis_status'] == 'failed' and row['collection_error']
+        assert row['candidate_role'] == 'none' and not row['matched'] and not row['verified']
+
+
+@pytest.mark.parametrize('no_llm', [False, True])
+def test_equal_frozen_inputs_do_not_match_different_arm_requests_or_policy(tmp_path, comparison, manifest, no_llm):
+    baseline = frozen_campaign(tmp_path / 'baseline', manifest)
+    candidate = frozen_campaign(tmp_path / 'candidate', manifest, no_llm=no_llm)
+    state_path = Path(candidate) / 'state.json'
+    state = json.loads(state_path.read_text())
+    state['subjects']['p/one']['gpe-no-llm']['execution_policy']['case_timeout'] = 20
+    state_path.write_text(json.dumps(state))
+    result = comparison.compare(baseline, candidate)
+    assert result['same_frozen_inputs'] == 'equal' and result['configured_parity'] == 'different'
+    checks = {entry['field']: entry for entry in result['frozen_subjects'][0]['policy_checks']}
+    assert checks['execution_policy']['status'] == 'different'
+    assert checks['budget_scope']['status'] == 'equal'
+
+
+def test_saved_subject_arm_inventory_changes_parity_without_changing_frozen_inputs(
+        tmp_path, comparison, manifest):
+    baseline = frozen_campaign(tmp_path / 'baseline', manifest)
+    candidate = frozen_campaign(tmp_path / 'candidate', manifest)
+    path = Path(candidate) / 'manifest.json'
+    declaration = json.loads(path.read_text())
+    # Identical global flags cannot conceal an actual verify-only/resumed arm request.
+    declaration['requested_arms'] = {'p/one': ['llm']}
+    path.write_text(json.dumps(declaration))
+    result = comparison.compare(baseline, candidate)
+    check = next(row for row in result['checks'] if row['field'] == 'requested_arms')
+    assert check['status'] == result['configured_parity'] == 'different'
+    assert check['baseline'] == {'fixture/p/one': ['llm', 'no-llm']}
+    assert check['candidate'] == {'fixture/p/one': ['llm']}
+    assert result['same_frozen_inputs'] == 'equal'
+    assert result['matched_evidence'] == 'not_assessed'
+
+
+@pytest.mark.parametrize('arms', [None, [], ['llm', 'llm'], [{'arm': 'llm'}]])
+def test_invalid_saved_arm_inventory_is_unknown_not_equal_or_an_error(
+        tmp_path, comparison, manifest, arms):
+    baseline = frozen_campaign(tmp_path / 'baseline', manifest)
+    candidate = frozen_campaign(tmp_path / 'candidate', manifest)
+    path = Path(candidate) / 'manifest.json'
+    declaration = json.loads(path.read_text())
+    declaration['requested_arms'] = {'p/one': arms}
+    path.write_text(json.dumps(declaration))
+    result = comparison.compare(baseline, candidate)
+    check = next(row for row in result['checks'] if row['field'] == 'requested_arms')
+    assert check['status'] == result['configured_parity'] == 'unknown'
+    assert result['same_frozen_inputs'] == 'equal'
+
+
+@pytest.mark.parametrize('timeout,expected', [(3600, 'different'), (None, 'unknown')])
+def test_collection_timeout_is_a_required_declared_budget(
+        tmp_path, comparison, manifest, timeout, expected):
+    roots = []
+    for side, limit in (('baseline', 7200), ('candidate', timeout)):
+        root = tmp_path / side
+        save(root, {**manifest, 'workflow': 'gpe', 'subjects': ['p/one'],
+                    'collect_only': True, 'collect_timeout': limit,
+                    'input_mode': 'collection', 'verify_frozen_tail': False})
+        (root / 'state.json').write_text(json.dumps({'subjects': {}}))
+        roots.append(str(root))
+    result = comparison.compare(*roots)
+    check = next(row for row in result['checks'] if row['field'] == 'collect_timeout')
+    assert check['status'] == result['configured_parity'] == expected
+    assert result['same_frozen_inputs'] == 'unknown'
+
+
+def test_frozen_comparison_keeps_missing_subject_and_ambiguous_retry(tmp_path, comparison, manifest):
+    baseline = frozen_campaign(tmp_path / 'baseline', manifest)
+    candidate = frozen_campaign(tmp_path / 'candidate', manifest)
+    state_path = Path(candidate) / 'state.json'
+    state = json.loads(state_path.read_text())
+    retry = deepcopy(state['subjects']['p/one']['gpe-no-llm'])
+    retry['attempt_id'] = 'retry-B'
+    retry['frozen_inputs']['cutoff_ms'] = 901
+    state['subjects']['p/one']['gpe-llm'] = retry
+    state_path.write_text(json.dumps(state))
+    path = Path(candidate) / 'manifest.json'
+    declaration = json.loads(path.read_text())
+    declaration['subjects'].append('p/missing')
+    path.write_text(json.dumps(declaration))
+    result = comparison.compare(baseline, candidate)
+    assert {row['subject'] for row in result['frozen_subjects']} == {'fixture/p/one', 'fixture/p/missing'}
+    assert all(row['same_frozen_inputs'] == 'unknown' for row in result['frozen_subjects'])
+    rows = result['saved_evidence']['candidate']['rows']
+    assert {row['attempt_id'] for row in rows if row.get('attempt_id')} == {'retry-A', 'retry-B'}
+    assert next(row for row in rows if row['subject'] == 'p/missing')['collection_error']
+
+
+def test_local_and_combined_subject_namespace_compare_the_same_frozen_supply(tmp_path, comparison, manifest):
+    baseline = frozen_campaign(tmp_path / 'baseline', manifest)
+    candidate = frozen_campaign(tmp_path / 'candidate', manifest)
+    path = Path(candidate) / 'manifest.json'
+    declaration = json.loads(path.read_text())
+    declaration.pop('cohort')
+    declaration.update(cohorts=['fixture'], subjects=['fixture/p/one'])
+    path.write_text(json.dumps(declaration))
+    path = Path(candidate) / 'state.json'
+    state = json.loads(path.read_text())
+    state['subjects']['fixture/p/one'] = state['subjects'].pop('p/one')
+    path.write_text(json.dumps(state))
+    result = comparison.compare(baseline, candidate)
+    subject, = result['frozen_subjects']
+    assert subject['subject'] == 'fixture/p/one'
+    assert subject['same_frozen_inputs'] == result['same_frozen_inputs'] == 'equal'
+    assert result['configured_parity'] == 'different'  # Saved campaign inventories still differ.
+    assert result['matched_evidence'] == 'not_assessed'
+
+
+def test_collection_comparison_is_source_status_without_candidate_or_final_parser(tmp_path, comparison, manifest, monkeypatch):
+    import binradar.gpe_collection as projection
+    monkeypatch.setattr(projection, 'project_saved', lambda *a, **kw: pytest.fail('candidate parser used'))
+    roots = []
+    for side, status in (('baseline', 'completed'), ('candidate', 'failed')):
+        root = tmp_path / side
+        save(root, {**manifest, 'subjects': ['p/one'], 'workflow': 'gpe',
+                    'collect_only': True, 'input_mode': 'collection', 'verify_frozen_tail': False})
+        (root / 'state.json').write_text(json.dumps({'subjects': {'p/one': {'br-gen-con': {
+            'status': 'ok' if status == 'completed' else 'failed',
+            'frozen_corpus': {'format': 'gpe-frozen-corpus-v1', 'status': status,
+                              'retained_counts': {'normal': 2}}}}}}))
+        roots.append(str(root))
+    result = comparison.compare(*roots)
+    assert result['same_frozen_inputs'] == 'unknown'
+    for side, status in (('baseline', 'completed'), ('candidate', 'failed')):
+        row, = result['saved_evidence'][side]['rows']
+        assert row['evidence_stage'] == 'collection' and row['collection_status'] == status
+        assert row['candidate_role'] == 'none' and not row['verified'] and not row['final_observed']
+        assert row['synthesis_status'] is None and row['frozen_corpus']['retained_counts']['normal'] == 2

@@ -235,6 +235,39 @@ def _sample_cases(cases: list[dict]) -> tuple[list[list[dict]], list[dict]]:
     return groups, selected
 
 
+def _frozen_snapshot(args, plan: dict, output: Path) -> dict:
+    """Use the admitted finite selection immediately, without following its parent."""
+    from .frozen_corpus import load_view
+    view = load_view(args.frozen_view, verify_inputs=False)
+    if args.concrete_run is not None and args.concrete_run.resolve() != view.run.resolve():
+        raise AnalysisError("concrete run differs from frozen view")
+    args.concrete_run = view.run
+    digest = _sha256(args.binary)
+    invocation, suffix = _concrete_identity(view.identity, digest, args.patch_location)
+    if args.test_cmd is not None and shlex.split(args.test_cmd) != invocation:
+        raise AnalysisError("command disagrees with concrete producer invocation")
+    corpus = _PlanningCorpus(view.identity)
+    corpus.admit(view.rows)
+    if corpus.target is None:
+        raise AnalysisError("representative PoC lacks a consistent concrete target crash")
+    groups, selected = _sample_cases(corpus.cases)
+    plan.update(frozen_view=view.reference(output), frozen_inputs=view.binding,
+                concrete_source={'kind': 'frozen-view', **view.binding},
+                concrete_snapshot={'identity': copy.deepcopy(view.identity),
+                                   'boundary': copy.deepcopy(view.boundary),
+                                   'frozen_view': view.binding,
+                                   'available_ids': [case['case_id'] for case in corpus.cases],
+                                   'sampled_ids': [case['case_id'] for case in selected],
+                                   'usable_ids': []})
+    args._frozen_view = view
+    selected_ids = {case['case_id'] for case in selected}
+    return {'cases': corpus.cases, 'groups': groups, 'selected': selected,
+            'rows': {f"corpus:{row['id']}": row for row in view.rows
+                     if f"corpus:{row['id']}" in selected_ids},
+            'invocation': invocation, 'suffix': suffix, 'digest': digest,
+            'identity': view.identity}
+
+
 def _wait_for_snapshot(args, plan: dict, started: float) -> tuple[ConcreteReader, dict] | None:
     """Pin exactly one committed prefix; waiting does not spend analyzer time."""
     reader = ConcreteReader(args.concrete_run.absolute())
@@ -919,7 +952,15 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
             raise AnalysisError("patch/fault reference must belong to original main executable text")
     if args.concrete_run:
         concrete_run = args.concrete_run.absolute()
-        if args.stream:
+        if getattr(args, "frozen_view", None):
+            snapshot = args._frozen_snapshot
+            args._frozen_view.validate(verify_inputs=False)
+            if digest != snapshot["digest"]:
+                raise AnalysisError("original artifact changed after frozen admission")
+            _concrete_identity(snapshot["identity"], digest, args.patch_location)
+            cases, invocation, input_suffix = snapshot["cases"], snapshot["invocation"], snapshot["suffix"]
+            source_identity = plan["concrete_source"]
+        elif args.stream:
             snapshot = args._stream_snapshot
             if digest != snapshot["digest"]:
                 raise AnalysisError("original artifact changed while waiting for planning snapshot")
@@ -941,12 +982,12 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
     plan["invocation"] = invocation
     # Stream membership was sealed at the trigger, before preparation began.
     # Alternate outcomes so a slow target tail cannot starve every normal case.
-    groups, selected = ((snapshot["groups"], snapshot["selected"]) if args.stream
+    groups, selected = ((snapshot["groups"], snapshot["selected"]) if args.stream or getattr(args, "frozen_view", None)
                         else _sample_cases(cases))
     inventory = plan["corpus_inventory"] = {
         "available_ids": [case["case_id"] for case in cases],
         "sampled_ids": [case["case_id"] for case in selected], "usable_ids": []}
-    if args.stream:
+    if args.stream or getattr(args, "frozen_view", None):
         plan["concrete_snapshot"].update(inventory)
     counts = plan["corpus_counts"] = {
         "available": len(cases), "selected": len(selected), "completed": 0,
@@ -973,7 +1014,15 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
         if source.stat().st_size > _MAX_INPUT_BYTES:
             raise AnalysisError("input byte budget exceeded")
         destination = inputs / f"{index:04d}.input"
-        copied = _copy_frozen(source, destination)
+        if getattr(args, "frozen_view", None):
+            view = args._frozen_view
+            row = args._frozen_snapshot['rows'][case['case_id']]
+            view.validate_row(row)
+            shutil.copyfile(source, destination)
+            copied = _sha256(destination)
+            view.validate_row(row)
+        else:
+            copied = _copy_frozen(source, destination)
         if case.get("sha256", copied) != copied:
             raise AnalysisError("corpus input changed during snapshot")
         case.update(path=destination, sha256=copied)
@@ -1264,7 +1313,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                 plan["diagnostics"].append({"code": "native_reference_unavailable", **probe})
                 if _sha256(original) != digest:
                     raise AnalysisError("original artifact changed during analysis")
-                if args.concrete_run and not args.stream and _concrete_source(concrete_run) != source_identity:
+                if args.concrete_run and not args.stream and not getattr(args, "frozen_view", None) and _concrete_source(concrete_run) != source_identity:
                     raise AnalysisError("concrete producer changed during observation planning")
                 return
             reference = probed[1]["pc"]
@@ -1663,7 +1712,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
     budget.phase = "identity"
     if _sha256(original) != digest:
         raise AnalysisError("original artifact changed during analysis")
-    if args.concrete_run and not args.stream and _concrete_source(concrete_run) != source_identity:
+    if args.concrete_run and not args.stream and not getattr(args, "frozen_view", None) and _concrete_source(concrete_run) != source_identity:
         raise AnalysisError("concrete producer changed during observation planning")
     budget.phase = "analysis"
     if not any(run["outcome"] == "target_crash" for run in runs):
@@ -1721,6 +1770,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fault-reference", type=_address,
                         help="main-image fault PC (defaults to committed representative fault with --stream)")
     parser.add_argument("--concrete-run", type=Path, help="br-gen-con original-only run (completed unless --stream)")
+    parser.add_argument("--frozen-view", type=Path, help="immutable selected SYSTEM input view (no live waiting)")
     parser.add_argument("--stream", action="store_true",
                         help="wait for one committed planning snapshot without waiting for producer completion")
     parser.add_argument("--wait-timeout", type=float,
@@ -1758,21 +1808,25 @@ def main(argv: list[str] | None = None) -> int:
     if args.timeout is None:
         args.timeout = 1800
     started = time.monotonic()
-    if not args.stream and args.fault_reference is None:
+    if not args.stream and not args.frozen_view and args.fault_reference is None:
         parser.error("--fault-reference is required without --stream")
+    if args.frozen_view and args.stream:
+        parser.error("--frozen-view cannot be combined with --stream")
     if args.stream and not args.concrete_run:
         parser.error("--stream requires --concrete-run")
-    if not args.stream and (args.subject_timeout is not None or args.wait_timeout is not None):
-        parser.error("--wait-timeout and --subject-timeout require --stream")
+    if not args.stream and args.wait_timeout is not None:
+        parser.error("--wait-timeout requires --stream")
+    if not args.stream and not args.frozen_view and args.subject_timeout is not None:
+        parser.error("--subject-timeout requires --stream or --frozen-view")
     if args.wait_timeout is None:
         args.wait_timeout = 7200
     if (not math.isfinite(args.wait_timeout) or args.wait_timeout <= 0
             or args.subject_timeout is not None
             and (not math.isfinite(args.subject_timeout) or args.subject_timeout <= 0)):
         parser.error("invalid streaming wait/subject budget")
-    if args.concrete_run and (args.crash_input or args.normal_input):
+    if (args.concrete_run or args.frozen_view) and (args.crash_input or args.normal_input):
         parser.error("use a concrete run or explicit inputs, not both")
-    if not args.concrete_run and not args.crash_input:
+    if not args.concrete_run and not args.frozen_view and not args.crash_input:
         parser.error("at least one crash input is required")
     try:
         configured = (_load_observation_config(args.config)
@@ -1843,7 +1897,22 @@ def main(argv: list[str] | None = None) -> int:
     analysis_started = None
     try:
         ready = True
-        if args.stream:
+        if args.frozen_view:
+            args._frozen_snapshot = _frozen_snapshot(args, plan, output)
+            if args.fault_reference is None:
+                args.fault_reference = args._frozen_snapshot["selected"][0]["fault"]
+                plan["fault_reference"] = hex(args.fault_reference)
+                plan["concrete_snapshot"]["fault_reference"] = plan["fault_reference"]
+            if args.subject_timeout is not None:
+                remaining = args.subject_timeout - (time.monotonic() - started)
+                if remaining <= 0:
+                    raise PlanningTimeout("subject budget exhausted during frozen admission")
+                seconds = min(args.timeout, remaining if explicit_timeout else remaining / 4)
+                budget = _Budget(seconds)
+                plan["collection"].update(timeout_seconds=seconds,
+                                          analysis_reserve_seconds=budget.analysis_reserve,
+                                          budget_seconds=seconds - budget.analysis_reserve)
+        elif args.stream:
             pinned = _wait_for_snapshot(args, plan, started)
             ready = pinned is not None
             if ready:
@@ -1881,11 +1950,14 @@ def main(argv: list[str] | None = None) -> int:
         plan.update(analysis_status="execution_error", unobservable_reason=None,
                     alloc_hooks=[], slots=[], cooccurrence_groups=[])
         plan["diagnostics"].append({"reason": type(error).__name__, "detail": str(error)})
-    if reader is not None:
+    if reader is not None or getattr(args, "_frozen_view", None) is not None:
         try:
             # Appends are allowed; identity replacement/invalidation is not.
             # Validate continuity without ingesting or hashing any later input.
-            reader.stream_metadata()
+            if args.frozen_view:
+                args._frozen_view.validate(verify_inputs=False)
+            else:
+                reader.stream_metadata()
         except (OSError, ValueError, TypeError, KeyError) as error:
             failed = True
             plan["collection"]["status"] = "failed"
@@ -1918,13 +1990,15 @@ def main(argv: list[str] | None = None) -> int:
             and any(state["case_id"] in usable and state["outcome"] == "target_crash"
                     for state in plan["collection"]["cases"]))
         plan["concrete_snapshot"]["target_only"] = (
-            plan["planning_wait"]["status"] == "ready"
-            and plan["planning_wait"]["targets"] > 0
-            and bool(plan["concrete_snapshot"]["sampled_ids"])
-            and plan["planning_wait"]["normals"] == 0)
+            (bool(args._frozen_snapshot["groups"][0]) and not args._frozen_snapshot["groups"][1]
+             if args.frozen_view else
+             plan["planning_wait"]["status"] == "ready"
+             and plan["planning_wait"]["targets"] > 0
+             and plan["planning_wait"]["normals"] == 0)
+            and bool(plan["concrete_snapshot"]["sampled_ids"]))
     plan["collection"]["elapsed_seconds"] = (time.monotonic() - analysis_started
                                                 if analysis_started is not None else 0.0)
-    if args.stream:
+    if args.stream or args.frozen_view:
         plan["elapsed_seconds"] = time.monotonic() - started
     if "analysis_started_seconds" in plan["collection"]:
         plan["collection"]["analysis_elapsed_seconds"] = (plan["collection"]["elapsed_seconds"]

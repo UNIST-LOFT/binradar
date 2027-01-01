@@ -361,6 +361,11 @@ def _environment(generation: Generation, source: Path, concrete_run: Path,
     manifest = generation.manifest
     if generation.binding is None or manifest is None:
         raise ValueError('resident replay requires a BRGC generation; rebuild native-only generations')
+    from .gpe_generation import generation_frozen_view
+    view = generation_frozen_view(generation.artifact.parent, manifest)
+    if view is not None and (source.resolve(strict=True) != view.source
+                             or concrete_run.resolve(strict=True) != view.run):
+        raise ValueError('resident source or physical concrete run differs from frozen_view')
     qasan_environment = _qasan_environment(generation)
     if generation.plan.denied_mask:
         from .gpe_mapping import admit_mapping_peer

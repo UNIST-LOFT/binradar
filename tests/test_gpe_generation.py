@@ -611,6 +611,185 @@ def observation(original, location, **extra):
                        'root': {'kind': 'reg', 'reg': 'rax'}}], **extra}
 
 
+@pytest.fixture
+def frozen_inputs(tmp_path, original):
+    from binradar.binradar_verifier import BinRadarProbeResult, CONCRETE_ORACLE
+    from binradar.frozen_corpus import create_view
+
+    source, old_run, writer = prepared(tmp_path, original)
+    (old_run / 'minimized').mkdir()
+    location = original[1]['scalar_site']
+    for index, (payload, timestamp) in enumerate(((POC, 125), (b'selected normal', 900),
+                                                 (b'distinct excluded normal', 1201))):
+        normal = index != 0
+        (old_run / 'minimized' / str(index)).write_bytes(payload)
+        observation = BinRadarProbeResult(location, location, [], 'ok' if normal else 'crash',
+            1, 1, 0 if normal else location + 1, [], concrete_oracle=CONCRETE_ORACLE,
+            concrete_fault_valid=not normal,
+            concrete_fault_source='unavailable' if normal else 'native')
+        raw = (f'[testcase] [original-result] [id {index}] [file {index}] '
+               f'[input-sha256 {digest(payload)}] {observation.serialize()} [time {timestamp}]\n').encode()
+        with (old_run / 'minimizer.sbsv').open('ab') as stream:
+            stream.write(raw)
+        writer.append(raw)
+        writer.commit(digest(payload))
+    terminal = b'[minimizer] [done]\n'
+    with (old_run / 'minimizer.sbsv').open('ab') as stream:
+        stream.write(terminal)
+    writer.append(terminal)
+    writer.close('done')
+    run = source / 'out/br-gen-con'
+    run.parent.mkdir()
+    old_run.rename(run)
+    view = create_view(source, tmp_path / 'consumer/frozen-view.json', cutoff_ms=900)
+    later = create_view(source, tmp_path / 'later/frozen-view.json', cutoff_ms=1201)
+    same_rows = create_view(source, tmp_path / 'same-rows/frozen-view.json', cutoff_ms=1000)
+    return source, run, view, later, same_rows
+
+
+def _frozen_analysis(view, directory):
+    available = [f"corpus:{row['id']}" for row in view.rows]
+    inventory = {'available_ids': available, 'sampled_ids': available, 'usable_ids': available}
+    return observation(view.identity['original_sha256'], int(view.identity['patch_location'], 16),
+        slots=[], concrete_source={'kind': 'frozen-view', **view.binding},
+        frozen_view=view.reference(directory), frozen_inputs=view.binding,
+        concrete_snapshot={'identity': view.identity, 'boundary': view.boundary,
+                           'frozen_view': view.binding, **inventory}, corpus_inventory=inventory)
+
+
+@pytest.mark.parametrize('fallback', [False, True])
+def test_frozen_plan_rejects_later_foreign_or_unbound_selection(frozen_inputs, tmp_path, fallback):
+    source, run, view, later, same_rows = frozen_inputs
+    producer, boundary = gpe._run_binding(run)
+    work = tmp_path / 'work'
+    work.mkdir()
+    path = tmp_path / 'plan.json'
+    plan = _frozen_analysis(view, path.parent)
+    if fallback:
+        plan.update(analysis_status='missing_target_crash', k0_fallback=True)
+    path.write_text(json.dumps(plan))
+    admitted, binding = gpe._observations(work, path, producer, boundary,
+        int(view.identity['patch_location'], 16), frozen_view=view)
+    assert admitted['frozen_inputs'] == view.binding and binding['count'] == 0
+    for different in (later, same_rows):
+        with pytest.raises(ValueError, match='different frozen view'):
+            gpe._observations(work, path, producer, boundary,
+                int(view.identity['patch_location'], 16), frozen_view=different)
+    for different in (later, same_rows):
+        path.write_text(json.dumps(_frozen_analysis(different, path.parent)))
+        with pytest.raises(ValueError, match='different frozen view'):
+            gpe._observations(work, path, producer, boundary,
+                int(view.identity['patch_location'], 16), frozen_view=view)
+    path.write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match='requires its frozen view'):
+        gpe._observations(work, path, producer, boundary, int(view.identity['patch_location'], 16))
+    plan['concrete_snapshot']['identity'] = {**view.identity, 'binary': 'foreign'}
+    path.write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match='different frozen view'):
+        gpe._observations(work, path, producer, boundary,
+            int(view.identity['patch_location'], 16), frozen_view=view)
+
+
+def test_frozen_plan_membership_is_metadata_only_and_cached(frozen_inputs, tmp_path, monkeypatch):
+    from binradar import frozen_corpus
+    _, _, view, _, _ = frozen_inputs
+    analysis = _frozen_analysis(view, tmp_path)
+    analysis['slots'] = observation(view.identity['original_sha256'],
+                                    int(view.identity['patch_location'], 16))['slots']
+    frozen_corpus._CACHE.clear()
+    gpe._FROZEN_PLAN_CHECKS.clear()
+    original_open = Path.open
+    def no_inventory(path, *args, **kwargs):
+        assert path != view.inventory_path, 'plan admission decoded the whole inventory'
+        return original_open(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'open', no_inventory)
+    first = gpe.validate_frozen_plan(analysis, view.path, base=tmp_path)
+    assert first._rows is None
+    assert gpe.validate_frozen_plan(analysis, view.path, base=tmp_path) is first
+    assert len(gpe._FROZEN_PLAN_CHECKS) == 1
+    analysis['corpus_inventory']['usable_ids'] = ['corpus:outside-cut']
+    with pytest.raises(ValueError, match='different frozen inventory'):
+        gpe.validate_frozen_plan(analysis, view.path, base=tmp_path)
+
+
+@pytest.mark.parametrize('defect', ['missing-reference', 'checksum', 'binding', 'mode'])
+def test_frozen_generation_reference_never_falls_back_to_physical_run(frozen_inputs, tmp_path, defect):
+    source, run, view, later, same_rows = frozen_inputs
+    manifest = {'run': view.run_binding, 'input_mode': 'frozen',
+                'frozen_view': view.reference(tmp_path), 'frozen_inputs': view.binding}
+    if defect == 'missing-reference':
+        del manifest['frozen_view']
+    elif defect == 'checksum':
+        manifest['frozen_view']['sha256'] = 'f' * 64
+    elif defect == 'binding':
+        manifest['frozen_inputs'] = later.binding
+    else:
+        del manifest['input_mode']
+    with pytest.raises(ValueError, match='frozen'):
+        gpe.generation_frozen_view(tmp_path, manifest)
+
+
+@pytest.mark.parametrize('fallback', [False, True])
+def test_frozen_generation_reload_preserves_cut_and_never_opens_suffix(
+        frozen_inputs, tmp_path, monkeypatch, fallback):
+    source, run, view, later, same_rows = frozen_inputs
+    path = tmp_path / 'plan.json'
+    analysis = _frozen_analysis(view, path.parent)
+    if fallback:
+        analysis.update(analysis_status='missing_target_crash', k0_fallback=True)
+    path.write_text(json.dumps(analysis))
+    suffix = run / 'minimized/2'
+    opened, stated = Path.open, Path.stat
+
+    def selected_open(path, *args, **kwargs):
+        assert path != suffix, 'generation opened excluded payload'
+        return opened(path, *args, **kwargs)
+
+    def selected_stat(path, *args, **kwargs):
+        assert path != suffix, 'generation inspected excluded payload'
+        return stated(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', selected_open)
+    monkeypatch.setattr(Path, 'stat', selected_stat)
+
+    def controlled_build(work, original, location, destination, site, plan, inputs,
+                         layout, observation, producer, **kwargs):
+        providers = {'allocator': None, 'quarantine_bytes': 0}
+        binding = gpe._capture_binding(plan, location, destination, observation, providers, 'e' * 64)
+        artifact, runtime = work / 'fixture.brgpatched', work / 'gpe-runtime.brgm'
+        artifact.write_bytes(b'inert generation artifact; never executed')
+        runtime.write_bytes(gpe.encode_manifest(binding))
+        files = (artifact, runtime, work / 'observation-plan.json')
+        return {'schema_version': 1, 'gpe_version': 1, 'brgc_version': 1, 'selector_version': 1,
+                'artifact': artifact.name, 'runtime_manifest': runtime.name,
+                'files': {item.name: digest(item.read_bytes()) for item in files},
+                'run': producer, 'plan': gpe._plan_fields(plan),
+                'site': {'address': location}, 'destination': destination,
+                'observation': observation, 'providers': providers,
+                'execution_sha256': 'e' * 64, 'brgc_binding': gpe.encode_binding(binding).hex(),
+                'verified': False}
+
+    monkeypatch.setattr(gpe, '_build', controlled_build)
+    output = tmp_path / 'generation'
+    generation = gpe.build_generation(source, run, output, observation_plan=path,
+        inputs=gpe.Inputs(registers_only=True), frozen_view=view)
+    assert generation.manifest['run'] == view.run_binding == gpe._run_binding(run)[0]
+    assert generation.manifest['frozen_inputs'] == view.binding
+    assert gpe.load_generation(output, run).manifest == generation.manifest
+    assert gpe.load_generation(output, run, frozen_view=view).manifest == generation.manifest
+    for different in (later, same_rows):
+        with pytest.raises(ValueError, match='different frozen view'):
+            gpe.load_generation(output, run, frozen_view=different)
+    manifest = json.loads((output / 'generation.json').read_bytes())
+    manifest['frozen_view'] = later.reference(output)
+    manifest['frozen_inputs'] = later.binding
+    manifest['generation_id'] = gpe._digest({key: value for key, value in manifest.items()
+                                             if key != 'generation_id'})
+    (output / 'generation.json').write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match='different frozen view'):
+        gpe.load_generation(output, run)
+
+
 def test_frozen_observations_accept_committed_source_without_certification(original, tmp_path):
     source, run, writer = prepared(tmp_path, original)
     work = tmp_path / 'work'

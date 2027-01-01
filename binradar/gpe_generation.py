@@ -208,13 +208,105 @@ def _source(source: Path, identity: dict) -> tuple[Path, int]:
     return original, location
 
 
-def _observations(work: Path, path: Path | None, run: dict, boundary: dict, location: int):
+def _admitted_view(value, *, verify_inputs=False):
+    from .frozen_corpus import FrozenView, load_view
+    return load_view(value.path if isinstance(value, FrozenView) else Path(value),
+                     verify_inputs=verify_inputs)
+
+
+def _referenced_view(reference: dict, base: Path, *, verify_inputs=False):
+    if (not isinstance(reference, dict) or not isinstance(reference.get('path'), str)
+            or not reference['path']):
+        raise ValueError('missing frozen view reference')
+    path = base / reference['path']
+    if cached_sha256(path) != reference.get('sha256'):
+        raise ValueError('frozen view reference checksum mismatch')
+    view = _admitted_view(path, verify_inputs=verify_inputs)
+    if (reference.get('view_id') != view.binding['view_id']
+            or reference.get('input_digest') != view.binding['input_digest']):
+        raise ValueError('frozen view reference binding mismatch')
+    return view
+
+
+def generation_frozen_view(output: Path, manifest: dict, *, frozen_view=None, verify_inputs=False):
+    """Resolve the selected supply; never infer it from the physical run."""
+    reference = manifest.get('frozen_view')
+    if reference is None:
+        if (frozen_view is not None or manifest.get('input_mode') == 'frozen'
+                or 'frozen_inputs' in manifest):
+            raise ValueError('missing generation frozen view reference')
+        return None
+    view = _referenced_view(reference, output)
+    if (manifest.get('input_mode') != 'frozen'
+            or manifest.get('frozen_inputs') != view.binding
+            or manifest.get('run') != view.run_binding):
+        raise ValueError('generation has a different frozen view binding')
+    if frozen_view is not None:
+        requested = _admitted_view(frozen_view, verify_inputs=False)
+        if requested.binding != view.binding or requested.run_binding != view.run_binding:
+            raise ValueError('generation has a different frozen view')
+    if verify_inputs:
+        view = _admitted_view(view, verify_inputs=True)
+    return view
+
+
+_FROZEN_PLAN_CHECKS: dict[tuple[str, str], None] = {}
+
+
+def validate_frozen_plan(plan: dict, frozen_view, *, base: Path):
+    """Bind plan membership from the small receipt, including diagnostic K=0."""
+    view = _admitted_view(frozen_view, verify_inputs=False)
+    referenced = _referenced_view(plan.get('frozen_view'), base)
+    if referenced.binding != view.binding or referenced.run_binding != view.run_binding:
+        raise ValueError('observation plan has a different frozen view')
+    key = view.binding['view_id'], _digest(plan)
+    if key in _FROZEN_PLAN_CHECKS:
+        return view
+    snapshot = plan.get('concrete_snapshot')
+    inventory = plan.get('corpus_inventory')
+    if (referenced.binding != view.binding or referenced.run_binding != view.run_binding
+            or plan.get('frozen_inputs') != view.binding
+            or not isinstance(snapshot, dict)
+            or snapshot.get('identity') != view.identity
+            or snapshot.get('boundary') != view.boundary
+            or snapshot.get('frozen_view') != view.binding
+            or plan.get('concrete_source') != {'kind': 'frozen-view', **view.binding}
+            or not isinstance(inventory, dict)):
+        raise ValueError('observation plan has a different frozen view')
+    available = inventory.get('available_ids')
+    membership = view.planning_membership
+    sampled, usable = inventory.get('sampled_ids'), inventory.get('usable_ids')
+    if (not isinstance(available, list) or len(available) != membership['count']
+            or _digest(available) != membership['sha256']
+            or not isinstance(sampled, list) or not isinstance(usable, list)
+            or any(not isinstance(case, str) for case in (*sampled, *usable))
+            or len(set(sampled)) != len(sampled) or len(set(usable)) != len(usable)
+            or not set(sampled) <= set(available) or not set(usable) <= set(sampled)
+            or any(snapshot.get(key) != inventory.get(key)
+                   for key in ('available_ids', 'sampled_ids', 'usable_ids'))):
+        raise ValueError('observation plan has a different frozen inventory')
+    if len(_FROZEN_PLAN_CHECKS) >= 128:
+        _FROZEN_PLAN_CHECKS.pop(next(iter(_FROZEN_PLAN_CHECKS)))
+    _FROZEN_PLAN_CHECKS[key] = None
+    return view
+
+
+def _observations(work: Path, path: Path | None, run: dict, boundary: dict, location: int,
+                  *, frozen_view=None):
     if path is None:
         return None, observations.zero_observation_binding()
     plan, binding = observations.load_observation_plan(
         path, original_sha256=run['identity']['original_sha256'], patch_location=location)
     source = plan.get('concrete_source')
-    if source is not None or 'concrete_snapshot' in plan:
+    if frozen_view is not None:
+        view = validate_frozen_plan(plan, frozen_view, base=path.parent)
+        if view.run_binding != run:
+            raise ValueError('observation plan has a different frozen producer')
+        plan = {**plan, 'frozen_view': view.reference(work)}
+        binding = observations._plan_binding(plan, len(plan['slots']))
+    elif 'frozen_view' in plan or 'frozen_inputs' in plan:
+        raise ValueError('frozen observation plan requires its frozen view')
+    elif source is not None or 'concrete_snapshot' in plan:
         snapshot = plan.get('concrete_snapshot')
         pinned = snapshot.get('boundary') if isinstance(snapshot, dict) else None
         if isinstance(pinned, dict):
@@ -513,17 +605,22 @@ def _output_lock(output: Path):
 
 def build_generation(source: Path, run: Path, output: Path, *, observation_plan: Path | None = None,
                      inputs: Inputs = Inputs(), destination: int | None = None,
-                     overwrite: bool = False) -> Generation:
+                     overwrite: bool = False, frozen_view=None) -> Generation:
     """Build privately, then publish one immutable plan/action/artifact binding."""
     source, run = source.resolve(strict=True), run.resolve(strict=True)
     output = output.resolve()
+    view = _admitted_view(frozen_view) if frozen_view is not None else None
+    if view is not None and (view.source.resolve() != source or view.run.resolve() != run):
+        raise ValueError('generation source differs from frozen view')
     if (any(output.is_relative_to(p) or p.is_relative_to(output) for p in (source, run))
-            or (observation_plan and observation_plan.resolve().is_relative_to(output))):
+            or (observation_plan and observation_plan.resolve().is_relative_to(output))
+            or (view is not None and view.path.resolve().is_relative_to(output))):
         raise ValueError('generation output overlaps an input tree')
     with _output_lock(output):
         if output.exists() and (not overwrite or not output.is_dir()):
             raise ValueError(f'output already exists: {output}; use --overwrite for a directory')
-        producer, boundary = _run_binding(run)
+        producer, boundary = ((view.run_binding, view.boundary) if view is not None
+                              else _run_binding(run))
         # Retain the source path only while admitting an optional completed plan.
         boundary = {**boundary, 'path': str(run)}
         original, location = _source(source, producer['identity'])
@@ -542,7 +639,8 @@ def build_generation(source: Path, run: Path, output: Path, *, observation_plan:
                  or (producer.get('execution') or {}).get('oracle') == CONCRETE_ORACLE)
         with tempfile.TemporaryDirectory(dir=output.parent, prefix=f'.{output.name}.') as tmp:
             work = Path(tmp)
-            analysis, binding = _observations(work, observation_plan, producer, boundary, location)
+            analysis, binding = _observations(work, observation_plan, producer, boundary, location,
+                                               **({'frozen_view': view} if view is not None else {}))
             slots = analysis['slots'] if analysis else []
             plan = inputs.resolve(site, slots)
             layout = observations.observation_layout(original, slots, gpe=True)
@@ -551,10 +649,14 @@ def build_generation(source: Path, run: Path, output: Path, *, observation_plan:
             observations.emit_observation_plan(work, original, location, analysis, binding, layout=layout)
             manifest = _build(work, original, location, destination, site, plan, inputs,
                               layout, binding, producer, require_qemu_compatible=qasan)
-            if (_run_binding(run)[0] != producer
+            if ((view is None and _run_binding(run)[0] != producer)
                     or _source(source, producer['identity']) != (original, location)
                     or _destinations(source / 'destinations') != admitted):
                 raise ValueError('generation inputs changed during setup')
+            if view is not None:
+                view.validate(verify_inputs=False)
+                manifest.update(input_mode='frozen', frozen_view=view.reference(output),
+                                frozen_inputs=view.binding)
             manifest['requested_inputs'] = asdict(inputs)
             if weakness in ('CWE-617', 'CWE-369', 'CWE-416', 'CWE-805', 'CWE-823'):
                 manifest['weakness'] = weakness
@@ -645,24 +747,32 @@ def _generation(output: Path, manifest: dict, *, slots: list[dict] | None = None
                       manifest['destination'], binding, manifest, tuple(slots or ()))
 
 
-def load_generation(output: Path, run: Path) -> Generation:
+def load_generation(output: Path, run: Path, *, frozen_view=None) -> Generation:
     """Admit a saved generation once. New commits never change its identity."""
     output = output.resolve(strict=True)
     manifest = json.loads((output / _MANIFEST).read_bytes())
     generation_id = manifest.pop('generation_id', None)
+    view = generation_frozen_view(output, manifest, frozen_view=frozen_view, verify_inputs=False)
     if (generation_id != _digest(manifest) or manifest.get('schema_version') != 1
             or manifest.get('gpe_version') != 1 or manifest.get('verified') is not False
-            or manifest.get('run') != _run_binding(run)[0]):
+            or manifest.get('run') != (view.run_binding if view is not None else _run_binding(run)[0])):
         raise ValueError('stale or incompatible GPE generation')
+    if view is not None and view.run.resolve() != run.resolve():
+        raise ValueError('generation has a different frozen concrete run')
     for name, expected in manifest['files'].items():
         if cached_sha256(output / name) != expected:
             raise ValueError(f'GPE artifact changed: {name}')
+    if view is not None and 'observation-plan.json' in manifest['files']:
+        validate_frozen_plan(observations._read_json(output / 'observation-plan.json'), view, base=output)
+    elif view is not None:
+        view.validate(verify_inputs=False)
     manifest['generation_id'] = generation_id
     return _generation(output, manifest)
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--concrete-run', type=Path)
+    parser.add_argument('--frozen-view', type=Path, help='immutable selected SYSTEM input view')
     parser.add_argument('--output', type=Path)
     parser.add_argument('--overwrite', action='store_true', default=None)
     parser.add_argument('--observation-plan', type=Path, help='frozen plan (default: no obs slots)')
@@ -697,6 +807,6 @@ def prepare(args: argparse.Namespace) -> None:
     destination = _parse_hex(args.destination, allow_zero=True)[0] if args.destination is not None else None
     result = build_generation(args.workdir, args.concrete_run, args.output, inputs=inputs,
                               observation_plan=args.observation_plan, destination=destination,
-                              overwrite=bool(args.overwrite))
+                              overwrite=bool(args.overwrite), frozen_view=getattr(args, 'frozen_view', None))
     print(json.dumps({'artifact': str(result.artifact), 'generation_id': result.generation_id,
                       'verified': False}))

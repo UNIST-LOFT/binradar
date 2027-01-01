@@ -164,6 +164,13 @@ def _new_attempt(path: Path, *, attempt_id: str, mode: str, requested_arms: tupl
         if reuse_publications:
             if previous["mode"] != mode:
                 raise ValueError("source attempt mode does not match requested mode")
+            if previous.get('input_mode') == 'frozen' or previous.get('frozen_view'):
+                view_path, _ = _frozen_receipt(previous, source.parent)
+                reference = previous['frozen_view']
+                data['frozen_view'] = {**reference, 'path': os.path.relpath(view_path, path.parent)}
+                data['input_mode'] = 'frozen'
+                data['frozen_inputs'] = copy.deepcopy(previous['frozen_inputs'])
+                data['verify_frozen_tail'] = previous.get('verify_frozen_tail', False)
             if previous.get('preparation_cleanup'):
                 data['preparation_cleanup'] = copy.deepcopy(previous['preparation_cleanup'])
             if previous.get("preparation"):
@@ -225,6 +232,12 @@ def _record_result(receipt_path: Path, paths: dict[str, Path], *, paired_path: P
                 and record.get("reconciled") is True and record.get("verified") is False
                 and isinstance(record.get("candidate"), dict)):
             pub = record["candidate"]
+            if data.get('input_mode') == 'frozen':
+                published = pub.get('frozen_view')
+                if not isinstance(published, dict) or any(
+                        published.get(key) != data['frozen_view'][key]
+                        for key in ('view_id', 'input_digest', 'sha256')):
+                    raise ValueError('arm publication does not match its frozen input view')
             admission = record.get('plan_admission') or {}
             if admission.get('k0_fallback') is True:
                 arm['plan_admission'] = {'k0_fallback': True, 'scope': 'SYSTEM', 'reason': admission.get('reason')}
@@ -237,6 +250,22 @@ def _record_result(receipt_path: Path, paths: dict[str, Path], *, paired_path: P
                 "candidate_id": (pub.get("candidate") or {}).get("id")}
     _atomic(receipt_path, data)
     return data
+
+
+def _frozen_receipt(attempt: dict, base: Path) -> tuple[Path, dict]:
+    """Lightweight attempt reference check; the admission worker validates bytes."""
+    ref = attempt.get('frozen_view')
+    path = _referenced(ref, base)
+    view = json.loads(path.read_bytes())
+    summary = attempt.get('frozen_inputs')
+    if (not isinstance(view, dict) or view.get('format') != 'gpe-frozen-view-v1'
+            or not isinstance(view.get('source'), str) or not isinstance(summary, dict)
+            or not isinstance(view.get('selection'), dict)
+            or view['selection'].get('cutoff_ms') != summary.get('cutoff_ms')
+            or any(not view.get(key) or ref.get(key) != view[key] or summary.get(key) != view[key]
+                   for key in ('view_id', 'input_digest'))):
+        raise ValueError('named attempt frozen view binding mismatch')
+    return path, view
 
 
 def _policy_source(work: Path) -> Path:
@@ -284,7 +313,8 @@ def _setup(work: Path, policy_path: Path | None = None) -> None:
 @_verification_interrupts()
 def _verify(work: Path, receipt_path: Path, out: Path, *, mode: str | None = None,
             native: bool = False, disable_binradar: bool = False,
-            deadline_monotonic: float | None = None, held_out_inputs=()) -> dict:
+            deadline_monotonic: float | None = None, held_out_inputs=(),
+            verify_frozen_tail: bool = False) -> dict:
     verify_published = None
     work, receipt_path, out = work.resolve(), receipt_path.resolve(strict=True), out.resolve()
     receipt = _load_attempt(receipt_path)
@@ -297,6 +327,16 @@ def _verify(work: Path, receipt_path: Path, out: Path, *, mode: str | None = Non
         if prepared.get('format') not in ('gpe-shared-preparation-v1', 'gpe-shared-preparation-v2'):
             raise ValueError('unsupported shared preparation for verification')
         work = (manifest.parent / prepared['workdir']).resolve(strict=True)
+    view = None
+    if receipt.get('input_mode') == 'frozen' or receipt.get('frozen_view'):
+        # The scheduler also calls this path synchronously to record expired
+        # arms. Only a verifier with work remaining may open the inventory.
+        view_path, view = _frozen_receipt(receipt, receipt_path.parent)
+        work = (view_path.parent / view['source']).resolve()
+    verify_frozen_tail = verify_frozen_tail or receipt.get('verify_frozen_tail', False)
+    if verify_frozen_tail and (view is None or view['selection']['cutoff_ms'] is None
+            or not receipt['schedule']['requested']['verification_enabled']):
+        raise ValueError('frozen tail verification requires a timed view and enabled FINAL')
     if out.exists():
         raise ValueError(f"verification output must be fresh: {out}")
     if deadline_monotonic is None:
@@ -321,7 +361,7 @@ def _verify(work: Path, receipt_path: Path, out: Path, *, mode: str | None = Non
         for key in ("result", "publication"):
             if key in source_arm:
                 source_arm[key]["path"] = os.path.relpath(receipt_path.parent / source_arm[key]["path"], out)
-    for key in ("source", "preparation", "paired_result"):
+    for key in ("source", "preparation", "frozen_view", "paired_result"):
         if isinstance(snapshot.get(key), dict) and "path" in snapshot[key]:
             snapshot[key]["path"] = os.path.relpath(receipt_path.parent / snapshot[key]["path"], out)
     for control in snapshot.get('held_out', ()):
@@ -331,6 +371,9 @@ def _verify(work: Path, receipt_path: Path, out: Path, *, mode: str | None = Non
                "attempt_id": receipt["attempt_id"], "source_attempt_id": receipt.get("source_attempt_id", receipt["attempt_id"]),
                "verification_attempt_id": verification_id, "source": _reference(out / "source-attempt.json", out),
                "execution_policy": receipt["execution_policy"], "arms": arms}
+    if view is not None:
+        summary.update(input_mode='frozen', frozen_view=snapshot['frozen_view'],
+                       frozen_inputs=receipt['frozen_inputs'], verify_frozen_tail=verify_frozen_tail)
     if receipt.get('preparation_cleanup') or 'source_status' in receipt:
         summary['upstream_source'] = copy.deepcopy(receipt.get('preparation_cleanup', {}))
         if 'source_status' in receipt:
@@ -383,6 +426,13 @@ def _verify(work: Path, receipt_path: Path, out: Path, *, mode: str | None = Non
                              'allocation_deadline_monotonic': allocation_end}
             try:
                 path = _referenced(publication, receipt_path.parent)
+                if view is not None:
+                    result = json.loads(path.read_bytes())
+                    published = (result.get('candidate') or {}).get('frozen_view')
+                    if not isinstance(published, dict) or any(
+                            published.get(key) != receipt['frozen_view'][key]
+                            for key in ('view_id', 'input_digest', 'sha256')):
+                        raise ValueError('publication differs from named frozen view')
                 if not controls_checked and 'held_out' in receipt:
                     pinned = tuple(_referenced(ref, receipt_path.parent) for ref in receipt['held_out'])
                     if controls and controls != pinned:
@@ -399,7 +449,8 @@ def _verify(work: Path, receipt_path: Path, out: Path, *, mode: str | None = Non
                     overwrite=False, execution_policy=receipt["execution_policy"],
                     expected_publication_sha256=publication["sha256"],
                     timeout=arm_timeout, mutation_timeout=arm_timeout,
-                    deadline_monotonic=arm_deadline, held_out_inputs=controls)
+                    deadline_monotonic=arm_deadline, held_out_inputs=controls,
+                    verify_frozen_tail=verify_frozen_tail)
                 final = out / name / "gpe-final.json"
                 if final.is_file():
                     committed = json.loads(final.read_bytes())
@@ -408,7 +459,12 @@ def _verify(work: Path, receipt_path: Path, out: Path, *, mode: str | None = Non
                         raise ValueError('verifier response differs from committed independent FINAL evidence')
                     arm.update(status='completed', verdict=committed['verdict'],
                                verified=committed['verified'], coverage=committed['coverage'])
-                    arm["verification"] = {**_reference(final, out), "attempt_id": verification_id}
+                    final_reference = _reference(final, out)
+                    if 'frozen_tail' in committed:
+                        arm['frozen_tail'] = {key: value for key, value in committed['frozen_tail'].items()
+                                              if key in ('verdict', 'counts', 'coverage', 'elapsed_seconds')}
+                        arm['frozen_tail']['reference'] = {**final_reference, 'section': 'frozen_tail'}
+                    arm["verification"] = {**final_reference, "attempt_id": verification_id}
                     _atomic(final.parent / '.gpe-final.pinned', {
                         'receipt': os.path.relpath(receipt_path, final.parent),
                         'verification_attempt_id': verification_id,
@@ -432,10 +488,11 @@ def _verify(work: Path, receipt_path: Path, out: Path, *, mode: str | None = Non
 
 def _launch(work: Path, out: Path, project: Path, subcommand: str, arguments: list[str]) -> None:
     """Freeze subject settings before setup, then hand only typed policy to consumers."""
-    from binradar.gpe_policy import load_execution_policy, resolve_execution_policy
+    from binradar.gpe_policy import load_execution_policy, resolve_execution_policy, resolve_frozen_policy
     policy_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     policy_parser.add_argument("--execution-policy", type=Path)
     policy_parser.add_argument("--preparation", type=Path)
+    policy_parser.add_argument('--frozen-view', type=Path)
     policy_parser.add_argument('--overwrite', action='store_true')
     for name, kind in (("case-timeout", float), ("memory-mb", int), ("concrete-child-timeout", int),
                        ("planner-timeout", float), ("warm-timeout", float), ("capture-max-bytes", int),
@@ -448,6 +505,17 @@ def _launch(work: Path, out: Path, project: Path, subcommand: str, arguments: li
     supplied = vars(options)
     existing = supplied.pop("execution_policy")
     preparation = supplied.pop("preparation")
+    frozen_view = supplied.pop('frozen_view')
+    if frozen_view is not None:
+        if preparation is not None or subcommand != 'coordinate':
+            raise ValueError('--frozen-view requires independent coordinate without shared preparation')
+        frozen_view = frozen_view.resolve(strict=True)
+        view_data = json.loads(frozen_view.read_bytes())
+        if view_data.get('format') != 'gpe-frozen-view-v1' or not isinstance(view_data.get('source'), str):
+            raise ValueError('invalid frozen view receipt')
+        work = (frozen_view.parent / view_data['source']).resolve(strict=True)
+        if out.resolve().is_relative_to(work) or work.is_relative_to(out.resolve()):
+            raise ValueError('frozen consumer output overlaps immutable source')
     overwrite = supplied.pop('overwrite')
     if overwrite:
         remaining.append('--overwrite')
@@ -481,7 +549,8 @@ def _launch(work: Path, out: Path, project: Path, subcommand: str, arguments: li
                        for field, value in supplied.items() if value is not None):
                     raise ValueError('explicit execution policy contradicts named resume; use --overwrite or a fresh output')
             else:
-                policy = resolve_execution_policy(_policy_source(work.resolve(strict=True)), options=supplied)
+                policy = (resolve_frozen_policy(work, supplied) if frozen_view is not None else
+                          resolve_execution_policy(_policy_source(work.resolve(strict=True)), options=supplied))
                 if overwrite:
                     identity = hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
                     policy_path = out.resolve() / 'execution-policies' / (identity + '.json')
@@ -489,7 +558,9 @@ def _launch(work: Path, out: Path, project: Path, subcommand: str, arguments: li
                     _atomic(policy_path, policy)
     command = ["uv", "run", "--project", str(project.resolve(strict=True)), "taosc-llm-gpe", subcommand,
                "--output", str(out.resolve())]
-    if preparation is None:
+    if frozen_view is not None:
+        command += ['--frozen-view', str(frozen_view)]
+    elif preparation is None:
         for name in ("args", "poc", "weakness", "patch-location", "destinations", "patch-format", "trace/qasan.log"):
             path = work / name
             if not path.is_file() or path.is_symlink() or not path.stat().st_size:
@@ -507,6 +578,12 @@ def _launch(work: Path, out: Path, project: Path, subcommand: str, arguments: li
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    frozen = commands.add_parser('frozen-view', help='admit or restore one immutable view in a watchdog-owned foreground job')
+    frozen.add_argument('receipt', type=Path)
+    frozen.add_argument('--source', type=Path)
+    frozen.add_argument('--cutoff-ms', type=int)
+    frozen.add_argument('--subject')
+    frozen.add_argument('--resume', action='store_true')
     setup = commands.add_parser("setup")
     setup.add_argument("work", type=Path)
     setup.add_argument("--policy-output", type=Path)
@@ -528,16 +605,28 @@ def main() -> int:
     verify.add_argument("--deadline-monotonic", type=float,
                         default=os.environ.get("BINRADAR_EXPERIMENT_VERIFICATION_DEADLINE"))
     verify.add_argument("--held-out-input", action="append", type=Path, default=[])
+    verify.add_argument('--verify-frozen-tail', action='store_true')
     args = parser.parse_args()
     try:
-        if args.command == "setup":
+        if args.command == 'frozen-view':
+            from binradar.frozen_corpus import create_view, load_view
+            if args.source is not None:
+                view = create_view(args.source, args.receipt, cutoff_ms=args.cutoff_ms,
+                                   subject=args.subject, resume=args.resume)
+            else:
+                if args.cutoff_ms is not None:
+                    raise ValueError('restoring a saved view cannot change its cutoff')
+                view = load_view(args.receipt)
+            print(json.dumps({'reference': view.reference(args.receipt.parent), 'summary': view.summary}))
+        elif args.command == "setup":
             _setup(args.work, args.policy_output)
         elif args.command == "launch":
             _launch(args.work, args.out, args.project, args.subcommand, args.arguments)
         else:
             print(json.dumps(_verify(args.work, args.receipt, args.out, mode=args.mode,
                 native=args.native, disable_binradar=args.disable_binradar,
-                deadline_monotonic=args.deadline_monotonic, held_out_inputs=args.held_out_input), sort_keys=True))
+                deadline_monotonic=args.deadline_monotonic, held_out_inputs=args.held_out_input,
+                verify_frozen_tail=args.verify_frozen_tail), sort_keys=True))
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(str(exc), file=sys.stderr)
         return 1

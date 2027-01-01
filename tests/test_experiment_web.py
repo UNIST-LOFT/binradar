@@ -1080,6 +1080,53 @@ def test_gpe_htmx_exports_pin_full_rows_without_polling_case_payloads(tmp_path, 
         assert get.export(cases) == full
 
 
+def test_full_export_defers_details_and_preserves_downloaded_snapshot(tmp_path, monkeypatch):
+    projection = import_module('binradar.gpe_collection')
+    publication = saved_gpe_publication()
+    path = tmp_path / 'candidate.json'
+    raw = json.dumps(publication).encode()
+    path.write_bytes(raw)
+    row = projection.project_gpe(publication, details=False)
+    row.update(saved_file=str(path), saved_sha256=hashlib.sha256(raw).hexdigest())
+    exports = import_module('experiment_web')._Exports()
+    reads = []
+    original_read = Path.read_bytes
+    def read(source):
+        reads.append(source)
+        return original_read(source)
+    monkeypatch.setattr(Path, 'read_bytes', read)
+    link = exports.pin([(row, {'subject': 'fixture'})])
+    token, = parse_qs(urlsplit(link).query)['snapshot']
+    assert not reads and row['gpe_case_rows'] is None
+    first = json.loads(exports.render(token, as_json=True))
+    assert first[0]['gpe_case_rows'][0]['outcome'] == 'normal'
+    assert first[0]['saved_metadata']['report']['rows'] == publication['report']['rows']
+    assert reads == [path]
+    path.unlink()
+    assert json.loads(exports.render(token, as_json=True)) == first
+    assert reads == [path]
+    assert row['gpe_case_rows'] is None
+
+
+@pytest.mark.parametrize('missing', [False, True])
+def test_full_export_refuses_changed_metadata_before_first_download(tmp_path, missing):
+    projection = import_module('binradar.gpe_collection')
+    publication = saved_gpe_publication()
+    path = tmp_path / 'candidate.json'
+    raw = json.dumps(publication).encode()
+    path.write_bytes(raw)
+    row = projection.project_gpe(publication, details=False)
+    row.update(saved_file=str(path), saved_sha256=hashlib.sha256(raw).hexdigest())
+    exports = import_module('experiment_web')._Exports()
+    token, = parse_qs(urlsplit(exports.pin([(row, {'subject': 'fixture'})])).query)['snapshot']
+    if missing:
+        path.unlink()
+    else:
+        path.write_bytes(raw + b'\n')
+    with pytest.raises((OSError, ValueError)):
+        exports.render(token, as_json=True)
+
+
 def test_gpe_sibling_stage_error_remains_visible_with_correct_arm_logs(tmp_path, dashboard):
     root, _, _ = gpe_campaign_fixture(tmp_path)
     state = json.loads((root / 'state.json').read_text())
@@ -1114,14 +1161,18 @@ def test_gpe_verify_revalidates_withdrawn_live_synthesis_beside_immutable_final(
         assert finals['llm']['verified'] and finals['llm']['verification_status'] == 'rejected'
 
 
-def test_gpe_case_details_are_enriched_only_after_inspection(tmp_path, dashboard):
+def test_gpe_case_details_are_loaded_only_for_inspection_or_full_export(tmp_path, dashboard):
     root, _, _ = gpe_campaign_fixture(tmp_path)
+    monitor = import_module('experiment_monitor').Monitor(root, ())
+    summaries = monitor.wait_snapshot().rows[0].gpe['named_arms'].values()
+    assert all(row['gpe_case_rows'] is None for row in summaries)
+    assert all('case_details' not in row['saved_metadata'].get('candidate', {}) for row in summaries)
     with dashboard(root) as get:
         overview, _ = get('/patches', root.name)
         rows = get.export(overview)
         assert all(row['gpe_case_details_available'] for row in rows)
-        assert all(row.get('gpe_case_details') is None for row in rows)
-        assert all(row['gpe_case_rows'][0].get('original') is None for row in rows)
+        assert all(row.get('gpe_case_details') is not None for row in rows)
+        assert all(row['gpe_case_rows'][0].get('original') is not None for row in rows)
         detail, _ = get('/patches', root.name, subject='pkg/case')
         assert 'Inspect cases' in detail
         cases, _ = get('/patches', root.name, subject='pkg/case', cases='llm')
@@ -1129,7 +1180,7 @@ def test_gpe_case_details_are_enriched_only_after_inspection(tmp_path, dashboard
         assert inspected['original'] == {'classification': 'normal'}
         assert inspected['neutral'] == {'alignment': 'normal', 'outcome': 'normal'}
         after, _ = get('/patches', root.name)
-        assert all(row.get('gpe_case_details') is None for row in get.export(after))
+        assert all(row.get('gpe_case_details') is not None for row in get.export(after))
 
 
 def test_gpe_concurrent_snapshots_never_read_projection_metadata_in_callers(tmp_path, monkeypatch):
@@ -1173,7 +1224,8 @@ def test_gpe_cli_snapshot_finishes_with_more_rows_than_summary_cache(tmp_path):
     assert len(monitor.cache._summaries) <= 2
 
 
-def test_gpe_watch_pty_keeps_outcomes_above_failure_and_running_phase(tmp_path):
+@pytest.mark.parametrize('input_mode', ['live', 'frozen', 'collection'])
+def test_gpe_watch_pty_keeps_outcomes_above_failure_and_running_phase(tmp_path, input_mode):
     import fcntl
     import pty
     import struct
@@ -1189,31 +1241,271 @@ from experiment_monitor import _Cell, _Row, _Snapshot
 from experiment_watch import _View, _draw
 
 def surface(screen):
-    row = _Row('fixture', [_Cell('failed', None, None, None, None),
-        _Cell('running', 'LLM', 1, None, None)], ['gpe-no-llm: fixture failed'], True,
-        None, None, {'named_arms': {'no-llm': {'synthesis_status': 'evaluated'},
-                                  'llm': {'synthesis_status': 'partial'}}})
+    mode = sys.argv[3]
+    saved = {'named_arms': {'no-llm': {'synthesis_status': 'evaluated'},
+                            'llm': {'synthesis_status': 'partial'}}}
+    stages = ('gpe-no-llm', 'gpe-llm')
+    cells = [_Cell('failed', None, None, None, None), _Cell('running', 'LLM', 1, None, None)]
+    if mode == 'frozen':
+        for arm in saved['named_arms'].values():
+            arm.update(input_mode='frozen', budget_scope='frozen-consumer',
+                frozen_view={'path': '/not-opened/frozen-view.json', 'sha256': 'a' * 64},
+                frozen_inputs={'cutoff_ms': 900, 'offered_count': 3, 'excluded_count': 2, 'source': 'saved-source'},
+                system_scope={'total': 1, 'excluded': 0, 'gaps': 2}, function_scope={'total': 4},
+                timing={'consumer_elapsed_seconds': 5, 'provider_slot_wait_seconds': 1})
+    elif mode == 'collection':
+        saved = {'input_mode': 'collection', 'collection_status': 'failed',
+                 'collection_receipt': '/not-opened/frozen-corpus.json',
+                 'frozen_corpus': {'retained_counts': {'normal': 2, 'target_crash': 1}}}
+        stages = ('taosc-init', 'br-gen-con')
+        cells = [_Cell('ok', None, None, None, None), _Cell('failed', None, None, None, None)]
+    row = _Row('fixture', cells, ['fixture failed'], mode != 'collection', None, None, saved)
     frame = _Snapshot(Path('/tmp/logs/experiment-taosc-llm/fixture'),
-        ('gpe-no-llm', 'gpe-llm'), [row], 'RUNNING', '0:00:01', False, 0, 1, 0)
+        stages, [row], 'FAILED' if mode == 'collection' else 'RUNNING', '0:00:01', mode == 'collection', 0, 1, 0)
     view = _View()
     view.update(frame)
     _draw(screen, frame, view, {})
     height, _ = screen.getmaxyx()
-    Path(sys.argv[2]).write_text(json.dumps([screen.instr(height-3, 0).decode().strip(),
+    Path(sys.argv[2]).write_text(json.dumps([screen.instr(height-4, 0).decode().strip(),
+                                           screen.instr(height-3, 0).decode().strip(),
                                            screen.instr(height-2, 0).decode().strip()]))
 curses.wrapper(surface)
 '''
     master, slave = pty.openpty()
     try:
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 140, 0, 0))
-        completed = subprocess.run([sys.executable, '-c', script, str(source), str(output)],
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 380 if input_mode == 'frozen' else 140, 0, 0))
+        completed = subprocess.run([sys.executable, '-c', script, str(source), str(output), input_mode],
                                    stdin=slave, stdout=slave, stderr=slave,
                                    env={**os.environ, 'TERM': 'xterm'}, timeout=3)
         assert completed.returncode == 0
     finally:
         os.close(slave)
         os.close(master)
-    outcomes, diagnostics = json.loads(output.read_text())
-    assert outcomes.startswith('GPE ') and 'no-llm: saved evaluated' in outcomes
-    assert 'llm: saved partial' in outcomes
-    assert 'fixture failed' in diagnostics and 'LLM' in diagnostics
+    heading, outcomes, diagnostics = json.loads(output.read_text())
+    assert outcomes.startswith('GPE ') and 'fixture failed' in diagnostics
+    if input_mode == 'collection':
+        assert 'collection failed' in outcomes and 'stage status only' in outcomes
+        assert "'normal': 2" in outcomes and 'LLM' not in diagnostics
+    else:
+        assert 'no-llm: saved evaluated' in outcomes and 'llm: saved partial' in outcomes
+        assert 'LLM' in diagnostics
+        if input_mode == 'frozen':
+            assert 'cut_ms=900 offered=3 excluded=2 source=saved-source' in heading
+            assert outcomes.count('SYSTEM=1 excluded=0 FUNCTION=4 gaps=2 elapsed=5 slot_wait=1') == 2
+
+
+def frozen_reporting_fixture(base, *, statuses=None):
+    root, attempt, receipt = gpe_campaign_fixture(base, statuses=statuses)
+    source = base / 'pkg/case/source-inputs'
+    summary = {'input_mode': 'frozen', 'source': str(source), 'source_binding': 'a' * 64,
+               'view_id': 'b' * 64, 'input_digest': 'c' * 64,
+               'time_basis': 'minimizer-result-ms-v1', 'cutoff_ms': 900,
+               'offered_count': 3, 'excluded_count': 2,
+               'label_counts': {'target_crash': 1, 'normal': 2, 'other_crash': 0},
+               'source_cost': {'elapsed_seconds': 7200}, 'parent_complete': False,
+               'diagnostics': ['partial source']}
+    inventory = save_gpe_json(attempt / 'frozen-view.rows.json', {'rows': [{'id': 0}]})
+    view = {'format': 'gpe-frozen-view-v1', 'source': os.path.relpath(source, attempt),
+            'concrete_run': os.path.relpath(source / 'out/br-gen-con', attempt),
+            'inventory': inventory, 'view_id': summary['view_id'], 'input_digest': summary['input_digest']}
+    reference = save_gpe_json(attempt / 'frozen-view.json', view)
+    reference.update(view_id=summary['view_id'], input_digest=summary['input_digest'])
+    fields = {'input_mode': 'frozen', 'budget_scope': 'frozen-consumer',
+              'frozen_inputs': summary, 'frozen_view': reference,
+              'input_supply': {'closed': True, 'offered_count': 3},
+              'input_scope': {'system': {'states': {'usable': 1, 'unavailable': 2}, 'in_flight': 0},
+                              'function': {'usable': 4}},
+              'timing': {'consumer_elapsed_seconds': 2, 'provider_slot_wait_seconds': 1}}
+    receipt.update(fields)
+    for name, info in receipt['arms'].items():
+        if not info.get('result'):
+            continue
+        path = attempt / info['result']['path']
+        saved = json.loads(path.read_text())
+        saved.update(fields)
+        # References are relative to each metadata owner, not the attempt.
+        saved['frozen_view'] = {**reference, 'path': '../frozen-view.json'}
+        pin = save_gpe_json(path, saved)
+        info['result']['sha256'] = pin['sha256']
+        if info.get('publication'):
+            info['publication']['sha256'] = pin['sha256']
+    save_gpe_json(attempt / 'attempt.json', receipt)
+    manifest = json.loads((root / 'manifest.json').read_text())
+    manifest.update(input_mode='frozen', budget_scope='frozen-consumer')
+    save_gpe_json(root / 'manifest.json', manifest)
+    return root, attempt, source, summary
+
+
+@pytest.mark.parametrize('combined', [False, True])
+def test_frozen_local_combined_monitor_web_and_exports_never_open_corpus(tmp_path, dashboard, combined):
+    base = tmp_path / 'benchmarks'
+    root, attempt, source, summary = frozen_reporting_fixture(
+        base / 'arvo' if combined else base,
+        statuses={'no-llm': 'evaluated', 'llm': 'infrastructure_error'})
+    if combined:
+        local = root
+        state = json.loads((local / 'state.json').read_text())
+        cells = state['subjects']['pkg/case']
+        for cell in cells.values():
+            cell['attempt_receipt'] = os.path.relpath(attempt / 'attempt.json', base / 'logs/experiment-taosc-llm/joint')
+        root = campaign(base, 'joint', 2, {'arvo/pkg/case': cells}, workflow='gpe', cohorts=['arvo'])
+    assert not source.exists()  # A refresh must work without touching even source metadata.
+    data = import_module('experiment_patch_data')
+    projected, dependencies = data.read_stage(root, 'arvo/pkg/case' if combined else 'pkg/case', 'gpe-no-llm', '')
+    assert 'error' not in projected
+    assert attempt / 'frozen-view.json' not in dependencies
+    assert attempt / 'frozen-view.rows.json' not in dependencies
+    monitor_module = import_module('experiment_monitor')
+    monitor = monitor_module.Monitor(root, ())
+    frame = monitor.wait_snapshot()
+    text = monitor_module._text(frame)
+    assert 'Requested cut ms: 900' in text and 'Offered SYSTEM: 3' in text
+    assert 'FUNCTION scope' in text and 'Input scope' in text and 'partial source' in text
+    assert monitor.wait_snapshot().rows[0].gpe['named_arms']['llm']['synthesis_status'] == 'infrastructure_error'
+    with dashboard(root) as get:
+        subject = 'arvo/pkg/case' if combined else 'pkg/case'
+        progress, _ = get('/', root.name)
+        assert 'Requested cut ms' in progress and 'frozen-consumer' in progress
+        page, _ = get('/patches', root.name, subject=subject)
+        assert 'Offered SYSTEM' in page and 'FUNCTION scope' in page and 'No matched comparison' in page
+        rows = get.export(page)
+        assert {row['arm'] for row in rows} == {'no-llm', 'llm'}
+        assert all(row['frozen_inputs'] == summary and not row['matched'] and not row['verified'] for row in rows)
+        assert all(row['input_scope']['function']['usable'] == 4 for row in rows)
+        assert 'frozen_inputs' in get.export(page, as_json=False)
+
+
+@pytest.mark.parametrize('status', ['ok', 'failed'])
+def test_collection_only_ui_and_export_are_stage_status_not_candidate_parser(tmp_path, dashboard, monkeypatch, status):
+    source = tmp_path / 'pkg/case/work-collect'
+    receipt = {'format': 'gpe-frozen-corpus-v1', 'subject': 'pkg/case',
+               'status': 'completed' if status == 'ok' else 'failed', 'parent_complete': status == 'ok',
+               'limits': {'collect_timeout_requested': 7200, 'collect_timeout_effective': 30},
+               'retained_counts': {'normal': 2, 'target_crash': 1}, 'elapsed_seconds': 31,
+               'terminal_reason': 'done' if status == 'ok' else 'cancelled'}
+    reference = save_gpe_json(source / 'frozen-corpus.json', receipt)
+    root = campaign(tmp_path, 'collect', 1, {'pkg/case': {
+        'taosc-init': {'status': 'ok'}, 'br-gen-con': {'status': status,
+            'collection_receipt': os.path.relpath(source / 'frozen-corpus.json', tmp_path / 'logs/experiment-taosc-llm/collect'),
+            'collection_receipt_sha256': reference['sha256'], 'frozen_corpus': receipt}}},
+        workflow='gpe', collect_only=True, input_mode='collection')
+    projector = import_module('binradar.gpe_collection')
+    monkeypatch.setattr(projector, 'project_saved', lambda *a, **kw: pytest.fail('collection entered candidate parser'))
+    module = import_module('experiment_monitor')
+    monitor = module.Monitor(root, ())
+    frame = monitor.wait_snapshot()
+    assert frame.stages == ('taosc-init', 'br-gen-con')
+    assert 'stage status only; no synthesis or FINAL' in module._text(frame)
+    with dashboard(root) as get:
+        progress, _ = get('/', root.name)
+        assert 'Source collection' in progress and 'retained_counts' in progress
+        page, _ = get('/patches', root.name, subject='pkg/case')
+        assert 'Source collection stage status only' in page and 'Inspect cases' not in page
+        assert 'Synthesis support' not in page
+        row, = get.export(page)
+        assert row['input_mode'] == 'collection' and row['evidence_stage'] == 'collection'
+        assert row['frozen_corpus']['retained_counts']['normal'] == 2
+        assert not row.get('candidate_id') and not row.get('verified') and not row.get('final_observed')
+
+
+@pytest.mark.parametrize('status', ['skipped', 'failed'])
+def test_collection_archive_records_absent_workdir_explicitly(tmp_path, status):
+    from types import SimpleNamespace
+    root = campaign(tmp_path, 'absent-collection', 1, {'pkg/case': {
+        'taosc-init': {'status': status}, 'br-gen-con': {'status': status}}},
+        workflow='gpe', collect_only=True, input_mode='collection')
+    manifest = json.loads((root / 'manifest.json').read_text())
+    view = SimpleNamespace(monitors={'collection': SimpleNamespace(campaign=root, manifest=manifest)},
+                           sources={})
+    index, trees = import_module('experiment_archive')._inventory(tmp_path, view, '')
+    assert index['missing'] == ['pkg/case/work-absent-collection']
+    assert not trees
+
+
+def test_collection_archive_retains_adjacent_source_pin_without_consumer_view(tmp_path):
+    from types import SimpleNamespace
+    root = campaign(tmp_path, 'pinned-collection', 1, {'pkg/case': {
+        'taosc-init': {'status': 'ok'}, 'br-gen-con': {'status': 'ok'}}},
+        workflow='gpe', collect_only=True, input_mode='collection')
+    manifest = json.loads((root / 'manifest.json').read_text())
+    source = tmp_path / 'pkg/case' / manifest['workdir']
+    source.mkdir(parents=True)
+    marker = source.with_name(source.name + '.frozen-pins.json')
+    marker.write_text(json.dumps({'format': 'gpe-frozen-source-pin-v1'}))
+    view = SimpleNamespace(monitors={'collection': SimpleNamespace(campaign=root, manifest=manifest)},
+                           sources={})
+    index, trees = import_module('experiment_archive')._inventory(tmp_path, view, '')
+    assert trees == {source, marker}
+    assert str(marker.relative_to(tmp_path)) in index['metadata_files']
+    assert not index['missing']
+
+
+def test_frozen_archive_preserves_receipt_inventory_and_source_bytes_after_relocation(tmp_path, dashboard):
+    root, attempt, source, summary = frozen_reporting_fixture(tmp_path)
+    original = source / 'out/br-gen-con/minimized/0'
+    original.parent.mkdir(parents=True)
+    original.write_bytes(b'benign saved original')
+    (source / 'init-context').write_text('retained init context')
+    marker = source.with_name(source.name + '.frozen-pins.json')
+    marker.write_text(json.dumps({'format': 'gpe-frozen-source-pin-v1'}))
+    pinned = [attempt / 'attempt.json', attempt / 'frozen-view.json',
+              attempt / 'frozen-view.rows.json', original, source / 'init-context', marker]
+    before = {path.relative_to(tmp_path): path.read_bytes() for path in pinned}
+    with dashboard(root) as get:
+        payload = get.preserve(root.name, compression='gz')
+    preserved, index = unpack(payload, tmp_path / 'extracted-frozen', 'gz')
+    assert all((preserved / 'data' / relative).read_bytes() == raw for relative, raw in before.items())
+    assert str(source.relative_to(tmp_path)) in index['directories']
+    import shutil
+    shutil.rmtree(source)
+    shutil.rmtree(attempt)
+    shutil.rmtree(root)
+    with dashboard(preserved) as get:
+        page, _ = get('/patches', root.name, subject='pkg/case')
+        rows = get.export(page)
+        assert len(rows) == 2 and all(not row.get('collection_error') for row in rows)
+        assert all(row['frozen_inputs'] == summary for row in rows)
+    copied = preserved / 'data' / (attempt / 'frozen-view.json').relative_to(tmp_path)
+    receipt = json.loads(copied.read_text())
+    assert (copied.parent / receipt['source'] / 'init-context').read_text() == 'retained init context'
+    assert (copied.parent / receipt['inventory']['path']).is_file()
+    assert all((preserved / 'data' / relative).read_bytes() == raw for relative, raw in before.items())
+
+
+@pytest.mark.parametrize('collection', [False, True])
+def test_watch_selected_subject_exposes_frozen_scope_or_collection_status(collection):
+    monitor = import_module('experiment_monitor')
+    watch = import_module('experiment_watch')
+    saved = {'input_mode': 'collection', 'collection_status': 'failed',
+             'frozen_corpus': {'retained_counts': {'normal': 2}}} if collection else {
+        'named_arms': {'no-llm': {'synthesis_status': 'partial',
+            'frozen_inputs': {'cutoff_ms': 900, 'offered_count': 3, 'excluded_count': 2, 'source': 'source-inputs'},
+            'input_scope': {'system': {'states': {'usable': 1, 'unavailable': 2}}, 'function': {'usable': 4}},
+            'timing': {'consumer_elapsed_seconds': 5, 'provider_slot_wait_seconds': 1}}}}
+    row = monitor._Row('fixture', [monitor._Cell('failed', None, None, None, None)],
+                       ['fixture failed'], False, None, None, saved)
+    frame = monitor._Snapshot(Path('/tmp/logs/experiment-taosc-llm/fixture'), ('br-gen-con',),
+                              [row], 'FAILED', '0:00:05', True, 0, 1, 0)
+    class Screen:
+        def __init__(self):
+            self.lines = {}
+        def getmaxyx(self):
+            return 24, 1024
+        def erase(self):
+            self.lines.clear()
+        def addstr(self, y, x, text, *attributes):
+            self.lines[y] = self.lines.get(y, '') + text
+        def refresh(self):
+            pass
+    screen = Screen()
+    view = watch._View()
+    view.update(frame)
+    watch._draw(screen, frame, view, {})
+    if collection:
+        assert 'collection failed' in screen.lines[21] and 'stage status only' in screen.lines[21]
+        assert "'normal': 2" in screen.lines[21]
+    else:
+        assert 'cut_ms=900 offered=3 excluded=2 source=source-inputs' in screen.lines[20]
+        assert 'SYSTEM=1' in screen.lines[21] and 'FUNCTION=4' in screen.lines[21]
+        assert 'gaps=2 elapsed=5 slot_wait=1' in screen.lines[21]
+    assert 'fixture failed' in screen.lines[22]

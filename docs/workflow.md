@@ -127,6 +127,109 @@ Its fault identity defines the target class, not the address of the patch or
 an arbitrary first crash. A successful producer exit does not guarantee this
 requirement: the representative may never have reached the site.
 
+## Frozen SYSTEM inputs
+
+GPE campaigns can collect original inputs once and reuse a finite input supply
+in independent experiments. Staged remains the default; frozen inputs do not
+select paired execution or SYSTEM-only search.
+
+From `benchmarks/`, `benchmarks/loftix/` or `benchmarks/arvo/`:
+
+```sh
+just experiment-gpe-tmp workdir-inputs --collect-only --collect-timeout 7200 --jobs 50
+just experiment-gpe-tmp workdir-study --frozen-from workdir-inputs --freeze-at 1800 \
+  --subject-timeout 3600 --jobs 50 --llm-jobs 10 --llm-slots 3
+```
+
+The regular and temporary GPE wrappers accept the same controls. Collection
+runs exactly `taosc-init` then `br-gen-con`, advancing only after recorded
+success. It does not configure a model, plan observations, select a patch,
+synthesize, warm inputs or reserve FINAL time. `--collect-timeout` is a positive
+integer producer limit, default 7,200 seconds, not an exact corpus duration.
+Only an explicitly supplied `--subject-timeout` additionally limits the whole
+collection subject, including init and cleanup. The receipt records requested
+and effective limits, measured duration and the actual outcome. Explicit execution
+overrides are applied to concrete setup, not merely recorded as shell settings.
+Observation controls needed by later consumers are retained separately from the
+original-only environment. Process completion, corpus usability and cleanup have
+separate receipt fields; a failed/missing representative never counts as a
+completed corpus. Existing receipts must match the current producer identity.
+Collection checks the committed log and representative bytes within the subject
+deadline. It does not reread every retained file: selecting a view authenticates
+its payloads. Preserve the allocator call/return files, `static.calls`, QASAN
+log and probe results. Unrelated trace diagnostics are not inputs to new views.
+
+Collection-only requires a fresh source output. Ordinary staged `br-gen-con`
+retry remains available for an inactive, unpinned source, including after setup
+failure. A frozen collection receipt or adjacent source-pin marker protects saved
+bytes from replacement; choose a new source workdir instead. The small pin and
+ownership lock live beside the resolved source, not in its input/log tree.
+Interrupted admissions keep their own reservation until resumed. A rejected
+cut does not permanently pin an otherwise reusable staged source or release
+another attempt's reservation.
+
+`--frozen-from` resolves inside **each subject**, including combined campaigns;
+it names the init workdir containing `out/br-gen-con`, not a standalone
+`minimized/` directory. Keep its original binary, invocation, representative,
+site, destinations, configuration, trace and probe metadata. The positional
+workdir is a separate consumer output; it need not have an init. A missing
+source is an error, never an instruction to start a producer. Compatible
+completed historical sources need no new collection receipt.
+
+`--freeze-at` selects an inclusive ordered prefix at experiment startup. Decimal
+seconds must be exactly representable in milliseconds. Omission selects all
+admitted originals. The time basis, `minimizer-result-ms-v1`, is the original
+result's logged milliseconds since minimizer construction, **not** discovery,
+file mtime or live publication time. Ties are included. The first result beyond
+the cut closes membership; a later clock regression cannot reopen it. A cut
+before the authenticated representative is `representative-outside-cut`.
+PoC-only views and zero normal controls are legal but establish nothing about
+normal behavior. Missing required timing is a gap, not a guessed timestamp.
+
+Each attempt pins `frozen-view.json` and a checksummed selected-row inventory
+before fan-out. Input bytes stay in the source. Admission authenticates the
+parent boundary and selected payloads; synthesis does not open excluded payloads.
+Resume restores that exact view, never enlarges it or follows new producer rows.
+A recorded admission intent can finish after interruption before or after inventory
+publication. A committed view awaiting its attempt link is authenticated and reused,
+not reselected. Changed source/cut requests require a new attempt. Changed evidence
+is an error. An active writer cannot supply a frozen archive;
+use live consumption instead. Failed, cancelled or interrupted watermarked
+prefixes may remain usable **partial** evidence, not successful collection or
+complete FINAL. Interrupted legacy logs remain unavailable.
+
+Each arm independently plans observations, builds destinations, warms SYSTEM
+inputs, generates FUNCTION inputs and evolves its own sealed epochs. Builds and
+residents read the same immutable init; only configuration and scratch are private,
+without copying its binary, PoC directory or trace tree. A nonempty observation
+plan is bound after its saved references are finalized. Embedded publications
+rebase their references to the containing result without modifying the original
+standalone publication. Closing the offered input list does not stop resident generation or warming. Equal input
+supply is not equal usable evidence, paired scores or proof of repair.
+
+For independent arm windows without sibling queue contention:
+
+```sh
+just experiment-gpe-tmp workdir-enum --frozen-from workdir-inputs --freeze-at 1800 \
+  --no-llm --subject-timeout 3600 --jobs 50
+just experiment-gpe-tmp workdir-model --frozen-from workdir-inputs --freeze-at 1800 \
+  --from-stage gpe-llm --subject-timeout 3600 --jobs 50 --llm-jobs 10 --llm-slots 3
+```
+
+A cut selects data; it neither spends nor credits the consumer budget. Reports
+separate source cost, frozen-consumer time, offered scope, actual arm scope and
+independent FINAL. Two arms in one subject still share its hard end, so downstream
+queue wait can consume time. Only LLM stages take `--llm-jobs` slots; actual model
+calls use `--llm-slots`. Missing timing measurements remain unknown.
+
+`--verify-frozen-tail` explicitly requests a separate temporal holdout **after**
+candidate selection and in-scope verification. It requires a timed cut and FINAL.
+It preserves original target/normal/other-crash labels, never trains on the suffix,
+and keeps its counts and verdict separate. A failed or unavailable requested tail
+cannot become overall success. This is a temporal split, not an independent corpus.
+See [coordinator operation](coordinator.md) and
+[comparison limits](campaign-comparison.md).
+
 ## What the selector decides
 
 The selector first reobserves original target cases. **At least one target

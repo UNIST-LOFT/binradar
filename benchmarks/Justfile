@@ -1,4 +1,5 @@
 # Run Loftix and ARVO in one scheduler, with a single pair of job limits.
+# experiment-gpe forwards --collect-only / --frozen-from; paths stay subject-relative.
 default:
     @just --list
 

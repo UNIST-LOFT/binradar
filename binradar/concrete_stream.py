@@ -134,16 +134,18 @@ def _validate_original_observation(data: dict, location: int) -> None:
 
 class _Admission:
     def __init__(self, run: Path, location: int, *, incremental: bool = False,
-                 committed: bool = False):
+                 committed: bool = False, metadata_only: bool = False, retain_rows: bool = True):
         from . import binradar_verifier
         import sbsv
         self.run, self.location, self.incremental = run, location, incremental
         self.committed = incremental or committed
+        self.metadata_only = metadata_only
+        self.retain_rows = retain_rows
         self.parser = sbsv.parser()
         self.parser.add_schema(
             "[testcase] [original-result] [id: int] [file: str] [input-sha256: str] "
             + binradar_verifier.PROBE_RESULT_SCHEMA_V4.removeprefix("[probe-info] ")
-            + " [time: int]")
+            + ("" if metadata_only else " [time: int]"))
         self.by_id = {}
         self.hashes = set()
         self.terminal = None
@@ -169,6 +171,13 @@ class _Admission:
                 data = dict(parsed.data)
             except (ValueError, TypeError, KeyError) as error:
                 raise ConcreteError("malformed concrete original-result row") from error
+            if self.metadata_only:
+                # Timing is not an oracle field. Full frozen views remain usable
+                # without it; timed selection validates it before closing its cut.
+                timing = re.search(r"\[time ([^\[\]]*)\]\s*\n\Z", line)
+                if timing is not None:
+                    value = timing.group(1)
+                    data["time"] = int(value) if re.fullmatch(r"-?[0-9]+", value) else value
             _validate_original_observation(data, self.location)
             case_id, filename = data.pop("id", None), data.pop("file", None)
             expected = data.pop("input-sha256", None)
@@ -181,7 +190,7 @@ class _Admission:
             source = self.run / "minimized" / filename
             row = {"id": case_id, "path": source, "sha256": expected, "original": data}
             previous = self.by_id.get(case_id)
-            if previous is not None:
+            if case_id in self.by_id:
                 if self.incremental and row == previous:
                     return None
                 raise ConcreteError("invalid or duplicate concrete case id (conflicting row)")
@@ -192,11 +201,11 @@ class _Admission:
                     raise ConcreteError("gap in committed concrete case ids")
                 if expected in self.hashes:
                     raise ConcreteError("duplicate committed concrete input identity")
-            if source.is_symlink() or not source.is_file():
+            if not self.metadata_only and (source.is_symlink() or not source.is_file()):
                 raise ConcreteError(f"concrete input is missing: {source}")
             if check_inputs and _sha256(source) != expected:
                 raise ConcreteError(f"concrete input identity changed: {source}")
-            self.by_id[case_id] = row
+            self.by_id[case_id] = row if self.retain_rows else None
             self.hashes.add(expected)
             return row
         return None

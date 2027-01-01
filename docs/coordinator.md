@@ -57,7 +57,10 @@ pool, resident, archive, candidate cache and journal under `destination-search/`
 directory. It borrows the **same original concrete schedule**, never starts a
 second one, and cannot reuse another action's outcomes. Remaining subject time
 and admissions go to the current priority action without a `1/N` split or a
-reset per action. Later actions are built only when needed; a fixed-qualified
+reset per action. Native builds use the remaining collection deadline, capped by
+the configured planner/build timeout; later builds are not repeatedly restricted
+to an arbitrary quarter of that remaining time. Later actions are built only when
+needed; a fixed-qualified
 first action does not trigger speculative builds of the remaining destinations.
 A lazy preparation request handles exactly one destination, even on build or
 binding failure, and does not replace the initial selected generation.
@@ -158,6 +161,65 @@ No later inventory or reply received after cutoff can enlarge that scope.
 A missing prefix remains an explicit FUNCTION gap. Owned producers instead
 receive `stop-generation` and can publish their final prefix during the bounded
 drain, without destroying the replay parent.
+
+## Consume a frozen SYSTEM view
+
+An explicitly admitted `frozen-view.json` selects a finite ordered SYSTEM input
+supply, not a shared search epoch. Consume it independently in each arm:
+
+```sh
+uv run --project utils/taosc-llm python -m taosc_llm.incremental coordinate \
+  --frozen-view "$VIEW" --output "$ARM_RESULT" --mode no-llm
+```
+
+The view resolves the original init and physical concrete run read-only. The
+consumer creates only private writable config and execution scratch: it does not
+copy the original binary, PoC directory or traces. Planning reads the original
+binary/site with that private config; generation and resident execution use the
+same immutable source, including later destinations. Saved collection consumer
+settings (or source config for historical runs) restore observation controls;
+the consumer shell does not supply missing `BINRADAR_OBS_*` settings. Campaign
+and standalone consumers use the same recorded execution policy (source defaults
+for historical runs), with only explicit overrides on a fresh attempt. A timed
+verify-only retry retains its inherited cut on subsequent verification or resume.
+Each arm independently plans observations and builds its own action generations.
+It does **not** run concrete
+setup, launch a concrete producer, wait for a watermark, or acquire ownership of
+the archived producer. Preflight, diagnostic K=0 admission, warming and every
+lazy destination use only the selected rows. Missing evidence fails visibly;
+neither resume nor standalone pool reopening follows the physical run's suffix.
+A changed cut, even one selecting identical rows, requires a fresh attempt.
+Named resume can omit `--frozen-view`; the journal restores its exact saved
+receipt and binding. An explicitly repeated view must agree.
+
+All offered originals are immediately eligible, including representative-only
+and zero-normal selections. Closed input supply is separate from warming,
+FUNCTION collection and search cutoff. The representative warms first; later
+warm completions and FUNCTION results can grow within-arm epochs while the
+resident continues generating. Only explicit `--system-only` or admitted K=0
+fallback suppresses FUNCTION. Partial parent production and warm gaps remain
+partial evidence; finite membership is not a successful producer terminal.
+
+Arms have independent clocks, caches, residents, journals and action decisions.
+Do not use `coordinate-paired` for this mode: equal offered inputs do not imply
+matched execution evidence or equal epochs. Publication keeps the exact view
+reference and a small offered-input summary, never bulk inventory rows, and
+remains `verified=false` until separate independent FINAL evidence exists.
+Frozen candidate artifact, generation, selector-manifest, source and view paths
+are relative to their owning JSON file. Embedding a candidate in a destination
+or subject result rebases those references without changing the standalone files,
+so the whole archive can move together. A supplied generation carrying admitted
+diagnostic K=0 remains SYSTEM-only and cannot borrow a FUNCTION resident.
+Subject results report `budget_scope=frozen-consumer`, offered input supply,
+actual SYSTEM/FUNCTION scope and consumer timing separately from source cost.
+The cutoff selects source data; it neither spends nor credits consumer time.
+For the selected action, `timing.warm_clock_elapsed_seconds` spans warm startup
+through collection closure. `warm_active_seconds` counts only wall time with
+at least one SYSTEM worker executing, not summed worker time or later search.
+An incomplete measurement across interruptions is unknown. A saved closure
+restores its original counts and timings without warming again. Slot wait
+includes recorded post-result feedback; missing provider measurements are
+`null`, not a measured zero.
 
 ## Execution policy
 

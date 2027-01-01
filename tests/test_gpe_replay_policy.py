@@ -390,6 +390,39 @@ def environment_inputs(tmp_path, monkeypatch):
     return generation, source, concrete, output, scratch
 
 
+@pytest.mark.parametrize('wrong_locator', ['source', 'run'])
+def test_frozen_replay_rejects_replaced_physical_source_before_runtime_preparation(
+        environment_inputs, monkeypatch, wrong_locator):
+    from binradar import gpe_generation
+    generation, source, concrete, output, scratch = environment_inputs
+    view = SimpleNamespace(source=source, run=concrete)
+    monkeypatch.setattr(gpe_generation, 'generation_frozen_view', lambda *args: view)
+    monkeypatch.setattr(replay, '_qasan_environment', lambda *args: pytest.fail('unbound replay started runtime preparation'))
+    other = output / 'other'
+    other.mkdir()
+    with pytest.raises(ValueError, match='physical concrete run differs from frozen_view'):
+        replay._environment(generation, other if wrong_locator == 'source' else source,
+            other if wrong_locator == 'run' else concrete, output, scratch,
+            timeout=10, child_timeout=1, entrypoint=0x1000)
+
+
+def test_frozen_replay_uses_original_physical_probe_entrypoint(environment_inputs, monkeypatch):
+    from binradar import gpe_generation
+    generation, source, concrete, output, scratch = environment_inputs
+    view = SimpleNamespace(source=source, run=concrete)
+    monkeypatch.setattr(gpe_generation, 'generation_frozen_view', lambda *args: view)
+    probes = []
+    def probe(path):
+        probes.append(Path(path))
+        return SimpleNamespace(patch_loc=0x1000, patch_func_entry=0x1100)
+    monkeypatch.setattr(replay.verifier.BinRadarProbeResult, 'from_sbsv', probe)
+    monkeypatch.setattr(replay.paths, 'find_models_command', lambda *a, **k: ['inert-model-tool'])
+    monkeypatch.setattr(replay, 'run_native', lambda *a, **k: None)
+    environment, *_ = replay._environment(*environment_inputs, timeout=10, child_timeout=1, entrypoint=None)
+    assert probes == [concrete / 'probe-results.sbsv']
+    assert environment['BINRADAR_ENTRYPOINT'] == '0x1100'
+
+
 def test_frozen_policy_keeps_generation_and_replay_limits_distinct(environment_inputs, monkeypatch):
     from binradar.gpe_policy import resolve_execution_policy
     policy = resolve_execution_policy(None, options={'child_timeout': 7,

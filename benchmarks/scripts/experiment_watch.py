@@ -165,7 +165,16 @@ def _draw(screen: curses.window, frame: _Snapshot, view: _View, colors: dict[str
     line(height - 5, caption, curses.A_DIM)
     if rows:
         row = rows[view.index]
-        line(height - 4, row.subject, curses.A_BOLD)
+        frozen = next((arm.get('frozen_inputs') for arm in (row.gpe or {}).get('named_arms', {}).values()
+                       if arm.get('frozen_inputs')), None)
+        heading = row.subject
+        if frozen:
+            cutoff = frozen.get('cutoff_ms')
+            heading += (f' | frozen cut_ms={"all" if cutoff is None else cutoff} '
+                        f'offered={frozen.get("offered_count", "unknown")} '
+                        f'excluded={frozen.get("excluded_count", "unknown")} '
+                        f'source={frozen.get("source", "unknown")}')
+        line(height - 4, heading, curses.A_BOLD)
         if row.fallback:
             line(height - 3, f"PLAN: K0 FALLBACK: {row.fallback}", colors.get("queued", 0))
         if row.gpe:
@@ -173,6 +182,25 @@ def _draw(screen: curses.window, frame: _Snapshot, view: _View, colors: dict[str
                 f'{item.get("evidence_stage", "saved")} {item.get("verification_status") if item.get("format") == "gpe-verification-v1" else item.get("synthesis_status") or "unavailable"}'
                 for item in arm.get('evidence_rows', [arm]))
                 for name, arm in row.gpe.get('named_arms', {}).items()]
+            if row.gpe.get('input_mode') == 'collection':
+                corpus = row.gpe.get('frozen_corpus') or {}
+                outcomes = [f'collection {row.gpe.get("collection_status", "unknown")} · stage status only',
+                            f'retained {corpus.get("retained_counts", "unknown")}']
+            else:
+                for index, (name, arm) in enumerate(row.gpe.get('named_arms', {}).items()):
+                    frozen = arm.get('frozen_inputs') or {}
+                    if frozen:
+                        scope = arm.get('input_scope') or {}
+                        system = arm.get('system_scope') or scope.get('system') or {}
+                        function = arm.get('function_scope') or scope.get('function') or {}
+                        states = system.get('states') or {}
+                        timing = arm.get('timing') or {}
+                        outcomes[index] += (f' SYSTEM={system.get("total", states.get("usable", "?"))} '
+                                            f'excluded={system.get("excluded", "?")} '
+                                            f'FUNCTION={function.get("total", function.get("usable", "?"))} '
+                                            f'gaps={system.get("gaps", states.get("unavailable", "?"))} '
+                                            f'elapsed={timing.get("consumer_elapsed_seconds", "?")} '
+                                            f'slot_wait={timing.get("provider_slot_wait_seconds", "?")}')
             line(height - 3, 'GPE ' + ' | '.join(outcomes), curses.A_BOLD)
         phases = [f"{_LABELS.get(stage, stage)}: {cell.label()}"
                   for stage, cell in zip(frame.stages, row.cells) if cell.status == "running"]

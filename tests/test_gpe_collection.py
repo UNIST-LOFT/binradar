@@ -100,6 +100,38 @@ def test_required_final_domains_never_promote_one_domain_success(
             project_gpe(record)
 
 
+def test_overview_does_not_build_or_retain_final_case_payloads():
+    class DeferredCases(list):
+        def __iter__(self):
+            pytest.fail('overview materialized detailed case dictionaries')
+    def domain():
+        return {'status': 'not_rejected', 'coverage': 'complete',
+                'fault_reference': {'valid': True}, 'counts': {'evaluated': 1},
+                'cases': DeferredCases([{'id': 'private-case-payload', 'status': 'evaluated'}])}
+    record = {'format': 'gpe-verification-v1', 'schema_version': 1,
+              'verdict': 'not_rejected', 'verified': True, 'final_observed': True,
+              'coverage': 'complete', 'source_publication': {
+                  'generation_id': 'generation', 'epoch_id': 'epoch', 'candidate_id': 'candidate',
+                  'statement': 'saved guard', 'descriptor': '0100', 'origin': 'manual',
+                  'artifact_path': '/not-opened', 'artifact_sha256': 'a' * 64},
+              'concrete': {'engine': 'qasan', **domain(), 'held_out': domain()},
+              'mutation': domain(), 'frozen_tail': domain()}
+    overview = project_gpe(record, details=False)
+    assert overview['gpe_case_rows'] is None and overview['gpe_case_details'] is None
+    assert overview['gpe_case_details_available'] is True
+    assert 'private-case-payload' not in json.dumps(overview)
+    assert overview['verification_domains']['concrete']['counts'] == {'evaluated': 1}
+    assert overview['frozen_tail']['verdict'] == 'not_rejected'
+    for value in (record['concrete'], record['concrete']['held_out'],
+                  record['mutation'], record['frozen_tail']):
+        value['cases'] = [{'id': 'private-case-payload', 'status': 'evaluated'}]
+    detailed = project_gpe(record, details=True)
+    assert [row['evidence_population'] for row in detailed['gpe_case_rows']] == [
+        'concrete', 'held-out', 'mutation', 'frozen-tail']
+    assert detailed['saved_metadata'] is record
+    assert 'private-case-payload' in json.dumps(detailed)
+
+
 def test_destination_relative_locator_is_not_relocated_twice(tmp_path):
     source, destination = tmp_path / 'source', tmp_path / 'archive'
     calls = []
@@ -110,3 +142,104 @@ def test_destination_relative_locator_is_not_relocated_twice(tmp_path):
     assert not calls
     assert resolve_saved_path(str(source / 'receipt.json'), destination, relocate=relocate) == destination / 'receipt.json'
     assert calls == [source / 'receipt.json']
+
+
+def frozen_summary(cutoff=900):
+    return {'input_mode': 'frozen', 'view_id': 'v' * 64, 'input_digest': 'd' * 64,
+            'source_binding': 's' * 64, 'time_basis': 'minimizer-result-ms-v1',
+            'cutoff_ms': cutoff, 'source': '/unopened/source', 'offered_count': 3,
+            'excluded_count': 2, 'label_counts': {'target_crash': 1, 'normal': 2, 'other_crash': 0},
+            'source_cost': {'elapsed_seconds': 7200}}
+
+
+@pytest.mark.parametrize('status', ['no_candidate', 'partial', 'infrastructure_error'])
+def test_frozen_projection_preserves_supply_scope_and_unknown_timing(status):
+    record = no_candidate()
+    record.update(status=status, reconciled=status == 'no_candidate',
+                  input_mode='frozen', frozen_inputs=frozen_summary(), budget_scope='frozen-consumer',
+                  frozen_view={'path': '../frozen-view.json', 'sha256': 'a' * 64},
+                  input_supply={'closed': True, 'offered_count': 3},
+                  input_scope={'system': {'states': {'usable': 1, 'unavailable': 2}},
+                               'function': {'usable': 4}},
+                  timing={'consumer_elapsed_seconds': 1})
+    row = project_gpe(record, details=False)
+    assert row['frozen_inputs'] == frozen_summary()
+    assert row['input_scope']['system']['states']['unavailable'] == 2
+    assert row['input_scope']['function']['usable'] == 4
+    assert 'provider_slot_wait_seconds' not in row['timing']
+    assert row['budget_scope'] == 'frozen-consumer'
+    assert row['verified'] is False and row['verification_status'] == 'not_run'
+
+
+@pytest.mark.parametrize('different_cut', [False, True])
+def test_frozen_receipt_projects_single_arm_and_partial_sibling_without_opening_view(tmp_path, different_cut):
+    saved = {**no_candidate(), 'input_mode': 'frozen', 'frozen_inputs': frozen_summary(901 if different_cut else 900)}
+    raw = json.dumps(saved).encode()
+    receipt = {'format': 'gpe-campaign-attempt-v1', 'attempt_id': 'retry-B',
+               'mode': 'independent', 'input_mode': 'frozen', 'frozen_inputs': frozen_summary(),
+               'frozen_view': {'path': 'never-opened/frozen-view.json', 'sha256': 'a' * 64},
+               'budget_scope': 'frozen-consumer', 'arms': {
+                   'no-llm': {'status': 'no_candidate', 'result': {'path': 'result.json',
+                       'sha256': hashlib.sha256(raw).hexdigest()}},
+                   'llm': {'status': 'error', 'error': 'provider unavailable'}}}
+    calls = []
+    def read(path):
+        calls.append(path)
+        assert path == tmp_path / 'result.json'
+        return raw
+    left, right = project_saved(receipt, tmp_path, read, details=False)
+    assert calls == [tmp_path / 'result.json']
+    assert left['attempt_id'] == right['attempt_id'] == 'retry-B'
+    assert left['frozen_inputs'] == right['frozen_inputs'] == frozen_summary()
+    assert bool(left.get('collection_error')) is different_cut
+    assert right['synthesis_status'] == 'error' and not right['verified']
+    assert not left.get('matched') and not right.get('pairing_key')
+
+
+def test_collection_receipt_is_only_stage_status_not_candidate_or_final():
+    from binradar.gpe_collection import project_collection
+    record = {'format': 'gpe-frozen-corpus-v1', 'subject': 'cohort/pkg/case',
+              'status': 'failed', 'parent_complete': False, 'retained_counts': {'normal': 2},
+              'limits': {'collect_timeout_requested': 7200, 'collect_timeout_effective': 30},
+              'candidate': {'not': 'a candidate'}, 'verified': True}
+    row = project_collection(record)
+    assert row['mode'] == 'collection' and row['evidence_stage'] == 'collection'
+    assert row['collection_status'] == 'failed'
+    assert row['candidate_role'] == 'none' and not row['verified'] and not row['final_observed']
+    assert 'candidate' not in row and 'gpe_case_rows' not in row
+    with pytest.raises(ValueError, match='unrecognized'):
+        project_gpe(record)
+    with pytest.raises(ValueError, match='unrecognized'):
+        project_saved(record, None, lambda _: pytest.fail('collection must not consult candidate metadata'))
+
+
+@pytest.mark.parametrize('tail_status,coverage,verdict', [
+    ('not_applicable', 'complete', 'not_rejected'),
+    ('not_rejected', 'complete', 'not_rejected'),
+    ('not_rejected', 'partial', 'unavailable'),
+    ('unavailable', 'unavailable', 'unavailable'),
+    ('rejected', 'partial', 'rejected'),
+])
+def test_requested_temporal_tail_has_separate_population_and_required_verdict(tail_status, coverage, verdict):
+    record = {'format': 'gpe-verification-v1', 'schema_version': 1,
+              'verdict': verdict, 'verified': verdict != 'unavailable', 'final_observed': True,
+              'coverage': 'complete' if verdict == 'not_rejected' else 'partial',
+              'required_domains': ['concrete', 'frozen-tail'], 'disabled_domains': ['mutation'],
+              'source_publication': {'generation_id': 'generation', 'epoch_id': 'epoch',
+                  'candidate_id': 'candidate', 'statement': 'saved guard', 'descriptor': '0100',
+                  'origin': 'manual', 'artifact_path': '/not-opened', 'artifact_sha256': 'a' * 64},
+              'concrete': {'engine': 'qasan', 'status': 'not_rejected', 'coverage': 'complete',
+                           'fault_reference': {'valid': True}, 'cases': [{'id': 'selected:0'}]},
+              'mutation': {'status': 'not_run'},
+              'input_mode': 'frozen', 'frozen_inputs': frozen_summary(),
+              'frozen_tail': {'status': tail_status, 'coverage': coverage,
+                              'cases': [{'id': 'original:9', 'scope': 'other-crash'}]}}
+    row = project_gpe(record)
+    assert row['verification_status'] == verdict
+    assert [(case['id'], case['evidence_population']) for case in row['gpe_case_rows']] == [
+        ('selected:0', 'concrete'), ('original:9', 'frozen-tail')]
+    assert row['verification_domains']['frozen_tail'] == record['frozen_tail']
+    if verdict != 'not_rejected':
+        record.update(verdict='not_rejected', verified=True)
+        with pytest.raises(ValueError, match='disagrees'):
+            project_gpe(record)

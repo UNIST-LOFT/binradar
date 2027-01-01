@@ -116,6 +116,15 @@ def test_gpe_copied_tsv_preserves_compact_fields_and_named_arm(cases):
                     'concrete_counts': {'total': 2, 'evaluated': 2}, 'held_out': {'total': 1, 'gaps': 0},
                     'execution_policy': {'case_timeout': 180}, 'mutation_counts': {'total': 0},
                     'pairing_basis': None, 'gpe_summary': None}])
+    if not cases:
+        for record in records:
+            record.update(input_mode='frozen', budget_scope='frozen-consumer',
+                          frozen_inputs={'cutoff_ms': 900, 'offered_count': 3, 'excluded_count': 2,
+                                         'input_digest': 'a' * 64, 'source': 'source-corpus'},
+                          input_scope={'system': {'usable': 2, 'unavailable': 1},
+                                       'function': {'usable': 4}},
+                          timing={'consumer_elapsed_seconds': 3},
+                          source_cost={'elapsed_seconds': 7200})
     for record in records:
         record.update(saved_metadata={'private': '/host/raw'}, gpe_case_rows=[{'id': 'raw'}],
                       gpe_case_details={'raw': True}, dependencies=['/host/dependency'],

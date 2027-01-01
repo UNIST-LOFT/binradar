@@ -172,7 +172,7 @@ experiment-taosc-llm-paired *args:
     #!/usr/bin/env bash
     exec uv run --no-project python {{quote(source_directory() / "experiment.py")}} run {{experiment_scope}} --paired "$@"
 
-# New incremental GPE campaign: [WORKDIR [GPEDIR [VERIFYDIR]]] [--no-llm] [--subject-timeout 7200] [--jobs 50] [--llm-jobs 10] [--llm-slots 3] ...
+# GPE: WORKDIR [GPEDIR [VERIFYDIR]] [--collect-only --collect-timeout 7200 | --frozen-from SOURCE [--freeze-at S] [--verify-frozen-tail]] [--no-llm] [--jobs 50] ...
 [positional-arguments]
 experiment-gpe *args:
     #!/usr/bin/env bash

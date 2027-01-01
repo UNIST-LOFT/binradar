@@ -42,6 +42,51 @@ def open_archive(root: Path) -> tuple[dict[str, Path], tuple[Path, Path]]:
     return runs, (Path(index['source_root']), data)
 
 
+def _frozen_dependencies(dependency: Path):
+    """Archive-only traversal of small metadata; immutable bytes stay untouched."""
+    from experiment_patch_data import _projection
+    projector = _projection()
+    try:
+        record = projector.decode_metadata(dependency.read_bytes(), dependency)
+    except (OSError, ValueError):
+        return
+    references = []
+    def visit(value):
+        if isinstance(value, dict):
+            reference = value.get('frozen_view')
+            if isinstance(reference, dict) and reference.get('path'):
+                references.append(reference)
+            for key, child in value.items():
+                # Case details and inventories cannot contain owning references.
+                if key not in ('rows', 'case_details', 'cases', 'report'):
+                    visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+    visit(record)
+    for reference in references:
+        receipt = projector.resolve_saved_path(reference['path'], dependency.parent)
+        yield receipt, False
+        if not receipt.is_file():
+            continue
+        raw = receipt.read_bytes()
+        import hashlib
+        if hashlib.sha256(raw).hexdigest() != reference.get('sha256'):
+            raise ValueError(f'Frozen view checksum mismatch: {receipt}')
+        saved = projector.decode_metadata(raw, receipt)
+        if saved.get('format') != 'gpe-frozen-view-v1':
+            raise ValueError(f'Invalid frozen view receipt: {receipt}')
+        inventory = saved.get('inventory') or {}
+        if inventory.get('path'):
+            yield projector.resolve_saved_path(inventory['path'], receipt.parent), False
+        if saved.get('source'):
+            source = projector.resolve_saved_path(saved['source'], receipt.parent)
+            yield source, True
+            marker = source.with_name(source.name + '.frozen-pins.json')
+            if marker.is_file():
+                yield marker, False
+
+
 def _inventory(root: Path, view: _View, cohort: str) -> tuple[dict, set[Path]]:
     runs = {}
     paths = set()
@@ -59,7 +104,7 @@ def _inventory(root: Path, view: _View, cohort: str) -> tuple[dict, set[Path]]:
             raise ValueError(f'{key}: missing workdir in manifest and state.')
         patch = manifest.get('patchdir') or f'{work}-patch'
         plan = manifest.get('plan') or f'{patch}/out/observations'
-        directories = tuple(map(_relative, (work, patch, plan)))
+        directories = tuple(map(_relative, (work,) if manifest.get('collect_only') else (work, patch, plan)))
         for subject in manifest['subjects']:
             subject_root = base / _relative(subject)
             # Reused/named attempts may live outside the current GPE directory.
@@ -67,13 +112,14 @@ def _inventory(root: Path, view: _View, cohort: str) -> tuple[dict, set[Path]]:
             # consulted, including gaps; never discover a successful sibling.
             from experiment_patch_data import GPE_STAGES, _projection, read_stage
             for stage, cell in state.get('subjects', {}).get(subject, {}).items():
-                if stage not in GPE_STAGES or not (cell.get('attempt_receipt')
-                        or _projection().verification_summary_expected(cell)):
+                collection = manifest.get('collect_only') and stage == 'br-gen-con'
+                if not collection and (stage not in GPE_STAGES or not (cell.get('attempt_receipt')
+                        or _projection().verification_summary_expected(cell))):
                     continue
                 # Preservation is explicit background work: include details even
                 # though ordinary dashboard summaries defer their enrichment.
                 _, dependencies = read_stage(campaign, subject, stage, 'all')
-                for dependency in dependencies:
+                def retain(dependency, *, tree=False):
                     dependency = Path(os.path.normpath(dependency))
                     if (not dependency.is_relative_to(root)
                             or not dependency.resolve().is_relative_to(root)):
@@ -82,16 +128,30 @@ def _inventory(root: Path, view: _View, cohort: str) -> tuple[dict, set[Path]]:
                         metadata.add(str(dependency.relative_to(root)))
                         if not dependency.is_relative_to(campaign):
                             paths.add(dependency)
+                    elif tree and dependency.is_dir():
+                        paths.add(dependency)
                     elif not dependency.exists():
                         missing.add(str(dependency.relative_to(root)))
+                for dependency in dependencies:
+                    retain(dependency)
+                    for frozen, tree in _frozen_dependencies(dependency):
+                        retain(frozen, tree=tree)
             for directory in directories:
                 path = subject_root / directory
                 if not path.resolve().is_relative_to(root):
                     raise ValueError(f'Expected a local directory: {path}')
                 if path.is_dir():
                     paths.add(path)
-                elif directory != directories[2] or state['subjects'][subject].get('post-patch-plan', {}).get('status') == 'ok':
+                elif (manifest.get('collect_only') or directory != _relative(plan)
+                      or state.get('subjects', {}).get(subject, {}).get('post-patch-plan', {}).get('status') == 'ok'):
                     missing.add(str(path.relative_to(root)))
+                if directory == _relative(work):
+                    marker = path.with_name(path.name + '.frozen-pins.json')
+                    if marker.is_file():
+                        if not marker.resolve().is_relative_to(root):
+                            raise ValueError(f'Pinned metadata outside the archive root: {marker}')
+                        paths.add(marker)
+                        metadata.add(str(marker.relative_to(root)))
     # A restart often reuses the same workdir, with one or more plans inside it.
     trees = {p for p in paths if not any(parent in paths for parent in p.parents)}
     sources = {name: {'run': source.run, 'subject': source.subject} for name, source in view.sources.items()}

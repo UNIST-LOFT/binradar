@@ -108,6 +108,27 @@ than the entire completed manifest and are **not accepted by the existing
 post-selection synthesis runner**. Use the completed-run invocation above for
 that workflow; historical runs without a watermark remain completed-only.
 
+### Plan from a saved frozen input view
+
+Use `--frozen-view /path/to/frozen-view.json` instead of `--stream` to plan
+against an already admitted, immutable SYSTEM input selection. `--concrete-run`
+may be omitted; if supplied, it must name the view's physical producer. The
+representative provides the fault reference when `--fault-reference` is omitted.
+There is no population threshold, producer startup, polling or arrival timer:
+all offered inputs are eligible immediately. `--subject-timeout` can bound the
+remaining consumer allowance; `--wait-timeout` is live-only.
+
+Only selected rows enter classification, sampling and diagnostic `K=0`
+admission. Planning reads inventory metadata and checks payloads as it stages
+the sample, without rescanning all offered files at startup and exit. Excluded
+inputs are not opened or used as normal controls. Plans
+retain the view reference and semantic binding as well as the physical source,
+original IDs and available, sampled and usable inventories. Building or reloading
+a generation requires the same selection, including its requested cutoff: a
+later cut on the same original cannot import the earlier attempt's plan, or
+vice versa. An unchanged input list is not evidence of complete warming or a
+repair; FUNCTION generation and independent verification remain separate.
+
 ### Which cases matter?
 
 The planner authenticates the concrete corpus and takes **up to 32 target
@@ -252,6 +273,10 @@ leaves the original flow unchanged when the slot is unavailable. These are
 not interchangeable predicates.
 
 Setup validates the original digest, site and plan and emits `brobs_plan.inc`.
+For a frozen source, it finalizes the saved view reference before computing the
+canonical plan SHA-256/CRC. Instrumentation, sidecars and reload use that same
+saved content, including for deeper destination directories. Copying a nonempty
+plan and then changing its reference without rebuilding its binding is invalid.
 The artifact's `.brobs.json` binds the original and instrumented binaries and
 the authorized read probe. Slot reads are made in the guest; offline consumers
 use captured bytes, never guest addresses as host pointers. Validity alone does

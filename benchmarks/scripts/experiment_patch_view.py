@@ -67,8 +67,8 @@ def _single(row: _Row) -> bool:
 def _result(view: _View, row: _Row, cache: PatchCache, detail: str | None = None) -> _Result:
     source = view.sources[row.subject]
     if row.gpe is not None:
-        if detail and row.gpe.get('preparation_status'):
-            raise ValueError('GPE preparation has no saved candidate cases.')
+        if detail and (row.gpe.get('preparation_status') or row.gpe.get('input_mode') == 'collection'):
+            raise ValueError('Preparation and collection have no saved candidate cases.')
         named = row.gpe.get('named_arms') or {'gpe': row.gpe}
         loading = bool(row.gpe.get('loading'))
         if detail:
@@ -174,6 +174,8 @@ def _status(arm: dict) -> str:
         return 'Loading…'
     if arm.get('collection_error'):
         return 'Unavailable'
+    if arm.get('mode') == 'collection':
+        return arm.get('collection_status') or 'Unavailable'
     if arm.get('mode') == 'gpe':
         return arm.get('synthesis_status') or 'Unavailable'
     if arm.get('mode') == 'single':
@@ -264,7 +266,7 @@ def _predicate(arm: dict) -> str:
 
 
 def _gpe(result):
-    return any(arm.get('mode') == 'gpe' for arm in result.arms.values())
+    return any(arm.get('mode') in ('gpe', 'collection') for arm in result.arms.values())
 
 
 def _export_link(view: _View, records) -> str:
@@ -277,7 +279,7 @@ def _gpe_export(view: _View, results, params):
         for result in results:
             source = view.sources[result.subject]
             for name, arm in result.arms.items():
-                if arm.get('mode') == 'gpe':
+                if arm.get('mode') in ('gpe', 'collection'):
                     for item in arm.get('evidence_rows', [arm]):
                         yield item, {'subject': result.subject, 'arm': item.get('arm', name),
                                      'Run': source.run, 'Workdir': unescape(source.workdir),
@@ -286,9 +288,14 @@ def _gpe_export(view: _View, results, params):
 
 
 def _gpe_overview(view: _View, rows: list[_Result], params: dict) -> str:
-    labels = ('Saved status', 'Candidate role', 'Candidate', 'Scope digest', 'Coverage',
+    labels = ('Saved status', 'Input mode', 'Budget scope', 'Requested cut ms', 'Offered SYSTEM',
+              'Excluded by cut', 'Used SYSTEM scope', 'FUNCTION scope', 'Collection status',
+              'Candidate role', 'Candidate', 'Scope digest', 'Coverage',
               'Verified', 'Verification', 'BinRadar', 'Collection error')
-    parts = ['<h3>Saved GPE · synthesis is unverified · independent FINAL is separate</h3>',
+    collection_only = all(arm.get('input_mode') == 'collection' for result in rows for arm in result.arms.values())
+    title = ('Source collection · stage status only · no synthesis or FINAL' if collection_only else
+             'Saved GPE · synthesis is unverified · independent FINAL is separate')
+    parts = [f'<h3>{title}</h3>',
              '<table class="results" data-gpe="overview"><thead><tr><th>Subject</th><th>Arm</th><th>Attempt</th><th>Stage</th>',
              *(f'<th>GPE {label}</th>' for label in labels), '</tr></thead><tbody>']
     for result in rows:
@@ -368,11 +375,13 @@ def _overview(view: _View, results: list[_Result], params: dict, prefix: str) ->
 
 
 def _card(mode: str, arm: dict, params: dict) -> str:
-    if arm.get('mode') == 'gpe':
+    if arm.get('mode') in ('gpe', 'collection'):
         fields = ''.join(f'<div><dt>{escape(key)}</dt><dd data-field="{escape(key)}">'
                          f'{_text(_saved_value(value))}</dd></div>'
                          for key, value in _gpe_fields(arm).items() if value is not None)
-        if arm.get('preparation_status'):
+        if arm.get('input_mode') == 'collection':
+            note = 'Source collection stage status only; no synthesis candidate or FINAL verification.'
+        elif arm.get('preparation_status'):
             note = 'GPE preparation status only; no candidate, run directory or execution evidence is inferred.'
         elif arm.get('format') == 'gpe-verification-v1':
             note = 'Independent GPE verification (gpe-verification-v1 · FINAL).'
@@ -441,6 +450,8 @@ def _card(mode: str, arm: dict, params: dict) -> str:
 def _comparison(result: _Result, params: dict, prefix: str, paired: bool, view: _View) -> str:
     parts = ['<div class="cards">', *(_card(m, a, params) for m, a in result.arms.items()), '</div>']
     if _gpe(result):
+        if all(arm.get('input_mode') == 'collection' for arm in result.arms.values()):
+            return ''.join(parts) + _gpe_export(view, [result], params)
         parts.append('<p>Matched evidence only; zero or unequal comparable support has no delta.</p>'
                      if result.matched else '<p>No matched comparison. Independent or incomplete evidence; no paired delta.</p>')
         parts.append('<h4>Synthesis support · not independent FINAL</h4>'

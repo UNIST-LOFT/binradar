@@ -1699,7 +1699,13 @@ def synthetic_collection(tmp_path, monkeypatch):
         if case_timeout is not None:
             command += ["--case-timeout", str(case_timeout)]
         command += list(extra_args)
-        if isinstance(concrete, _ConcretePlanningProducer):
+        if "--frozen-view" in extra_args:
+            index = command.index("--fault-reference")
+            del command[index:index + 2]
+            for option in ('--crash-input', '--normal-input'):
+                index = command.index(option)
+                del command[index:index + 2]
+        elif isinstance(concrete, _ConcretePlanningProducer):
             for option in ("--crash-input", "--normal-input"):
                 index = command.index(option)
                 del command[index:index + 2]
@@ -3256,7 +3262,7 @@ def test_retention_copy_eio_removes_partial_destination_and_releases_capacity(tm
 class _ConcretePlanningProducer:
     """Real committed files for planner scheduling and native replay tests."""
 
-    def __init__(self, root, binary, site, fault, *, age=0):
+    def __init__(self, root, binary, site, fault, *, age=0, binary_name=None):
         import hashlib
         import time
         from binradar.concrete_stream import ConcreteWriter, HEADER
@@ -3265,14 +3271,14 @@ class _ConcretePlanningProducer:
         self.sequence = 0
         (root / "minimized").mkdir(parents=True)
         self.identity = {"schema_version": 1, "kind": "original-only-minimizer",
-                         "binary": str(binary), "original_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+                         "binary": binary_name or str(binary), "original_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                          "patch_location": hex(site), "invocation": ["@@"],
                          "poc": {"path": "representative.input", "sha256": hashlib.sha256(b"\0").hexdigest()}}
         (root / "original-identity.json").write_text(json.dumps(self.identity))
         (root / "minimizer.sbsv").write_bytes(HEADER)
         self.writer = ConcreteWriter(root, self.identity, started_at=time.time() - age)
 
-    def add(self, data, *, normal=False, fault=None):
+    def add(self, data, *, normal=False, fault=None, time_ms=0):
         import hashlib
         from binradar import binradar_verifier as verifier
 
@@ -3285,7 +3291,7 @@ class _ConcretePlanningProducer:
             concrete_oracle=verifier.CONCRETE_ORACLE, concrete_fault_valid=not normal,
             concrete_fault_source="unavailable" if normal else "native")
         raw = (f"[testcase] [original-result] [id {case_id}] [file {case_id}] "
-               f"[input-sha256 {digest}] {observation.serialize()} [time 0]\n").encode()
+               f"[input-sha256 {digest}] {observation.serialize()} [time {time_ms}]\n").encode()
         with (self.run / "minimizer.sbsv").open("ab") as stream:
             stream.write(raw)
         self.writer.append(raw)
@@ -3298,6 +3304,78 @@ class _ConcretePlanningProducer:
             stream.write(raw)
         self.writer.append(raw)
         self.writer.close("done")
+
+
+@pytest.mark.parametrize('cutoff_ms,expected', [(125, ['corpus:0']), (900, ['corpus:0', 'corpus:1'])])
+@pytest.mark.parametrize('suffix_state', ['unchanged', 'changed', 'missing'])
+def test_frozen_plan_uses_only_selected_rows_without_waiting(
+        tmp_path, synthetic_collection, monkeypatch, cutoff_ms, expected, suffix_state):
+    import shutil
+    from binradar import binradar_setup as setup, plan_observations as planner
+    from binradar.frozen_corpus import create_view
+
+    run, _ = synthetic_collection
+    source = tmp_path / 'source'
+    source.mkdir()
+    shutil.copyfile(run.binary, source / 'fixture.orig')
+    (source / 'representative.input').write_bytes(b'\0')
+    (source / 'patch-location').write_text(hex(run.symbols['patch_site']))
+    (source / 'destinations').write_text('0\n')
+    setup.save_env({'BINARY': 'fixture', 'PATCH_LOC': hex(run.symbols['patch_site']),
+                    'TEST_CMD': '@@', 'POC_INPUT': 'representative.input'},
+                   source / 'generate-concrete.env')
+    producer = _ConcretePlanningProducer(source / 'out/br-gen-con', source / 'fixture.orig',
+        run.symbols['patch_site'], run.symbols['fault_site'], binary_name='fixture')
+    producer.add(b'\0', time_ms=125)
+    producer.add(b'\1', normal=True, time_ms=900)
+    producer.add(b'distinct excluded normal', normal=True, time_ms=1201)
+    producer.close()
+    suffix = producer.run / 'minimized/2'
+    if suffix_state == 'changed':
+        suffix.write_bytes(b'changed excluded payload')
+    elif suffix_state == 'missing':
+        suffix.unlink()
+    opened, stated = Path.open, Path.stat
+
+    def selected_open(path, *args, **kwargs):
+        assert path != suffix, 'excluded suffix payload was opened'
+        return opened(path, *args, **kwargs)
+
+    def selected_stat(path, *args, **kwargs):
+        assert path != suffix, 'excluded suffix payload was inspected'
+        return stated(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', selected_open)
+    monkeypatch.setattr(Path, 'stat', selected_stat)
+    receipt = tmp_path / 'consumer' / 'frozen-view.json'
+    view = create_view(source, receipt, cutoff_ms=cutoff_ms)
+    from binradar import frozen_corpus
+    frozen_corpus._CACHE.clear()
+    checks = []
+    check = frozen_corpus._check_payload
+    def checked(row, **kwargs):
+        checks.append(f"corpus:{row['id']}")
+        return check(row, **kwargs)
+    monkeypatch.setattr(frozen_corpus, '_check_payload', checked)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('frozen planning used unrestricted/live corpus admission')
+
+    monkeypatch.setattr(planner, '_corpus', forbidden)
+    monkeypatch.setattr(planner, '_wait_for_snapshot', forbidden)
+    status, plan, admitted = run(lambda *args: args[-1](), require_stability=False,
+        extra_args=['--frozen-view', str(receipt), '--subject-timeout', '20'])
+    assert status == 0 and plan['analysis_status'] == 'ok', plan
+    assert plan['corpus_inventory'] == {key: expected for key in
+                                      ('available_ids', 'sampled_ids', 'usable_ids')}
+    assert plan['concrete_snapshot']['available_ids'] == expected
+    assert plan['concrete_snapshot']['frozen_view'] == plan['frozen_inputs'] == view.binding
+    assert plan['frozen_view']['view_id'] == view.binding['view_id']
+    assert 'planning_wait' not in plan
+    assert set(checks) == set(expected) and len(checks) <= 2 * len(expected)
+    assert plan['concrete_snapshot']['target_only'] == (cutoff_ms == 125)
+    assert {case for case, seed in admitted} == set(expected)
+    assert plan['corpus_counts']['available_by_outcome']['normal'] == (cutoff_ms == 900)
 
 
 def _planning_wait_args(tmp_path, producer):

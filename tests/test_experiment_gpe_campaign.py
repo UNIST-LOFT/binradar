@@ -21,7 +21,7 @@ SCRIPTS = ROOT / "benchmarks/scripts"
 
 
 def _clean_environment():
-    prefixes = ("BINRADAR_EXPERIMENT_", "BINRADAR_QEMU_", "BINRADAR_FORKSERVER_", "TAOSC_LLM_", "TAOSC_GUARD", "BRCACHE_MAX_CAPTURE_BYTES")
+    prefixes = ("BINRADAR_EXPERIMENT_", "BINRADAR_QEMU_", "BINRADAR_FORKSERVER_", "BINRADAR_OBS_", "TAOSC_LLM_", "TAOSC_GUARD", "BRCACHE_MAX_CAPTURE_BYTES")
     return {key: value for key, value in os.environ.items() if not key.startswith(prefixes)}
 
 
@@ -317,7 +317,10 @@ def event(kind, **kw):
         stream.write(json.dumps(dict(subject=subject, kind=kind, time=time.monotonic(), **kw)) + '\n')
 event(stage, args=rest, guard=os.environ.get('TAOSC_GUARD'), retry_partial=os.environ.get('BINRADAR_TAOSC_INIT_RETRY_PARTIAL'),
       remaining=os.environ.get('BINRADAR_EXPERIMENT_REMAINING_TIMEOUT'),
-      requested=os.environ.get('BINRADAR_EXPERIMENT_SUBJECT_TIMEOUT'))
+      requested=os.environ.get('BINRADAR_EXPERIMENT_SUBJECT_TIMEOUT'),
+      child_cap=os.environ.get('BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP'),
+      model_slots=os.environ.get('BINRADAR_EXPERIMENT_LLM_SLOTS'),
+      warm_clock=os.environ.get('BINRADAR_EXPERIMENT_WARM_CLOCK'))
 if stage == 'taosc-init':
     if settings.get('previous_subject'):
         import fcntl
@@ -328,7 +331,28 @@ if stage == 'taosc-init':
         event('previous-attempt-unlocked')
     time.sleep(settings.get('init_sleep', 0))
     (Path(subject) / rest[0]).mkdir(parents=True, exist_ok=True)
-    sys.exit(0)
+    sys.exit(settings.get('init_exit', 0))
+if stage == 'br-gen-con':
+    from test_frozen_corpus import source
+    import shutil, tempfile
+    work = Path(subject) / rest[0]
+    assert work.is_dir()
+    with tempfile.TemporaryDirectory() as directory:
+        fixture, _, _ = source(Path(directory), times=(0, 900, 900, 1201),
+                               terminal=settings.get('terminal', 'wall-time-reached'))
+        shutil.copytree(fixture, work, dirs_exist_ok=True)
+    if settings.get('missing_representative'):
+        (work / 'out/br-gen-con/minimized/0_input').unlink()
+    if settings.get('missing_stream'):
+        shutil.rmtree(work / 'out/br-gen-con')
+    if settings.get('collect_sleep'):
+        def stop(*_):
+            event('cooperative-stop')
+            sys.exit(0)
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+        time.sleep(settings['collect_sleep'])
+    sys.exit(settings.get('collect_exit', 0))
 if stage == 'gpe-prepare':
     out = Path(rest[1]); out.mkdir(parents=True)
     path = out / 'preparation.json'
@@ -359,6 +383,10 @@ if stage == 'gpe-run':
                generation_id='gen-1', context='ctx-1', epoch_id='ep-1', scope_digest='scope-1',
                corpus_digest='corpus-1', artifact=dict(sha256='a'*64), descriptor='0100',
                candidate=dict(id='candidate-1', origin='fixed'))
+    if '--frozen-view' in rest:
+        from binradar.frozen_corpus import load_view
+        view = load_view(Path(rest[rest.index('--frozen-view') + 1]))
+        pub.update(frozen_view=view.reference(out), frozen_inputs=view.summary)
     arm = dict(format='gpe-subject-result-v1', status=status, reconciled=True, verified=False,
                generation_id='gen-1', final_epoch='ep-1', last_completed_epoch='ep-1',
                candidate=pub if status == 'evaluated' else None)
@@ -386,6 +414,8 @@ if stage == 'gpe-verify':
         output.mkdir(parents=True)
         verdict = settings.get(path.parent.name + '_verdict', 'not_rejected')
         rec = dict(format='gpe-verification-v1', verdict=verdict, verified=True, coverage='complete', final_observed=True)
+        if options.get('verify_frozen_tail'):
+            event('verify-tail', source=str(options['source']), arm=path.parent.name)
         (output / 'gpe-final.json').write_text(json.dumps(rec))
         return rec
     sys.modules['binradar.gpe_verification'] = types.SimpleNamespace(verify_published=verify)
@@ -413,7 +443,7 @@ def _campaign_fixture(tmp_path, subjects=None):
     script.write_text(f"#!{sys.executable}\nBEHAVIOR={str(behavior)!r}\nEVENTS={str(events)!r}\nSCRIPTS={str(SCRIPTS)!r}\n" + _FAKE_JUST)
     script.chmod(0o755)
     env = {**_clean_environment(), "PATH": f'{tools}:{os.environ["PATH"]}',
-           "PYTHONPATH": os.pathsep.join((str(ROOT), str(ROOT / "utils/taosc-llm/src")))}
+           "PYTHONPATH": os.pathsep.join((str(ROOT), str(ROOT / "tests"), str(ROOT / "utils/taosc-llm/src")))}
     return bench, env, events
 
 
@@ -424,8 +454,8 @@ def _canonical_receipt(bench, root, cell, subject="proj/bug"):
     return bench / subject / "init-gpe/attempts" / data["attempt_id"] / "attempt.json"
 
 
-def _run_campaign(bench, env, *args):
-    result = subprocess.run([sys.executable, str(SCRIPTS / "experiment.py"), "run", "init", "--workflow", "gpe",
+def _run_campaign(bench, env, *args, workdir="init"):
+    result = subprocess.run([sys.executable, str(SCRIPTS / "experiment.py"), "run", workdir, "--workflow", "gpe",
                              "--jobs", "2", "--llm-jobs", "1", *args],
                             cwd=bench, env=env, capture_output=True, text=True, timeout=15)
     root = (bench / "logs/experiment-taosc-llm/latest").resolve()
@@ -1490,4 +1520,273 @@ def test_setup_passes_preferred_configuration_and_preserves_observation_controls
     assert command[command.index('-c') + 1] == str(work if work_config else tmp_path)
     assert os.environ['TAOSC_LLM_OBSERVATION_TIMEOUT'] == '123'
     assert os.environ['BRCACHE_MAX_CAPTURE_BYTES'] == '1024'
+
+
+@pytest.mark.parametrize('combined', [False, True])
+def test_collection_only_exact_stages_receipt_and_no_gpe_budget(tmp_path, combined):
+    names = {'loftix/proj/a': {}, 'arvo/proj/b': {}} if combined else {'proj/bug': {}}
+    bench, env, events = _campaign_fixture(tmp_path, names)
+    env['BINRADAR_EXPERIMENT_SUBJECT_TIMEOUT'] = '.001'
+    args = ['--combined', '--exp-list', 'exp.list'] if combined else []
+    result, root, state = _run_campaign(bench, env, '--collect-only', '--collect-timeout', '17', *args)
+    assert result.returncode == 0, result.stderr
+    assert set(state['subjects']) == set(names)
+    for name, cells in state['subjects'].items():
+        assert set(cells) == {'taosc-init', 'br-gen-con'}
+        assert all(cell['status'] == 'ok' for cell in cells.values())
+        receipt = json.loads((bench / name / 'init/frozen-corpus.json').read_bytes())
+        assert receipt['format'] == 'gpe-frozen-corpus-v1'
+        assert receipt['limits'] == {'collect_timeout_requested': 17, 'collect_timeout_effective': 17,
+                                     'subject_timeout': None}
+        assert receipt['retained_counts']['committed'] == 4
+        assert receipt['parent_complete'] and receipt['cleanup']['owned_processes_reaped']
+        assert not (bench / name / 'init-gpe').exists()
+    rows = [json.loads(line) for line in events.read_text().splitlines()]
+    for name in names:
+        own = [row for row in rows if row['subject'] == name]
+        assert [row['kind'] for row in own] == ['taosc-init', 'br-gen-con']
+        assert own[1]['args'] == ['init', '17']
+        assert all(row['requested'] is None and row['model_slots'] is None and row['warm_clock'] is None for row in own)
+    manifest = json.loads((root / 'manifest.json').read_bytes())
+    assert manifest['input_mode'] == 'collection' and 'verification_reservation' not in manifest
+    if combined:
+        for cohort in ('loftix', 'arvo'):
+            local = bench / cohort / 'logs/experiment-taosc-llm' / root.name
+            assert json.loads((local / 'manifest.json').read_bytes())['stages'] == ['taosc-init', 'br-gen-con']
+
+
+@pytest.mark.parametrize('settings,expected', [({'init_exit': 9}, ['taosc-init']),
+    ({'collect_exit': 9, 'terminal': 'failed'}, ['taosc-init', 'br-gen-con'])])
+def test_collection_failure_never_starts_successors_or_fabricates_evidence(tmp_path, settings, expected):
+    bench, env, events = _campaign_fixture(tmp_path, {'proj/bug': settings})
+    result, _, state = _run_campaign(bench, env, '--collect-only')
+    assert result.returncode == 1
+    assert [json.loads(line)['kind'] for line in events.read_text().splitlines()] == expected
+    receipt = json.loads((bench / 'proj/bug/init/frozen-corpus.json').read_bytes())
+    assert receipt['status'] == 'failed' and not receipt['parent_complete']
+    assert state['subjects']['proj/bug'][expected[-1]]['status'] == 'failed'
+
+
+def test_collection_explicit_wall_budget_keeps_cooperative_cleanup_visible(tmp_path):
+    bench, env, events = _campaign_fixture(tmp_path, {'proj/bug': {'collect_sleep': 5}})
+    result, _, state = _run_campaign(bench, env, '--collect-only', '--collect-timeout', '20', '--subject-timeout', '2.4')
+    assert result.returncode == 1
+    receipt = json.loads((bench / 'proj/bug/init/frozen-corpus.json').read_bytes())
+    assert 0 < receipt['limits']['collect_timeout_effective'] < 20
+    assert state['subjects']['proj/bug']['br-gen-con']['budget_stop']
+    assert receipt['cleanup']['owned_processes_reaped']
+    assert any(json.loads(line)['kind'] == 'cooperative-stop' for line in events.read_text().splitlines())
+
+
+@pytest.mark.parametrize('arguments', [
+    ['--collect-only', '--paired'], ['--collect-only', '--frozen-from', 'saved'],
+    ['--collect-timeout', '9'], ['--freeze-at', '0.900'],
+    ['--frozen-from', 'saved', '--paired'], ['--frozen-from', 'saved', '--shared-original'],
+    ['--frozen-from', 'saved', '--prepare-only'], ['--frozen-from', 'saved', '--reuse-attempt', 'old'],
+    ['--frozen-from', 'saved', '--from-stage', 'gpe-verify', '--source-attempt', 'old'],
+    ['--frozen-from', 'saved', '--freeze-at', '.0001'],
+    ['--frozen-from', 'saved', '--verify-frozen-tail'],
+    ['--frozen-from', 'saved', '--freeze-at', '0', '--verify-frozen-tail', '--no-gpe-verify'],
+    ['--frozen-from', 'saved', '--freeze-at', '0', '--verify-frozen-tail', '--fixed-only'],
+])
+def test_frozen_source_conflicts_fail_before_campaign_outputs(tmp_path, arguments):
+    bench, env, events = _campaign_fixture(tmp_path)
+    result = subprocess.run([sys.executable, str(SCRIPTS / 'experiment.py'), 'run', 'init',
+        '--workflow', 'gpe', *arguments], cwd=bench, env=env, capture_output=True, text=True, timeout=5)
+    assert result.returncode == 1, result.stderr
+    assert not (bench / 'logs').exists() and not events.exists()
+
+
+def _collect_frozen_campaign_source(tmp_path, *, subjects=None):
+    bench, env, events = _campaign_fixture(tmp_path, subjects)
+    collected, _, _ = _run_campaign(bench, env, '--collect-only', '--collect-timeout', '7')
+    assert collected.returncode == 0, collected.stderr
+    return bench, env, events, len(events.read_text().splitlines())
+
+
+@pytest.mark.parametrize('cutoff,offered', [('0', 1), ('0.900', 3)])
+def test_frozen_campaign_reuses_source_once_without_init_or_concrete(tmp_path, cutoff, offered):
+    bench, env, events, offset = _collect_frozen_campaign_source(tmp_path)
+    source = bench / 'proj/bug/init'
+    original = {path: path.read_bytes() for path in source.rglob('*') if path.is_file()}
+    result, root, state = _run_campaign(bench, env, '--frozen-from', 'init', '--freeze-at', cutoff,
+        '--no-gpe-verify', '--subject-timeout', '8', workdir='consume')
+    assert result.returncode == 0, result.stderr
+    rows = [json.loads(line) for line in events.read_text().splitlines()[offset:]]
+    assert [row['kind'] for row in rows].count('gpe-run') == 2
+    assert not any(row['kind'] in ('taosc-init', 'br-gen-con', 'gpe-prepare') for row in rows)
+    commands = [row['args'] for row in rows if row['kind'] == 'gpe-run']
+    references = [command[command.index('--frozen-view') + 1] for command in commands]
+    assert references[0] == references[1]
+    receipt = json.loads((Path(references[0]).parent / 'attempt.json').read_bytes())
+    assert receipt['frozen_inputs']['offered_count'] == offered
+    assert receipt['schedule']['requested']['subject_timeout'] == 8
+    assert receipt['frozen_inputs']['source_cost']['limits']['collect_timeout_requested'] == 7
+    assert original == {path: path.read_bytes() for path in source.rglob('*') if path.is_file()}
+    assert not (bench / 'proj/bug/consume').exists()
+    assert state['subjects']['proj/bug']['taosc-init']['status'] == 'skipped'
+    assert json.loads((root / 'manifest.json').read_bytes())['budget_scope'] == 'frozen-consumer'
+
+
+def test_frozen_verify_only_inherits_view_and_named_arm_without_recollection(tmp_path):
+    bench, env, events, _ = _collect_frozen_campaign_source(tmp_path)
+    first, root, _ = _run_campaign(bench, env, '--frozen-from', 'init', '--freeze-at', '.900',
+                                  '--no-gpe-verify', workdir='consume')
+    assert first.returncode == 0, first.stderr
+    source = bench / 'proj/bug/consume-gpe/attempts' / root.name / 'attempt.json'
+    saved = source.read_bytes()
+    offset = len(events.read_text().splitlines())
+    result, final_root, state = _run_campaign(bench, env, '--from-stage', 'gpe-verify',
+        '--source-attempt', str(source.relative_to(bench / 'proj/bug')), '--no-llm',
+        '--verify-frozen-tail', workdir='retry')
+    assert result.returncode == 0, result.stderr
+    receipt = json.loads((final_root / state['subjects']['proj/bug']['gpe-verify']['attempt_receipt']).read_bytes())
+    assert list(receipt['arms']) == ['no-llm'] and receipt['input_mode'] == 'frozen'
+    assert receipt['verify_frozen_tail'] and source.read_bytes() == saved
+    rows = [json.loads(line) for line in events.read_text().splitlines()[offset:]]
+    assert [row['kind'] for row in rows] == ['gpe-verify', 'verify-tail', 'verify-done']
+    assert rows[1]['source'] == str(bench / 'proj/bug/init')
+    assert receipt['dispatch']['cutoff_ms'] == 900 and receipt['dispatch']['frozen_from'] == 'init'
+    before = events.read_bytes()
+    resumed, _, _ = _run_campaign(bench, env, '--resume-attempt', final_root.name, workdir='retry')
+    assert resumed.returncode == 0, resumed.stderr
+    assert events.read_bytes() == before
+    # Verify-only publications can in turn supply another named verification.
+    again, _, _ = _run_campaign(bench, env, '--from-stage', 'gpe-verify', '--source-attempt',
+        f'retry-gpe/attempts/{final_root.name}/attempt.json', workdir='verify-again')
+    assert again.returncode == 0, again.stderr
+    assert json.loads(events.read_text().splitlines()[-2])['kind'] == 'verify-tail'
+
+
+@pytest.mark.parametrize('repeat_cut,success', [('.900', True), ('.901', False)])
+def test_frozen_named_resume_restores_exact_view_without_sibling_dispatch(tmp_path, repeat_cut, success):
+    bench, env, events, _ = _collect_frozen_campaign_source(tmp_path)
+    first, root, _ = _run_campaign(bench, env, '--frozen-from', 'init', '--freeze-at', '.900',
+        '--no-llm', '--no-gpe-verify', workdir='consume')
+    assert first.returncode == 0, first.stderr
+    offset = len(events.read_text().splitlines())
+    resumed, _, _ = _run_campaign(bench, env, '--resume-attempt', root.name, '--frozen-from', 'init',
+        '--freeze-at', repeat_cut, '--no-gpe-verify', workdir='consume')
+    assert (resumed.returncode == 0) is success, resumed.stderr
+    assert len(events.read_text().splitlines()) == offset
+
+
+def test_frozen_llm_only_starts_clock_after_its_stage_slot(tmp_path):
+    subjects = {'proj/a': {'llm_sleep': .4}, 'proj/b': {'llm_sleep': .4}}
+    bench, env, events, offset = _collect_frozen_campaign_source(tmp_path, subjects=subjects)
+    result, _, state = _run_campaign(bench, env, '--frozen-from', 'init', '--freeze-at', '.900',
+        '--from-stage', 'gpe-llm', '--no-gpe-verify', '--subject-timeout', '6', workdir='consume')
+    assert result.returncode == 0, result.stderr
+    rows = [json.loads(line) for line in events.read_text().splitlines()[offset:]]
+    launches = [row for row in rows if row['kind'] == 'gpe-run']
+    assert len(launches) == 2 and all(row['args'][0] == 'llm' for row in launches)
+    first_done = next(row['time'] for row in rows if row['kind'] == 'arm-done')
+    assert launches[1]['time'] >= first_done
+    assert all(float(row['remaining']) > 5 for row in launches)
+    for cells in state['subjects'].values():
+        assert cells['gpe-llm']['queue_charged_to_subject'] is False
+        assert cells['gpe-no-llm']['status'] == 'skipped'
+
+
+def test_frozen_launch_uses_source_settings_without_setup(helper, tmp_path, monkeypatch):
+    from test_frozen_corpus import source
+    from binradar.frozen_corpus import create_view
+    init, _, _ = source(tmp_path)
+    (init / 'config.env').write_text('BINRADAR_QEMU_MEMORY_MB=123\n')
+    view = create_view(init, tmp_path / 'view.json', cutoff_ms=900)
+    (tmp_path / 'config.env').write_text('BINRADAR_QEMU_MEMORY_MB=invalid\n')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv('BINRADAR_QEMU_MEMORY_MB', raising=False)
+    monkeypatch.setattr(helper, '_setup', lambda *args: pytest.fail('frozen consumer ran original setup'))
+    commands = []
+    monkeypatch.setattr(helper.os, 'execvpe', lambda executable, command, environment: commands.append(command))
+    out = tmp_path / 'consumer'
+    helper._launch(tmp_path / 'absent', out, ROOT / 'utils/taosc-llm', 'coordinate',
+                   ['--mode', 'no-llm', '--frozen-view', str(view.path)])
+    command, = commands
+    assert '--source' not in command and '--frozen-view' in command
+    assert json.loads((out / 'execution-policy.json').read_bytes())['effective']['memory_mb'] == 123
+    assert not (tmp_path / 'absent').exists()
+
+
+@pytest.mark.parametrize('cohort', ['loftix', 'arvo'])
+def test_concrete_recipes_forward_limit_config_retry_unpinned_and_protect_frozen(tmp_path, cohort):
+    import fcntl
+    native_just = shutil.which('just')
+    if native_just is None:
+        pytest.skip('just is not installed')
+    subject, tools = tmp_path / 'subject', tmp_path / 'tools'
+    work = subject / 'init'
+    work.mkdir(parents=True); tools.mkdir()
+    (subject / 'Justfile').write_text(f'import "{ROOT / "benchmarks" / cohort / (cohort + ".justfile")}"\n')
+    for name in ('args', 'poc', 'weakness', 'patch-location', 'destinations', 'patch-format', 'trace/qasan.log'):
+        path = work / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('retained fixture metadata\n')
+    (work / 'config.env').write_text('BINARY=fixture\n')
+    calls = tmp_path / 'calls.jsonl'
+    uv = tools / 'uv'
+    uv.write_text(f'#!{sys.executable}\nimport json,sys\nfrom pathlib import Path\n'
+        f'with Path({str(calls)!r}).open("a") as stream: stream.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+        'if "--output" in sys.argv:\n'
+        '    output = Path(sys.argv[sys.argv.index("--output") + 1]); output.mkdir(parents=True, exist_ok=True)\n'
+        '    (output / "saved").write_text("original bytes")\n')
+    uv.chmod(0o755)
+    env = {**_clean_environment(), 'PATH': f'{tools}:{os.environ["PATH"]}',
+           'BINARY': 'fixture', 'POC_INPUT': 'poc', 'POC_DIR': 'input/poc', 'GUIX_SPEC': 'fixture', 'TEST_CMD': '@@'}
+    command = [native_just, '--justfile', str(subject / 'Justfile'), 'br-gen-con', 'init', '17']
+    completed = subprocess.run(command, cwd=subject, env=env, text=True, capture_output=True, timeout=5)
+    assert completed.returncode == 0, completed.stderr
+    setup_call, producer_call = [json.loads(line) for line in calls.read_text().splitlines()]
+    assert setup_call[setup_call.index('-c') + 1] == 'init'
+    assert producer_call[producer_call.index('--timeout') + 1] == '17'
+    assert '--generate-concrete' in producer_call and '--feedback' in producer_call
+    repeated = subprocess.run(command, cwd=subject, env=env, text=True, capture_output=True, timeout=5)
+    assert repeated.returncode == 0, repeated.stderr
+    assert len(calls.read_text().splitlines()) == 4
+    (subject / 'alias').symlink_to(work, target_is_directory=True)
+    for protected in (work / 'frozen-corpus.json', work.with_name(work.name + '.frozen-pins.json'),
+                      work.with_name(work.name + '.frozen-pins.other.pending')):
+        protected.write_text('{}\n')
+        for spelling in ('init', 'init/', 'alias'):
+            refused = subprocess.run([*command[:-2], spelling, '17'], cwd=subject, env=env,
+                                     text=True, capture_output=True, timeout=5)
+            assert refused.returncode != 0 and 'pinned' in refused.stderr
+        assert len(calls.read_text().splitlines()) == 4
+        assert (work / 'out/br-gen-con/saved').read_text() == 'original bytes'
+        protected.unlink()
+    with (work / 'out/br-gen-con/.concrete-writer.lock').open('a') as writer:
+        fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        refused = subprocess.run(command, cwd=subject, env=env, text=True, capture_output=True, timeout=5)
+    assert refused.returncode != 0 and 'active writer' in refused.stderr
+    assert len(calls.read_text().splitlines()) == 4
+    assert (work / 'out/br-gen-con/saved').read_text() == 'original bytes'
+
+
+def test_collection_rejects_active_source_owner_without_launch(tmp_path):
+    import fcntl
+    bench, env, events = _campaign_fixture(tmp_path)
+    with (bench / 'proj/bug/init.source.lock').open('a') as owner:
+        fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result, _, state = _run_campaign(bench, env, '--collect-only')
+    assert result.returncode == 1 and not events.exists()
+    assert state['subjects']['proj/bug']['taosc-init']['status'] == 'failed'
+    assert not (bench / 'proj/bug/init').exists()
+
+
+def test_collection_from_existing_init_skips_only_explicit_init(tmp_path):
+    bench, env, events = _campaign_fixture(tmp_path)
+    work = bench / 'proj/bug/init'
+    for name in ('args', 'poc', 'weakness', 'patch-location', 'destinations', 'patch-format', 'trace/qasan.log'):
+        path = work / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('existing fixture metadata\n')
+    (work / 'config.env').write_text('BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP=321\n')
+    result, _, state = _run_campaign(bench, env, '--collect-only', '--from-stage', 'br-gen-con')
+    assert result.returncode == 0, result.stderr
+    rows = [json.loads(line) for line in events.read_text().splitlines()]
+    assert [row['kind'] for row in rows] == ['br-gen-con'] and rows[0]['child_cap'] == '321'
+    assert state['subjects']['proj/bug']['taosc-init']['status'] == 'skipped'
+    receipt = json.loads((work / 'frozen-corpus.json').read_bytes())
+    assert receipt['execution_policy']['effective']['concrete_child_timeout'] == 321
 

@@ -107,7 +107,8 @@ def read_saved_gpe(root: Path, filename: str, *, files=None, details=True) -> di
     """Project an explicitly opened saved result, without runtime or artifact reads."""
     files = _Files(None) if files is None else files
     try:
-        saved = _read(root / filename, files)
+        raw = _read_bytes(root / filename, files)
+        saved = _projection().decode_metadata(raw, root / filename)
         expected = _SAVED_GPE_FORMATS.get(filename)
         if expected is None or saved.get('format') != expected:
             raise ValueError(f'Expected {expected}: {root / filename}')
@@ -117,6 +118,11 @@ def read_saved_gpe(root: Path, filename: str, *, files=None, details=True) -> di
         def read_metadata(path):
             return _read_bytes(path, files)
         rows = projector.project_saved(saved, root, read_metadata, details=details)
+        checksum = hashlib.sha256(raw).hexdigest()
+        for row in rows:
+            if not row.get('saved_file'):
+                row['saved_file'] = str(root / filename)
+                row['saved_sha256'] = checksum
         if len(rows) == 1 and not rows[0].get('arm'):
             row = rows[0]
         else:
@@ -351,13 +357,15 @@ def _gpe_stage(campaign: Path, subject: str, stage: str, files: _Files, detail: 
                 raise ValueError('Campaign GPE attempt identity mismatch')
         else:
             path = _log_paths(campaign, subject, stage)[0]
-            saved = _read(path, files)
+            raw = _read_bytes(path, files)
+            saved = projector.decode_metadata(raw, path)
         requested = (('no-llm',) if stage == GPE_NO_LLM else ('llm',) if stage == GPE_LLM
                      else (detail,) if detail in MODES else None)
         rows = projector.project_saved(saved, path.parent, lambda target: _read_bytes(target, files),
                                        include_verification=verification, details=bool(detail), arms=requested)
-        return [{**row, 'campaign_id': campaign.name, 'saved_file': row.get('saved_file', str(path))}
-                for row in rows]
+        checksum = hashlib.sha256(raw).hexdigest()
+        return [{**row, 'campaign_id': campaign.name, 'saved_file': row.get('saved_file', str(path)),
+                 'saved_sha256': row.get('saved_sha256', checksum)} for row in rows]
 
     if stage != GPE_VERIFY:
         rows = project(cell, 'attempt_receipt')
@@ -442,6 +450,23 @@ def read_stage(campaign: Path, subject: str, stage: str, detail_mode: str, *,
             if selector.is_file():
                 row['selector_run'] = campaign.name
             result = {'arms': {'single': row}}
+        elif stage == 'br-gen-con':
+            from experiment_patch_cache import _stamp
+            projector = _projection()
+            state_path = campaign / 'state.json'
+            cell = _state_json(state_path, _stamp(state_path)).get('subjects', {}).get(subject, {}).get(stage, {})
+            locator = cell.get('collection_receipt')
+            if locator:
+                path = projector.resolve_saved_path(locator, campaign, relocate=files.relocate)
+                raw = _read_bytes(path, files)
+                if hashlib.sha256(raw).hexdigest() != cell.get('collection_receipt_sha256'):
+                    raise ValueError('Campaign collection receipt checksum mismatch')
+                saved = projector.decode_metadata(raw, path)
+            else:
+                saved = cell.get('frozen_corpus') or {'format': 'gpe-frozen-corpus-v1',
+                                                       'status': cell.get('status', 'missing')}
+            result = projector.project_collection(saved)
+            result['collection_receipt'] = locator
         elif stage in GPE_STAGES:
             result = _gpe_stage(campaign, subject, stage, files, detail_mode)
         else:
@@ -454,6 +479,6 @@ def read_stage(campaign: Path, subject: str, stage: str, detail_mode: str, *,
             result = _synthesis(subject, stage, _read(source, files), files, detail_mode)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError) as exc:
         result = {'error': str(exc)}
-    if stage in GPE_STAGES:
+    if stage in (*GPE_STAGES, 'br-gen-con'):
         files.discard(campaign / 'state.json')
     return result, tuple(files)

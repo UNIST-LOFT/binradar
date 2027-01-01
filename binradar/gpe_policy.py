@@ -173,6 +173,21 @@ def validate_execution_policy(policy: Mapping) -> dict:
     return dict(policy)
 
 
+def resolve_frozen_policy(source: Path, options: Mapping) -> dict:
+    """Resolve only explicit overrides over the recorded producer or historical init."""
+    from .frozen_corpus import collection_receipt
+    receipt = collection_receipt(source)
+    if receipt is None:
+        return resolve_execution_policy(source, options=options, environ={})
+    policy = validate_execution_policy(receipt.get('execution_policy'))
+    overrides = {key for key, value in options.items() if value is not None}
+    if overrides:
+        supplied = resolve_execution_policy(None, options=options, environ={})
+        for section in ('requested', 'effective', 'origins'):
+            policy[section].update((key, supplied[section][key]) for key in overrides)
+    return policy
+
+
 def load_execution_policy(path: Path) -> dict:
     """Read the frozen run-owned policy; never reinterpret it on resume."""
     return validate_execution_policy(json.loads(Path(path).read_bytes()))

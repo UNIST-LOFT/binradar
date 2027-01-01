@@ -31,6 +31,32 @@ A gap in one required domain cannot borrow success from another. An independentl
 witnessed rejection still yields `rejected` even when another domain is incomplete.
 An empty resident inventory is mutation coverage unavailable, not success.
 
+Frozen-input FINAL authenticates the digest-pinned view saved by both the
+publication and generation, including standalone and verify-only runs. It checks
+**every offered SYSTEM input**, even inputs not warmed during synthesis, with
+original IDs and target/normal/other-crash labels. A missing or mismatched view
+is an evidence error, never permission to use only the PoC or the whole physical
+producer. Partial parent collection cannot establish complete verified success.
+Fresh mutation verification remains a separate domain.
+
+For a timed frozen view, `binradar-verify-gpe --verify-frozen-tail` optionally
+checks the authenticated complementary temporal tail after in-scope concrete,
+held-out and mutation obligations, within the same verification allowance. It
+is off by default and does not read excluded payloads when disabled. Its
+`frozen_tail` report separates labels, counts, outcomes, gaps, elapsed time and
+verdict from selected inputs and normal-only held-out controls. An empty tail is
+`not_applicable`; an exhausted allowance or unavailable evidence is a gap. A
+requested failed or unavailable tail prevents overall `not_rejected`. Each input
+is digest-checked as it is staged for native or QASAN execution, not by a bulk
+tail precheck. A corrupt or missing input and an expired allowance are case-local
+gaps: completed peer outcomes and independent rejections remain in the report.
+This is a temporal holdout, not a statistically independent corpus.
+
+Frozen publications use file-owner-relative references, including candidates
+embedded in nested destination results. Preserve the source, generation, view
+receipt and inventory together when moving a run. FINAL authenticates a relocated
+legacy producer against the saved view binding, not its new path or inode.
+
 `binradar-verify-gpe --timeout` and an explicit caller deadline are honored above
 1800 seconds; 1800 is only the default when neither is supplied. An omitted
 mutation cap uses the remaining overall allowance. `--overwrite` replaces only

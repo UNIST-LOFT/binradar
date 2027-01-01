@@ -134,6 +134,49 @@ Other original faults remain diagnostic exclusions, never new target labels. A u
 neutral target can fail the candidate oracle: this is evidence, not a failed
 warm operation. None of these outcomes replaces independent FINAL.
 
+## Frozen SYSTEM input supply
+
+A [frozen campaign](workflow.md#frozen-system-inputs) supplies one authenticated,
+ordered finite inventory to each independent arm. Its view binding includes the
+parent execution, requested cut, exact selected log boundary and input digest.
+The physical producer remains available for probe and FUNCTION entrypoint
+metadata; it is not a fake closed stream. A saved live-reader cursor must not
+substitute for a frozen view because a live reader may admit newer rows.
+
+Frozen admission uses only selected originals, including the representative's
+unchanged fault label. Original IDs and manifest order remain separate obligations,
+even when payloads share an execution/cache identity; exactly the authenticated
+original ID is representative. It closes input **supply**, independently of parent success
+and independently of pending/started warming, FUNCTION generation or search.
+The entire finite offered inventory is admitted even at an already expired warm
+cutoff; native executions do not start, and those cases remain `unstarted-at-cutoff`.
+Admission then stops producer polling rather than repeatedly validating idle inputs.
+Representative-first warming, normal priority, local epochs and case gaps retain
+their ordinary meanings. A later-cut plan or a different view cannot reopen a
+pool, journal or publication from an earlier cut. Destination changes retain the
+same offered inputs while creating their own generation and evidence pool.
+
+Inventory and input versions are reused on resume. Unchanged payloads are not
+rehash-audited at idle ticks or candidate lookups; changed versions must match
+their pinned digest before use. A missing selected input is an evidence error,
+not permission to shrink the scope. The excluded suffix is neither a planning
+sample nor a fallback source. Only explicitly requested post-publication temporal
+verification may access its payloads.
+
+Frozen pool replacement protects both the view receipt and its selected inventory
+before deleting output. Frozen standalone selection and guard-wide stop keys bind
+the exact cut, including distinct cuts that select identical payloads. Moving a
+view reference between action directories does not reset a guard stop when the
+observation recipes and hooks agree. Runtime binding still authenticates the
+exact saved plan. Frozen publication references are relative to their owning
+JSON file; embedding them
+rebases paths without rewriting the standalone candidate or its activation files.
+
+Final verification checks **all offered** SYSTEM rows, not just warmed successes,
+and records fresh FUNCTION verification separately. Parent failure/interruption,
+unstarted cases and unavailable observations retain their gaps. Equal offered
+input digests do not mean equal epochs, usable evidence or scores across arms.
+
 ## Add committed FUNCTION evidence
 
 Use the matching [GPE resident](gpe.md#opt-in-resident-command), after its existing

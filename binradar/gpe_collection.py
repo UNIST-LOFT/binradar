@@ -243,7 +243,7 @@ def _project_verification(record):
         contract = 'required-domains-v1'
         if (not isinstance(required, list) or not all(isinstance(name, str) for name in required)
                 or len(set(required)) != len(required) or 'concrete' not in required
-                or not set(required) <= {'concrete', 'mutation', 'held-out'}
+                or not set(required) <= {'concrete', 'mutation', 'held-out', 'frozen-tail'}
                 or disabled not in ([], ['mutation'])
                 or ('mutation' in required) != ('mutation' not in disabled)):
             raise ValueError('invalid GPE verification required/disabled domains')
@@ -260,6 +260,13 @@ def _project_verification(record):
                         and held['total'] > 0 and type(held.get('evaluated')) is int
                         and held['evaluated'] == held['total'] and type(held.get('gaps')) is int
                         and held['gaps'] == 0)
+        if 'frozen-tail' in required:
+            tail = _object(record.get('frozen_tail'), 'GPE frozen tail')
+            if tail.get('status') not in ('not_applicable', 'not_rejected', 'rejected', 'unavailable'):
+                raise ValueError('invalid GPE frozen tail status')
+            accepted = (accepted and tail.get('status') in ('not_applicable', 'not_rejected')
+                        and tail.get('coverage') == 'complete')
+            statuses = (*statuses, tail['status'])
         expected = 'rejected' if 'rejected' in statuses else 'not_rejected' if accepted else 'unavailable'
     if verdict != expected:
         raise ValueError('GPE verification verdict disagrees with concrete/mutation evidence')
@@ -359,9 +366,59 @@ def _project_paired(record, *, details=True):
     }
 
 
+def project_collection(record):
+    """Project source-production status, never synthesis or FINAL evidence."""
+    if record.get('format') != 'gpe-frozen-corpus-v1':
+        raise ValueError('invalid frozen collection receipt format')
+    return {'mode': 'collection', 'workflow': 'gpe-collection',
+            'format': record['format'], 'input_mode': 'collection',
+            'evidence_stage': 'collection', 'collection_status': record.get('status'),
+            'synthesis_status': None, 'candidate_role': 'none', 'matched': False,
+            'pairing_key': None, 'verified': False, 'final_observed': False,
+            'verification_status': 'not_run', 'binradar_verification': 'not_run',
+            'frozen_corpus': {key: record[key] for key in
+                ('format', 'subject', 'status', 'process_status', 'corpus_status', 'usable',
+                 'limits', 'elapsed_seconds', 'retained_counts', 'terminal_reason',
+                 'parent_complete', 'cleanup', 'execution_policy') if key in record}}
+
+
+def _tail_summary(value):
+    summary = {key: value[key] for key in
+               ('counts', 'coverage', 'elapsed_seconds', 'reference') if key in value}
+    summary['verdict'] = value.get('verdict', value.get('status'))
+    return summary
+
+
+def _summary_metadata(value):
+    """Detach small saved metadata without visiting or retaining case payloads."""
+    if isinstance(value, dict):
+        return {key: (_tail_summary(child) if key == 'frozen_tail' and isinstance(child, dict)
+                      else _summary_metadata(child)) for key, child in value.items()
+                if key not in ('rows', 'cases', 'case_details', 'held_out_inputs')
+                and not (key in ('rejections', 'exclusions', 'gpe_exclusions') and isinstance(child, list))}
+    if isinstance(value, list):
+        return [_summary_metadata(child) for child in value]
+    return value
+
+
+def _input_fields(record):
+    """Small saved declarations only: never follow a view, inventory or corpus."""
+    for key in ('frozen_view', 'frozen_inputs', 'input_supply', 'input_scope', 'timing', 'frozen_tail'):
+        if key in record and record[key] is not None:
+            _object(record[key], f'GPE {key}')
+    return {key: record[key] for key in
+            ('input_mode', 'frozen_view', 'frozen_inputs', 'budget_scope', 'source_cost',
+             'input_supply', 'input_scope', 'timing', 'verify_frozen_tail', 'frozen_tail')
+            if key in record}
+
+
 def project_gpe(record, *, details=True):
     """Return reporting fields from current saved formats, not execution admission."""
     result = _project_gpe(record, details=details)
+    publication = record.get('candidate')
+    if isinstance(publication, dict):
+        result.update(_input_fields(publication))
+    result.update(_input_fields(record))
     result['evidence_stage'] = 'final' if record.get('format') == _VERIFICATION else 'synthesis'
     result['saved_metadata'] = record
     for key in ('execution_policy', 'schedule', 'deadlines', 'observation_plan',
@@ -397,9 +454,22 @@ def project_gpe(record, *, details=True):
             result['fallback'] = plan['k0_fallback']
     publication = record if record.get('format') == _PUBLICATION else record.get('candidate')
     report = publication.get('report', {}) if isinstance(publication, dict) else {}
-    result['gpe_case_rows'] = report.get('rows')
+    result['gpe_case_rows'] = report.get('rows') if details else None
+    if not details and isinstance(report.get('rows'), list):
+        inventory = hashlib.sha256()
+        for row in report['rows']:
+            inventory.update(json.dumps(tuple(row.get(key) for key in
+                ('id', 'domain', 'scope', 'case_identity', 'evidence_id')),
+                separators=(',', ':'), ensure_ascii=True).encode())
+            inventory.update(b'\n')
+        result['case_inventory_digest'] = inventory.hexdigest()
     case_details = publication.get('case_details') if isinstance(publication, dict) else None
-    result['gpe_case_details_available'] = case_details is not None
+    result['gpe_case_details_available'] = (case_details is not None
+        or report.get('rows') is not None
+        or record.get('format') == _VERIFICATION and any(
+            domain.get('cases') is not None for domain in
+            (record.get('concrete') or {}, (record.get('concrete') or {}).get('held_out') or {},
+             record.get('mutation') or {}, record.get('frozen_tail') or {})))
     result['gpe_case_details'] = case_details if details else None
     if details and case_details is not None:
         if not isinstance(case_details, dict) or case_details.get('format') != 'gpe-case-details-v1' or not isinstance(case_details.get('rows'), list):
@@ -415,22 +485,32 @@ def project_gpe(record, *, details=True):
         result['gpe_case_rows'] = [{**row, **{key: indexed.get(row['id'], {}).get(key) for key in ('original', 'neutral')}}
                                    for row in report.get('rows', [])]
     result['gpe_exclusions'] = report.get('exclusions')
+    summary = result.get('gpe_summary') or result.get('gpe_checkpoint_summary') or {}
+    domains = summary.get('domains') or {}
+    result['system_scope'] = domains.get('system') or (result.get('input_scope') or {}).get('system')
+    result['function_scope'] = domains.get('function') or (result.get('input_scope') or {}).get('function')
     if record.get('format') == _VERIFICATION:
         concrete = record.get('concrete', {})
         held_out = concrete.get('held_out') or {}
         populations = ((concrete.get('cases'), 'system', 'concrete'),
                        (held_out.get('cases'), 'system', 'held-out'),
-                       (record.get('mutation', {}).get('cases'), 'function', 'mutation'))
+                       (record.get('mutation', {}).get('cases'), 'function', 'mutation'),
+                       ((record.get('frozen_tail') or {}).get('cases'), 'system', 'frozen-tail'))
         result['gpe_case_rows'] = ([{'domain': domain, 'evidence_population': population, **row}
                                    for rows, domain, population in populations for row in (rows or [])]
-                                  if any(rows is not None for rows, _, _ in populations) else None)
+                                  if details and any(rows is not None for rows, _, _ in populations) else None)
         result['verification_domains'] = {'concrete': record.get('concrete'),
                                           'mutation': record.get('mutation'),
-                                          'held_out': concrete.get('held_out')}
+                                          'held_out': concrete.get('held_out'),
+                                          'frozen_tail': record.get('frozen_tail')}
     if record.get('format') == _PAIRED:
         matched, basis = pairing_basis(result)
         result.update(matched=matched, reconciled=matched, pairing_basis=basis,
                       pairing_key=basis if matched else None)
+    if not details:
+        result = _summary_metadata(result)
+        result['gpe_case_rows'] = None
+        result['gpe_case_details'] = None
     return result
 
 
@@ -583,6 +663,16 @@ def _withdraw_selection(row, info):
     row['termination'] = info.get('reason') or info.get('error') or 'publication withdrawn by attempt receipt'
 
 
+def _validate_frozen_source(saved, expected):
+    if expected.get('input_mode') != 'frozen':
+        return
+    actual = saved.get('frozen_inputs') or {}
+    selected = expected.get('frozen_inputs') or {}
+    if (saved.get('input_mode') != 'frozen' or any(key not in selected or key not in actual
+            or actual[key] != selected[key] for key in ('view_id', 'input_digest', 'time_basis', 'cutoff_ms'))):
+        raise ValueError('GPE frozen input binding mismatch or missing saved declaration')
+
+
 def _validate_final_source(final, synthesis):
     if not synthesis or synthesis.get('candidate_role') != 'selected':
         raise ValueError('GPE FINAL has no eligible publication in this attempt')
@@ -590,6 +680,7 @@ def _validate_final_source(final, synthesis):
            ('generation_id', 'context', 'epoch_id', 'scope_digest', 'descriptor',
             'artifact_sha256', 'candidate_id', 'candidate_statement', 'candidate_origin')):
         raise ValueError('GPE FINAL source identity/scope mismatch')
+    _validate_frozen_source(final, synthesis)
     publication = synthesis.get('publication_identity') or {}
     source = final.get('saved_metadata', {}).get('source_publication', {})
     if publication and source.get('sha256') != publication.get('sha256'):
@@ -627,6 +718,9 @@ def pairing_basis(record):
     keys = ('id', 'domain', 'scope', 'case_identity', 'evidence_id')
     equal = (isinstance(left, list) and isinstance(right, list) and len(left) == len(right)
              and all(all(a.get(key) == b.get(key) for key in keys) for a, b in zip(left, right)))
+    if left is None and right is None:
+        digests = [arms.get(name, {}).get('case_inventory_digest') for name in ('no-llm', 'llm')]
+        equal = isinstance(digests[0], str) and digests[0] == digests[1]
     basis['ordered_cases_equal'] = equal
     basis['source'] = 'saved-paired-result'
     basis['execution_sha256'] = record.get('saved_metadata', {}).get('execution_sha256')
@@ -735,8 +829,11 @@ def project_saved(record, base, read, *, include_verification=True, details=True
             summary_error = str(exc)
     common = {key: record.get(key) for key in
               ('attempt_id', 'source_attempt_id', 'source', 'mode', 'execution_policy', 'schedule')}
+    common.update(_input_fields(record))
+    if not details:
+        common = _summary_metadata(common)
     common['attempt_mode'] = common.pop('mode')
-    common['attempt_metadata'] = record
+    common['attempt_metadata'] = record if details else _summary_metadata(record)
     common['matched'] = False
     paired_arms = {}
     if record.get('paired_result') and (arms is None or set(raw_arms) <= set(arms)):
@@ -760,6 +857,8 @@ def project_saved(record, base, read, *, include_verification=True, details=True
             source_rows = project_saved(snapshot, snapshot_path.parent, read, include_verification=False, details=details, arms=arms)
             source_arms = {row['arm']: row for row in source_rows if row.get('evidence_stage') == 'synthesis'}
             common['schedule'] = snapshot.get('schedule')
+            common.update(_input_fields(snapshot))
+            common.update(_input_fields(record))
             if record.get('mode') == 'paired' and set(raw_arms) == {'no-llm', 'llm'} and source_rows:
                 for key in ('matched', 'pairing_basis', 'pairing_key', 'pairing_error'):
                     common[key] = source_rows[0].get(key)
@@ -782,7 +881,9 @@ def project_saved(record, base, read, *, include_verification=True, details=True
                 else:
                     saved, path = _reference(reference, base, read)
                     synthesis = project_gpe(saved, details=details)
+                    _validate_frozen_source(synthesis, common)
                     synthesis['saved_file'] = str(path)
+                    synthesis['saved_sha256'] = reference['sha256']
                     publication = info.get('publication')
                     if publication:
                         _object(publication, 'GPE receipt publication')
@@ -868,6 +969,7 @@ def project_saved(record, base, read, *, include_verification=True, details=True
                     if key in publication and source.get(key) != publication[key]:
                         raise ValueError(f'GPE FINAL publication {key} mismatch')
                 final['saved_file'] = str(path)
+                final['saved_sha256'] = verification['sha256']
             rows.append({**common, **final, 'mode': 'gpe', 'arm': name,
                          'evidence_stage': 'final', 'attempt_id': attempt,
                          'verification_identity': verification,

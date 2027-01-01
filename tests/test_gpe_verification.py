@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -66,7 +67,8 @@ def _sha(data: bytes) -> str:
 
 
 def _make_concrete_run(root: Path, original: Path, poc_path: Path, location: int,
-                       cases: list[tuple[str, bytes, str]], terminal: str = "done") -> Path:
+                       cases: list[tuple[str, bytes, str]], terminal: str = "done",
+                       times: list[int] | None = None) -> Path:
     run = root / "concrete"
     run.mkdir(parents=True, exist_ok=True)
     minimized = run / "minimized"
@@ -88,18 +90,20 @@ def _make_concrete_run(root: Path, original: Path, poc_path: Path, location: int
     for idx, (name, payload, exit_kind) in enumerate(cases, start=0):
         dest = minimized / name
         dest.write_bytes(payload)
-        row_exit = "ok" if exit_kind == "normal" else exit_kind
+        row_exit = "ok" if exit_kind == "normal" else "crash"
+        fault = location + 1 if exit_kind == "other-crash" else location if exit_kind == "crash" else 0
+        timestamp = 1 if times is None else times[idx]
         row = (
             f"[testcase] [original-result] [id {idx}] [file {name}] "
             f"[input-sha256 {_sha(payload)}] [version 4] [exit {row_exit}] "
             f"[patch-loc {hex(location)}] [func-entry {hex(location)}] [patch-hit 1] [func-hit 1] "
-            f"[fault-addr {hex(location) if exit_kind == 'crash' else '0x0'}] "
+            f"[fault-addr {hex(fault)}] "
             f"[tracer-fault-valid false] [tracer-fault-source unavailable] [tracer-fault-addr 0x0] "
             f"[tracer-fault-image none] [tracer-fault-image-offset 0x0] [memcheck-policy coverage-v9] "
             f"[patch-func-candidates []] [stacktrace []] "
-            f"[concrete-oracle qasan-main-v2] [concrete-fault-valid {'true' if exit_kind == 'crash' else 'false'}] "
-            f"[raw-fault-addr {hex(location) if exit_kind == 'crash' else '0x0'}] "
-            f"[concrete-fault-source {'native' if exit_kind == 'crash' else 'unavailable'}] [time 1]\n"
+            f"[concrete-oracle qasan-main-v2] [concrete-fault-valid {'true' if row_exit == 'crash' else 'false'}] "
+            f"[raw-fault-addr {hex(fault)}] "
+            f"[concrete-fault-source {'native' if row_exit == 'crash' else 'unavailable'}] [time {timestamp}]\n"
         ).encode("utf-8")
         with manifest.open("ab") as stream:
             stream.write(row)
@@ -203,6 +207,12 @@ def _publish(pub_dir: Path, fixture: dict, statement: str, *, origin: str = "no-
         "verification": "not_run",
         "binradar_verification": "not_run",
     }
+    if gen.manifest.get("frozen_view") is not None:
+        from binradar.frozen_corpus import load_view
+        reference = gen.manifest["frozen_view"]
+        receipt = verify._relative_path(reference["path"], fixture["gen_dir"])
+        view = load_view(receipt)
+        pub.update(input_mode="frozen", frozen_view=view.reference(pub_dir), frozen_inputs=view.summary)
     cand_path = pub_dir / "candidate.json"
     cand_path.write_text(json.dumps(pub, indent=2))
     if not as_subject_result:
@@ -1090,6 +1100,418 @@ def test_native_final_always_closes_evaluator_on_reference_exception(inert_publi
         verify._verify_concrete_native(selection, [case], [], tmp_path / 'scratch', workers=1,
             case_timeout=1, memory_mb=128, normal_exit=0, deadline=None)
     assert closed == [True]
+
+
+def _freeze_inert_publication(fixture, tmp_path, *, cutoff=900, terminal='done', subject_result=False,
+                             legacy=False):
+    from binradar.frozen_corpus import create_view
+    source = fixture['source']
+    (source / 'destinations').write_text('0x1100\n')
+    collected = _make_concrete_run(tmp_path / 'frozen-collection', source / 'prog.orig',
+        source / 'input/poc/crash.bin', 0x1000,
+        [('poc.bin', b'B', 'crash'), ('normal.bin', b'G', 'normal'),
+         ('post-cut.bin', b'X', 'normal'), ('later-target.bin', b'C', 'crash'),
+         ('other.bin', b'O', 'other-crash')], terminal=terminal, times=[125, 900, 1201, 1300, 1400])
+    run = source / 'out/br-gen-con'
+    run.parent.mkdir(parents=True)
+    collected.rename(run)
+    if legacy:
+        (run / concrete.WATERMARK).unlink()
+        (run / concrete.PRODUCER_STATUS).unlink(missing_ok=True)
+    attempt = tmp_path / 'frozen-attempt'
+    attempt.mkdir()
+    view = create_view(source, attempt / 'frozen-view.json', cutoff_ms=cutoff)
+    manifest = dict(fixture['generation'].manifest)
+    manifest.pop('generation_id')
+    manifest.update(run=view.run_binding, input_mode='frozen', frozen_inputs=view.binding,
+                    frozen_view=view.reference(fixture['gen_dir']))
+    manifest['generation_id'] = gpe._digest(manifest)
+    (fixture['gen_dir'] / 'generation.json').write_text(json.dumps(manifest))
+    generation = gpe._generation(fixture['gen_dir'], manifest)
+    frozen_fixture = {**fixture, 'generation': generation, 'concrete_run': run}
+    publication = _publish(attempt / 'search', frozen_fixture,
+        'if (rax == 66) goto error_handling;', as_subject_result=subject_result)
+    saved = json.loads(publication.read_bytes())
+    candidate = saved['candidate'] if subject_result else saved
+    candidate['concrete_run'] = str(Path('../../init/out/br-gen-con'))
+    # A synthesis epoch used only the representative. FINAL must not borrow
+    # that smaller denominator instead of checking every offered SYSTEM row.
+    candidate['system_ids'] = [0]
+    publication.write_text(json.dumps(saved))
+    return {**frozen_fixture, 'view': view, 'publication': publication}
+
+
+def _independent_native_observations(monkeypatch, *, reject_tail=False, events=None):
+    from types import SimpleNamespace
+    from binradar import gpe_evaluation as evaluation
+    def execute(engine, case, candidate):
+        payload = case.input_path.read_bytes()
+        if _sha(payload) != case.input_sha256:
+            return SimpleNamespace(outcome=None, verdict='unavailable',
+                reason='input-changed-after-admission', recording=None)
+        if events is not None:
+            events.append(('execute', payload, candidate.id))
+        target = payload in (b'B', b'C')
+        crash = candidate.id == 0 or (reject_tail and payload == b'X')
+        outcome = evaluation.Outcome('signal', 11) if crash else evaluation.Outcome('normal', 0)
+        branches = (int(candidate.id != 0 and target),)
+        return SimpleNamespace(outcome=outcome, verdict='fail' if crash else 'pass', reason=None,
+            recording=SimpleNamespace(branch_log=evaluation.BranchLog(candidate, branches, True)))
+    monkeypatch.setattr(evaluation.Evaluator, '_execute_system', execute)
+
+
+def test_frozen_final_keeps_manifest_order_sparse_ids_and_duplicate_payload_rows(
+        inert_publication, tmp_path):
+    from types import SimpleNamespace
+    fixture = _freeze_inert_publication(inert_publication, tmp_path)
+    representative, normal = fixture['view'].rows
+    rows = ({**normal, 'id': 7}, {**representative, 'id': 19}, {**representative, 'id': 55})
+    view = SimpleNamespace(rows=rows, representative_id=19)
+    cases = verify._frozen_cases(view, rows)
+    assert [(case.case_id, case.scope, case.representative) for case in cases] == [
+        ('concrete:7', 'normal', False), ('concrete:19', 'target', True),
+        ('concrete:55', 'target', False)]
+    assert cases[1].sha256 == cases[2].sha256
+
+
+def test_frozen_final_checks_unwarmed_offered_rows_without_tail_payload_access(
+        inert_publication, tmp_path, monkeypatch):
+    from binradar.frozen_corpus import FrozenView
+    fixture = _freeze_inert_publication(inert_publication, tmp_path)
+    events = []
+    _independent_native_observations(monkeypatch, events=events)
+    suffixes = {fixture['concrete_run'] / 'minimized' / name
+                for name in ('post-cut.bin', 'later-target.bin', 'other.bin')}
+    original_open, original_stat = Path.open, Path.stat
+    def opened(path, *args, **kwargs):
+        assert path not in suffixes, 'disabled tail opened an excluded payload'
+        return original_open(path, *args, **kwargs)
+    def stated(path, *args, **kwargs):
+        assert path not in suffixes, 'disabled tail inspected an excluded payload'
+        return original_stat(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'open', opened)
+    monkeypatch.setattr(Path, 'stat', stated)
+    monkeypatch.setattr(FrozenView, 'tail_rows', lambda *a, **k: pytest.fail('tail opened while disabled'))
+    record = verify.verify_published(fixture['publication'], tmp_path / 'final',
+                                    concrete_engine='native', disable_binradar=True, workers=1)
+    assert record['verdict'] == 'not_rejected'
+    assert [(row['id'], row['scope']) for row in record['concrete']['cases']] == [
+        ('concrete:0', 'target'), ('concrete:1', 'normal')]
+    assert record['concrete']['counts']['repairs'] == 1
+    assert record['concrete']['counts']['normal_preserved'] == 1
+    assert record['frozen_inputs']['offered_count'] == 2
+    assert record['frozen_tail']['status'] == 'not_run'
+    assert [(payload, candidate) for _, payload, candidate in events] == [(b'B', 0), (b'B', 1), (b'G', 1)]
+
+
+@pytest.mark.parametrize('subject_result', [False, True])
+@pytest.mark.parametrize('defect', ['publication-missing', 'generation-missing', 'missing-file',
+                                   'receipt-corrupt', 'view-id', 'input-digest', 'foreign-cut'])
+def test_frozen_final_rejects_missing_corrupt_or_mismatched_references(
+        inert_publication, tmp_path, defect, subject_result):
+    fixture = _freeze_inert_publication(inert_publication, tmp_path, subject_result=subject_result)
+    publication = fixture['publication']
+    saved = json.loads(publication.read_bytes())
+    candidate = saved['candidate'] if subject_result else saved
+    if defect == 'publication-missing':
+        del candidate['frozen_view']
+    elif defect == 'generation-missing':
+        manifest_path = fixture['gen_dir'] / 'generation.json'
+        manifest = json.loads(manifest_path.read_bytes())
+        del manifest['frozen_view']
+        manifest.pop('generation_id')
+        manifest['generation_id'] = gpe._digest(manifest)
+        manifest_path.write_text(json.dumps(manifest))
+        candidate['generation_id'] = manifest['generation_id']
+        candidate['generation_manifest']['sha256'] = _sha(manifest_path.read_bytes())
+        if subject_result:
+            saved['generation_id'] = manifest['generation_id']
+    elif defect == 'missing-file':
+        fixture['view'].path.unlink()
+    elif defect == 'receipt-corrupt':
+        with fixture['view'].path.open('ab') as stream:
+            stream.write(b'\n')
+    elif defect in ('view-id', 'input-digest'):
+        candidate['frozen_view'][defect.replace('-', '_')] = 'f' * 64
+    else:
+        from binradar.frozen_corpus import create_view
+        other = create_view(fixture['source'], tmp_path / 'later-attempt/frozen-view.json', cutoff_ms=1300)
+        candidate['frozen_view'] = other.reference(publication.parent)
+    publication.write_text(json.dumps(saved))
+    with pytest.raises((OSError, ValueError)):
+        verify.verify_published(publication, tmp_path / 'invalid-final',
+                                concrete_engine='native', disable_binradar=True)
+    assert not (tmp_path / 'invalid-final').exists()
+
+
+def test_frozen_tail_runs_after_in_scope_domains_and_keeps_original_labels(
+        inert_publication, tmp_path, monkeypatch):
+    fixture = _freeze_inert_publication(inert_publication, tmp_path)
+    events = []
+    _independent_native_observations(monkeypatch, reject_tail=True, events=events)
+    held = tmp_path / 'control.bin'
+    held.write_bytes(b'H')
+    def mutation(selection, **kwargs):
+        assert kwargs['concrete_run'] == fixture['view'].run
+        assert kwargs['source'] == fixture['view'].source
+        events.append(('mutation',))
+        return {'status': 'not_rejected', 'coverage': 'complete', 'fault_reference': {'valid': True},
+                'counts': {'evaluated': 1}, 'rejections': []}
+    monkeypatch.setattr(verify, '_verify_mutation', mutation)
+    result = verify.verify_published(fixture['publication'], tmp_path / 'tail-final',
+        concrete_engine='native', verify_frozen_tail=True, held_out_inputs=[held], workers=1)
+    assert result['concrete']['status'] == 'not_rejected'
+    assert result['concrete']['counts']['total'] == 2
+    assert result['concrete']['held_out']['total'] == 1
+    tail = result['frozen_tail']
+    assert tail['status'] == tail['verdict'] == 'rejected'
+    assert tail['counts']['total'] == 3
+    assert tail['counts']['targets'] == tail['counts']['normals'] == tail['counts']['other_crashes_input'] == 1
+    assert [(row['id'], row['scope']) for row in tail['cases']] == [
+        ('concrete:2', 'normal'), ('concrete:3', 'target'), ('concrete:4', 'other-crash')]
+    assert tail['rejections'] == [{'case_id': 'concrete:2', 'scope': 'normal', 'reason': 'introduced-crash'}]
+    assert result['verdict'] == 'rejected' and result['verified'] is True
+    assert 'frozen-tail' in result['required_domains']
+    assert events == [('execute', b'B', 0), ('execute', b'B', 1), ('execute', b'G', 1),
+                      ('execute', b'H', 1), ('mutation',), ('execute', b'X', 1),
+                      ('execute', b'C', 1), ('execute', b'O', 1)]
+
+
+def test_frozen_tail_empty_is_not_applicable(inert_publication, tmp_path, monkeypatch):
+    from binradar.frozen_corpus import FrozenView
+    fixture = _freeze_inert_publication(inert_publication, tmp_path, cutoff=9999)
+    _independent_native_observations(monkeypatch)
+    monkeypatch.setattr(FrozenView, 'tail_rows', lambda *a, **k: pytest.fail('empty tail needs no payload access'))
+    result = verify.verify_published(fixture['publication'], tmp_path / 'empty-tail-final',
+        concrete_engine='native', disable_binradar=True, verify_frozen_tail=True, workers=1)
+    assert result['frozen_tail']['status'] == 'not_applicable'
+    assert result['frozen_tail']['counts']['total'] == 0
+    assert result['verdict'] == 'not_rejected'
+
+
+def test_partial_frozen_parent_cannot_produce_complete_success(inert_publication, tmp_path, monkeypatch):
+    fixture = _freeze_inert_publication(inert_publication, tmp_path, terminal='cancelled')
+    _independent_native_observations(monkeypatch)
+    result = verify.verify_published(fixture['publication'], tmp_path / 'partial-frozen-final',
+        concrete_engine='native', disable_binradar=True, workers=1)
+    assert result['concrete']['counts']['evaluated'] == 2
+    assert result['concrete']['source_gap'] == 'concrete-source-cancelled'
+    assert result['verdict'] == 'unavailable' and result['verified'] is False
+    assert result['coverage'] == 'partial'
+
+
+@pytest.mark.parametrize('tail_error', ['deadline', 'changed-input'])
+def test_requested_frozen_tail_gaps_prevent_overall_success(
+        inert_publication, tmp_path, monkeypatch, tail_error):
+    from types import SimpleNamespace
+    from binradar.frozen_corpus import FrozenView
+    fixture = _freeze_inert_publication(inert_publication, tmp_path)
+    _independent_native_observations(monkeypatch)
+    started = verify.time.monotonic()
+    clock = [started]
+    monkeypatch.setattr(verify, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    def mutation(*args, **kwargs):
+        if tail_error == 'deadline':
+            clock[0] = started + 11.0
+        else:
+            (fixture['view'].run / 'minimized/post-cut.bin').write_bytes(b'changed original tail')
+        return {'status': 'not_rejected', 'coverage': 'complete', 'fault_reference': {'valid': True},
+                'counts': {'evaluated': 1}, 'rejections': []}
+    monkeypatch.setattr(verify, '_verify_mutation', mutation)
+    if tail_error == 'deadline':
+        monkeypatch.setattr(FrozenView, 'tail_rows', lambda *a, **k: pytest.fail('expired FINAL read tail payloads'))
+    result = verify.verify_published(fixture['publication'], tmp_path / 'tail-gap-final',
+        concrete_engine='native', verify_frozen_tail=True, workers=1, deadline_monotonic=started + 10)
+    assert result['concrete']['status'] == 'not_rejected'
+    assert result['frozen_tail']['status'] == 'unavailable'
+    assert result['frozen_tail']['counts']['gaps'] == (3 if tail_error == 'deadline' else 1)
+    assert result['frozen_tail']['counts']['evaluated'] == (0 if tail_error == 'deadline' else 2)
+    assert result['frozen_tail']['counts']['total'] == 3
+    assert result['verdict'] == 'unavailable' and result['verified'] is False
+    assert result['coverage'] == 'partial'
+    if tail_error == 'deadline':
+        assert result['frozen_tail']['reason'] == 'verification-deadline'
+        assert result['elapsed_seconds'] == 11
+    else:
+        assert result['frozen_tail']['cases'][0]['reason'] == 'input-changed-after-admission'
+        assert [row['status'] for row in result['frozen_tail']['cases'][1:]] == ['evaluated'] * 2
+
+
+def test_frozen_tail_deadline_keeps_completed_outcomes_and_gaps_remaining_rows(
+        inert_publication, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    fixture = _freeze_inert_publication(inert_publication, tmp_path)
+    _independent_native_observations(monkeypatch)
+    execute = verify.evaluation.Evaluator._execute_system
+    started = verify.time.monotonic()
+    clock = [started]
+    monkeypatch.setattr(verify, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    def bounded_execute(engine, case, candidate):
+        result = execute(engine, case, candidate)
+        if case.input_path.read_bytes() == b'X':
+            clock[0] = started + 11
+        return result
+    monkeypatch.setattr(verify.evaluation.Evaluator, '_execute_system', bounded_execute)
+    result = verify.verify_published(fixture['publication'], tmp_path / 'bounded-tail-final',
+        concrete_engine='native', disable_binradar=True, verify_frozen_tail=True,
+        workers=1, deadline_monotonic=started + 10)
+    assert result['concrete']['coverage'] == 'complete'
+    tail = result['frozen_tail']
+    assert tail['coverage'] == 'partial' and tail['status'] == 'unavailable'
+    assert tail['counts']['evaluated'] == 1 and tail['counts']['gaps'] == 2
+    assert tail['cases'][0]['id'] == 'concrete:2' and tail['cases'][0]['status'] == 'evaluated'
+    assert [row['reason'] for row in tail['cases'][1:]] == ['verification-deadline'] * 2
+    assert result['verdict'] == 'unavailable' and result['verified'] is False
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+@pytest.mark.parametrize('explicit_source', [False, True])
+def test_frozen_final_resolves_actual_writer_output_after_archive_move(
+        inert_publication, tmp_path, monkeypatch, legacy, explicit_source):
+    from dataclasses import replace
+    from binradar import gpe_evaluation as evaluation
+    monkeypatch.syspath_prepend(str(ROOT / 'utils/taosc-llm/src'))
+    from taosc_llm.incremental.publication import publish
+    from taosc_llm.incremental.session import Session
+    from taosc_llm.incremental.store import EvidencePool
+
+    fixture = _freeze_inert_publication(inert_publication, tmp_path, legacy=legacy)
+    generation = fixture['generation']
+    def execute(engine, case, candidate):
+        value = case.input_path.read_bytes()[0]
+        branch = int(value == 66)
+        frame = codec.Frame(engine.generation.plan, id=candidate.id, iteration=0,
+                            branch=branch, regs=(value,) + (0,) * 15)
+        recording = engine.recording(case, candidate,
+            capture=codec.encode_capture(engine.binding, [frame]),
+            branch_log=evaluation.BranchLog(candidate, (branch,), True),
+            completed=True, outcome=evaluation.Outcome('normal', 0))
+        return replace(engine.compare(case, candidate, recording), source='executed')
+    monkeypatch.setattr(evaluation.Evaluator, '_execute_system', execute)
+    publication = tmp_path / 'actual-writer/search/candidate.json'
+    with EvidencePool(tmp_path / 'actual-writer/pool', generation, create=True,
+                      concrete_run=fixture['view'].run) as pool:
+        for position, row in enumerate(fixture['view'].rows):
+            target = row['id'] == fixture['view'].representative_id
+            case = pool.evaluator.system_case(row['path'], oracle=evaluation.Oracle('normal', 0),
+                                             admitted_sha256=row['sha256'])
+            case_id = f"system:{row['id']}"
+            pool.admit_cases([{'case_id': case_id, 'case': case,
+                'original': {'classification': 'target_crash' if target else 'normal',
+                    'producer_row': {key: row[key] for key in ('id', 'sha256', 'original')}},
+                'order': position, 'representative': target}])
+            pool.begin(case_id)
+            neutral = pool.evaluator.selection('if (false) goto error_handling;', id=0)
+            frame = codec.Frame(generation.plan, regs=(row['path'].read_bytes()[0],) + (0,) * 15)
+            outcome = evaluation.Outcome('signal', 11) if target else evaluation.Outcome('normal', 0)
+            recording = pool.evaluator.recording(case, neutral,
+                capture=codec.encode_capture(generation.binding, [frame]),
+                branch_log=evaluation.BranchLog(neutral, (0,), True), completed=True, outcome=outcome)
+            pool.finish(case_id, state='usable', reason=None,
+                neutral={'alignment': 'crash-outcome-only' if target else 'normal',
+                         'outcome': {'kind': outcome.kind, 'value': outcome.value}, 'hits': 1},
+                recording=recording)
+        epoch = pool.seal()
+        with Session(pool, epoch_id=epoch.epoch_id, output=publication.parent,
+                     cache_dir=tmp_path / 'actual-writer/cache') as session:
+            publish(session, session.evaluate('if (rax == 66) goto error_handling;', origin='manual'))
+    before = publication.read_bytes()
+    relative_publication = publication.relative_to(tmp_path)
+    view_id = fixture['view'].binding['view_id']
+    relocated = tmp_path.with_name(f'{tmp_path.name}-relocated-{int(legacy)}-{int(explicit_source)}')
+    tmp_path.rename(relocated)
+    moved_publication = relocated / relative_publication
+    assert moved_publication.read_bytes() == before
+    _independent_native_observations(monkeypatch)
+    options = ({'source': relocated / 'init', 'concrete_run': relocated / 'init/out/br-gen-con'}
+               if explicit_source else {})
+    result = verify.verify_published(moved_publication, relocated / 'archive-final',
+        concrete_engine='native', disable_binradar=True, workers=1, **options)
+    assert result['verdict'] == 'not_rejected'
+    assert result['frozen_inputs']['view_id'] == view_id
+    assert result['concrete']['counts']['total'] == 2
+    assert moved_publication.read_bytes() == before
+
+
+@pytest.mark.parametrize('engine', ['native', 'qasan'])
+@pytest.mark.parametrize('damage', ['changed', 'missing', 'deadline'])
+def test_frozen_tail_staging_preserves_rejection_and_independent_peers(
+        inert_publication, tmp_path, monkeypatch, engine, damage):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from binradar import gpe_evaluation as evaluation
+
+    fixture = _freeze_inert_publication(inert_publication, tmp_path)
+    selection = verify.load_published_selection(fixture['publication'])
+    started = verify.time.monotonic()
+    clock = [started]
+    monkeypatch.setattr(verify, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    damaged = fixture['view'].run / 'minimized/later-target.bin'
+    if damage == 'changed':
+        damaged.write_bytes(b'corrupt benign tail input')
+    elif damage == 'missing':
+        damaged.unlink()
+    executed = []
+    def completed(payload):
+        executed.append(payload)
+        if damage == 'deadline' and payload == b'X':
+            clock[0] = started + 11
+
+    @contextmanager
+    def spawn(command, *, env, staged, **kwargs):
+        payload = staged.read_bytes()
+        # This seam follows the real native input copy/digest check, unlike
+        # replacing Evaluator._execute_system and bypassing its staging.
+        os.write(int(env['PATCH_FD']), b'[patch] [id 1] [br 0] [v 0]\n')
+        frame = codec.Frame(selection.generation.plan, id=1, branch=0,
+                            regs=(payload[0],) + (0,) * 15)
+        os.write(int(env['PATCH_CACHED_FD']), codec.encode_capture(selection.generation.binding, [frame]))
+        def wait(*, timeout):
+            completed(payload)
+            return -11 if payload == b'X' else 0
+        yield SimpleNamespace(process=SimpleNamespace(wait=wait), failure=None)
+    monkeypatch.setattr(evaluation, 'system_spawn', spawn)
+
+    class Qasan:
+        def __init__(self, *args, **kwargs):
+            pass
+        def probe(self, staged, *args, **kwargs):
+            payload = staged.read_bytes()
+            completed(payload)
+            crash = payload == b'X'
+            probe = SimpleNamespace(exit_info='crash' if crash else 'ok',
+                concrete_fault_addr=0x1000 if crash else None, patch_hit_cnt=1)
+            return probe, b'[patch] [id 1] [br 0] [v 0]\n', None
+        def close(self):
+            pass
+    monkeypatch.setattr(verify, 'GpeQasan', Qasan)
+    reference = {'valid': True, 'signal': 11, 'fault_addr': '0x1000'}
+    tail = verify._verify_frozen_tail(selection, requested=True, source=fixture['source'],
+        engine=engine, output=tmp_path, workers=1, case_timeout=1, memory_mb=128,
+        normal_exit=0, deadline=started + 10, policy=None, fault_reference=reference)
+    assert tail['status'] == tail['verdict'] == 'rejected'
+    assert tail['coverage'] == 'partial'
+    assert tail['rejections'] == [{'case_id': 'concrete:2', 'scope': 'normal',
+                                   'reason': 'introduced-crash'}]
+    assert tail['counts']['total'] == 3
+    assert tail['counts']['gaps'] == (2 if damage == 'deadline' else 1)
+    assert tail['counts']['evaluated'] == (1 if damage == 'deadline' else 2)
+    assert executed == ([b'X'] if damage == 'deadline' else [b'X', b'O'])
+    assert tail['cases'][1]['status'] == 'gap'
+    if damage == 'deadline':
+        assert [row['reason'] for row in tail['cases'][1:]] == ['verification-deadline'] * 2
+    else:
+        assert tail['cases'][2]['status'] == 'evaluated'
+
+
+@pytest.mark.parametrize('frozen', [False, True])
+def test_frozen_tail_requires_timed_view(inert_publication, tmp_path, frozen):
+    fixture = (_freeze_inert_publication(inert_publication, tmp_path, cutoff=None)
+               if frozen else inert_publication)
+    with pytest.raises(ValueError, match='requires a timed frozen_view'):
+        verify.verify_published(fixture['publication'], tmp_path / 'untimed-tail-final',
+                                concrete_engine='native', verify_frozen_tail=True)
+    assert not (tmp_path / 'untimed-tail-final').exists()
 
 
 @pytest.mark.parametrize('failure', ['probe', 'reference-digest'])

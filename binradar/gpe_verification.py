@@ -21,7 +21,10 @@ import shutil
 import sys
 import tempfile
 import time
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
+
+if TYPE_CHECKING:
+    from .frozen_corpus import FrozenView
 
 from . import (
     binradar_baseline as baseline,
@@ -76,6 +79,45 @@ class PublishedSelection:
     origins: tuple[str, ...]
     artifact_sha256: str
     source_sha256: str = ""
+    frozen_view: FrozenView | None = None
+
+
+def _publication_view(publication: dict, generation: generation_mod.Generation, anchor: Path) -> FrozenView | None:
+    """Authenticate both owning-file-relative references, never a physical-run fallback."""
+    from .frozen_corpus import load_view
+
+    manifest = generation.manifest
+    generation_ref = manifest.get("frozen_view")
+    publication_ref = publication.get("frozen_view")
+    frozen_mode = any(owner.get("input_mode") == "frozen" or owner.get("frozen_inputs") is not None
+                      for owner in (manifest, publication))
+    if generation_ref is None and publication_ref is None and not frozen_mode:
+        return None
+    if not isinstance(generation_ref, dict) or not isinstance(publication_ref, dict):
+        raise ValueError("frozen publication and generation require pinned frozen_view references")
+    if publication.get("input_mode") not in (None, "frozen"):
+        raise ValueError("frozen publication has a contradictory input_mode")
+    admitted = generation_mod.generation_frozen_view(generation.artifact.parent, manifest)
+    reference = publication_ref
+    if (not isinstance(reference.get("path"), str) or not reference["path"]
+            or not isinstance(reference.get("sha256"), str)
+            or _HEX64.fullmatch(reference["sha256"]) is None):
+        raise ValueError("invalid frozen_view reference")
+    receipt = _relative_path(reference["path"], anchor).resolve(strict=True)
+    if cached_sha256(receipt) != reference["sha256"]:
+        raise ValueError("frozen_view receipt SHA-256 mismatch")
+    view = admitted if receipt == admitted.path else load_view(receipt, verify_inputs=False)
+    if any(reference.get(key) != view.binding[key] for key in ("view_id", "input_digest")):
+        raise ValueError("frozen_view reference binding mismatch")
+    if view.binding != admitted.binding:
+        raise ValueError("publication and generation frozen views differ")
+    if view.run_binding != manifest["run"]:
+        raise ValueError("frozen_view physical run differs from generation")
+    summary = publication.get("frozen_inputs")
+    if summary is not None and (not isinstance(summary, dict)
+            or any(summary.get(key) != value for key, value in view.binding.items())):
+        raise ValueError("frozen_inputs binding differs from frozen_view")
+    return view
 
 
 def _load_generation_standalone(generation_dir: Path) -> generation_mod.Generation:
@@ -209,10 +251,28 @@ def load_published_selection(
         if cached_sha256(generation_dir / generation_mod._MANIFEST) != gen_meta["sha256"]:
             raise ValueError("generation.json SHA-256 differs from published selection")
 
-    if concrete_run is not None:
-        generation = generation_mod.load_generation(generation_dir, concrete_run)
-    else:
-        generation = _load_generation_standalone(generation_dir)
+    generation = _load_generation_standalone(generation_dir)
+    frozen_view = _publication_view(publication, generation, file_path.parent)
+    if (concrete_run is not None and frozen_view is None
+            and generation_mod._run_binding(Path(concrete_run))[0] != generation.manifest["run"]):
+        raise ValueError("stale or incompatible GPE generation")
+    if frozen_view is not None:
+        if concrete_run is not None and Path(concrete_run).resolve(strict=True) != frozen_view.run:
+            raise ValueError("explicit concrete run differs from frozen_view")
+        if source is not None and Path(source).resolve(strict=True) != frozen_view.source:
+            raise ValueError("explicit source differs from frozen_view")
+    if raw is not publication and (raw.get("input_mode") == "frozen"
+            or raw.get("frozen_view") is not None or raw.get("frozen_inputs") is not None):
+        if frozen_view is None:
+            raise ValueError("subject result frozen provenance has no pinned publication view")
+        if raw.get("frozen_view") is not None:
+            root_view = _publication_view(raw, generation, file_path.parent)
+            if root_view.binding != frozen_view.binding:
+                raise ValueError("subject result frozen_view differs from publication")
+        summary = raw.get("frozen_inputs")
+        if summary is not None and (not isinstance(summary, dict)
+                or any(summary.get(key) != value for key, value in frozen_view.binding.items())):
+            raise ValueError("subject result frozen_inputs differs from publication")
 
     if generation.binding is None or generation.manifest is None:
         raise ValueError("GPE verification requires a BRGC/1 generation")
@@ -281,6 +341,7 @@ def load_published_selection(
         origins=tuple(origins),
         artifact_sha256=actual_artifact_sha,
         source_sha256=hashlib.sha256(source_bytes).hexdigest(),
+        frozen_view=frozen_view,
     )
 
 
@@ -294,6 +355,24 @@ class _ConcreteCase:
     original_fault: int | None = None
     original_hits: int | None = None
     representative: bool = False
+
+
+def _frozen_cases(view, rows) -> list[_ConcreteCase]:
+    representative = next(row for row in view.rows if row["id"] == view.representative_id)
+    target_fault = verifier.concrete_fault_addr_from_row(representative["original"])
+    cases = []
+    for row in rows:
+        original = row["original"]
+        fault = verifier.concrete_fault_addr_from_row(original)
+        is_representative = row["id"] == view.representative_id
+        scope = ("normal" if original.get("exit") == "ok" else
+                 "target" if original.get("exit") == "crash" and
+                 (is_representative or (target_fault is not None and fault == target_fault)) else
+                 "other-crash")
+        cases.append(_ConcreteCase(f"concrete:{row['id']}", Path(row["path"]), row["sha256"],
+                                   scope, original.get("exit"), fault, original.get("patch-hit"),
+                                   is_representative))
+    return cases
 
 
 def _load_concrete_cases(
@@ -311,7 +390,12 @@ def _load_concrete_cases(
     source_complete = True
     source_reason: str | None = None
 
-    if concrete_run is not None:
+    if selection.frozen_view is not None:
+        view = selection.frozen_view
+        cases = _frozen_cases(view, view.rows)
+        source_complete = view.complete
+        source_reason = None if view.complete else f"concrete-source-{view.summary['parent_terminal_reason'] or 'open'}"
+    elif concrete_run is not None:
         run_dir = Path(concrete_run).resolve(strict=True)
         if (run_dir / concrete.WATERMARK).exists():
             reader = concrete.ConcreteReader(run_dir)
@@ -423,6 +507,9 @@ def _run_qasan_case(
         digest = hashlib.sha256()
         with case.path.open("rb") as src, staged.open("wb") as dst:
             while chunk := src.read(65536):
+                if deadline is not None and time.monotonic() >= deadline:
+                    return {"id": case.case_id, "scope": case.scope, "status": "gap",
+                            "reason": "verification-deadline"}
                 digest.update(chunk)
                 dst.write(chunk)
         if digest.hexdigest() != case.sha256:
@@ -509,6 +596,7 @@ def _verify_concrete_native(
     normal_exit: int,
     deadline: float | None,
     execution_policy: dict | None = None,
+    fault_reference: dict | None = None,
 ) -> dict:
     """Independent native execution without reusing any synthesis cache."""
     if deadline is not None and time.monotonic() >= deadline:
@@ -528,9 +616,10 @@ def _verify_concrete_native(
     
         # First authenticate the neutral PoC outcome independently on the exact artifact.
         poc_case = next((c for c in cases if c.representative), None)
-        poc_signal: int | None = None
-        fault_ref: dict[str, Any] = {"engine": "native", "valid": False}
-        if poc_case is not None and poc_case.path.is_file():
+        poc_signal: int | None = None if fault_reference is None else fault_reference.get("signal")
+        fault_ref: dict[str, Any] = ({"engine": "native", "valid": False}
+                                      if fault_reference is None else fault_reference)
+        if fault_reference is None and poc_case is not None and poc_case.path.is_file():
             ecase = ev.system_case(
                 poc_case.path, oracle=oracle, timeout=case_timeout, memory_mb=memory_mb,
                 admitted_sha256=poc_case.sha256,
@@ -630,6 +719,7 @@ def _verify_concrete_qasan(
     memory_mb: int,
     deadline: float | None,
     execution_policy: dict | None = None,
+    fault_reference: dict | None = None,
 ) -> dict:
     """Independent QASAN execution of the exact .brgpatched artifact + descriptor."""
     if deadline is not None and time.monotonic() >= deadline:
@@ -645,30 +735,32 @@ def _verify_concrete_qasan(
                       execution_policy=execution_policy)
     try:
     
-        # Independently establish concrete QASAN fault reference on .orig + PoC.
-        poc_path = source / identity["poc"]["path"]
-        reference_work = scratch_root / "reference"
-        reference_work.mkdir()
-        reference_input = reference_work / (".verify-input" + suffix)
-        shutil.copyfile(poc_path, reference_input)
-        if sha256(reference_input) != identity["poc"]["sha256"]:
-            raise ValueError("original reference input digest mismatch")
-        poc_timeout = case_timeout if deadline is None else min(case_timeout, max(0.0, deadline - time.monotonic()))
-        poc_probe, _, poc_err = runner.probe(reference_input, reference_work, poc_timeout, memory_mb, deadline=deadline)
-        poc_fault = (
-            poc_probe.concrete_fault_addr
-            if poc_probe is not None and poc_err is None and poc_probe.exit_info == "crash"
-            else None
-        )
-        fault_ref = {
-            "engine": "qasan",
-            "oracle": verifier.CONCRETE_ORACLE,
-            "valid": poc_fault is not None,
-            "fault_addr": hex(poc_fault) if poc_fault is not None else None,
-            "poc_exit": None if poc_probe is None else poc_probe.exit_info,
-            "poc_hits": None if poc_probe is None else poc_probe.patch_hit_cnt,
-            "poc_sha256": identity["poc"]["sha256"],
-        }
+        # Tail checks reuse only this FINAL's independent original reference,
+        # never a synthesis or mutation observation.
+        if fault_reference is None:
+            poc_path = source / identity["poc"]["path"]
+            reference_work = scratch_root / "reference"
+            reference_work.mkdir()
+            reference_input = reference_work / (".verify-input" + suffix)
+            shutil.copyfile(poc_path, reference_input)
+            if sha256(reference_input) != identity["poc"]["sha256"]:
+                raise ValueError("original reference input digest mismatch")
+            poc_timeout = case_timeout if deadline is None else min(case_timeout, max(0.0, deadline - time.monotonic()))
+            poc_probe, _, poc_err = runner.probe(reference_input, reference_work, poc_timeout, memory_mb, deadline=deadline)
+            poc_fault = (poc_probe.concrete_fault_addr
+                         if poc_probe is not None and poc_err is None and poc_probe.exit_info == "crash" else None)
+            fault_ref = {
+                "engine": "qasan", "oracle": verifier.CONCRETE_ORACLE,
+                "valid": poc_fault is not None,
+                "fault_addr": hex(poc_fault) if poc_fault is not None else None,
+                "poc_exit": None if poc_probe is None else poc_probe.exit_info,
+                "poc_hits": None if poc_probe is None else poc_probe.patch_hit_cnt,
+                "poc_sha256": identity["poc"]["sha256"],
+            }
+        else:
+            fault_ref = fault_reference
+            address = fault_ref.get("fault_addr")
+            poc_fault = int(address, 16) if address is not None and fault_ref.get("valid") is True else None
         if poc_fault is None:
             return {
                 "engine": "qasan",
@@ -835,6 +927,48 @@ def _summarize_concrete(
         "held_out": held_out,
         "cases": corpus_rows,
     }
+
+
+def _verify_frozen_tail(selection, *, requested, source, engine, output, workers,
+                        case_timeout, memory_mb, normal_exit, deadline, policy, fault_reference):
+    """Authenticate excluded payloads only after all in-scope FINAL obligations."""
+    started = time.monotonic()
+    empty = {"engine": engine, "status": "not_run", "verdict": "not_run",
+             "coverage": "unavailable", "reason": "disabled", "requested": requested,
+             "counts": _empty_concrete_counts(), "cases": [], "rejections": [],
+             "fault_reference": fault_reference, "elapsed_seconds": 0.0}
+    if not requested:
+        return empty
+    view = selection.frozen_view
+    total = view.summary["excluded_count"]
+    if total == 0:
+        return {**empty, "status": "not_applicable", "verdict": "not_applicable",
+                "coverage": "complete", "reason": "empty-frozen-tail"}
+    cases = []
+    try:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("verification-deadline")
+        cases = _frozen_cases(view, view.tail_rows(deadline_monotonic=deadline, verify_inputs=False))
+        if time.monotonic() >= deadline:
+            raise TimeoutError("verification-deadline")
+        with tempfile.TemporaryDirectory(prefix=".frozen-tail-", dir=output) as scratch:
+            options = dict(workers=workers, case_timeout=case_timeout, memory_mb=memory_mb,
+                           deadline=deadline, execution_policy=policy, fault_reference=fault_reference)
+            if engine == "qasan":
+                result = _verify_concrete_qasan(selection, source, cases, [], Path(scratch), **options)
+            else:
+                result = _verify_concrete_native(selection, cases, [], Path(scratch),
+                                                 normal_exit=normal_exit, **options)
+    except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+        reason = "verification-deadline" if isinstance(exc, TimeoutError) else f"frozen-tail-verification-error:{exc}"
+        result = _summarize_concrete(engine, fault_reference,
+            [{"id": case.case_id, "scope": case.scope, "status": "gap", "reason": reason}
+             for case in cases], [])
+        if not cases:
+            result["counts"].update(total=total, gaps=total)
+        result["reason"] = reason
+    return {**result, "requested": True, "verdict": result["status"],
+            "elapsed_seconds": max(0.0, time.monotonic() - started)}
 
 
 def _neutral_mutation_outcomes(resident_run: Path) -> tuple[dict | None, dict[int, dict]]:
@@ -1118,6 +1252,15 @@ def _render_sbsv(record: dict) -> str:
         f"[elapsed {record['elapsed_seconds']:.3f}]",
         f"[gpe-final] [done] [verdict {record['verdict']}] [verified {str(record['verified']).lower()}]",
     ]
+    tail = record.get("frozen_tail")
+    if tail is not None:
+        counts = tail["counts"]
+        lines.insert(-2, f"[gpe-final] [frozen-tail] [status {tail['status']}] "
+                     f"[coverage {tail['coverage']}] [total {counts['total']}] "
+                     f"[evaluated {counts['evaluated']}] [gaps {counts['gaps']}] "
+                     f"[targets {counts['targets']}] [normals {counts['normals']}] "
+                     f"[other-crashes-input {counts['other_crashes_input']}] "
+                     f"[elapsed {tail['elapsed_seconds']:.3f}]")
     return "\n".join(lines) + "\n"
 
 
@@ -1127,6 +1270,13 @@ def _infer_coordinator_inputs(
     concrete_run: Path | None,
 ) -> tuple[Path | None, Path | None]:
     """Resolve private workdir/concrete paths from a coordinator run layout when omitted."""
+    if sel.frozen_view is not None:
+        view = sel.frozen_view
+        if "concrete_run" in sel.publication:
+            recorded = _relative_path(sel.publication["concrete_run"], sel.source_path.parent).resolve(strict=True)
+            if recorded != view.run:
+                raise ValueError("publication concrete_run differs from frozen_view physical run")
+        return view.source, view.run
     if concrete_run is None and "concrete_run" in sel.publication:
         # A recorded path is a locator, never authority: verify_published binds
         # the resolved producer identity to the authenticated generation below.
@@ -1175,6 +1325,7 @@ def verify_published(
     expected_publication_sha256: str | None = None,
     mount_namespace: bool | None = None,
     capture_max_bytes: int | None = None,
+    verify_frozen_tail: bool = False,
 ) -> dict:
     """Independently verify one published GPE selection and emit gpe-final.{json,sbsv}."""
     started = time.monotonic()
@@ -1201,6 +1352,8 @@ def verify_published(
     )
     if expected_publication_sha256 is not None and sel.source_sha256 != expected_publication_sha256:
         raise ValueError("publication SHA-256 differs from selected campaign receipt")
+    if verify_frozen_tail and (sel.frozen_view is None or sel.frozen_view.cutoff_ms is None):
+        raise ValueError("--verify-frozen-tail requires a timed frozen_view")
     source, concrete_run = _infer_coordinator_inputs(sel, source, concrete_run)
     policy = runtime_policy(sel.generation.manifest, execution_policy)
     if execution_policy is None and not sel.generation.manifest.get("execution_policy"):
@@ -1227,10 +1380,13 @@ def verify_published(
     if concrete_run is not None:
         # The generation bytes were admitted above. Only the newly inferred
         # producer locator needs rebinding, not another artifact/manifest scan.
-        if generation_mod._run_binding(Path(concrete_run))[0] != sel.generation.manifest['run']:
+        run_binding = (sel.frozen_view.run_binding if sel.frozen_view is not None else
+                       generation_mod._run_binding(Path(concrete_run))[0])
+        if run_binding != sel.generation.manifest['run']:
             raise ValueError('stale or incompatible GPE generation')
     admitted_files = [sel.source_path, sel.generation_dir / generation_mod._MANIFEST,
-                      *(sel.generation_dir / name for name in sel.generation.manifest['files'])]
+                      *(sel.generation_dir / name for name in sel.generation.manifest['files']),
+                      *([sel.frozen_view.path] if sel.frozen_view is not None else [])]
     if source is not None:
         identity = sel.generation.manifest['run']['identity']
         admitted_files.extend([Path(source) / (identity['binary'] + '.orig'),
@@ -1244,6 +1400,7 @@ def verify_published(
         sel.generation_dir,
         *(Path(p).resolve() for p in (source, concrete_run, resident_run, held_out) if p is not None),
         *(Path(p).resolve() for p in (held_out_inputs or ())),
+        *([sel.frozen_view.path, sel.frozen_view.inventory_path] if sel.frozen_view is not None else []),
     ]
     if any(out_dir.is_relative_to(p) or p.is_relative_to(out_dir) for p in protected):
         raise ValueError("verification output overlaps an immutable input tree")
@@ -1326,15 +1483,24 @@ def verify_published(
             execution_policy=policy,
         )
 
+        tail_res = _verify_frozen_tail(sel, requested=verify_frozen_tail, source=source,
+            engine=concrete_engine, output=out_dir, workers=workers, case_timeout=case_timeout,
+            memory_mb=memory_mb, normal_exit=normal_exit, deadline=deadline, policy=policy,
+            fault_reference=concrete_res.get("fault_reference") or {"valid": False})
+        if sel.frozen_view is not None:
+            sel.frozen_view.validate(verify_inputs=False)
         if any(version(path) != admitted for path, admitted in admitted_versions):
             raise ValueError('selected verification evidence changed during execution')
 
-        # Combine independent concrete + mutation verdicts (never hiding rejections or gaps).
-        if concrete_res["status"] == "rejected" or mutation_res["status"] == "rejected":
+        # Independent rejections remain meaningful even if another domain has gaps.
+        if (concrete_res["status"] == "rejected" or mutation_res["status"] == "rejected"
+                or tail_res["status"] == "rejected"):
             verdict = "rejected"
         elif (concrete_res['status'] == 'not_rejected'
               and concrete_res['coverage'] == 'complete'
               and concrete_res.get('fault_reference', {}).get('valid') is True
+              and (not verify_frozen_tail or (tail_res['status'] in ('not_rejected', 'not_applicable')
+                                             and tail_res['coverage'] == 'complete'))
               and (disable_binradar or (
                   mutation_res['status'] == 'not_rejected'
                   and mutation_res['coverage'] == 'complete'
@@ -1346,6 +1512,8 @@ def verify_published(
         active_covs = [concrete_res["coverage"]]
         if not disable_binradar:
             active_covs.append(mutation_res["coverage"])
+        if verify_frozen_tail:
+            active_covs.append(tail_res["coverage"])
         if all(c == "unavailable" for c in active_covs):
             coverage = "unavailable"
         elif all(c == "complete" for c in active_covs):
@@ -1362,7 +1530,12 @@ def verify_published(
             "verified": verified,
             "final_observed": True,
             "required_domains": ['concrete', *([] if disable_binradar else ['mutation']),
-                                 *(['held-out'] if held_out is not None or held_out_inputs else [])],
+                                 *(['held-out'] if held_out is not None or held_out_inputs else []),
+                                 *(['frozen-tail'] if verify_frozen_tail else [])],
+            **({"input_mode": "frozen", "budget_scope": "frozen-consumer",
+                "frozen_view": sel.frozen_view.reference(out_dir),
+                "frozen_inputs": sel.frozen_view.summary,
+                "frozen_tail": tail_res} if sel.frozen_view is not None else {}),
             "disabled_domains": ['mutation'] if disable_binradar else [],
             "verdict": verdict,
             "verification_status": verdict,
@@ -1418,6 +1591,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--concrete-run", type=Path, help="concrete producer run directory")
     parser.add_argument("--resident-run", type=Path, help="existing live bound GPE resident directory")
     parser.add_argument("--held-out", type=Path, help="optional directory of held-out inputs")
+    parser.add_argument("--verify-frozen-tail", action="store_true",
+                        help="verify the complementary temporal tail after in-scope FINAL (timed frozen views only)")
     parser.add_argument("--concrete-engine", choices=("qasan", "native"), default="qasan")
     parser.add_argument("--disable-binradar", action="store_true", help="skip independent mutation verification")
     parser.add_argument("--workers", type=int, default=4)
@@ -1447,6 +1622,7 @@ def main(argv: list[str] | None = None) -> int:
             concrete_run=args.concrete_run,
             resident_run=args.resident_run,
             held_out=args.held_out,
+            verify_frozen_tail=args.verify_frozen_tail,
             concrete_engine=args.concrete_engine,
             disable_binradar=args.disable_binradar,
             workers=args.workers,

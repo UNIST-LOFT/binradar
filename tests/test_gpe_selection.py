@@ -342,6 +342,22 @@ def test_pre_action_key_binds_every_pre_action_semantic_contract(field, value):
     assert pre_action_key(g) != pre_action_key(replace(g, manifest=manifest))
 
 
+def test_frozen_pre_action_stops_follow_recipes_not_rebased_json():
+    from binradar.observation_plan import _plan_binding
+    slot = {'id': 0, 'kind': 'reg', 'root': {'kind': 'reg', 'reg': 'rax'}, 'width': 8, 'signed': False}
+    def action(path, recipe=slot, view='same'):
+        entry = generation(Plan(observation_count=1))
+        analysis = {'slots': [recipe], 'frozen_view': {'path': path}}
+        entry.manifest.update(frozen_inputs={'view_id': view}, observation=_plan_binding(analysis, 1))
+        return replace(entry, observation_slots=(recipe,))
+    first = action('../frozen-view.json')
+    second = action('../../../frozen-view.json')
+    assert first.manifest['observation'] != second.manifest['observation']
+    assert pre_action_key(first) == pre_action_key(second)
+    assert pre_action_key(first) != pre_action_key(action('../frozen-view.json', view='different'))
+    assert pre_action_key(first) != pre_action_key(action('../frozen-view.json', {**slot, 'width': 4}))
+
+
 def test_pre_action_key_binds_range_queries_despite_plan_dataclass_comparison():
     g = generation(Plan(ranges=(('rdi', '1'),)))
     other = replace(g, plan=Plan(ranges=(('rsi', '1'),)))

@@ -789,8 +789,11 @@ class Evaluator:
         from contextlib import nullcontext
         from .gpe_qasan import GpeQasan
         if self._qasan is None:
-            source = Path(self.generation.manifest['qasan_system']['source'])
             try:
+                from .gpe_generation import generation_frozen_view
+                view = generation_frozen_view(self.generation.artifact.parent,
+                                              self.generation.manifest, verify_inputs=False)
+                source = view.source if view is not None else Path(self.generation.manifest['qasan_system']['source'])
                 self._qasan = GpeQasan(self.generation, source, self.artifact,
                                        execution_policy=self.execution_policy)
             except ValueError as exc:

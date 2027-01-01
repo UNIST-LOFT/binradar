@@ -2076,11 +2076,23 @@ def _generate_binradar(configdir: Path, workdir: Path) -> None:
     print(f"cached generation environment saved to {output}")
 
 
-def _generate_concrete(configdir: Path, workdir: Path) -> None:
+def _generate_concrete(configdir: Path, workdir: Path, *, execution_policy: dict | None = None) -> None:
     """Prepare only original execution inputs; never invoke patch setup."""
     configdir = configdir.resolve()
     workdir = workdir.resolve()
     env = load_env(configdir / "config.env")
+    if execution_policy is not None:
+        from .gpe_policy import validate_execution_policy
+        effective = validate_execution_policy(execution_policy)['effective']
+        for field, key in (
+                ('case_timeout', 'BINRADAR_QEMU_EXEC_TIMEOUT'),
+                ('memory_mb', 'BINRADAR_QEMU_MEMORY_MB'),
+                ('concrete_child_timeout', 'BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP'),
+                ('child_timeout', 'BINRADAR_FORKSERVER_CHILD_TIMEOUT'),
+                ('replay_child_timeout', 'BINRADAR_REPLAY_CHILD_TIMEOUT'),
+                ('replay_no_observation_limit', 'BINRADAR_REPLAY_NO_OBSERVATION_LIMIT'),
+                ('qemu_rand_seed', 'QEMU_RAND_SEED')):
+            env[key] = str(effective[field])
     # Capture and layout are resolved from the subject by the owned GPE
     # preparation, not forwarded to the independent original-only stream.
     env.pop("BRCACHE_MAX_CAPTURE_BYTES", None)
@@ -2410,6 +2422,8 @@ def main():
     parser.add_argument("-w", "--workdir", type=Path,
                         default=Path.cwd() / "workdir",
                         help="Working directory (default: ./workdir)")
+    parser.add_argument('--collection-execution-policy', type=Path,
+                        help='saved typed producer overrides; requires --generate-concrete')
     gpe_options = parser.add_argument_group("GPE generation")
     gpe_generation.add_arguments(gpe_options)
     subparsers = parser.add_subparsers(dest="command", metavar="setup")
@@ -2425,6 +2439,8 @@ def main():
                               help="Working directory (default: ./workdir)")
 
     args = parser.parse_args()
+    if args.collection_execution_policy is not None and not args.generate_concrete:
+        parser.error('--collection-execution-policy requires --generate-concrete')
     if not args.generate_gpe:
         supplied = [action.option_strings[0] for action in gpe_options._group_actions
                     if getattr(args, action.dest) is not None]
@@ -2444,8 +2460,13 @@ def main():
         if args.command is not None:
             parser.error(f"{mode} cannot be combined with setup")
         try:
-            prepare = _generate_binradar if args.generate_binradar else _generate_concrete
-            prepare(args.configdir, args.workdir)
+            if args.generate_concrete:
+                from .gpe_policy import load_execution_policy
+                policy = (load_execution_policy(args.collection_execution_policy)
+                          if args.collection_execution_policy is not None else None)
+                _generate_concrete(args.configdir, args.workdir, execution_policy=policy)
+            else:
+                _generate_binradar(args.configdir, args.workdir)
         except (OSError, ValueError, RuntimeError) as exc:
             parser.exit(1, f"Error: {exc}\n")
     elif args.command == "setup":

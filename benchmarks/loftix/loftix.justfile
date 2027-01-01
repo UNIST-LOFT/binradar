@@ -26,6 +26,12 @@ taosc-init workdir="workdir" timeout=env("TAOSC_INIT_TIMEOUT", ""):
     set -euo pipefail
     work={{quote(workdir)}}
     while [[ "$work" == */ && "$work" != / ]]; do work=${work%/}; done
+    mkdir -p -- "$(dirname -- "$work")"
+    owner=$(realpath -m -- "$work")
+    if [[ "${BINRADAR_COLLECTION_OWNS_SOURCE:-}" != 1 ]]; then
+        exec 9>"${owner}.source.lock"
+        flock -n 9 || { echo "Source workdir has an active writer: $work" >&2; exit 1; }
+    fi
     timeout=$(uv run --project {{quote(FUZZOLIC_ROOT)}} python -c '
     import math, os, sys
     def seconds(value):
@@ -57,17 +63,43 @@ taosc-init workdir="workdir" timeout=env("TAOSC_INIT_TIMEOUT", ""):
     BINARY_PATH=$(uv run {{quote(BENCHMARK_PATH + "/scripts/binradar_get_binary.py")}})
     exec env OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}" guix shell taosc -- taosc-init "$timeout" "$work" {{quote(poc_dir)}} "$BINARY_PATH" {{test_cmd}}
 
-br-gen-con workdir="workdir":
+br-gen-con workdir="workdir" timeout="7200":
     #!/usr/bin/env bash
     set -euo pipefail
     work={{quote(workdir)}}
+    limit={{quote(timeout)}}
+    [[ "$limit" =~ ^[0-9]+$ && "$limit" -gt 0 ]] || { echo "Collection timeout must be a positive integer" >&2; exit 2; }
+    owner=$(realpath -m -- "$work")
+    if [[ "${BINRADAR_COLLECTION_OWNS_SOURCE:-}" != 1 ]]; then
+        exec 9>"${owner}.source.lock"
+        flock -n 9 || { echo "Source workdir has an active writer: $work" >&2; exit 1; }
+    fi
     for name in args poc weakness patch-location destinations patch-format trace/qasan.log; do
-        [[ -s "$work/$name" && ! -L "$work/$name" ]] || { echo "Incomplete taosc-init: $work/$name" >&2; exit 1; }
+        [[ -f "$work/$name" && -s "$work/$name" ]] || { echo "Incomplete taosc-init: $work/$name" >&2; exit 1; }
     done
+    for protected in "$work/frozen-corpus.json" "${owner}.frozen-pins.json" "${owner}.frozen-pins."*.pending; do
+        [[ ! -e "$protected" && ! -L "$protected" ]] || { echo "Frozen source is pinned; use a fresh source workdir: $protected" >&2; exit 1; }
+    done
+    if [[ "${BINRADAR_COLLECTION_OWNS_SOURCE:-}" == 1 ]]; then
+        [[ ! -e "$work/out/br-gen-con" && ! -L "$work/out/br-gen-con" ]] || { echo "Collection output already exists; use a fresh source workdir" >&2; exit 1; }
+    fi
+    if [[ -f "$work/out/br-gen-con/.concrete-writer.lock" ]]; then
+        exec 8<"$work/out/br-gen-con/.concrete-writer.lock"
+        flock -n 8 || { echo "Concrete output has an active writer: $work" >&2; exit 1; }
+        exec 8<&-
+    fi
     config="$PWD"
     if [[ -f "$work/config.env" ]]; then config="$work"; fi
-    uv run {{quote(FUZZOLIC_ROOT + "/binradar-setup.py")}} -c "$config" -w "$work" --generate-concrete
-    exec uv run {{quote(FUZZOLIC_ROOT + "/binradar.py")}} -w "$work" --timeout 7200 --output "$work/out/br-gen-con" --feedback false --target-patches all --generate-concrete
+    setup_extra=()
+    if [[ "${BINRADAR_COLLECTION_OWNS_SOURCE:-}" == 1 ]]; then
+        setup_extra+=(--collection-execution-policy "${BINRADAR_COLLECTION_EXECUTION_POLICY:?missing collection policy}")
+    fi
+    uv run {{quote(FUZZOLIC_ROOT + "/binradar-setup.py")}} -c "$config" -w "$work" --generate-concrete "${setup_extra[@]}"
+    extra=()
+    if [[ "${BINRADAR_COLLECTION_OWNS_SOURCE:-}" == 1 ]]; then
+        extra+=(--forkserver-child-timeout "$BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP")
+    fi
+    exec uv run {{quote(FUZZOLIC_ROOT + "/binradar.py")}} -w "$work" --timeout "$limit" --output "$work/out/br-gen-con" --feedback false --target-patches all --generate-concrete "${extra[@]}"
 
 # Single-first selection: active-channel Taosc native tools, BinRadar Python environment.
 # The selector protects the fresh output and never changes init or corpus inputs.

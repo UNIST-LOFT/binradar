@@ -69,12 +69,42 @@ class _Exports:
             if token is None:
                 token = secrets.token_urlsafe(18)
                 self._keys[key] = token
-                self._snapshots[token] = key, records
+                self._snapshots[token] = key, records, None
                 if len(self._snapshots) > 64:
-                    _, (expired, _) = self._snapshots.popitem(last=False)
+                    _, (expired, _, _) = self._snapshots.popitem(last=False)
                     del self._keys[expired]
             self._snapshots.move_to_end(token)
         return _url('/patches.tsv', snapshot=token)
+
+    @staticmethod
+    def _expand(records):
+        """Load exact saved case payloads only for an explicitly requested export."""
+        import hashlib
+        from experiment_patch_data import _projection
+        projector = _projection()
+        loaded = {}
+        expanded = []
+        for row, context in records:
+            path, digest = row.get('saved_file'), row.get('saved_sha256')
+            if (row.get('mode') == 'gpe' and row.get('gpe_case_rows') is None
+                    and row.get('gpe_case_details_available') and path and digest):
+                key = path, digest
+                if key not in loaded:
+                    raw = Path(path).read_bytes()
+                    if hashlib.sha256(raw).hexdigest() != digest:
+                        raise ValueError('Saved export metadata changed; refresh the patch view.')
+                    saved = projector.decode_metadata(raw, path)
+                    loaded[key] = projector.project_gpe(saved, details=True)
+                detail = loaded[key]
+                if 'paired_arms' in detail:
+                    detail = detail['paired_arms'][row['arm']]
+                # Keep receipt withdrawal, scheduler and provenance decisions;
+                # only the deferred payload fields come from the exact saved file.
+                row = {**row, **{name: detail[name] for name in
+                    ('saved_metadata', 'gpe_case_rows', 'gpe_case_details',
+                     'verification_domains', 'held_out', 'frozen_tail') if name in detail}}
+            expanded.append((row, context))
+        return tuple(expanded)
 
     def render(self, token, *, as_json=False):
         with self._lock:
@@ -82,7 +112,12 @@ class _Exports:
             if snapshot is None:
                 raise FileNotFoundError('Saved export expired; refresh the patch view.')
             self._snapshots.move_to_end(token)
-            records = snapshot[1]
+            records = snapshot[1] if snapshot[2] is None else snapshot[2]
+        if snapshot[2] is None:
+            records = self._expand(records)
+            with self._lock:
+                if self._snapshots.get(token) is snapshot:
+                    self._snapshots[token] = snapshot[0], snapshot[1], records
         rows = [{**row, **context} for row, context in records]
         if as_json:
             return json.dumps(rows, ensure_ascii=True, default=str).encode()
@@ -325,8 +360,12 @@ def _matrix(view: _View, frame: _Snapshot, params: dict[str, str]) -> str:
                     fields = ''.join(f'<div>{escape(key)}: <b>{escape(_saved_value(value))}</b></div>'
                                      for key, value in _gpe_fields(item).items() if value is not None)
                     details.append(f'<details><summary>{escape(label)}</summary>{fields}</details>')
-                status = row.gpe.get('preparation_status') or row.gpe.get('synthesis_status', 'unavailable')
-                heading = 'GPE preparation' if row.gpe.get('preparation_status') else 'Saved GPE synthesis and independent FINAL · named evidence'
+                status = (row.gpe.get('collection_status') or row.gpe.get('preparation_status')
+                          or row.gpe.get('synthesis_status', 'unavailable'))
+                heading = ('Source collection · stage status only · no synthesis or FINAL'
+                           if row.gpe.get('input_mode') == 'collection' else
+                           'GPE preparation' if row.gpe.get('preparation_status') else
+                           'Saved GPE synthesis and independent FINAL · named evidence')
                 error = row.gpe.get('collection_error')
                 notice = f'<div>{escape(str(error))}</div>' if error else ''
                 parts.append(f'<td><a href="{url}">{heading}</a><div>{escape(str(status))}</div>'

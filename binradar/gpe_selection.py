@@ -231,8 +231,13 @@ def pre_action_key(generation: Generation) -> tuple:
         return ('gpe-pre-action-v1', generation.generation_id, plan_digest(generation.plan))
     providers = {key: value for key, value in manifest.get('providers', {}).items()
                  if key != 'scalar_probe_pc'}
-    return ('gpe-pre-action-v1', plan_digest(generation.plan),
-            _freeze({key: manifest.get(key) for key in (
-                'schema_version', 'gpe_version', 'brgc_version', 'selector_version',
-                'run', 'site', 'observation', 'policy', 'instrumentation')}),
+    inputs = {key: manifest.get(key) for key in (
+        'schema_version', 'gpe_version', 'brgc_version', 'selector_version',
+        'run', 'site', 'observation', 'policy', 'instrumentation', 'frozen_inputs')}
+    if inputs['frozen_inputs'] and generation.observation_slots:
+        # The artifact hashes the whole plan, including its owner-relative view
+        # locator. Only the admitted recipes and hooks affect pre-transfer values.
+        inputs['observation'] = generation.observation_slots
+        inputs['return_sites_sha256'] = manifest.get('return_sites_sha256')
+    return ('gpe-pre-action-v1', plan_digest(generation.plan), _freeze(inputs),
             _freeze(providers), _freeze(manifest.get('e9', {}).get('tools')))

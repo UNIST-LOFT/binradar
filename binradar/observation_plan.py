@@ -219,13 +219,18 @@ def load_observation_plan(path: Path, *, original_sha256: str | None = None,
     if ((original_sha256 is not None and plan["artifact_orig_sha256"] != original_sha256)
             or (patch_location is not None and _address(plan["patch_location"]) != patch_location)):
         raise ValueError("observation plan original/patch-site binding mismatch")
-    if not slots:
-        return plan, zero_observation_binding()
+    return plan, _plan_binding(plan, len(slots))
+
+
+def _plan_binding(plan: dict, count: int) -> dict:
+    """Bind the final serialized form of an already admitted recipe plan."""
+    if not count:
+        return zero_observation_binding()
     import zlib
     encoded = _canonical(plan)
-    return plan, {"schema_version": 1, "count": len(slots),
-                  "plan_sha256": hashlib.sha256(encoded).hexdigest(),
-                  "plan_crc32": zlib.crc32(encoded) & 0xffffffff}
+    return {"schema_version": 1, "count": count,
+            "plan_sha256": hashlib.sha256(encoded).hexdigest(),
+            "plan_crc32": zlib.crc32(encoded) & 0xffffffff}
 
 
 def _workdir_plan(workdir: Path) -> tuple[dict | None, dict]:

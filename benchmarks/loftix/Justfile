@@ -183,6 +183,7 @@ post-patch stage workdir=selected_patch_workdir argfile="exp.list" jobs="1" plan
         run "post-patch-$stage" "" "$jobs" - \
         just --justfile '{}/Justfile' post-patch "$stage" "$work" "$plan_run"
 
+# Local GPE collection and frozen consumption use this cohort's exp.list.
 experiment_scope := ""
 import "../scripts/experiment.justfile"
 

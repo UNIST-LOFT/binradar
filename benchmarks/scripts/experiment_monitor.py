@@ -330,9 +330,27 @@ def _fit(text: str, width: int) -> str:
 def _gpe_fields(saved: dict[str, Any]) -> dict[str, Any]:
     """Display saved synthesis or independent verification metadata accurately."""
     is_final = saved.get('format') == 'gpe-verification-v1'
+    frozen = saved.get('frozen_inputs') or {}
+    cutoff = frozen.get('cutoff_ms')
+    if 'cutoff_ms' in frozen and cutoff is None:
+        cutoff = 'all'
     return {
         'Saved file': saved.get('saved_file'), 'Saved status': saved.get('synthesis_status'),
         'Workflow': saved.get('workflow'), 'Preparation status': saved.get('preparation_status'),
+        'Input mode': saved.get('input_mode'), 'Budget scope': saved.get('budget_scope'),
+        'Frozen source': (saved.get('frozen_inputs') or {}).get('source'),
+        'Requested cut ms': cutoff,
+        'Time basis': (saved.get('frozen_inputs') or {}).get('time_basis'),
+        'Offered SYSTEM': (saved.get('frozen_inputs') or {}).get('offered_count'),
+        'Excluded by cut': (saved.get('frozen_inputs') or {}).get('excluded_count'),
+        'Frozen inputs': saved.get('frozen_inputs'), 'Frozen view': saved.get('frozen_view'),
+        'Source cost': saved.get('source_cost') or (saved.get('frozen_inputs') or {}).get('source_cost'),
+        'Used SYSTEM scope': saved.get('system_scope'), 'FUNCTION scope': saved.get('function_scope'),
+        'Input supply': saved.get('input_supply'), 'Input scope': saved.get('input_scope'),
+        'Timing': saved.get('timing'),
+        'Frozen tail': {key: value for key, value in (saved.get('frozen_tail') or {}).items() if key != 'cases'} or None,
+        'Collection receipt': saved.get('collection_receipt'), 'Collection status': saved.get('collection_status'),
+        'Source collection': saved.get('frozen_corpus'),
         'Campaign': saved.get('campaign_id'), 'Attempt': saved.get('attempt_id'),
         'Source attempt': saved.get('source_attempt_id'), 'Arm': saved.get('arm'),
         'Verification attempt': saved.get('verification_attempt_id'),
@@ -465,6 +483,10 @@ def _text(frame: _Snapshot, width: int = 0) -> str:
 
 
 def _gpe_lines(row):
+    if row.gpe and row.gpe.get('input_mode') == 'collection':
+        yield f'Collection {row.subject}: stage status only; no synthesis or FINAL'
+        yield from (f'  {key}: {_saved_value(value)}' for key, value in _gpe_fields(row.gpe).items()
+                    if value is not None)
     if row.gpe and row.gpe.get('preparation_status'):
         yield f'GPE {row.subject} / preparation: {row.gpe["preparation_status"]}'
     for name, arm in (row.gpe or {}).get('named_arms', {}).items():
@@ -512,7 +534,8 @@ class Monitor:
     @staticmethod
     def _stage_version(stage, jobs):
         fields = ('status', 'attempt_id', 'attempt_receipt', 'attempt_receipt_sha256',
-                  'verification_summary', 'verification_summary_sha256')
+                  'verification_summary', 'verification_summary_sha256',
+                  'collection_receipt', 'collection_receipt_sha256')
         selected = [(stage, jobs.get(stage, {}))]
         if stage == 'gpe-verify' and not selected[0][1].get('attempt_receipt'):
             attempt = selected[0][1].get('attempt_id')
@@ -576,6 +599,24 @@ class Monitor:
         state = self._state()
         manifest = self.manifest if subjects is None else {**self.manifest, 'subjects': subjects}
         frame = _snapshot(self.campaign, manifest, state, self.stages, self.fallbacks)
+        if self.manifest.get('collect_only'):
+            rows = []
+            for row in frame.rows:
+                jobs = state.get('subjects', {}).get(row.subject, {})
+                data = self._saved_stage(row.subject, 'br-gen-con', jobs)
+                saved = {'mode': 'collection', 'workflow': 'gpe-collection',
+                         'input_mode': 'collection', 'evidence_stage': 'collection',
+                         'collection_status': jobs.get('br-gen-con', {}).get('status', 'missing'),
+                         'candidate_role': 'none', 'verified': False, 'final_observed': False,
+                         'verification_status': 'not_run', 'matched': False,
+                         'loading': data is None}
+                if data is not None:
+                    if 'error' in data:
+                        saved['collection_error'] = data['error']
+                    else:
+                        saved.update(data)
+                rows.append(row._replace(gpe=saved))
+            return frame._replace(rows=rows)
         if not any(stage.startswith('gpe-') for stage in self.stages):
             return frame
         rows = []
