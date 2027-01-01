@@ -1808,9 +1808,11 @@ BINRADAR_OBS_MAX_DECOMPRESSED_TRACE_BYTES=4096
         for field in _NATIVE_LIMITS:
             assert environment["BINRADAR_OBS_" + field.upper()] == str(limits[field])
         trace_limit = environment["BINRADAR_OBS_MAX_TRACE_BYTES"]
-        assert len(trace_limit) == 10 and trace_limit.isdecimal() and 0 < int(trace_limit) <= ceiling
+        solo_ceiling = min(2_147_483_647, limits["total_trace_bytes"])
+        expected_ceiling = solo_ceiling if environment["BINRADAR_OBS_MODE"] == "oracle" else ceiling
+        assert len(trace_limit) == 10 and trace_limit.isdecimal() and 0 < int(trace_limit) <= expected_ceiling
         if environment["BINRADAR_OBS_MODE"] == "oracle":
-            assert trace_limit == f"{ceiling:010d}"
+            assert trace_limit == f"{solo_ceiling:010d}"
         return publish()
 
     status, plan, admitted = run(worker, probe=worker, workers=workers, extra=1,
@@ -3466,7 +3468,7 @@ def test_stream_native_plan_pins_sample_across_appends(
                            "--stream", "--timeout", "3600", "--subject-timeout", "40",
                            "--output-dir", str(tmp_path / "plan")])
     plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
-    assert 0 < plan["collection"]["timeout_seconds"] <= 10
+    assert 0 < plan["collection"]["timeout_seconds"] <= 40
     assert plan["supplied_fault_reference"] == (hex(symbols["fault_site"]) if supplied_reference else None)
     assert plan["concrete_snapshot"]["boundary"]["sequence"] == 1
     assert plan["concrete_source"]["sequence"] == 1
@@ -3667,10 +3669,12 @@ def test_stream_deadline_precedes_newly_due_evidence(tmp_path, monkeypatch, budg
         args.subject_timeout = 1
     clock = [100.0]
     monkeypatch.setattr(planner.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(planner.time, "time", lambda: producer.writer.started_at + (299 if trigger == "timer" else 0))
+    timer = 300 if args.subject_timeout is None else min(300, .75 * min(args.wait_timeout, args.subject_timeout))
+    monkeypatch.setattr(planner.time, "time", lambda: producer.writer.started_at + (timer - .5 if trigger == "timer" else 0))
 
     def arrive(delay):
-        clock[0] += delay
+        # Scheduling can resume at the hard bound even if a timer was earlier.
+        clock[0] = 101
         if trigger == "counts":
             producer.add(b"last normal", normal=True)
             producer.writer.publish()
@@ -3763,7 +3767,8 @@ def test_stream_synthetic_plan_ignores_late_inputs_but_not_identity(
 
 
 @pytest.mark.parametrize("timeout,subject_timeout,expected", [
-    (3, None, 3), (3600, None, 3600), (None, None, 1800), (3600, 50, 10), (3, 50, 3),
+    (3, None, 3), (3600, None, 3600), (None, None, 1800),
+    (3600, 50, 40), (3, 50, 3), (None, 50, 10),
 ])
 def test_stream_waiting_does_not_spend_analyzer_or_subject_share(
         tmp_path, synthetic_collection, monkeypatch, timeout, subject_timeout, expected):
@@ -3775,7 +3780,8 @@ def test_stream_waiting_does_not_spend_analyzer_or_subject_share(
     producer.add(b"\0")
     clock = [100.0]
     monkeypatch.setattr(planner.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(planner.time, "time", lambda: producer.writer.started_at + 299)
+    timer = 300 if subject_timeout is None else min(300, .75 * subject_timeout)
+    monkeypatch.setattr(planner.time, "time", lambda: producer.writer.started_at + timer - 1)
     monkeypatch.setattr(planner.time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + 10))
     options = [] if subject_timeout is None else ["--subject-timeout", str(subject_timeout)]
     status, plan, admitted = run(lambda *args: args[-1](), concrete=producer, timeout=timeout,
@@ -3830,3 +3836,185 @@ def test_non_stream_requires_explicit_fault_reference(tmp_path, capsys):
     assert error.value.code == 2
     assert '--fault-reference is required without --stream' in capsys.readouterr().err
     assert not (tmp_path / 'plan').exists()
+
+
+@pytest.mark.parametrize("collect,subject,trigger", [
+    pytest.param(300, 300, 225, id="short300"),
+    pytest.param(262.5, 600, 196.875, id="paired262.5"),
+])
+@pytest.mark.parametrize("late", [False, True], ids=["ready-target", "timerlate-target"])
+def test_stream_short_window_preserves_analyzer_allowance(
+        tmp_path, synthetic_collection, monkeypatch, collect, subject, trigger, late):
+    from binradar import plan_observations as planner
+
+    run, _ = synthetic_collection
+    producer = _ConcretePlanningProducer(tmp_path / "concrete", run.binary,
+                                         run.symbols["patch_site"], run.symbols["fault_site"])
+    if not late:
+        producer.add(b"\0")
+    clock = [0.0]
+    monkeypatch.setattr(planner.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(planner.time, "time", lambda: producer.writer.started_at + clock[0])
+    target_at = trigger + 1
+
+    def advance(delay):
+        clock[0] += delay
+        if late and clock[0] >= target_at and producer.sequence == 0:
+            producer.add(b"\0")
+
+    monkeypatch.setattr(planner.time, "sleep", advance)
+    status, plan, admitted = run(lambda *args: args[-1](), concrete=producer, timeout=1800,
+                                 require_stability=False,
+                                 extra_args=["--wait-timeout", str(collect),
+                                             "--subject-timeout", str(subject)])
+    expected_start = target_at if late else trigger
+    assert status == 0 and admitted == [("corpus:0", 85)], plan
+    assert plan["planning_wait"]["trigger"] == "timer"
+    assert plan["planning_wait"]["trigger_seconds"] == trigger
+    assert plan["planning_wait"]["elapsed_seconds"] == expected_start
+    assert plan["collection"]["timeout_seconds"] == subject - expected_start
+    assert plan["concrete_snapshot"]["target_reproduced_at_site"]
+    assert plan["concrete_snapshot"]["sampled_ids"] == ["corpus:0"]
+    assert not plan.get("k0_fallback", False)
+
+
+def test_stream_short300_missing_target_timeout_remains_gap(tmp_path, monkeypatch):
+    from binradar import plan_observations as planner
+
+    producer = _planning_producer(tmp_path)
+    clock = [0.0]
+    monkeypatch.setattr(planner.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(planner.time, "time", lambda: producer.writer.started_at + clock[0])
+    monkeypatch.setattr(planner.time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    args = _planning_wait_args(tmp_path, producer)
+    args.wait_timeout = args.subject_timeout = 300
+    plan = {"diagnostics": [], "collection": {"cases": []}}
+    assert planner._wait_for_snapshot(args, plan, 0) is None
+    assert clock[0] == 300 and plan["analysis_status"] == "missing_target_crash"
+    assert plan["collection"]["status"] == "not_started"
+    assert plan["concrete_snapshot"]["sampled_ids"] == []
+    assert not plan.get("k0_fallback", False)
+
+
+def test_representative_probe_budget_is_solo_not_worker_share(tmp_path, synthetic_collection):
+    run, _ = synthetic_collection
+    observed = []
+
+    def probe(scratch, environment, allowance, prefix, publish):
+        observed.append(int(environment["BINRADAR_OBS_MAX_TRACE_BYTES"]))
+        return publish()
+
+    status, plan, admitted = run(lambda *args: args[-1](), workers=4, extra=1,
+                                 require_stability=False, probe=probe)
+    assert status == 0 and len(admitted) == 4, plan
+    assert observed == [run.budgets[0].limit]
+    assert run.budgets[0].worker_limit == run.budgets[0].limit // 4
+
+
+def test_worker_executable_copy_count_and_replay_input_isolation(
+        tmp_path, synthetic_collection, monkeypatch):
+    from binradar import plan_observations as planner
+
+    run, _ = synthetic_collection
+    copied, hashed, versions, executed = [], [], {}, []
+    copyfile, sha256 = planner.shutil.copyfile, planner._sha256
+
+    def copy(source, destination, *args, **kwargs):
+        if Path(destination).name == "subject.orig":
+            copied.append(Path(destination))
+        return copyfile(source, destination, *args, **kwargs)
+
+    def digest(path):
+        if Path(path).name == "subject.orig":
+            hashed.append(path)
+        return sha256(path)
+
+    def replay(scratch, environment, allowance, prefix, publish):
+        assert not (scratch / "previous-replay").exists()
+        executable = scratch / "subject.orig"
+        inode = executable.stat().st_ino
+        assert versions.setdefault(scratch, inode) == inode
+        (scratch / "previous-replay").mkdir()
+        (scratch / "previous-replay" / "mutable-output").write_bytes(b"discard me")
+        executed.append(prefix.name)
+        return publish()
+
+    monkeypatch.setattr(planner.shutil, "copyfile", copy)
+    monkeypatch.setattr(planner, "_sha256", digest)
+    status, plan, admitted = run(replay, probe=replay, workers=4, extra=31, timeout=30)
+    assert status == 0 and len(admitted) == 128, plan
+    assert len(executed) == 129
+    assert len(copied) == len(set(copied)) == 4
+    assert hashed == []
+
+
+@pytest.mark.parametrize("change", ["chmod", "hardlink", "touch", "bytes"])
+def test_frozen_copy_admits_actual_bytes_not_metadata_veto(tmp_path, monkeypatch, change):
+    from binradar import plan_observations as planner
+
+    source, destination = tmp_path / "source", tmp_path / "frozen"
+    source.write_bytes(b"original input")
+    copyfile = planner.shutil.copyfile
+
+    def copy_and_change(original, frozen):
+        result = copyfile(original, frozen)
+        if change == "chmod":
+            source.chmod(0o600)
+        elif change == "hardlink":
+            os.link(source, tmp_path / "linked-source")
+        elif change == "touch":
+            state = source.stat()
+            os.utime(source, ns=(state.st_atime_ns, state.st_mtime_ns + 1_000_000_000))
+        else:
+            source.write_bytes(b"modified input")
+        return result
+
+    monkeypatch.setattr(planner.shutil, "copyfile", copy_and_change)
+    if change == "bytes":
+        with pytest.raises(AnalysisError, match="input changed during capture"):
+            planner._copy_frozen(source, destination)
+    else:
+        assert planner._copy_frozen(source, destination) == planner._sha256(source)
+        assert destination.read_bytes() == b"original input"
+
+
+@pytest.mark.parametrize("change", ["chmod", "hardlink", "touch", "replacement", "bytes"])
+def test_retained_trace_versions_check_content_not_ctime(tmp_path, monkeypatch, change):
+    from binradar import plan_observations as planner
+
+    path = tmp_path / "retained.jsonl"
+    payload = (b'{"kind":"header","schema_version":2}\n'
+               b'{"kind":"patch","pc":4096}\n'
+               b'{"kind":"end","status":"ok"}\n')
+    path.write_bytes(payload)
+    loader = planner._records_loader(path, len(payload), result=0, patch_location=4096,
+                                     target_pc=4097, outcome="normal", stability_only=False,
+                                     excluded_global_ranges=[])
+    hashed = []
+    sha256 = planner._sha256
+    monkeypatch.setattr(planner, "_sha256", lambda source: (hashed.append(source), sha256(source))[1])
+    if change == "chmod":
+        path.chmod(0o400)
+    elif change == "hardlink":
+        os.link(path, tmp_path / "linked")
+    elif change == "touch":
+        state = path.stat()
+        os.utime(path, ns=(state.st_atime_ns, state.st_mtime_ns + 1_000_000_000))
+    elif change == "replacement":
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(payload)
+        replacement.replace(path)
+    else:
+        state = path.stat()
+        path.write_bytes(payload.replace(b"4096", b"4095"))
+        # A rapid same-size write may share the filesystem's mtime tick.
+        # Exercise the changed-content-version contract deterministically.
+        os.utime(path, ns=(state.st_atime_ns, state.st_mtime_ns + 1_000_000_000))
+    if change == "bytes":
+        with pytest.raises(AnalysisError, match="retained analysis trace changed"):
+            loader.verify()
+        assert hashed == [path]
+    else:
+        loader.verify()
+        assert loader()[1]["pc"] == 4096
+        assert hashed == ([path] if change in ("touch", "replacement") else [])

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 import argparse
 from bisect import bisect_right
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+from functools import lru_cache
 import enum
 import hashlib
 from itertools import chain
@@ -84,6 +86,59 @@ survivors.  `brpatches.sbsv` and `.brcached` cover every survivor so
 
 
 PAGE_SIZE = 0x1000
+
+
+_NATIVE_METADATA = ContextVar('binradar_native_metadata', default=None)
+_ORIGINAL_IMAGE = None
+
+
+def _original_image(path: Path) -> bytes:
+    """Reuse one small native original across destination builds, by version."""
+    from .native_exec import file_version
+    global _ORIGINAL_IMAGE
+    key = (path.absolute(), file_version(path.stat()))
+    cached = _ORIGINAL_IMAGE
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    data = _native_image(path)
+    if len(data) <= 32 * 1024 * 1024:
+        _ORIGINAL_IMAGE = key, data
+    return data
+
+
+@contextmanager
+def _native_metadata_work():
+    current = _NATIVE_METADATA.get()
+    token = _NATIVE_METADATA.set({}) if current is None else None
+    try:
+        yield
+    finally:
+        if token is not None:
+            _NATIVE_METADATA.reset(token)
+
+
+def _native_image(path: Path) -> bytes:
+    from .native_exec import file_version
+    current = _NATIVE_METADATA.get()
+    if current is None:
+        return path.read_bytes()
+    key = (path.absolute(), file_version(path.stat()))
+    entry = current.get(key)
+    if entry is None:
+        entry = current[key] = [path.read_bytes(), None]
+    return entry[0]
+
+
+def _native_digest(path: Path) -> str:
+    from .native_exec import file_version
+    current = _NATIVE_METADATA.get()
+    data = _native_image(path)
+    if current is None:
+        return hashlib.sha256(data).hexdigest()
+    entry = current[(path.absolute(), file_version(path.stat()))]
+    if entry[1] is None:
+        entry[1] = hashlib.sha256(data).hexdigest()
+    return entry[1]
 
 
 def load_env(file: Path) -> Dict[str, str]:
@@ -571,6 +626,12 @@ def _parse_objdump_instructions(data: bytes, address: int) -> List[Tuple[int, by
 
 
 def _parse_e9tool_patch_metadata(path: Path) -> Tuple[List[int], Dict[int, Tuple[int, int]]]:
+    from .native_exec import file_version
+    return _e9tool_metadata_at_version(path.absolute(), file_version(path.stat()))
+
+
+@lru_cache(maxsize=32)
+def _e9tool_metadata_at_version(path: Path, version: tuple[int, ...]):
     """Read all patch offsets and instruction address/length from e9tool JSON output.
 
     e9tool's JSON stream contains JSON-RPC instruction messages but the
@@ -1004,8 +1065,8 @@ def _extract_instruction_relocations(patched_binary: Path, metadata_path: Path,
         if site[1] in unique and unique[site[1]] != site:
             raise ValueError("conflicting instruction site metadata")
         unique[site[1]] = site
-    original_data = original_binary.read_bytes()
-    patched_data = patched_binary.read_bytes()
+    original_data = _original_image(original_binary)
+    patched_data = _native_image(patched_binary)
     cfg = parse_e9patch_config(patched_binary)
     maps = [m for m in cfg["maps"] if m["type"] in
             (E9MapType.TRAMPOLINE, E9MapType.REFACTOR)]
@@ -1262,9 +1323,10 @@ def extract_relocated_call_jumps(brpatched_binary: Path, metadata_path: Path,
 
 def _persist_instruction_map(patched_binary: Path, original_binary: Path,
                              instructions) -> None:
+    from .native_exec import cached_sha256
     payload = {"version": 1,
-               "artifact-sha256": hashlib.sha256(patched_binary.read_bytes()).hexdigest(),
-               "original-sha256": hashlib.sha256(original_binary.read_bytes()).hexdigest(),
+               "artifact-sha256": _native_digest(patched_binary),
+               "original-sha256": cached_sha256(original_binary),
                "instructions": [{"relocated": relocated, "original": original}
                                 for relocated, original in instructions]}
     destination = Path(str(patched_binary) + ".e9map.json")
@@ -1274,8 +1336,6 @@ def _persist_instruction_map(patched_binary: Path, original_binary: Path,
         try:
             json.dump(payload, f, sort_keys=True)
             f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
         except BaseException:
             temporary.unlink(missing_ok=True)
             raise
@@ -1307,6 +1367,12 @@ def _decode_call_site(data: bytes) -> Tuple[str, Optional[int]]:
 
 
 def parse_e9patch_config(path: Path) -> Dict:
+    from .native_exec import file_version
+    return _e9config_at_version(path.absolute(), file_version(path.stat()))
+
+
+@lru_cache(maxsize=32)
+def _e9config_at_version(path: Path, version: tuple[int, ...]) -> Dict:
     """Parse e9patch's embedded e9_config_s from a patched binary.
 
     Returns a dict with:
@@ -1317,8 +1383,7 @@ def parse_e9patch_config(path: Path) -> Dict:
       - trampolines: list of (vaddr, size, prot) for TRAMPOLINE type mappings
       - refactors: list of (vaddr, size, prot) for REFACTOR type mappings
     """
-    with open(path, "rb") as f:
-        data = f.read()
+    data = _native_image(path)
 
     pos = data.find(E9_CONFIG_MAGIC)
     if pos < 0:
@@ -1491,6 +1556,7 @@ def run_fix(configdir: Path, config_path: Path, workdir: Path):
         print(f"Fix output: {result.stdout}")
 
 
+@_native_metadata_work()
 def extract_e9_runtime_metadata(
     patched_binary: Path,
     metadata_path: Optional[Path] = None,
@@ -2019,6 +2085,9 @@ def _generate_concrete(configdir: Path, workdir: Path) -> None:
     # preparation, not forwarded to the independent original-only stream.
     env.pop("BRCACHE_MAX_CAPTURE_BYTES", None)
     env.pop("TAOSC_LLM_MOUNT_NAMESPACE", None)
+    for key in tuple(env):
+        if key.startswith('BINRADAR_OBS_'):
+            env.pop(key)
     schedule = resolve_concrete_input_schedule(None, env)
     validate_original_baseline(
         schedule, env.get("BINRADAR_FEEDBACK_MODE", "0") == "1")

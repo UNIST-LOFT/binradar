@@ -77,7 +77,10 @@ otherwise qualified candidate. `evaluated` alone does not establish recovery.
 Otherwise exploration continues without comparing scores across different scopes.
 If no action recovers, the latest action with an eligible reconciled candidate
 remains available with its actual failures and gaps, not a repair claim. A later
-partial, empty or failed action cannot erase that earlier publication. The root
+partial, empty or failed action cannot erase that earlier publication, including
+an eligible paired LLM candidate on an earlier action. Fixed guard-wide stops
+propagate to later equivalent pre-action contracts; fixed-only diagnostics skip
+remaining builds when no applicable unstopped guard remains. The root
 `destination_search.result_index` records the chosen action; its generation,
 final epoch and paired record stay together, without comparing unlike scopes. Untried actions
 at a budget cutoff are recorded by `destination_search.limited`; an unfinished
@@ -172,6 +175,11 @@ credentials and arbitrary environment variables are not part of this receipt.
 | `BINRADAR_QEMU_EXEC_TIMEOUT` | `--case-timeout`, 60 seconds |
 | `BINRADAR_QEMU_MEMORY_MB` | `--memory-mb`, 6144 positive MiB per execution |
 | `BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP` | Concrete/DIRECTED child cap, 900 seconds; independent of mutation `--child-timeout` |
+| `BINRADAR_FORKSERVER_CHILD_TIMEOUT` | Mutation `--child-timeout`, 60 seconds |
+| `BINRADAR_REPLAY_CHILD_TIMEOUT` | Independent replay child timeout, 60 seconds |
+| `BINRADAR_REPLAY_NO_OBSERVATION_LIMIT` | Replay no-observation limit, 64 |
+| `QEMU_RAND_SEED` | Frozen guest random seed, `1`; distinct from planner perturbation |
+| `E9PATCH` | Explicit rewrite tool, resolved before worker cwd changes |
 | `TAOSC_LLM_OBSERVATION_TIMEOUT` | `--planner-timeout`, 1800 positive seconds, at most 3600 |
 | `TAOSC_LLM_WARM_TIMEOUT` | Soft warm admission cap, 7200 seconds; zero disables only this cap |
 | `TAOSC_LLM_MOUNT_NAMESPACE` | Stable guest layout, `0` or `1`, off by default |
@@ -219,7 +227,13 @@ boundary are unchanged. Non-LLM search slices use 30 seconds by default
 (`--search-slice`). LLM operations instead use `--llm-operation-timeout` (default
 and maximum 3,600 seconds), always capped by remaining subject/search time.
 An operation deadline is retryable; explicit abstention pauses proposals. Epoch
-changes cancel the model operation and invalidate its old handles. The coordinator
+changes cancel the model operation and invalidate its old handles. A closure with
+no new SYSTEM/FUNCTION membership does not cancel an otherwise valid model turn.
+Proposal preparation resumes its frontier across short slices instead of
+restarting the same prefix. Expected exhausted provider failures stay explicit
+operation gaps, not worker crashes or unbounded retry loops. `--rea` selects the
+resolved static-analysis executable; authenticated same-site analysis is shared
+across destinations while each action keeps its own bound context. The coordinator
 rechecks the incumbent/diverse shortlist on scope changes. An observed optimum
 pauses proposals, not collection. Later normals can
 revoke fixed qualification. Confirmed traps remain generation-wide vetoes.
@@ -242,8 +256,12 @@ collection and search end at `B - min(900, B/8)` and
 `B - min(300, B/24)`; drain and cleanup each reserve `min(60, B/120)`.
 Thus a 600-second window collects until 525 and searches until 575, with
 five-second drain/cleanup limits. Explicit incompatible bounds fail rather than
-silently extending the deadline. Requested limits stay fixed in the journal;
-a separately supplied remaining window can only tighten the saved hard end.
+silently extending the deadline. Requested limits stay fixed unless an active
+resume explicitly supplies larger limits with `--extend-budget`. That amendment
+is journaled without refunding admissions, work or downtime; it does not reopen a
+completed result or stopped producer. A campaign's explicit larger
+`--subject-timeout` with `--resume-attempt` records and forwards this amendment.
+A separately supplied remaining window alone can only tighten the saved hard end.
 For example, after init leaves 600 seconds of a 7,200-second request, the
 coordinator uses the 600-second layout, not the original 900-second collection
 offset. Paired arms divide that shortened window once; reopening a journal
@@ -313,7 +331,10 @@ coverage merely because every retained case was usable.
 
 Repeat the same command/output to resume. `coordinator.sqlite3` binds arguments,
 generation identity, epoch lineage, pending operations, process identities,
-archive checkpoints and spent budgets. Automatic destination trials also freeze
+archive checkpoints and spent budgets. Worker count, search-slice duration,
+epoch-trigger policy and configuration-origin labels are scheduling metadata:
+changing them does not rebind already admitted execution evidence or prevent
+resume. Execution-affecting settings remain bound. Automatic destination trials also freeze
 the action order, prepared generation IDs, per-action limits and child journal
 paths. Resume continues the same child before considering another action;
 completed children are not rerun. Root budgets add the original preflight and
@@ -351,6 +372,15 @@ cannot publish a late candidate afterward. Infrastructure failures exit nonzero;
 no completed host assessment and a pending proposal or exhausted admission/time
 budget, reconciliation reports `partial`, not a completed empty search.
 
+Final publisher shutdown and remaining owned-process cleanup share one bounded
+allowance, including one emergency reap window if the subject deadline has passed.
+Failure of one owner does not skip the others. A timeout remains visible in
+`cleanup_gaps`; it is not proof that descendants stopped. Guardians retain
+descendant and writer-lock ownership until their trees are reaped. Late cleanup
+cannot change the terminal journal outcome, decision or scope. Bound post-result
+diagnostics may update feedback, accounting and cleanup fields in `result.json`;
+ownership errors still fail the caller without masking the original failure.
+
 The selected action's `search/candidate.json`, `selector.json` and `candidate.brgm` refer
 to the exact evaluated `.brgpatched` and descriptor; nothing is rebuilt. Every
 publication has `verified=false`, with independent verification `not_run`.
@@ -379,7 +409,11 @@ starting the no-LLM coordinator: at most half of `T_end - cleanup`, capped by
 `--llm-timeout` plus a slot-wait allowance when slots are enabled (the smaller
 of 300 seconds and 10% of usable subject time). First-arm collection/search
 boundaries scale proportionally into the remaining time; explicit phase settings
-are ceilings. Its search, drain and reconciliation cannot spend the reserved tail.
+are ceilings. Across destinations, measured second-arm time is charged to the
+overall subject but not charged again against first-arm collection/search
+allowances. Consumed second-arm reservation is not reserved a second time. The
+hard subject deadline never moves for an arm transition. Its search, drain and
+reconciliation cannot spend the remaining reserved tail.
 The LLM timeout is a ceiling, not a promise of additional time after slot waiting.
 Both waiting and LLM execution still stop at the original `T_end - cleanup`;
 neither an action change nor resume resets that deadline. The effective schedule
@@ -414,11 +448,44 @@ private worker directories are entered. Concrete, planning, generation and searc
 children inherit the same absolute selection; its resolved `libqasan.so` supplies
 both preload identity and `AFL_PATH`.
 
+QASAN SYSTEM requires a matching engine/runtime pair with the rewritten-artifact
+CLI capabilities, including `--e9-original-entrypoint`. Incompatible peers fail
+explicitly rather than dropping required arguments or accepting missing outcomes.
+Temporary checkout campaigns use the built checkout pair, or an explicit
+`BINRADAR_QASAN_QEMU` and its matching runtime, through an immutable temporary
+package shared by init, producer, warming, candidate execution and FINAL. This
+is host-built temporary deployment, not a channel update. Changed engine/runtime
+identities require fresh init and producer evidence.
+
 To run an opt-in incremental GPE campaign alongside the existing staged default,
 pass `--workflow gpe` (with optional `--paired`, `--subject-timeout`,
 `--cpu-cap`, `--memory-cap-bytes`, `--disk-cap-bytes`) or use the benchmark
 recipes `experiment-gpe` / `experiment-gpe-paired` (and their `-tmp`/`-tmp-bug`
 variants).
+
+CPU init, preparation, no-LLM and FINAL use `--jobs`; only independent LLM stages
+use `--llm-jobs`. Actual provider calls retain `--llm-slots` gating, including
+paired mode. Fixed-only diagnostics reserve no FINAL budget unless
+`--gpe-verify` is explicit. Named `--no-llm` verification selects only the saved
+no-LLM arm; missing arms remain gaps. A later preparation timeout or partial
+closure does not suppress FINAL for already admitted completed candidates.
+
+For a fresh campaign without model calls, add `--no-llm`:
+
+```sh
+# From benchmarks/, benchmarks/loftix/ or benchmarks/arvo/; use a fresh workdir.
+TAOSC_LLM_MOUNT_NAMESPACE=1 just experiment-gpe-tmp workdir-gpe-no-llm \
+  --jobs 64 --no-llm
+```
+
+This keeps `taosc-init`, full no-LLM search (fixed guards plus enumeration), and
+independent `gpe-verify` for published candidates. Only `gpe-llm` is skipped;
+`--llm-jobs` and `--llm-slots` do not limit admission. Unlike `--fixed-only`, it
+does not restrict search to fixed guards. Unlike `--from-stage gpe-no-llm`, it
+does not skip initialization. The option requires `--workflow gpe` and cannot be
+combined with paired mode or an LLM entry stage. A named resume preserves the
+saved arm selection without repeating the option; `--no-llm` rejects resuming
+an attempt that includes an LLM arm instead of silently changing its contract.
 
 `--shared-original` shares one preparation across independent consumers;
 `--prepare-only` saves it without synthesis. Readiness lets consumers join the
@@ -451,7 +518,7 @@ A failed build may be retried in fresh output after its writer is known to have
 stopped. Direct `warm` uses the generation's saved case timeout and memory limit
 when those options are omitted.
 
-Provider-free campaigns (`--fixed-only`, `--from-stage gpe-no-llm`, preparation
+Provider-free campaigns (`--no-llm`, `--fixed-only`, `--from-stage gpe-no-llm`, preparation
 or verification alone) use `--jobs`, not `--llm-jobs`. Verify-only subjects do
 not reserve LLM capacity. For independent runs requiring both arms the scheduler
 reserves downstream LLM capacity before starting the subject clock.

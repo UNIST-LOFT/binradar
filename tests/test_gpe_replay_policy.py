@@ -44,8 +44,8 @@ def test_nonnamespace_layout_preserves_paths_and_guest_capture_policy(tmp_path, 
 def test_namespace_layout_keeps_host_evidence_outside_guest_view(tmp_path, monkeypatch):
     scratch, output, binary, testcase = _paths(tmp_path)
     calls = []
-    def enter(workdir, outdir, env):
-        calls.append((workdir, outdir, env))
+    def enter(workdir, outdir, env, *, control_paths):
+        calls.append((workdir, outdir, env, control_paths))
         return '/mnt'
     monkeypatch.setattr(_mount_namespace, 'enter', enter)
     monkeypatch.setattr(replay.threading, 'active_count', lambda: 1)
@@ -57,11 +57,20 @@ def test_namespace_layout_keeps_host_evidence_outside_guest_view(tmp_path, monke
     assert env['SYMBOLIC_TESTCASE_NAME'] == '/mnt/input.json'
     assert env['PLT_INFO_FILE'] == str(output / 'models')
     assert env['BINRADAR_REPLAY_DIR'] == str(output / 'replay')
-    assert calls == [(str(scratch), str(output), {'BINARY': 'program', 'POC_INPUT': 'input.json'})]
+    assert calls == [(str(scratch), str(output), {'BINARY': 'program', 'POC_INPUT': 'input.json'},
+                      (output / 'models', output / 'replay', Path(replay.paths.TRACER_BIN)))]
+
+
+def test_workspace_below_mnt_selects_stable_nonhiding_mountpoint(monkeypatch):
+    monkeypatch.setattr(Path, 'is_dir', lambda path: True)
+    monkeypatch.setattr(Path, 'is_symlink', lambda path: False)
+    assert _mount_namespace._target_for(Path('/mnt/work'), Path('/mnt/out')) == Path('/media')
+    assert _mount_namespace._target_for(Path('/tmp/work'), Path('/tmp/out')) == Path('/mnt')
+    assert _mount_namespace._target_for(Path('/mnt/work'), Path('/media/out')) == Path('/srv')
 
 
 def test_namespace_denial_is_not_a_nonnamespace_fallback(tmp_path, monkeypatch):
-    def denied(*args):
+    def denied(*args, **kwargs):
         raise PermissionError('fixture user namespace denied')
     monkeypatch.setattr(_mount_namespace, 'enter', denied)
     monkeypatch.setattr(replay.threading, 'active_count', lambda: 1)
@@ -379,6 +388,20 @@ def environment_inputs(tmp_path, monkeypatch):
     monkeypatch.setattr(replay._GenerationRunner, 'from_env', lambda *args: runner)
     monkeypatch.setattr(replay.observation_plan, 'artifact_observation_environment', lambda *a, **k: {})
     return generation, source, concrete, output, scratch
+
+
+def test_frozen_policy_keeps_generation_and_replay_limits_distinct(environment_inputs, monkeypatch):
+    from binradar.gpe_policy import resolve_execution_policy
+    policy = resolve_execution_policy(None, options={'child_timeout': 7,
+        'replay_child_timeout': 11, 'replay_no_observation_limit': 9, 'qemu_rand_seed': '37'}, environ={})
+    monkeypatch.setattr(replay.paths, 'find_models_command', lambda *a, **k: ['unused-fixture-tool'])
+    monkeypatch.setattr(replay, 'run_native', lambda *a, **k: None)
+    environment, *_ = replay._environment(*environment_inputs, timeout=20, child_timeout=7,
+        entrypoint=0x1000, execution_policy=policy)
+    assert environment['BINRADAR_FORKSERVER_CHILD_TIMEOUT'] == '7'
+    assert environment['BINRADAR_REPLAY_CHILD_TIMEOUT'] == '11'
+    assert environment['BINRADAR_REPLAY_NO_OBSERVATION_LIMIT'] == '9'
+    assert environment['QEMU_RAND_SEED'] == '37'
 
 
 def test_model_preparation_is_bounded_by_absolute_remaining_time(environment_inputs, monkeypatch):

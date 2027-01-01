@@ -70,6 +70,8 @@ def ordered_branches(branches, rle):
 
 class GpeQasan(PrivateQemuRunner):
     def __init__(self, generation, source: Path, artifact: Path, *, execution_policy=None):
+        from .qasan_compat import require_options
+        require_options(paths.QASAN_QEMU_BIN)
         manifest = generation.manifest
         self.execution_policy = runtime_policy(manifest, execution_policy)
         self._namespace_workers = NamespaceWorkers()
@@ -113,7 +115,8 @@ class GpeQasan(PrivateQemuRunner):
         command = self.get_qemu_stacktrace_command_for_binary(binary, str(staged))
         env = native_environment()
         env.update(HOME=str(work), TMPDIR=str(work), LC_ALL='C', AFL_USE_QASAN='1',
-                   AFL_PATH=str(paths.qasan_library_dir()), PATCH_ID='0')
+                   AFL_PATH=str(paths.qasan_library_dir()), PATCH_ID='0',
+                   QEMU_RAND_SEED=effective['qemu_rand_seed'])
         if getattr(self, "generation_mapping", False):
             env["BINRADAR_GPE_MAPPING_PROVIDER"] = "guest-v1"
         if self._requires_shadow:

@@ -5,7 +5,7 @@ import hashlib
 import importlib
 import os
 import sys
-from functools import cache
+from functools import cache, lru_cache
 from pathlib import Path
 
 from experiment_monitor import _log_paths
@@ -319,9 +319,16 @@ def _synthesis(subject: str, stage: str, saved: dict, files: _Files, detail: str
     return {'arms': arms, 'matched': matched and not detail}
 
 
+@lru_cache(maxsize=8)
+def _state_json(path: Path, stamp: tuple) -> dict:
+    return _projection().decode_metadata(path.read_bytes(), path)
+
+
 def _gpe_stage(campaign: Path, subject: str, stage: str, files: _Files, detail: str) -> dict:
+    from experiment_patch_cache import _stamp
     projector = _projection()
-    state = _read(campaign / 'state.json', files)
+    state_path = campaign / 'state.json'
+    state = _state_json(state_path, _stamp(state_path))
     jobs = state.get('subjects', {}).get(subject, {})
     cell = jobs.get(stage, {})
 

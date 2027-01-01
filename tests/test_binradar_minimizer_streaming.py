@@ -342,11 +342,18 @@ def test_original_minimizer_retains_unique_reached_bytes_and_real_observations(
         minimizer.load_testcases()
     assert not minimizer.run_testcases()
     retained = {p.name: p.read_bytes() for p in (run_dir / "minimized").iterdir()}
-    assert retained == {"0_poc": b"authenticated poc",
-                        "1_a-normal": payloads["a-normal"],
-                        "2_c-other-crash": payloads["c-other-crash"]}
-    assert executed == [b"authenticated poc"] + [payloads[name] for name in
-                        ("a-normal", "c-other-crash", "d-no-hit", "e-unusable")]
+    assert retained["0_poc"] == b"authenticated poc"
+    assert len(retained) == 3
+    assert set(retained.values()) == {
+        b"authenticated poc", payloads["a-normal"], payloads["c-other-crash"]}
+    assert sorted(int(name.split("_", 1)[0]) for name in retained) == [0, 1, 2]
+    for filename, data in retained.items():
+        source_name = filename.split("_", 1)[1]
+        assert data == (b"authenticated poc" if source_name == "poc" else payloads[source_name])
+    assert executed[0] == b"authenticated poc"
+    assert len(executed) == 5
+    assert set(executed) == {b"authenticated poc"} | {
+        payloads[name] for name in ("a-normal", "c-other-crash", "d-no-hit", "e-unusable")}
     text = (run_dir / "minimizer.sbsv").read_text()
     assert text.splitlines()[0] == "[minimizer] [baseline] [version 1] [baseline original]"
     parser = binradar_verifier.sbsv.parser()
@@ -356,10 +363,12 @@ def test_original_minimizer_retains_unique_reached_bytes_and_real_observations(
         + " [time: int]")
     rows = [row for line in text.splitlines()
             if (row := parser.parse_line_detached(line)) is not None]
-    assert len(rows) == 3
-    for row, name in zip(rows, ("poc", "a-normal", "c-other-crash")):
-        data = b"authenticated poc" if name == "poc" else payloads[name]
-        assert retained[row["file"]] == data
+    assert [row["id"] for row in rows] == [0, 1, 2]
+    assert rows[0]["file"] == "0_poc"
+    assert {row["file"] for row in rows} == set(retained)
+    for row in rows:
+        assert row["file"].startswith(f"{row['id']}_")
+        data = retained[row["file"]]
         assert row["input-sha256"] == hashlib.sha256(data).hexdigest()
         assert row["exit"] == observations[data].exit_info
         assert row["fault-addr"] == observations[data].fault_addr
@@ -1220,7 +1229,9 @@ def test_scan_picks_old_files_immediately(tmp_path):
     assert len(minimizer.pending) == 1
 
 
-def test_vanished_file_is_retried_while_producers_alive(tmp_path):
+def test_vanished_file_is_retried_while_producers_alive(tmp_path, monkeypatch):
+    import builtins
+
     testcases = tmp_path / "tests"
     testcases.mkdir()
     ghost = testcases / "ghost.dat"
@@ -1228,27 +1239,18 @@ def test_vanished_file_is_retried_while_producers_alive(tmp_path):
     stale = time.time() - 120
     os.utime(ghost, (stale, stale))
     minimizer = _make_minimizer(tmp_path, [str(testcases)], min_file_age=1.0)
+    opened = builtins.open
+    removed = []
 
-    removed = threading.Event()
+    def remove_before_open(path, *args, **kwargs):
+        if Path(path) == ghost and not removed:
+            removed.append(True)
+            ghost.unlink()
+        return opened(path, *args, **kwargs)
 
-    def remove_between_glob_and_open():
-        # Simulate a file disappearing between the glob and the read.
-        real_glob = __import__("glob").glob
-
-        def fake_glob(pattern):
-            result = real_glob(pattern)
-            if result and not removed.is_set():
-                removed.set()
-                os.unlink(ghost)
-            return result
-
-        __import__("glob").glob = fake_glob
-        try:
-            minimizer.scan_testcases(producers_alive=True)
-        finally:
-            __import__("glob").glob = real_glob
-
-    remove_between_glob_and_open()
+    monkeypatch.setattr(builtins, "open", remove_before_open)
+    minimizer.scan_testcases(producers_alive=True)
+    assert removed
     assert len(minimizer.seen_hashes) == 0
     # The file is gone; a later scan finds nothing and does not crash.
     minimizer.scan_testcases(producers_alive=False)
@@ -1760,6 +1762,151 @@ def test_verifier_failure_cancels_minimizer_waiting_for_producer(
                    for t in threading.enumerate())
     assert "[minimizer] [done]" not in \
         (run_dir / "minimizer.sbsv").read_text()
+
+
+def test_incremental_discovery_bounds_live_io_and_schedules_each_producer(tmp_path, monkeypatch):
+    large, small = tmp_path / "large", tmp_path / "small"
+    large.mkdir()
+    small.mkdir()
+    for index in range(600):
+        (large / str(index)).write_bytes(f"large-{index}".encode())
+    for index in range(3):
+        (small / str(index)).write_bytes(f"small-{index}".encode())
+    minimizer = _make_minimizer(tmp_path, [str(large), str(small)], min_file_age=0)
+    scandir = os.scandir
+    visited, opened = [], []
+
+    class Entry:
+        def __init__(self, entry):
+            self.entry, self.path, self.name = entry, entry.path, entry.name
+
+        def stat(self):
+            visited.append(self.path)
+            return self.entry.stat()
+
+    class Cursor:
+        def __init__(self, path):
+            opened.append(path)
+            self.iterator = scandir(path)
+
+        def __next__(self):
+            return Entry(next(self.iterator))
+
+        def close(self):
+            self.iterator.close()
+
+    monkeypatch.setattr(os, "scandir", Cursor)
+    try:
+        minimizer.scan_testcases(producers_alive=True)
+        assert len(visited) == 259
+        assert {case.data for case in minimizer.pending if case.filename.startswith(str(small))} == {
+            b"small-0", b"small-1", b"small-2"}
+        assert len(minimizer.files) == 259
+        minimizer.scan_testcases(producers_alive=True)
+        assert opened.count(str(large)) == 1  # Resume, never reopen/sort the full directory.
+        assert len(minimizer.files) == 515
+        minimizer.scan_testcases(producers_alive=True)
+        assert len(minimizer.files) == 603
+        minimizer.pending.clear()
+        changed = large / "0"
+        changed.write_bytes(b"modified existing input")
+        (small / "late").write_bytes(b"late published input")
+        for _ in range(4):
+            before = len(visited)
+            minimizer.scan_testcases(producers_alive=True)
+            assert len(visited) - before <= 512
+        assert {case.data for case in minimizer.pending} == {
+            b"modified existing input", b"late published input"}
+    finally:
+        minimizer._close_discovery()
+
+
+def test_pending_fifo_does_not_starve_older_input_with_filename_order(tmp_path):
+    import heapq
+
+    minimizer = _make_minimizer(tmp_path, [])
+    for filename in ("z-old", "a-new", "a-even-newer"):
+        minimizer._enqueue(binradar_minimizer.TestcaseInfo(filename.encode(), filename))
+    assert [heapq.heappop(minimizer.pending).filename for _ in range(3)] == [
+        "z-old", "a-new", "a-even-newer"]
+
+
+def test_discovery_metadata_only_changes_do_not_reread_inputs(tmp_path, monkeypatch):
+    import builtins
+
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    source = inputs / "input"
+    source.write_bytes(b"same evidence")
+    minimizer = _make_minimizer(tmp_path, [str(inputs)], min_file_age=0)
+    minimizer.scan_testcases()
+    minimizer.pending.clear()
+    source.chmod(0o600)
+    os.link(source, tmp_path / "linked")
+    opened = builtins.open
+    reads = []
+
+    def tracked(path, *args, **kwargs):
+        if Path(path) == source:
+            reads.append(path)
+        return opened(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", tracked)
+    minimizer.scan_testcases()
+    assert not reads and not minimizer.pending
+    source.write_bytes(b"changed evidence")
+    minimizer.scan_testcases()
+    assert reads == [str(source)]
+    assert [case.data for case in minimizer.pending] == [b"changed evidence"]
+
+
+@pytest.mark.parametrize("target", ["original", "poc", "identity"])
+@pytest.mark.parametrize("change", ["chmod", "hardlink", "touch", "replacement"])
+def test_producer_identity_metadata_rechecks_content_without_veto(
+        tmp_path, monkeypatch, target, change):
+    from binradar import concrete_stream, native_exec
+
+    minimizer = _make_minimizer(tmp_path, [], baseline=binradar_config.ConcreteBaseline.ORIGINAL)
+    path = {"original": tmp_path / "nm.orig", "poc": tmp_path / "poc",
+            "identity": tmp_path / "run/original-identity.json"}[target]
+    hashed = []
+    sha256 = native_exec.sha256
+    monkeypatch.setattr(native_exec, "sha256", lambda source: (hashed.append(source), sha256(source))[1])
+
+    def observe(*args, **kwargs):
+        if change == "chmod":
+            path.chmod(0o600)
+        elif change == "hardlink":
+            os.link(path, tmp_path / "metadata-link")
+        elif change == "touch":
+            state = path.stat()
+            os.utime(path, ns=(state.st_atime_ns, state.st_mtime_ns + 1_000_000_000))
+        else:
+            replacement = tmp_path / "same-content"
+            replacement.write_bytes(path.read_bytes())
+            replacement.replace(path)
+        return _probe("crash")
+
+    monkeypatch.setattr(binradar_verifier.BinRadarQemuRunner, "from_env",
+                        staticmethod(lambda workdir, env: _original_runner(workdir, observe)))
+    assert minimizer.run_testcases() is False
+    reader = concrete_stream.ConcreteReader(tmp_path / "run")
+    assert [row["id"] for row in reader.poll()] == [0]
+    assert reader.closed and not reader.boundary["invalidated"]
+    assert hashed == ([path] if target != "identity" and change in ("touch", "replacement") else [])
+
+
+def test_incremental_discovery_final_sweep_drains_young_and_unseen_inputs(tmp_path):
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    for index in range(300):
+        (inputs / str(index)).write_bytes(str(index).encode())
+    minimizer = _make_minimizer(tmp_path, [str(inputs)], min_file_age=60)
+    minimizer.scan_testcases(producers_alive=True)
+    assert not minimizer.pending
+    minimizer.scan_testcases(producers_alive=False)
+    assert {case.data for case in minimizer.pending} == {str(index).encode() for index in range(300)}
+    assert not minimizer._discovery
 
 
 def _stub_executor(tmp_path):

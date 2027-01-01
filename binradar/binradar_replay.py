@@ -497,7 +497,12 @@ class ReplayServer:
                                         raise RuntimeError("FINISH inventory differs from committed prefix")
                                     self._mutation_ids.extend(ids[revision:])
                                     self.progress.retained_mutations = len(ids)
+                                    self.progress.remaining_plans = call.result['remaining_plans']
                                     self._generation_finished = True
+                                    # FINISH acknowledges the native READY boundary,
+                                    # even when no mutation was retained. Context
+                                    # callers need not enter serve() to observe it.
+                                    self.progress.state = 'ready'
                             else:
                                 self._publish_inventory(tracer, force=True)
                         except GenerationAdmissionClosed as exc:
@@ -790,6 +795,8 @@ class ReplayServer:
                 "model_sha256": self.model_sha256,
                 "strict_audit": tracer.env.get("BINRADAR_REPLAY_STRICT_AUDIT") == "1",
                 "replay_timeout": tracer.env.get("BINRADAR_REPLAY_CHILD_TIMEOUT"),
+                "replay_no_observation_limit": tracer.env.get('BINRADAR_REPLAY_NO_OBSERVATION_LIMIT'),
+                "qemu_rand_seed": tracer.env.get('QEMU_RAND_SEED'),
                 "child_timeout": tracer.env.get("BINRADAR_FORKSERVER_CHILD_TIMEOUT"),
                 "capture_max_bytes": tracer.env.get("BRCACHE_MAX_BYTES"),
                 "mount_namespace": tracer.env.get("BINRADAR_GPE_MOUNT_NAMESPACE") == "1",

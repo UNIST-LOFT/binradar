@@ -26,7 +26,16 @@ _FIELDS = {
     "mount_namespace": ("TAOSC_LLM_MOUNT_NAMESPACE", False),
     "capture_max_bytes": ("BRCACHE_MAX_CAPTURE_BYTES", 8 * 1024 * 1024),
     "lifetime_source": (None, "plt"),
+    "child_timeout": ("BINRADAR_FORKSERVER_CHILD_TIMEOUT", 60),
+    "replay_child_timeout": ("BINRADAR_REPLAY_CHILD_TIMEOUT", 60),
+    "replay_no_observation_limit": ("BINRADAR_REPLAY_NO_OBSERVATION_LIMIT", 64),
+    "qemu_rand_seed": ("QEMU_RAND_SEED", "1"),
+    "e9patch": ("E9PATCH", None),
 }
+# Added controls upgrade historical receipts from fixed defaults, never ambient
+# values. Default execution identities remain byte-for-byte compatible.
+_ADDED_FIELDS = frozenset(("child_timeout", "replay_child_timeout",
+    "replay_no_observation_limit", "qemu_rand_seed", "e9patch"))
 _EXECUTION_FIELDS = (
     "case_timeout", "memory_mb", "mount_namespace", "capture_max_bytes", "lifetime_source",
 )
@@ -45,13 +54,26 @@ def _parse(field: str, value: object) -> object:
         if value not in ("plt", "qasan"):
             raise ValueError("lifetime_source must be plt or qasan")
         return value
+    if field == "e9patch":
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip() or '\0' in value:
+            raise ValueError("E9PATCH must name a nonempty executable")
+        # Freeze relative paths before launching from a private scratch cwd.
+        return str(Path(value).absolute()) if '/' in value else value
+    if field == "qemu_rand_seed":
+        from .binradar_config import parse_bounded_unsigned_decimal
+        return str(parse_bounded_unsigned_decimal(key, value, (1 << 32) - 1))
+    if field == "replay_no_observation_limit":
+        from .binradar_config import resolve_replay_no_observation_limit
+        return resolve_replay_no_observation_limit({key: value})
     if isinstance(value, bool) or not isinstance(value, (str, int, float)):
         raise ValueError(f"{key} requires a numeric value")
     if field == "memory_mb":
         return Limits.from_env({MEMORY_KEY: value}).memory
     if field == "capture_max_bytes":
         return int(cast(str, resolve_brcache_max_capture_bytes({key: str(value)})))
-    if field == "concrete_child_timeout":
+    if field in ("concrete_child_timeout", "child_timeout", "replay_child_timeout"):
         if not isinstance(value, (str, int)):
             raise ValueError(f"{key} must be a positive integer in seconds")
         seconds = int(value)
@@ -87,10 +109,10 @@ def resolve_execution_policy(
     frozen = {}
     if source is not None:
         directory = Path(subject)
-        config = directory / "config.env"
-        if not config.is_file():
-            config = directory / "generate-concrete.env"
-        if config.is_file():
+        config = next((candidate for candidate in (
+            directory / "work" / "config.env", directory / "config.env",
+            directory / "generate-concrete.env") if candidate.is_file()), None)
+        if config is not None:
             frozen = load_env(str(config))
     options = {} if options is None else options
     environ = os.environ if environ is None else environ
@@ -108,7 +130,8 @@ def resolve_execution_policy(
             effective[field] = _parse(field, value)
         except (ValueError, TypeError, OverflowError) as error:
             raise ValueError(f"{subject}: {field}: {error}") from error
-        requested[field], origins[field] = value, origin
+        requested[field] = effective[field] if field == 'e9patch' else value
+        origins[field] = origin
     return {"format": FORMAT, "subject": subject, "requested": requested,
             "effective": effective, "origins": origins}
 
@@ -121,9 +144,22 @@ def validate_execution_policy(policy: Mapping) -> dict:
     if policy["format"] != FORMAT or not isinstance(policy["subject"], str):
         raise ValueError("unsupported GPE execution policy receipt")
     subject = policy["subject"]
-    for section in ("requested", "effective", "origins"):
-        if not isinstance(policy[section], Mapping) or set(policy[section]) != set(_FIELDS):
+    sections = ("requested", "effective", "origins")
+    for section in sections:
+        if (not isinstance(policy[section], Mapping)
+                or set(policy[section]) - set(_FIELDS)
+                or set(_FIELDS) - set(policy[section]) - _ADDED_FIELDS):
             raise ValueError(f"{subject}: invalid execution policy {section}")
+    missing = set(_FIELDS) - set(policy['requested'])
+    if any(set(_FIELDS) - set(policy[section]) != missing for section in sections):
+        raise ValueError(f"{subject}: inconsistent execution policy fields")
+    if missing:
+        policy = {**policy, **{section: dict(policy[section]) for section in sections}}
+        for field in missing:
+            default = _FIELDS[field][1]
+            policy['requested'][field] = default
+            policy['effective'][field] = _parse(field, default)
+            policy['origins'][field] = 'default'
     for field in _FIELDS:
         try:
             parsed = _parse(field, policy["requested"][field])
@@ -145,7 +181,8 @@ def load_execution_policy(path: Path) -> dict:
 def validate_execution_identity(identity: Mapping) -> dict:
     """Validate a direct builder's typed execution contract without defaults."""
     if (not isinstance(identity, Mapping)
-            or set(identity) != {"format", *_EXECUTION_FIELDS}
+            or set(identity) - {"format", *_EXECUTION_FIELDS, "qemu_rand_seed"}
+            or {"format", *_EXECUTION_FIELDS} - set(identity)
             or identity["format"] != FORMAT):
         raise ValueError("invalid GPE execution identity")
     normalized = {"format": FORMAT}
@@ -159,11 +196,18 @@ def validate_execution_identity(identity: Mapping) -> dict:
             normalized[field] = parsed
         except (ValueError, TypeError, OverflowError) as error:
             raise ValueError(f"execution identity: {field}: {error}") from error
+    if 'qemu_rand_seed' in identity:
+        seed = _parse('qemu_rand_seed', identity['qemu_rand_seed'])
+        if seed != '1':
+            normalized['qemu_rand_seed'] = seed
     return normalized
 
 
 def execution_identity(policy: Mapping) -> dict:
     """Execution semantics only; admission/scheduling limits stay in journals."""
     saved = validate_execution_policy(policy)
+    effective = saved['effective']
     return {"format": FORMAT,
-            **{field: saved["effective"][field] for field in _EXECUTION_FIELDS}}
+            **{field: effective[field] for field in _EXECUTION_FIELDS},
+            **({'qemu_rand_seed': effective['qemu_rand_seed']}
+               if effective['qemu_rand_seed'] != '1' else {})}

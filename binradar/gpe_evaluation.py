@@ -234,6 +234,7 @@ class Evaluation:
 class _Authenticated:
     frames: tuple
     branches: tuple[int, ...] | BranchRuns
+    projection_bytes: int
 
 
 class _EvidenceCache:
@@ -349,14 +350,13 @@ class Evaluator:
             self.context = _identity([self.context, execution_identity(self.execution_policy)])
         self.directory = Path(directory).resolve() if directory is not None else None
         plan = generation.plan
-        # Upper bounds from the fixed Frame representation. Projection expands
-        # even an empty sparse wire record to 256 slots. All scalars are charged
-        # as distinct full-width Python integers, even shared small integers.
+        # Scalar objects are conservatively charged as distinct full-width
+        # integers. Projection keeps canonical packed sparse bytes, charged at
+        # authentication rather than a fictitious 256-object expansion.
         self._frame_bytes = (1024 + plan.stack_size + 192 * plan.memory_count
                              + 48 * (16 + 2 * len(plan.operands)
                                      + 2 * plan.observation_count
-                                     + plan.freed_mask.bit_count() + len(plan.ranges))
-                             + (40000 if plan.projection else 0))
+                                     + plan.freed_mask.bit_count() + len(plan.ranges)))
 
     def close(self):
         self._namespace_workers.close()
@@ -404,7 +404,8 @@ class Evaluator:
         # Independent inputs can be rewritten within one filesystem timestamp.
         # A committed reader already hashed its row; staging still checks bytes.
         digest = sha256(path) if admitted_sha256 is None else admitted_sha256
-        suffix = safe_input_suffix(input_path)
+        representative = self.generation.manifest['run']['identity'].get('poc', {}).get('path')
+        suffix = safe_input_suffix(representative or input_path)
         identity = _identity([self.context, 'SYSTEM', digest, suffix,
                               oracle.identity, timeout, memory_mb])
         return Case(self.context, identity, 'SYSTEM', oracle, timeout, memory_mb,
@@ -463,7 +464,8 @@ class Evaluator:
                          capture, branch_log, completed, outcome, gap)
 
     def _authenticated_bytes(self, value: _Authenticated) -> int:
-        return 256 + len(value.frames) * self._frame_bytes + _branch_bytes(value.branches)
+        return (256 + len(value.frames) * self._frame_bytes + _branch_bytes(value.branches)
+                + value.projection_bytes)
 
     def _authenticate(self, record: Recording, *, retain=True) -> _Authenticated:
         key = ('authenticated', self.context, record.case_identity, record.oracle_identity,
@@ -496,10 +498,13 @@ class Evaluator:
                 raise ValueError('capture-independent-vector-mismatch')
             actual = self._program(record.actual)
             # Authenticate the ENTIRE representative before visiting any candidate.
+            projection_bytes = 0
             for frame, branch in zip(capture.records, log.branches):
                 if codec.evaluate_program(actual, frame) != branch:
                     raise ValueError('actual-descriptor-vector-mismatch')
-            result = _Authenticated(capture.records, log.branches)
+                if frame.projection is not None:
+                    projection_bytes += frame.projection.storage_bytes
+            result = _Authenticated(capture.records, log.branches, projection_bytes)
         except ValueError as exc:
             reason = str(exc)
             if retain:
@@ -594,6 +599,37 @@ class Evaluator:
             result = Evaluation('unavailable', 'unavailable', str(exc),
                                 representative=record.actual, recording=record)
         return result
+
+    def _direct_result(self, case: Case, candidate: Selection, record: Recording) -> Evaluation:
+        """A scalar cap cannot erase this exact execution's independent outcome.
+
+        This exception is execution-local: compare() still requires a complete
+        scalar capture before predicting any counterfactual descriptor.
+        """
+        result = self.compare(case, candidate, record)
+        log = record.branch_log
+        if (result.verdict != 'unavailable' or result.reason != 'incomplete-capture'
+                or record.gap is not None or not record.completed or record.outcome is None
+                or log is None or not log.complete or log.selection != candidate
+                or record.actual != candidate or len(record.capture or b'') < 256
+                or (not log.branches and not log.zero_hits)):
+            return result
+        try:
+            captured = codec.read_capture(record.capture, self.binding,
+                                          selected_id=candidate.id, iteration=candidate.iteration)
+            if len(captured.records) > len(log.branches):
+                raise ValueError('capture-independent-vector-mismatch')
+            program = self._program(candidate)
+            for frame, branch in zip(captured.records, log.branches):
+                if frame.branch != branch:
+                    raise ValueError('capture-independent-vector-mismatch')
+                if codec.evaluate_program(program, frame) != branch:
+                    raise ValueError('actual-descriptor-vector-mismatch')
+        except ValueError as exc:
+            return replace(result, reason=str(exc))
+        return Evaluation('pass' if record.outcome.matches(case.oracle) else 'fail',
+                          'executed', reason='scalar-capture-truncated', outcome=record.outcome,
+                          representative=candidate, recording=record)
 
     def evaluate(self, case: Case, candidate: Selection, *, evidence: Recording | None = None,
                  execute: bool = True, capture: bool = True) -> Evaluation:
@@ -738,7 +774,7 @@ class Evaluator:
                             gap = gap or guest_gap
                     record = self.recording(case, candidate, capture=raw, branch_log=log,
                                             completed=completed, outcome=outcome, gap=gap)
-                    result = self.compare(case, candidate, record)
+                    result = self._direct_result(case, candidate, record)
                     reason = (gap or result.reason) if result.verdict == 'unavailable' else result.reason
                     return Evaluation(result.verdict, 'executed', reason, outcome,
                                       result.representative, result.first_divergence, record)
@@ -792,7 +828,7 @@ class Evaluator:
         record = self.recording(case, candidate, capture=raw, branch_log=log,
                                 completed=completed, outcome=outcome, gap=gap)
         if capture:
-            result = self.compare(case, candidate, record)
+            result = self._direct_result(case, candidate, record)
         elif 2 in log.branches:
             # An actual trap remains a veto even after timeout/channel failure.
             result = Evaluation('rejected', 'executed', 'authenticated-semantic-trap',

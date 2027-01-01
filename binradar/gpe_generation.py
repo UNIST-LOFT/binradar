@@ -5,6 +5,7 @@ import argparse
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import asdict, dataclass, field, fields, replace
 import fcntl
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -24,12 +25,51 @@ from .gpe_capture import (
     Binding, decode_binding, decode_manifest, encode_binding, encode_manifest, plan_digest,
 )
 from .gpe_site import Site, decode_site, libc_plt_symbols
-from .native_exec import cached_sha256, sha256
+from .native_exec import cached_sha256, file_version, sha256
 from .patch_selection import SelectionError, _destinations, _parse_hex, _publish_directory, _read_hex
 
 _PLUGIN = 'br_general_patch'
 _NEUTRAL = 'if (false) goto error_handling;'
 _MANIFEST = 'generation.json'
+_COMPILED_PLUGINS: dict[tuple, bytes] = {}
+
+
+@lru_cache(maxsize=16)
+def _resolved_tools(resolvers: tuple, configuration: tuple) -> tuple:
+    """Resolve one immutable tool configuration, retaining native hashes separately."""
+    return tuple((name, resolver()) for name, resolver in resolvers)
+
+
+@lru_cache(maxsize=16)
+def _compiler_tools(path: str | None) -> tuple:
+    return tuple((name, shutil.which(name, path=path)) for name in ('gcc', 'as', 'ld'))
+
+
+def _compile_plugin(work: Path, tools: dict, tool_ids: dict, execution_id: str,
+                    defines: list[str], destination: int) -> None:
+    # This cache is process-local, bounded and tied to exact native inputs and
+    # explicit ABI versions. Runtime source versions are metadata identities,
+    # not source-content hashes or Python hash() values.
+    sources = (paths.BR_GENERAL_SOURCE, paths.BRPATCH_SOURCE,
+               paths.BR_OBSERVATION_SOURCE, paths.BR_LIFETIME_SOURCE)
+    subtools = tuple((name, tool, file_version(Path(tool).stat()) if tool else None)
+                     for name, tool in _compiler_tools(os.environ.get('PATH')))
+    key = (1, execution_id, tuple(sorted(tool_ids.items())), tuple(defines), destination,
+           tuple((str(path), file_version(path.stat())) for path in sources), subtools,
+           tuple((name, os.environ.get(name)) for name in (
+               'PATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH', 'CPATH',
+               'COMPILER_PATH', 'GCC_EXEC_PREFIX', 'LD_LIBRARY_PATH')))
+    plugin = work / _PLUGIN
+    compiled = _COMPILED_PLUGINS.get(key)
+    if compiled is not None:
+        plugin.write_bytes(compiled)
+        return
+    subprocess.run([tools['e9compile'], f'{_PLUGIN}.c', '-DGPE_SELECTABLE', '-DGPE_BRGC',
+                    f'-DTAOSC_DEST={destination:#x}', *defines], cwd=work, check=True, stdout=2)
+    compiled = plugin.read_bytes()
+    if len(_COMPILED_PLUGINS) >= 8:
+        _COMPILED_PLUGINS.pop(next(iter(_COMPILED_PLUGINS)))
+    _COMPILED_PLUGINS[key] = compiled
 
 
 def _digest(value: dict) -> str:
@@ -200,13 +240,25 @@ def _observations(work: Path, path: Path | None, run: dict, boundary: dict, loca
 
 
 def _instrument(work: Path, original: Path, location: int, plan: Plan, inputs: Inputs,
-                layout: observations.ObservationLayout, *, exclude_optional_returns: frozenset[int] = frozenset()
+                layout: observations.ObservationLayout, *, exclude_optional_returns: frozenset[int] = frozenset(),
+                site_inputs: Site | None = None
                 ) -> tuple[Plan, InstrumentationSpec, list[str], dict]:
     site = hex(location)
     callback = ('dest', 'dest_mem', 'dest_mem2')[plan.memory_count]
     args = ''.join(f',&mem[{i}],mem[{i}].size,mem[{i}].access' for i in range(plan.memory_count))
-    action = f'if {callback}(state{args})@{_PLUGIN} goto'
     defines, gaps = [], []
+    if site_inputs is not None and plan.memory_count:
+        if site_inputs.memory_kind == 'wrapper':
+            callback, args = 'dest_wrapper', ''
+            defines.append('-DGPE_WRAPPER=' + str(
+                ('memcpy', 'memmove', 'memset', 'read', 'write').index(site_inputs.callee) + 1))
+        elif site_inputs.memory_kind in ('movs', 'stos'):
+            callback, args = 'dest_string', ',rflags'
+            defines.extend((f'-DGPE_STRING_WIDTH={site_inputs.string_width}',
+                            f'-DGPE_STRING_MOVS={int(site_inputs.memory_kind == "movs")}',
+                            f'-DGPE_STRING_REP={int(site_inputs.repeated)}',
+                            f'-DGPE_STRING_ADDRESS_BITS={site_inputs.address_bits}'))
+    action = f'if {callback}(state{args})@{_PLUGIN} goto'
     if inputs.heap and not plan.heap_mask:
         gaps.append('heap bounds: no supported memory access at this site')
     if inputs.permissions and not plan.denied_mask:
@@ -232,10 +284,27 @@ def _instrument(work: Path, original: Path, location: int, plan: Plan, inputs: I
                          lifetime_query_abi=1, quarantine_policy='bound-libqasan')
     needs_allocator = bool(plan.heap_mask or plan.projection or
                            (plan.freed_mask or plan.ranges) and not qasan_lifetime)
+    availability = {'requested': inputs.heap or ('plt' if needs_allocator else None),
+                    'status': 'unavailable' if needs_allocator else 'not-needed',
+                    'reason': None, 'fallback': []}
+    providers['allocator_availability'] = availability
+    if needs_allocator:
+        providers['unavailable_coverage'] = [
+            'DSO-internal, hidden and custom allocator routes are not observed by main-image hooks',
+            'static, musl and unversioned allocator bindings are not proved libc PLT routes']
     if needs_allocator and inputs.heap == 'ring':
         trace = parse_allocator_trace(original.parent / 'trace')
+        reason = None
         if trace is None or not any(bit == 1 for bit, _ in trace.calls[1:]):
+            reason = 'missing-complete-trace'
             gaps.append('trace ring: no complete allocator trace with caller marks')
+        else:
+            primary = decode_site(original, int(trace.calls[0][1], 16))
+            if primary.allocator_callee not in (trace.kind, '__libc_' + trace.kind):
+                reason = 'unproved-trace-allocator-abi'
+                gaps.append('trace ring: primary call does not prove the traced libc allocator ABI')
+        if reason is not None:
+            availability.update(reason=reason, fallback=['none'])
             plan = replace(plan, heap_mask=0, projection=False)
         else:
             for index, (_, address) in enumerate(trace.calls):
@@ -244,6 +313,7 @@ def _instrument(work: Path, original: Path, location: int, plan: Plan, inputs: I
                 if (call.mnemonic not in ('call', 'callq') or
                         (index == 0 and pc + len(call.encoded) != int(trace.returns[0], 16))):
                     raise ValueError('invalid allocator trace call or return boundary')
+            availability.update(status='available')
             providers.update(allocator='trace-ring', trace=asdict(trace), capacity=256,
                              scope='traced allocation ring, not process-wide')
             defines.extend(('-DGPE_TRACE_RING', f'-DBRPATCH_ALLOC_{trace.kind.upper()}'))
@@ -266,6 +336,7 @@ def _instrument(work: Path, original: Path, location: int, plan: Plan, inputs: I
         supported = calls and any(kind != 3 for _, kind in entries)
         if not supported:
             gaps.append('allocator: no supported main-libc PLT and return map')
+            availability.update(reason='no-proved-main-libc-plt-route', fallback=['ring', 'none'])
             plan = replace(plan, heap_mask=0, projection=False,
                            freed_mask=plan.freed_mask if qasan_lifetime else 0,
                            ranges=plan.ranges if qasan_lifetime else ())
@@ -286,6 +357,9 @@ def _instrument(work: Path, original: Path, location: int, plan: Plan, inputs: I
                 # Rebuilding can move below the CSV matcher's threshold. Never
                 # leave a stale table in the final hook or execution binding.
                 (work / 'cwe805_rets.csv').unlink(missing_ok=True)
+                availability.update(status='available')
+                providers['hookable_routes'] = [
+                    {'address': pc, 'symbol': names[pc], 'kind': kind} for pc, kind in entries]
                 providers.update(allocator='main-libc-plt', capacity=65536, frame_depth=32,
                                  scope='proved main-image libc PLT routes, not process-wide',
                                  lifetime=('qasan-heap-freed-shadow-v1' if qasan_lifetime else
@@ -334,7 +408,10 @@ def _build(work: Path, original: Path, location: int, destination: int, site: Si
            *, require_qemu_compatible: bool = False) -> dict:
     for path in (paths.BR_GENERAL_SOURCE, paths.BRPATCH_SOURCE, paths.BR_LIFETIME_SOURCE):
         shutil.copyfile(path, work / path.name)
-    tools = {'e9compile': paths.e9compile(), 'e9tool': paths.e9tool(), 'e9patch': paths.e9patch()}
+    tools = dict(_resolved_tools(
+        tuple((name, getattr(paths, name)) for name in ('e9compile', 'e9tool', 'e9patch')),
+        (1, paths.E9_GUIX_SPEC, *(os.environ.get(name) for name in
+                                ('E9COMPILE', 'E9TOOL', 'E9PATCH', 'PATH')))))
     tool_ids = {name: cached_sha256(Path(path)) for name, path in tools.items()}
     site_identity = {**asdict(site), 'encoded': site.encoded.hex(), 'address': location}
     policy = 'native-linux-x86-64-single-thread-v1'
@@ -344,7 +421,8 @@ def _build(work: Path, original: Path, location: int, destination: int, site: Si
     excluded = frozenset()
     for attempt in range(4):
         plan, spec, defines, providers = _instrument(
-            work, original, location, plan, inputs, layout, exclude_optional_returns=excluded)
+            work, original, location, plan, inputs, layout, exclude_optional_returns=excluded,
+            site_inputs=site)
         returns = work / 'cwe805_rets.csv'
         return_sites_sha256 = sha256(returns) if returns.exists() else None
         # Recompile after pruning: both the guest and BRGM must bind the final
@@ -363,9 +441,7 @@ def _build(work: Path, original: Path, location: int, destination: int, site: Si
             render_plan(_NEUTRAL, plan) + f'#define GPE_EXECUTION_SHA256 "{execution_id}"\n',
             encoding='ascii')
         runtime_manifest.write_bytes(encode_manifest(capture_binding, {}))
-        subprocess.run([tools['e9compile'], f'{_PLUGIN}.c', '-DGPE_SELECTABLE', '-DGPE_BRGC',
-                        f'-DTAOSC_DEST={destination:#x}', *defines], cwd=work, check=True,
-                       stdout=2)
+        _compile_plugin(work, tools, tool_ids, execution_id, defines, destination)
         try:
             with redirect_stdout(sys.stderr):
                 e9 = setup._build_e9_and_extract_metadata(
@@ -479,6 +555,7 @@ def build_generation(source: Path, run: Path, output: Path, *, observation_plan:
                     or _source(source, producer['identity']) != (original, location)
                     or _destinations(source / 'destinations') != admitted):
                 raise ValueError('generation inputs changed during setup')
+            manifest['requested_inputs'] = asdict(inputs)
             if weakness in ('CWE-617', 'CWE-369', 'CWE-416', 'CWE-805', 'CWE-823'):
                 manifest['weakness'] = weakness
             if qasan:
@@ -494,6 +571,40 @@ def build_generation(source: Path, run: Path, output: Path, *, observation_plan:
             (work / _MANIFEST).write_text(serialized)
             _publish_directory(work, output, overwrite=overwrite)
     return _generation(output, manifest, slots=slots)
+
+
+def fresh_generation_fallback(generation: Generation, source: Path) -> Inputs | None:
+    """Choose a fresh provider plan only for recorded allocator unavailability.
+
+    No build exception authorizes fallback. The caller must build another output
+    and retain this generation's gap; changing providers never relabels evidence.
+    Ring fallback is trace-scoped, not PLT-equivalent lifetime coverage.
+    """
+    manifest = generation.manifest or {}
+    availability = manifest.get('providers', {}).get('allocator_availability', {})
+    requested = manifest.get('requested_inputs')
+    if (availability.get('status') != 'unavailable' or not isinstance(requested, dict)
+            or not availability.get('reason')):
+        return None
+    inputs = Inputs(**requested)
+    if inputs.lifetime and inputs.lifetime_source == 'plt':
+        # A ring contains no free history. Keep permissions/scalar/observation
+        # inputs, but never claim that a ring supplies the lost lifetime facts.
+        return replace(inputs, heap=None, projection=False, lifetime=False, quarantine_bytes=0)
+    if inputs.heap != 'ring' and 'ring' in availability.get('fallback', ()):
+        trace = parse_allocator_trace(source / 'trace')
+        if trace is not None and any(bit == 1 for bit, _ in trace.calls[1:]):
+            original = source / f"{manifest['run']['identity']['binary']}.orig"
+            for index, (_, address) in enumerate(trace.calls):
+                pc = int(address, 16)
+                call = decode_site(original, pc)
+                if (call.mnemonic not in ('call', 'callq') or
+                        (index == 0 and (pc + len(call.encoded) != int(trace.returns[0], 16)
+                         or call.allocator_callee not in (trace.kind, '__libc_' + trace.kind)))):
+                    break
+            else:
+                return replace(inputs, heap='ring')
+    return replace(inputs, heap=None, projection=False)
 
 
 def _generation(output: Path, manifest: dict, *, slots: list[dict] | None = None) -> Generation:

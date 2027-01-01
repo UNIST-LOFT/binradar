@@ -1,24 +1,24 @@
 # Shared campaign entry points; import from a benchmark's top-level Justfile.
 
-# New campaign on Loftix + upstream Taosc 0.3.0-alpha.16 (without local Taosc fixes; keeps QEMUAFL low-address guard).
+# New campaign on Loftix + upstream Taosc 0.3.0-alpha.16 (without local Taosc fixes; uses matching built checkout QASAN peers).
 [positional-arguments]
 experiment-taosc-llm-tmp-bug *args:
     #!/usr/bin/env bash
     exec just --justfile {{quote(justfile())}} _experiment-taosc-llm-tmp bug experiment-taosc-llm "$@"
 
-# New paired campaign on Loftix + upstream Taosc 0.3.0-alpha.16 (without local Taosc fixes; keeps QEMUAFL low-address guard).
+# New paired campaign on Loftix + upstream Taosc 0.3.0-alpha.16 (without local Taosc fixes; uses matching built checkout QASAN peers).
 [positional-arguments]
 experiment-taosc-llm-paired-tmp-bug *args:
     #!/usr/bin/env bash
     exec just --justfile {{quote(justfile())}} _experiment-taosc-llm-tmp bug experiment-taosc-llm-paired "$@"
 
-# New campaign on Loftix + Taosc 0.3.0-alpha.16 with local Taosc and QEMUAFL fixes.
+# New campaign on Loftix + Taosc 0.3.0-alpha.16 with local Taosc fixes and matching built checkout QASAN peers.
 [positional-arguments]
 experiment-taosc-llm-tmp *args:
     #!/usr/bin/env bash
     exec just --justfile {{quote(justfile())}} _experiment-taosc-llm-tmp patched experiment-taosc-llm "$@"
 
-# New paired campaign on Loftix + Taosc 0.3.0-alpha.16 with local Taosc and QEMUAFL fixes.
+# New paired campaign on Loftix + Taosc 0.3.0-alpha.16 with local Taosc fixes and matching built checkout QASAN peers.
 [positional-arguments]
 experiment-taosc-llm-paired-tmp *args:
     #!/usr/bin/env bash
@@ -63,18 +63,68 @@ _experiment-taosc-llm-tmp taosc_mode recipe *args:
     for p in "$repo/utils/loftix/"patches/*; do
         [[ -f "$p" ]] && cp "$p" "$overlay/patches/"
     done
-    cp "$patches/qemuafl-guest-base-null-guard-minimal.patch" "$overlay/patches/"
-    cat >> "$overlay/loftix/emulation.scm" <<'SCM'
-    (let ((qemu qemu-for-binradar-stacktrace))
-      (set! qemu-for-binradar-stacktrace
+    # Temporary checkout campaigns deliberately bind the built checkout pair,
+    # not the older channel source pin. Preserve an explicit caller selection.
+    peers=$(uv run --project "$repo" python -m binradar.qasan_compat --engine "${BINRADAR_QASAN_QEMU:-$repo/utils/binradar-aflplusplus/afl-qemu-trace}")
+    mapfile -t peers <<< "$peers"
+    export BINRADAR_TMP_QASAN_QEMU="${peers[0]}"
+    export BINRADAR_TMP_QASAN_LIBRARY="${peers[1]}"
+    printf 'Temporary QASAN checkout pair: %s / %s\n' "${peers[@]}" >&2
+    cat > "$overlay/loftix/qasan.scm" <<'SCM'
+    (define-module (loftix qasan)
+      #:use-module (guix build-system trivial)
+      #:use-module (guix gexp)
+      #:use-module (guix packages)
+      #:use-module (loftix fuzzing)
+      #:export (aflplusplus-with-checkout-qasan))
+    (define aflplusplus-with-checkout-qasan
+      (let ((base aflplusplus-for-binradar-stacktrace)
+            (qemu (local-file (getenv "BINRADAR_TMP_QASAN_QEMU") "afl-qemu-trace"))
+            (runtime (local-file (getenv "BINRADAR_TMP_QASAN_LIBRARY") "libqasan.so")))
         (package
-          (inherit qemu)
-          (source
-            (origin
-              (inherit (package-source qemu))
-              (patches
-                (append (origin-patches (package-source qemu))
-                        (search-patches "patches/qemuafl-guest-base-null-guard-minimal.patch"))))))))
+          (inherit base)
+          (name "aflplusplus-with-checkout-qasan")
+          (source #f)
+          (build-system trivial-build-system)
+          (native-inputs '())
+          (inputs (list base))
+          (arguments
+            (list #:modules '((guix build utils))
+                  #:builder
+                  #~(begin
+                      (use-modules (guix build utils) (ice-9 ftw))
+                      ;; Keep every other AFL executable/resource from base.
+                      (define (mirror source target)
+                        (mkdir-p target)
+                        (for-each
+                          (lambda (name)
+                            (unless (member name '("." ".."))
+                              (let ((from (string-append source "/" name))
+                                    (to (string-append target "/" name)))
+                                (if (eq? 'directory (stat:type (lstat from)))
+                                    (mirror from to)
+                                    (symlink from to)))))
+                          (scandir source)))
+                      (define (replace-peer source target)
+                        (when (file-exists? target) (delete-file target))
+                        (mkdir-p (dirname target))
+                        ;; Real files preserve the selected prefix's runtime
+                        ;; discovery after readlink -f, unlike store-file links.
+                        (copy-file source target)
+                        (chmod target #o755))
+                      (mirror #$base #$output)
+                      (replace-peer #$qemu (string-append #$output "/bin/afl-qemu-trace"))
+                      (replace-peer #$runtime (string-append #$output "/bin/libqasan.so"))
+                      (replace-peer #$runtime (string-append #$output "/lib/afl/libqasan.so"))))))))
+    SCM
+    cat >> "$overlay/loftix/synthesis.scm" <<'SCM'
+    (use-modules (loftix qasan))
+    (set! taosc
+      (package
+        (inherit taosc)
+        (inputs (modify-inputs (package-inputs taosc)
+                  (replace "aflplusplus-for-binradar-stacktrace"
+                           aflplusplus-with-checkout-qasan)))))
     SCM
     if [[ "$taosc_mode" == patched ]]; then
         mapfile -t series < "$patches/taosc.series"
@@ -101,7 +151,13 @@ _experiment-taosc-llm-tmp taosc_mode recipe *args:
     taosc_prefix=$(dirname "$(dirname "$taosc_init")")
     afl_qemu=$(sed -n 's/.* \([^ ]*afl-qemu-trace\) -singlestep.*/\1/p' "$taosc_prefix/libexec/taosc/helpers" | head -n 1)
     test -x "$afl_qemu"
-    export BINRADAR_QASAN_QEMU="$afl_qemu"
+    packaged_peers=$(uv run --project "$repo" python -m binradar.qasan_compat --engine "$afl_qemu")
+    mapfile -t packaged_peers <<< "$packaged_peers"
+    cmp -- "${peers[0]}" "${packaged_peers[0]}"
+    cmp -- "${peers[1]}" "${packaged_peers[1]}"
+    export BINRADAR_QASAN_QEMU="${packaged_peers[0]}"
+    export AFL_PATH="$(dirname "${packaged_peers[1]}")"
+    printf 'Temporary QASAN packaged pair: %s / %s\n' "${packaged_peers[@]}" >&2
     just --justfile {{quote(justfile())}} "$recipe" "$@"
 
 # New streaming campaign: [WORKDIR [PATCHDIR [PLAN]]] [--llm-jobs 10] [--llm-slots 3] [--from-stage STAGE] [--exp-list PATH] ...
@@ -116,7 +172,7 @@ experiment-taosc-llm-paired *args:
     #!/usr/bin/env bash
     exec uv run --no-project python {{quote(source_directory() / "experiment.py")}} run {{experiment_scope}} --paired "$@"
 
-# New incremental GPE campaign: [WORKDIR [GPEDIR [VERIFYDIR]]] [--subject-timeout 7200] [--jobs 50] [--llm-jobs 10] [--llm-slots 3] ...
+# New incremental GPE campaign: [WORKDIR [GPEDIR [VERIFYDIR]]] [--no-llm] [--subject-timeout 7200] [--jobs 50] [--llm-jobs 10] [--llm-slots 3] ...
 [positional-arguments]
 experiment-gpe *args:
     #!/usr/bin/env bash

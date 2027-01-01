@@ -305,6 +305,7 @@ class ConcreteWriter:
         self.invalidated = False
         # Initialization reads only the already-written baseline header.
         self.append((self.run / "minimizer.sbsv").read_bytes())
+        self._committed_prefix = (self.sequence, self.offset, self.digest.copy())
         self.publish()
 
     def _raise_publisher_failure(self) -> None:
@@ -312,6 +313,11 @@ class ConcreteWriter:
             raise self._publisher_failure
 
     def _publishable_prefix(self):
+        if self.terminal_reason is None:
+            return self._committed_prefix
+        # Closure may publish diagnostics, but never an uncommitted result or
+        # a success marker from a failed finalization. Future commits include
+        # every intervening byte in their authenticated prefix digest.
         return self._pending_prefix or self._terminal_prefix or (self.sequence, self.offset, self.digest)
 
     def _has_pending_data(self) -> bool:
@@ -381,6 +387,7 @@ class ConcreteWriter:
                 raise ConcreteError("representative PoC must be the first committed concrete input")
             self.sequence += 1
             self._pending_prefix = None
+            self._committed_prefix = (self.sequence, self.offset, self.digest.copy())
             if self.sequence == 1 or self.sequence - self.published_sequence >= 16:
                 self.publish()
             else:
@@ -483,12 +490,34 @@ class ConcreteReader:
         return max(0.0, time.time() - self.boundary.get(
             "planning_started_at", self.boundary["started_at"])) if self.boundary else 0.0
 
-    def _check_log_version(self, stat) -> None:
+    def _check_log_version(self, stat: os.stat_result) -> os.stat_result:
         if self._log_inode is not None and (stat.st_dev, stat.st_ino) != self._log_inode:
             raise ConcreteError("committed concrete manifest was replaced")
         if (self._log_version is not None and stat.st_size == self._log_version[0]
                 and stat.st_mtime_ns != self._log_version[1]):
-            raise ConcreteError("committed concrete manifest changed in place")
+            # An append can expose its new mtime before its new size (stat
+            # fields need not describe one instant). Metadata is a reason to
+            # audit the pinned bytes, not proof that those bytes were edited.
+            # Never read the uncommitted tail or rehash input payloads here.
+            with (self.run / "minimizer.sbsv").open("rb") as stream:
+                checked = os.fstat(stream.fileno())
+                if (checked.st_dev, checked.st_ino) != self._log_inode:
+                    raise ConcreteError("committed concrete manifest was replaced")
+                remaining = self.boundary["offset"]
+                digest = hashlib.sha256()
+                while remaining:
+                    block = stream.read(min(remaining, 1024 * 1024))
+                    if not block:
+                        raise ConcreteError("committed concrete manifest is truncated")
+                    digest.update(block)
+                    remaining -= len(block)
+            if digest.hexdigest() != self.boundary["prefix_sha256"]:
+                raise ConcreteError("committed concrete manifest changed in place")
+            # Cache a successfully audited version so idle metadata checks do
+            # not keep reading the same prefix after a harmless mtime change.
+            self._log_version = (checked.st_size, checked.st_mtime_ns)
+            stat = checked
+        return stat
 
     def stream_metadata(self) -> tuple[dict, dict] | None:
         """Validate current metadata and pinned log identity without ingesting tail."""
@@ -501,7 +530,7 @@ class ConcreteReader:
                 if path.is_symlink() or not path.is_file():
                     raise ConcreteError("committed concrete manifest disappeared")
                 stat = path.stat()
-                self._check_log_version(stat)
+                stat = self._check_log_version(stat)
                 if stat.st_size < metadata[1]["offset"]:
                     raise ConcreteError("committed concrete manifest is truncated")
             return metadata
@@ -557,11 +586,17 @@ class ConcreteReader:
                 raise ConcreteError("committed concrete boundary lost continuity")
         return identity, boundary
 
-    def poll(self) -> list[dict]:
+    def poll(self, *, check_inputs: bool = True) -> list[dict]:
+        """Admit new rows, preserving sticky source failures in either mode.
+
+        ``check_inputs=False`` authenticates manifest evidence but not payload
+        bytes. Trusted sampling callers must verify every selected input against
+        its row digest before using it; this mode supplies no payload evidence.
+        """
         if self._failure is not None:
             raise ConcreteError(self._failure)
         try:
-            return self._poll(check_inputs=True)
+            return self._poll(check_inputs=check_inputs)
         except ConcreteError as error:
             self._failure = str(error)
             raise
@@ -587,7 +622,7 @@ class ConcreteReader:
             with path.open("rb") as stream:
                 stat = os.fstat(stream.fileno())
                 inode = (stat.st_dev, stat.st_ino)
-                self._check_log_version(stat)
+                stat = self._check_log_version(stat)
                 if stat.st_size < boundary["offset"]:
                     raise ConcreteError("committed concrete manifest is truncated")
                 stream.seek(offset)

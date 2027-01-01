@@ -22,6 +22,24 @@ precede publication of the report; check the report's own terminal row.
 | Single mutation check | `rejected`, `not_rejected` or `unavailable` for a fixed candidate on the recorded mutation comparisons. Not concrete verification or FINAL. |
 | `final.sbsv` | Reduction of the configured verification evidence, including coverage, per-patch results and failures. |
 
+### GPE required domains
+
+GPE FINAL records `required_domains` and `disabled_domains`. A verified
+`not_rejected` requires complete evidence and a valid independent fault reference
+for every required concrete/mutation domain, plus all requested held-out inputs.
+A gap in one required domain cannot borrow success from another. An independently
+witnessed rejection still yields `rejected` even when another domain is incomplete.
+An empty resident inventory is mutation coverage unavailable, not success.
+
+`binradar-verify-gpe --timeout` and an explicit caller deadline are honored above
+1800 seconds; 1800 is only the default when neither is supplied. An omitted
+mutation cap uses the remaining overall allowance. `--overwrite` replaces only
+inactive, unreferenced verification outputs. Campaign-bound outputs are pinned
+and cannot be replaced; source trees, selected publications and active writers
+remain protected. Verification hashes immutable native identities once per
+admission, executes admitted binaries directly, and checks their admitted file
+versions before publication.
+
 ## Read the FINAL rows in this order
 
 1. **`[start]` and `[done]`** identify the evidence, run, failed phases and
@@ -70,7 +88,10 @@ maps only to its recorded original PC. An unmapped E9/helper or other
 unattributed crash remains unavailable, never a successful repair or an
 identified different fault. GPE FINAL counts normal preservation, held-out normal
 completion and fired target-to-normal repairs only from evaluated cases, never
-from branch/capture gaps or runtime errors. A native `[gpe-error]` (including an
+from incomplete branch/outcome evidence or runtime errors. A scalar BRGC byte/hit
+cap alone does not erase an exact direct execution's
+complete independent branches and outcome; its well-formed prefix must agree,
+and it cannot predict another candidate. A native `[gpe-error]` (including an
 unsupported provider) remains a gap even when its process exit is the requested
 normal exit. Exit 125 is not reserved: a legitimate completed execution with
 usable evidence still counts. Authenticated firing and traps remain visible even

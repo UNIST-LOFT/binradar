@@ -400,8 +400,10 @@ def test_verifier_from_env_stores_all_prefixed_metadata(tmp_path):
         str(tmp_path / "nm.orig")) == ("", [])
 
 
-def test_verifier_command_selects_records_by_binary(tmp_path):
+def test_verifier_command_selects_records_by_binary(tmp_path, monkeypatch):
     """The stacktrace command carries the executed artifact's records."""
+    from binradar import qasan_compat
+    monkeypatch.setattr(qasan_compat, 'require_options', lambda *args: None)
     _write_bound_identity_artifacts(tmp_path)
     env = {
         "BINARY": "nm",
@@ -481,8 +483,10 @@ def test_executor_retains_all_prefixed_metadata(tmp_path):
     assert runner.brcache_stack_size == 256
 
 
-def test_verifier_selects_brcached_by_binary_path(tmp_path):
+def test_verifier_selects_brcached_by_binary_path(tmp_path, monkeypatch):
     """The .brcached artifact selects its own BRCACHED_* values."""
+    from binradar import qasan_compat
+    monkeypatch.setattr(qasan_compat, 'require_options', lambda *args: None)
     env = {
         "BINARY": "nm",
         "TEST_CMD": "-l @@",

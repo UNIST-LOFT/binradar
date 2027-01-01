@@ -355,7 +355,8 @@ def _copy_testcase(source: Path, destination: Path, expected: str) -> None:
 def _environment(generation: Generation, source: Path, concrete_run: Path,
                  output: Path, scratch: Path, *, timeout: float, child_timeout: int,
                  entrypoint: int | None,
-                 deadline_monotonic: float | None = None) -> tuple[dict, Path, str, Path]:
+                 deadline_monotonic: float | None = None,
+                 execution_policy: dict | None = None) -> tuple[dict, Path, str, Path]:
     _remaining(deadline_monotonic)
     manifest = generation.manifest
     if generation.binding is None or manifest is None:
@@ -435,11 +436,15 @@ def _environment(generation: Generation, source: Path, concrete_run: Path,
         base['BINRADAR_REPLAY_STRICT_AUDIT'] = '1'
     environment = config.build_phase_environment(
         'binradar', str(output), base, phase, inherited_environment=native_environment())
+    from ._gpe_system_worker import runtime_policy
+    effective = runtime_policy(manifest, execution_policy)['effective']
     environment.update({
         'BINRADAR_GPE_ENABLE': '1', 'BINRADAR_GPE_BINDING': encode_binding(generation.binding).hex(),
         'BINRADAR_GPE_GENERATION_ID': generation.generation_id,
         'BINRADAR_PATCH_CACHE_ENABLE': '1',
-        'BINRADAR_REPLAY_CHILD_TIMEOUT': environment['BINRADAR_FORKSERVER_CHILD_TIMEOUT'],
+        'BINRADAR_REPLAY_CHILD_TIMEOUT': str(effective['replay_child_timeout']),
+        'BINRADAR_REPLAY_NO_OBSERVATION_LIMIT': str(effective['replay_no_observation_limit']),
+        'QEMU_RAND_SEED': effective['qemu_rand_seed'],
         'BINRADAR_PATCH_MANIFEST': str(generation.artifact.parent / manifest['runtime_manifest']),
         'BRCACHE_STACK_SIZE': str(generation.plan.stack_size),
         'BINRADAR_REPLAY_SERVER': '1', 'BINRADAR_REPLAY_DIR': str(output / 'replay'),
@@ -464,7 +469,10 @@ def _layout(scratch: Path, output: Path, binary: Path, testcase: Path,
             raise RuntimeError('mount namespace requires a single-threaded replay worker')
         from ._mount_namespace import enter
         guest = {'BINARY': binary.name, 'POC_INPUT': testcase.name}
-        workdir = enter(str(scratch), str(output), guest)
+        controls = tuple(Path(value) for value in environment.values()
+                         if isinstance(value, str) and value.startswith('/'))
+        workdir = enter(str(scratch), str(output), guest,
+                        control_paths=(*controls, Path(paths.TRACER_BIN)))
         binary, testcase = Path(workdir) / binary.name, Path(workdir) / testcase.name
         environment.update(HOME=workdir, TMPDIR=workdir, SYMBOLIC_TESTCASE_NAME=str(testcase))
     environment['PWD'] = workdir
@@ -498,7 +506,7 @@ class _WorkerResident:
 @contextmanager
 def _namespace_resident(generation, source, concrete_run, output, *, timeout,
                         child_timeout, attempts, entrypoint, overwrite,
-                        capture_max_bytes, deadline_monotonic):
+                        capture_max_bytes, deadline_monotonic, execution_policy=None):
     """A subreaper owns the worker even if its calling process dies after READY."""
     with tempfile.TemporaryDirectory(prefix='binradar-resident-') as temporary:
         ready = Path(temporary) / 'ready.json'
@@ -509,6 +517,10 @@ def _namespace_resident(generation, source, concrete_run, output, *, timeout,
                    '--child-timeout', str(child_timeout), '--attempts', str(attempts),
                    '--capture-max-bytes', str(capture_max_bytes), '--mount-namespace',
                    '--namespace-worker', '--ready-file', str(ready)]
+        if execution_policy is not None:
+            policy_path = Path(temporary) / 'execution-policy.json'
+            policy_path.write_text(json.dumps(execution_policy))
+            command += ['--execution-policy', str(policy_path)]
         if entrypoint is not None:
             command += ['--entrypoint', hex(entrypoint)]
         if overwrite:
@@ -544,10 +556,11 @@ def _namespace_resident(generation, source, concrete_run, output, *, timeout,
 
 @contextmanager
 def resident(generation: Generation, source: Path, concrete_run: Path, output: Path, *,
-             timeout: float = 7200, child_timeout: int = 60, attempts: int = 0,
+             timeout: float = 7200, child_timeout: int | None = None, attempts: int = 0,
              entrypoint: int | None = None, overwrite: bool = False,
              mount_namespace: bool | None = None, capture_max_bytes: int | None = None,
-             deadline_monotonic: float | None = None, _namespace_worker: bool = False):
+             deadline_monotonic: float | None = None, _namespace_worker: bool = False,
+             execution_policy: dict | None = None):
     """Own one generation and its retained parent through shutdown.
 
     ``attempts=0`` uses the existing finite queue/deadline. An explicit original
@@ -556,11 +569,15 @@ def resident(generation: Generation, source: Path, concrete_run: Path, output: P
     """
     source, concrete_run = source.resolve(strict=True), concrete_run.resolve(strict=True)
     output = output.resolve()
-    policy = (generation.manifest or {}).get('execution_policy') or {}
+    from ._gpe_system_worker import runtime_policy
+    policy = runtime_policy(generation.manifest or {}, execution_policy)
+    effective = policy['effective']
+    if child_timeout is None:
+        child_timeout = effective['child_timeout']
     if mount_namespace is None:
-        mount_namespace = policy.get('mount_namespace', False)
+        mount_namespace = effective['mount_namespace']
     if capture_max_bytes is None:
-        capture_max_bytes = policy.get('capture_max_bytes', 8388608)
+        capture_max_bytes = effective['capture_max_bytes']
     if type(mount_namespace) is not bool or type(capture_max_bytes) is not int or not 1 <= capture_max_bytes <= 67108864:
         raise ValueError('invalid resident mount namespace or capture byte policy')
     if deadline_monotonic is not None:
@@ -579,7 +596,8 @@ def resident(generation: Generation, source: Path, concrete_run: Path, output: P
                                  child_timeout=child_timeout, attempts=attempts,
                                  entrypoint=entrypoint, overwrite=overwrite,
                                  capture_max_bytes=capture_max_bytes,
-                                 deadline_monotonic=deadline_monotonic) as worker:
+                                 deadline_monotonic=deadline_monotonic,
+                                 execution_policy=policy) as worker:
             yield worker
         return
     with _output_lock(output):
@@ -596,7 +614,7 @@ def resident(generation: Generation, source: Path, concrete_run: Path, output: P
             environment, binary, invocation, testcase = _environment(
                 generation, source, concrete_run, output, Path(temporary), timeout=timeout,
                 child_timeout=child_timeout, entrypoint=entrypoint,
-                deadline_monotonic=deadline_monotonic)
+                deadline_monotonic=deadline_monotonic, execution_policy=policy)
             _remaining(deadline_monotonic)
             workdir, binary, testcase = _layout(
                 Path(temporary), output, binary, testcase, environment,
@@ -662,6 +680,8 @@ def resident(generation: Generation, source: Path, concrete_run: Path, output: P
                         'strict_audit': environment.get('BINRADAR_REPLAY_STRICT_AUDIT') == '1',
                         'child_timeout': int(environment['BINRADAR_FORKSERVER_CHILD_TIMEOUT']),
                         'replay_child_timeout': int(environment['BINRADAR_REPLAY_CHILD_TIMEOUT']),
+                        'replay_no_observation_limit': int(environment['BINRADAR_REPLAY_NO_OBSERVATION_LIMIT']),
+                        'qemu_rand_seed': environment['QEMU_RAND_SEED'],
                         'mount_namespace': mount_namespace, 'capture_max_bytes': capture_max_bytes,
                         'mapping_provider': environment.get('BINRADAR_GPE_MAPPING_PROVIDER'),
                         **({'guest_layout': {'binary': str(binary), 'input': str(testcase),
@@ -682,7 +702,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument('--concrete-run', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--timeout', type=float, default=7200)
-    parser.add_argument('--child-timeout', type=int, default=60)
+    parser.add_argument('--child-timeout', type=int, default=None)
+    parser.add_argument('--execution-policy', type=Path)
     parser.add_argument('--attempts', type=int, default=0)
     parser.add_argument('--entrypoint', type=lambda value: int(value, 16))
     parser.add_argument('--mount-namespace', action=argparse.BooleanOptionalAction, default=None)
@@ -693,6 +714,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument('--overwrite', action='store_true')
     args = parser.parse_args(argv)
     generation = load_generation(args.generation, args.concrete_run)
+    from .gpe_policy import load_execution_policy
+    policy = load_execution_policy(args.execution_policy) if args.execution_policy else None
     def interrupted(signum, frame):
         if args.namespace_worker:
             # Native executors use independent process groups. Kill those owned
@@ -708,7 +731,7 @@ def main(argv: list[str] | None = None) -> None:
                       attempts=args.attempts, entrypoint=args.entrypoint, overwrite=args.overwrite,
                       mount_namespace=args.mount_namespace, capture_max_bytes=args.capture_max_bytes,
                       deadline_monotonic=args.deadline_monotonic,
-                      _namespace_worker=args.namespace_worker) as run:
+                      _namespace_worker=args.namespace_worker, execution_policy=policy) as run:
             if args.ready_file is not None:
                 ready = args.ready_file.with_suffix('.tmp')
                 ready.write_text(json.dumps({'stop_reason': run.stop_reason}) + '\n')

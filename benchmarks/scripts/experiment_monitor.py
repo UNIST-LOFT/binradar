@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import threading
 from typing import Any, NamedTuple
 from unicodedata import combining, east_asian_width
 
@@ -28,6 +29,7 @@ _LABELS = {
     "post-patch-no-llm": "NO-LLM",
     "post-patch-llm": "LLM",
     "post-patch-paired": "PAIRED",
+    "gpe-prepare": "PREPARE",
     "gpe-no-llm": "GPE-NL",
     "gpe-llm": "GPE-LLM",
     "gpe-paired": "GPE-PR",
@@ -330,11 +332,13 @@ def _gpe_fields(saved: dict[str, Any]) -> dict[str, Any]:
     is_final = saved.get('format') == 'gpe-verification-v1'
     return {
         'Saved file': saved.get('saved_file'), 'Saved status': saved.get('synthesis_status'),
-        'Workflow': saved.get('workflow'),
+        'Workflow': saved.get('workflow'), 'Preparation status': saved.get('preparation_status'),
         'Campaign': saved.get('campaign_id'), 'Attempt': saved.get('attempt_id'),
         'Source attempt': saved.get('source_attempt_id'), 'Arm': saved.get('arm'),
         'Verification attempt': saved.get('verification_attempt_id'),
         'Verification identity': saved.get('verification_id'), 'Corpus identity': saved.get('corpus_identity'),
+        'FINAL contract': saved.get('verification_contract'), 'Required domains': saved.get('required_domains'),
+        'Disabled domains': saved.get('disabled_domains'),
         'Held-out identity': saved.get('held_out_identity'),
         'Identity status': saved.get('identity_status'), 'Historical recorded verdict': saved.get('recorded_verdict'),
         'Evidence stage': saved.get('evidence_stage'), 'Pairing basis': saved.get('pairing_basis'),
@@ -395,7 +399,9 @@ def _text(frame: _Snapshot, width: int = 0) -> str:
     rows = frame.rows
     total = sum(row.gpe is None or any(cell.status != 'absent' for cell in row.cells) for row in rows)
     if not frame.stages and rows and all(row.gpe is not None for row in rows):
-        final = all(row.gpe.get('format') == 'gpe-verification-v1' for row in rows)
+        final = any(item.get('evidence_stage') == 'final' or item.get('format') == 'gpe-verification-v1'
+                    for row in rows for arm in (row.gpe.get('named_arms') or {'gpe': row.gpe}).values()
+                    for item in arm.get('evidence_rows', [arm]))
         lines = [f'Saved directory: {frame.campaign}',
                  'Saved GPE independent FINAL verification' if final else
                  'Saved GPE synthesis · unverified · not_run · not FINAL; independent FINAL separate',
@@ -459,6 +465,8 @@ def _text(frame: _Snapshot, width: int = 0) -> str:
 
 
 def _gpe_lines(row):
+    if row.gpe and row.gpe.get('preparation_status'):
+        yield f'GPE {row.subject} / preparation: {row.gpe["preparation_status"]}'
     for name, arm in (row.gpe or {}).get('named_arms', {}).items():
         for evidence in arm.get('evidence_rows', [arm]):
             yield f'GPE {row.subject} / {name} / {evidence.get("evidence_stage", "saved")}:'
@@ -488,6 +496,9 @@ class Monitor:
             self.manifest = _read_json(campaign / "manifest.json")
             self.stages = tuple(self.manifest.get("stages") or stages)
         self.fallbacks: dict[str, str | None] = {}
+        self._state_lock = threading.Lock()
+        self._state_stamp = None
+        self._state_value = None
         if cache is None:
             from functools import partial
             from experiment_patch_cache import PatchCache
@@ -510,14 +521,25 @@ class Monitor:
                             and job.get('attempt_id') == attempt and job.get('attempt_receipt'))
         return tuple((name, tuple(job.get(field) for field in fields)) for name, job in selected)
 
-    def _saved_stage(self, subject, stage, jobs, detail=''):
+    def _state(self):
+        from experiment_patch_cache import _stamp
+        path = self.campaign / 'state.json'
+        with self._state_lock:
+            stamp = _stamp(path)
+            if self._state_value is None or stamp != self._state_stamp:
+                self._state_value = _read_json(path)
+                self._state_stamp = stamp
+            return self._state_value
+
+    def _saved_stage(self, subject, stage, jobs, detail='', probes=None):
         return self.cache.lookup((self.campaign, subject, stage, detail),
-                                 priority=bool(detail), version=self._stage_version(stage, jobs))
+                                 priority=bool(detail), version=self._stage_version(stage, jobs),
+                                 probes=probes)
 
     def _saved_detail(self, subject, stage, detail):
         if self.saved_file:
             return self.cache.lookup((self.campaign, self.saved_file, 'saved-gpe', detail), priority=True)
-        jobs = _read_json(self.campaign / 'state.json').get('subjects', {}).get(subject, {})
+        jobs = self._state().get('subjects', {}).get(subject, {})
         return self._saved_stage(subject, stage, jobs, detail)
 
     def close(self):
@@ -551,16 +573,18 @@ class Monitor:
             row = _Row(self.campaign.name, [], [], False, None, None, saved)
             # A saved coordinator status is not a scheduler job or campaign exit.
             return _Snapshot(self.campaign, (), [row], 'SAVED GPE', 'unknown', True, 0, 0, 0)
-        state = _read_json(self.campaign / "state.json")
+        state = self._state()
         manifest = self.manifest if subjects is None else {**self.manifest, 'subjects': subjects}
         frame = _snapshot(self.campaign, manifest, state, self.stages, self.fallbacks)
         if not any(stage.startswith('gpe-') for stage in self.stages):
             return frame
         rows = []
+        probes = {}
         for row in frame.rows:
             jobs = state.get('subjects', {}).get(row.subject, {})
             selected = [(stage, cell) for stage, cell in zip(self.stages, row.cells)
-                        if stage.startswith('gpe-') and (cell.status in ('ok', 'failed', 'cancelled')
+                        if stage in ('gpe-no-llm', 'gpe-llm', 'gpe-paired', 'gpe-verify')
+                        and (cell.status in ('ok', 'failed', 'cancelled')
                             or cell.status == 'running' and (jobs.get(stage, {}).get('attempt_receipt')
                                                             or jobs.get(stage, {}).get('verification_summary')))]
             pinned = [(stage, jobs.get(stage, {})) for stage, _ in selected if jobs.get(stage, {}).get('attempt_id')]
@@ -573,7 +597,7 @@ class Monitor:
             errors = []
             loading = False
             for stage, cell in selected:
-                data = self._saved_stage(row.subject, stage, jobs)
+                data = self._saved_stage(row.subject, stage, jobs, probes=probes)
                 if data is None:
                     loading = True
                 elif 'error' in data:
@@ -587,8 +611,18 @@ class Monitor:
                     arms.update({name: {**arm, 'source_stage': stage, 'scheduler_status': cell.status}
                                  for name, arm in data.get('arms', {}).items()})
             statuses = [cell.status for stage, cell in zip(self.stages, row.cells) if stage.startswith('gpe-')]
-            status = next((value for value in _STATUS_ORDER if value in statuses), 'missing')
+            order = ('failed', 'cancelled', 'running', 'queued', 'blocked', 'missing', 'unknown', 'ok', 'skipped')
+            status = next((value for value in order if value in statuses), 'missing')
+            if any(item.get('lifecycle') == 'failed' or item.get('synthesis_status') in
+                   ('error', 'infrastructure_error', 'failed')
+                   for arm in arms.values() for item in arm.get('evidence_rows', [arm])):
+                status = 'failed'
+            preparing = not arms and not selected and 'gpe-prepare' in jobs
             rows.append(row._replace(gpe={'mode': 'gpe', 'named_arms': arms,
+                'preparation_status': jobs['gpe-prepare'].get('status') if preparing else None,
+                'workflow': 'gpe-preparation' if preparing else 'gpe-campaign',
+                'evidence_stage': 'preparation' if preparing else None,
+                'source_stage': 'gpe-prepare' if preparing else None,
                 'synthesis_status': status, 'scheduler_status': status,
                 'collection_error': '; '.join(errors) or None, 'loading': loading,
                 'matched': bool(arms) and all(arm.get('matched') for arm in arms.values())}))

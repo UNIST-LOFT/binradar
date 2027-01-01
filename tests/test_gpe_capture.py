@@ -138,6 +138,24 @@ def test_sparse_projection_visits_raw_255_before_zero_including_empty_slots():
         evaluate('none(c, false)', replace(frame, projection=None))
 
 
+def test_packed_projection_preserves_all_logical_slots_and_first_gap_trap():
+    plan = Plan(projection=True)
+    slots = [(0, 0)] * 256
+    slots[255], slots[7], slots[0] = (10, 20), (30, 40), (50, 60)
+    original = scalar_frame(plan, projection=tuple(slots))
+    frozen = read_capture(encode_capture(binding(plan), [original]), binding(plan)).records[0]
+    assert frozen == original
+    assert tuple(frozen.projection) == tuple(slots)
+    assert tuple(reversed(frozen.projection)) == tuple(reversed(slots))
+    assert frozen.projection[7] == (30, 40) and frozen.projection[-1] == (10, 20)
+    assert frozen.projection.storage_bytes < 256
+    # An implicit empty slot at 254 is visited before occupied slot 7.
+    expression = 'any(c, c.begin == 30 || (c.begin == 0 && 1 / 0 == 0))'
+    assert evaluate(expression, frozen) == evaluate(expression, original) == 2
+    assert evaluate('any(c, fits(c,35,1))', frozen) == 1
+    assert evaluate('none(c, fits(c,35,1) && fits(c,55,1))', frozen) == 1
+
+
 def test_missing_memory_facts_are_not_negative_answers():
     plan = Plan(memory_count=1, heap_mask=1, denied_mask=1)
     frame = Frame(plan, mem=((100, 4, 1),))
@@ -202,6 +220,18 @@ def test_capture_neutral_repetition_zero_and_truncated_vectors():
     struct.pack_into('<I', broken, 256 + 24 + bound.frame_size + 20, 0)
     with pytest.raises(ValueError):
         read_capture(bytes(broken), bound)
+
+
+def test_truncated_capture_rejects_known_malformed_or_foreign_tail_header():
+    bound = binding(Plan())
+    wire = encode_capture(bound, [scalar_frame(id=1)])
+    assert not read_capture(wire[:-1], bound, selected_id=1).complete
+    with pytest.raises(ValueError, match='selector mismatch'):
+        read_capture(wire[:-1], bound, selected_id=2)
+    malformed = bytearray(wire[:-1])
+    struct.pack_into('<I', malformed, 256 + 12, 3)
+    with pytest.raises(ValueError, match='invalid capture record'):
+        read_capture(bytes(malformed), bound, selected_id=1)
 
 
 def test_capture_large_nonzero_stack_preserves_payload_and_rejects_unused_padding():

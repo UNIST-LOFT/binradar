@@ -175,7 +175,15 @@ def _publication(record):
     expected = {'total': len(rows), 'domains': domains, 'excluded': len(exclusions),
                 'known_trap_rejected': False, 'fixed_qualification': qualification,
                 'oracle_basis': oracle, 'verified': False}
-    if summary != expected:
+    def agrees(saved, required):
+        # Reporting diagnostics may grow independently of the publication
+        # contract. Every required field, including nested domain counters,
+        # must still agree with the independently derived report summary.
+        if isinstance(required, dict):
+            return isinstance(saved, dict) and all(
+                key in saved and agrees(saved[key], value) for key, value in required.items())
+        return type(saved) is type(required) and saved == required
+    if not agrees(summary, expected):
         raise ValueError('GPE summary disagrees with its saved synthesis report')
     if not any(counts['known_outcomes'] for counts in domains.values()):
         raise ValueError('published GPE candidate has no known host observations')
@@ -223,8 +231,36 @@ def _project_verification(record):
     if mutation.get('status') not in ('not_rejected', 'rejected', 'unavailable', 'not_run'):
         raise ValueError('invalid GPE verification mutation status')
     statuses = (concrete['status'], mutation['status'])
-    expected = ('rejected' if 'rejected' in statuses else
-                'not_rejected' if 'not_rejected' in statuses else 'unavailable')
+    required = record.get('required_domains')
+    disabled = record.get('disabled_domains')
+    if 'required_domains' not in record and 'disabled_domains' not in record:
+        # Retain the historical saved verdict as such, never present its
+        # cross-domain OR rule as current required-domain acceptance.
+        contract = 'historical-domain-or'
+        expected = ('rejected' if 'rejected' in statuses else
+                    'not_rejected' if 'not_rejected' in statuses else 'unavailable')
+    else:
+        contract = 'required-domains-v1'
+        if (not isinstance(required, list) or not all(isinstance(name, str) for name in required)
+                or len(set(required)) != len(required) or 'concrete' not in required
+                or not set(required) <= {'concrete', 'mutation', 'held-out'}
+                or disabled not in ([], ['mutation'])
+                or ('mutation' in required) != ('mutation' not in disabled)):
+            raise ValueError('invalid GPE verification required/disabled domains')
+        if 'mutation' in disabled and mutation['status'] != 'not_run':
+            raise ValueError('disabled GPE mutation verification must be not_run')
+        def complete(domain):
+            return (domain.get('status') == 'not_rejected' and domain.get('coverage') == 'complete'
+                    and isinstance(domain.get('fault_reference'), dict)
+                    and domain['fault_reference'].get('valid') is True)
+        accepted = complete(concrete) and ('mutation' in disabled or complete(mutation))
+        if 'held-out' in required:
+            held = concrete.get('held_out')
+            accepted = (accepted and isinstance(held, dict) and type(held.get('total')) is int
+                        and held['total'] > 0 and type(held.get('evaluated')) is int
+                        and held['evaluated'] == held['total'] and type(held.get('gaps')) is int
+                        and held['gaps'] == 0)
+        expected = 'rejected' if 'rejected' in statuses else 'not_rejected' if accepted else 'unavailable'
     if verdict != expected:
         raise ValueError('GPE verification verdict disagrees with concrete/mutation evidence')
     for key, expected in (('verification_status', verdict), ('binradar_verification', mutation['status'])):
@@ -238,6 +274,10 @@ def _project_verification(record):
         'synthesis_status': verdict,
         'verified': verified,
         'verification_status': verdict,
+        'verification_contract': contract,
+        'required_domains': required,
+        'disabled_domains': disabled,
+        'recorded_verdict': verdict if contract == 'historical-domain-or' else None,
         'binradar_verification': mutation['status'],
         'final_observed': True,
         'final_admission': 'verified' if verified else 'unavailable',

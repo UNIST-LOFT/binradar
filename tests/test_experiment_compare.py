@@ -24,7 +24,9 @@ def manifest():
             'budget_scope': 'subject-end-to-end', 'subject_timeout': 7200,
             'resource_caps': {'scope': 'campaign', 'cpu': 8, 'memory_bytes': 1024 ** 3,
                               'disk_bytes': 10 * 1024 ** 3},
-            'jobs': 2, 'llm_jobs': 1, 'llm_slots': 1}
+            'jobs': 2, 'llm_jobs': 1, 'llm_slots': 1,
+            'no_llm': False, 'fixed_only': False, 'prepare_only': False,
+            'shared_original': False, 'from_stage': 'taosc-init', 'max_destinations': '16'}
 
 
 def save(root, manifest):
@@ -53,6 +55,8 @@ def test_equal_declarations_do_not_claim_acceptance(tmp_path, comparison, manife
     ('subject_timeout', 3600), ('jobs', 3), ('llm_jobs', 2), ('llm_slots', 2),
     ('resource_caps.cpu', 4), ('resource_caps.memory_bytes', 256),
     ('resource_caps.disk_bytes', 512), ('subjects', ['p/one']), ('mode', 'paired'),
+    ('no_llm', True), ('fixed_only', True), ('prepare_only', True), ('shared_original', True),
+    ('from_stage', 'gpe-verify'), ('max_destinations', 'all'),
 ])
 def test_differing_limits_or_subjects_are_not_parity(tmp_path, comparison, manifest, field, value):
     baseline = save(tmp_path / 'baseline', manifest)
@@ -73,6 +77,8 @@ def test_differing_limits_or_subjects_are_not_parity(tmp_path, comparison, manif
     ('resource_caps.scope', 'subject'), ('resource_caps.cpu', False),
     ('resource_caps.memory_bytes', -1), ('jobs', 1.5),
     ('subjects', []), ('subjects', ['same', 'same']), ('subjects', [None]),
+    ('no_llm', None), ('fixed_only', 0), ('prepare_only', 'false'), ('shared_original', []),
+    ('from_stage', None), ('max_destinations', None), ('max_destinations', 0),
 ])
 def test_missing_invalid_or_phase_local_values_stay_unknown(tmp_path, comparison, manifest, field, value):
     baseline = save(tmp_path / 'baseline', manifest)

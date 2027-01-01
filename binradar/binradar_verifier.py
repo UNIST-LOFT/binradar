@@ -1567,7 +1567,9 @@ class BinRadarQemuRunner:
             cmd += ["--patch-func-entry", f"0x{patch_func_entry:x}"]
         original_entry = self.tracer_original_entrypoint(binary)
         if original_entry:
-            cmd += ["--e9-original-entrypoint", f"0x{original_entry}"]
+            from .qasan_compat import E9_OPTION, require_options
+            require_options(paths.QASAN_QEMU_BIN, (E9_OPTION,))
+            cmd += [E9_OPTION, f"0x{original_entry}"]
         _, relocated_calls = self.e9_metadata_for_binary(binary)
         for addr in relocated_calls:
             cmd += ["--e9-relocated-call", addr]

@@ -195,7 +195,8 @@ def test_qasan_capture_bound_is_forwarded_without_original_environment(tmp_path,
     import os
     from binradar.gpe_policy import resolve_execution_policy
     runner = object.__new__(qasan.GpeQasan)
-    runner.execution_policy = resolve_execution_policy(options={'capture_max_bytes': capture_bytes}, environ={})
+    runner.execution_policy = resolve_execution_policy(
+        options={'capture_max_bytes': capture_bytes, 'qemu_rand_seed': '37'}, environ={})
     runner._requires_shadow = False
     runner.artifact = tmp_path / 'fixture.brgpatched'
     runner._observation = {}
@@ -218,6 +219,7 @@ def test_qasan_capture_bound_is_forwarded_without_original_environment(tmp_path,
         runner.probe(staged, tmp_path, 1, 32, selection=Selection(NEUTRAL, id=0), capture=capture)
     runner.probe(staged, tmp_path, 1, 32)
     assert seen[0]['BRCACHE_MAX_BYTES'] == str(capture_bytes)
+    assert seen[0]['QEMU_RAND_SEED'] == seen[1]['QEMU_RAND_SEED'] == '37'
     assert 'PATCH_RLE_FD' in seen[0]
     assert 'BRCACHE_MAX_BYTES' not in seen[1] and 'PATCH_RLE_FD' not in seen[1]
 

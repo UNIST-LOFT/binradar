@@ -64,7 +64,9 @@ br-gen-con workdir="workdir":
     for name in args poc weakness patch-location destinations patch-format trace/qasan.log; do
         [[ -s "$work/$name" && ! -L "$work/$name" ]] || { echo "Incomplete taosc-init: $work/$name" >&2; exit 1; }
     done
-    uv run {{quote(FUZZOLIC_ROOT + "/binradar-setup.py")}} -w "$work" --generate-concrete
+    config="$PWD"
+    if [[ -f "$work/config.env" ]]; then config="$work"; fi
+    uv run {{quote(FUZZOLIC_ROOT + "/binradar-setup.py")}} -c "$config" -w "$work" --generate-concrete
     exec uv run {{quote(FUZZOLIC_ROOT + "/binradar.py")}} -w "$work" --timeout 7200 --output "$work/out/br-gen-con" --feedback false --target-patches all --generate-concrete
 
 # Single-first selection: active-channel Taosc native tools, BinRadar Python environment.
@@ -177,7 +179,7 @@ gpe-run mode workdir="workdir" output=(workdir + "-gpe/" + mode) *args:
         cmd_args+=(--progress-file "$BINRADAR_EXPERIMENT_PROGRESS")
     fi
     if [[ "$mode" == llm || "$mode" == paired ]]; then
-        cmd_args+=(--provider-env "$project/.env")
+        cmd_args+=(--provider-env "$project/.env" --rea /gnu/store/mwqz9kghrpy1jh2ny7xj2p3yw5m4slsj-taosc-llm-rea-6.8.0/bin/rea)
         if [[ -n "${BINRADAR_EXPERIMENT_LLM_SLOTS:-}" ]]; then
             cmd_args+=(--llm-slots "$BINRADAR_EXPERIMENT_LLM_SLOTS")
         fi

@@ -67,6 +67,8 @@ def _single(row: _Row) -> bool:
 def _result(view: _View, row: _Row, cache: PatchCache, detail: str | None = None) -> _Result:
     source = view.sources[row.subject]
     if row.gpe is not None:
+        if detail and row.gpe.get('preparation_status'):
+            raise ValueError('GPE preparation has no saved candidate cases.')
         named = row.gpe.get('named_arms') or {'gpe': row.gpe}
         loading = bool(row.gpe.get('loading'))
         if detail:
@@ -370,7 +372,9 @@ def _card(mode: str, arm: dict, params: dict) -> str:
         fields = ''.join(f'<div><dt>{escape(key)}</dt><dd data-field="{escape(key)}">'
                          f'{_text(_saved_value(value))}</dd></div>'
                          for key, value in _gpe_fields(arm).items() if value is not None)
-        if arm.get('format') == 'gpe-verification-v1':
+        if arm.get('preparation_status'):
+            note = 'GPE preparation status only; no candidate, run directory or execution evidence is inferred.'
+        elif arm.get('format') == 'gpe-verification-v1':
             note = 'Independent GPE verification (gpe-verification-v1 · FINAL).'
         elif arm.get('evidence_stage') == 'final':
             note = 'Independent FINAL pending or unavailable. Pinned synthesis evidence remains separate and unverified.'

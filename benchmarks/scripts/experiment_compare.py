@@ -66,6 +66,13 @@ def compare(baseline: str, candidate: str) -> dict:
           and all(isinstance(item, str) and bool(item.strip()) for item in value)
           and len(set(value)) == len(value), normalize=sorted)
     field('mode', lambda value: value in ('paired', 'independent'))
+    for name in ('no_llm', 'fixed_only', 'prepare_only', 'shared_original'):
+        field(name, lambda value: type(value) is bool)
+    field('from_stage', lambda value: isinstance(value, str) and bool(value.strip()))
+    field('max_destinations', lambda value: value == 'all' or
+          type(value) is int and value > 0 or
+          isinstance(value, str) and value.isdecimal() and int(value) > 0,
+          normalize=lambda value: 'all' if value == 'all' else int(value))
     field('budget_scope', lambda value: value == 'subject-end-to-end')
     field('subject_timeout', _positive)
     field('resource_caps.scope', lambda value: value == 'campaign')

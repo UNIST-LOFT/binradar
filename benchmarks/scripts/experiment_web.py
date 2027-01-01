@@ -247,7 +247,10 @@ def _summary(frame: _Snapshot, params: dict[str, str]) -> str:
                      for name, value, tone in metrics)
     total = sum(row.gpe is None or any(cell.status != 'absent' for cell in row.cells) for row in frame.rows)
     if not total and any(row.gpe is not None for row in frame.rows):
-        if all((row.gpe or {}).get('format') == 'gpe-verification-v1' for row in frame.rows):
+        if any(item.get('evidence_stage') == 'final' or item.get('format') == 'gpe-verification-v1'
+               for row in frame.rows
+               for arm in ((row.gpe or {}).get('named_arms') or {'gpe': row.gpe or {}}).values()
+               for item in arm.get('evidence_rows', [arm])):
             return (f'<section id="summary" hx-swap-oob="true"{poll}><h2>Saved GPE independent FINAL</h2>'
                     '<p>Independent verdicts, domain coverage and gaps remain separate.</p></section>')
         return (f'<section id="summary" hx-swap-oob="true"{poll}><h2>Saved GPE synthesis</h2>'
@@ -308,13 +311,26 @@ def _matrix(view: _View, frame: _Snapshot, params: dict[str, str]) -> str:
                 parts.append('<td>—</td>')
             else:
                 from experiment_monitor import _gpe_fields, _saved_value
-                fields = _gpe_fields(row.gpe)
-                details = ''.join(f'<div>{escape(key)}: <b>{escape(_saved_value(value))}</b></div>'
-                                  for key, value in fields.items() if value is not None)
                 url = _url('/patches', run=view.ids, subject=row.subject)
-                parts.append(f'<td><a href="{url}">Saved GPE synthesis · unverified · not_run · not FINAL; independent FINAL shown separately</a>'
-                             f'<details><summary>{escape(str(row.gpe.get("synthesis_status", "unavailable")))}</summary>'
-                             f'{details}</details></td>')
+                evidence = []
+                named = row.gpe.get('named_arms')
+                if named:
+                    for name, arm in named.items():
+                        evidence.extend((name, item) for item in arm.get('evidence_rows', [arm]))
+                elif not row.gpe.get('preparation_status'):
+                    evidence.append(('gpe', row.gpe))
+                details = []
+                for name, item in evidence:
+                    label = f'{name} / {item.get("evidence_stage", "saved")} / {item.get("synthesis_status", "unavailable")}'
+                    fields = ''.join(f'<div>{escape(key)}: <b>{escape(_saved_value(value))}</b></div>'
+                                     for key, value in _gpe_fields(item).items() if value is not None)
+                    details.append(f'<details><summary>{escape(label)}</summary>{fields}</details>')
+                status = row.gpe.get('preparation_status') or row.gpe.get('synthesis_status', 'unavailable')
+                heading = 'GPE preparation' if row.gpe.get('preparation_status') else 'Saved GPE synthesis and independent FINAL · named evidence'
+                error = row.gpe.get('collection_error')
+                notice = f'<div>{escape(str(error))}</div>' if error else ''
+                parts.append(f'<td><a href="{url}">{heading}</a><div>{escape(str(status))}</div>'
+                             f'{"".join(details)}{notice}</td>')
         parts.append('</tr>')
     if not rows:
         parts.append(f'<tr><td class="empty" colspan="{len(frame.stages) + 2 + saved}">No matching subjects.</td></tr>')

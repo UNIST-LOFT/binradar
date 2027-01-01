@@ -306,6 +306,53 @@ def test_completed_guardian_reset_preserves_terminal_record():
         peer.close()
 
 
+def test_guardian_does_not_abandon_late_adoptions_after_private_kill_wait(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from binradar import process_supervisor as module
+
+    messages, signals, closed = [], [], []
+    waits = iter([(0, 0), (0, 0)])
+    clock = iter([0., 2.5])  # The old one-second post-kill timer has expired.
+    discoveries = []
+
+    def reap(*args):
+        try:
+            return next(waits)
+        except StopIteration:
+            raise ChildProcessError
+
+    def discover(owned, owner):
+        pid = 100 + len(discoveries)
+        discoveries.append(pid)
+        owned[pid] = (1, pid + 1000)
+
+    class Events:
+        def register(self, *args):
+            pass
+        def poll(self, timeout):
+            return []
+
+    monkeypatch.setattr(module.os, 'waitpid', reap)
+    monkeypatch.setattr(module.os, 'close', closed.append)
+    monkeypatch.setattr(module.signal, 'pidfd_send_signal',
+                        lambda descriptor, signum: signals.append((descriptor, signum)))
+    monkeypatch.setattr(module, '_discover', discover)
+    monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=lambda: next(clock)))
+    monkeypatch.setattr(module, 'select', SimpleNamespace(
+        poll=Events, select=lambda *args: ([], [], []), POLLIN=1))
+    channel = SimpleNamespace(connection=SimpleNamespace(setblocking=lambda value: None),
+                              eof=False, send=messages.append)
+    terminal = tmp_path / 'terminal.json'
+    module._watch(SimpleNamespace(pid=99, returncode=7), channel, 1, [True, True], .1, [],
+                  terminal={'path': str(terminal), 'token': 'benign-owner'})
+    import json
+    receipt = json.loads(terminal.read_text())
+    assert receipt['returncode'] == 7 and receipt['survivors'] == []
+    assert messages == [{'pid': 99}, {'returncode': 7, 'survivors': []}]
+    assert signals == [(1100, signal.SIGKILL), (1101, signal.SIGKILL)]
+    assert closed == [1100, 1101]
+
+
 def test_guard_exit_even_zero_is_not_healthy(processes):
     factory, _ = processes
     with factory() as supervisor:

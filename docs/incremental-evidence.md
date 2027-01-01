@@ -52,10 +52,13 @@ child-kill deadline. A Python `WarmRunner` can additionally receive an absolute
 join cleanup inside the subject limit without changing case identity.
 `--seal` prints the resulting epoch ID.
 
-The representative is submitted and completed before ordinary cases. At most
-`--workers` executions are in flight. Inputs arriving while other workers run
-are admitted by the next poll. There is no normal-count, completed-collection or
-resident-ready barrier. A worker failure affects its case, not other cases.
+The representative is submitted and completed before ordinary cases. Explicit
+Python `priority_ids` counterexamples go next; remaining normal controls and
+targets alternate, starting with a normal when available. A target backlog cannot
+starve controls, including with one worker. At most `--workers` executions are in
+flight. Inputs arriving while other workers run are admitted by the next poll.
+There is no normal-count, completed-collection or resident-ready barrier. A worker
+failure affects its case, not other cases.
 Proven producer identity or committed-prefix drift invalidates dependent pool
 evaluation. A wrong source argument or transient I/O error instead stops the
 operation without poisoning the pool. Correct the path or storage problem and
@@ -104,6 +107,16 @@ capture requirements. Decision-only recordings cannot predict another predicate
 or supply full-vector reuse, and their outcome/report/unfinished-assessment cache
 identities cannot satisfy a full-capture request. This avoids unnecessary capture
 work, not provider queries needed to evaluate the guard or independent FINAL.
+
+A completed exact direct SYSTEM execution can retain its own independently
+witnessed branch vector and outcome when BRGC stops at its byte or 65,536-hit cap.
+The captured prefix must remain well formed and agree with that vector and actual
+descriptor; runtime or malformed-channel failures remain gaps and actual traps
+remain vetoes. This is exact-execution evidence only: a truncated scalar capture
+cannot predict another descriptor, supply full-vector reuse or become a reusable
+neutral observation. The case cache keeps the exact outcome and compact branch
+activity, without compressing or storing that unusable scalar BLOB. Neutral warming
+and FUNCTION replay retain their full-capture admission requirements.
 
 Native-origin generations without a QASAN request, and historical generations
 without a saved QASAN binding, retain the [native evaluator](gpe.md#native-case-evaluation).
@@ -209,6 +222,22 @@ covered the expanded population. Runtime provenance can differ in a cold run,
 so compare outcomes/rejections over identical ordered IDs, not execution counts
 or capture fingerprints.
 
+The Python `EpochEvaluator(..., workers=4, execution_deadline=...)` evaluates
+SYSTEM misses with bounded independent worker evaluators and scratch directories.
+Only the owner writes SQLite; report rows retain sealed membership order regardless
+of completion order. `execution_deadline` can be an absolute monotonic value or a
+callable returning the current operation deadline. Refresh it for every slice or
+reconciliation; native execution, cold evaluation and existing FUNCTION connections
+all resolve the callable rather than retaining an earlier deadline. Cancellation
+joins owned workers and native cleanup before returning.
+
+An authenticated complete-guard trap stops further execution for that descriptor.
+Python fixed trials additionally use `stop_on_fixed_rejection=True` to stop after
+an observed normal activation or a complete nonempty all-zero required target,
+even without its outcome. Already submitted work is joined. Every unexecuted case
+remains an explicit unavailable row; early stopping never shrinks the scope or
+turns missing evidence into success. The generation-wide trap veto remains durable.
+
 The command returns `report` and separate cache-work counters. Report schema 2
 keeps original labels, compact neutral summaries, case outcomes/reasons, exclusions,
 denominators and actual representative identities. Each row includes `case_id` and
@@ -241,8 +270,14 @@ epochs. `evaluation.sqlite3` in the candidate cache separates execution results,
 deduplicated actual recordings, trap witnesses and reports. Reused neutral
 recordings reference the pool instead of copying their payload per candidate.
 A bounded in-process cache shares authenticated neutral evidence across different
-descriptors. Cold comparisons, evictions and oversize records may need another
-read. Large compressible BRGC recordings use zlib in both databases; identities
+descriptors. When neutral comparison diverges, an indexed same-case lookup can
+also reuse a saved nonneutral recording, including after reopening the cache.
+It requires the same generation, case and oracle, authenticated full ordered
+vector equality and a complete outcome. Comparison stops at the first divergence;
+later recorded states cannot establish a trap or repair. Decision-only recordings
+are not reusable vectors. Cold comparisons bypass these actual-recording hits;
+evictions and oversize records may require another neutral read.
+Large compressible BRGC recordings use zlib in both databases; identities
 remain over the raw bytes. Existing raw recordings are still readable. Use
 matching readers for newly written databases.
 SQLite WAL with normal synchronization batches case and activity writes; there

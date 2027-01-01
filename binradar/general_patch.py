@@ -439,7 +439,7 @@ def compile_patch(source: str, plan: Plan) -> bytes:
     return _compile_patch(source, plan)
 
 
-@lru_cache(maxsize=256)
+@lru_cache(maxsize=8192)
 def _compile_patch(source: str, plan: Plan) -> bytes:
     tokens = _tokens(source)
     if tokens[:2] != ["if", "("] or tokens[-4:] != [")", "goto", "error_handling", ";"]:

@@ -151,6 +151,24 @@ def test_ready_status_reports_generation_stop_and_retention(tmp_path):
         server.close()
 
 
+def test_finish_zero_retained_publishes_ready_before_serve(tmp_path):
+    server = binradar_replay.ReplayServer(str(tmp_path), 'generic-erm', 0)
+    tracer = FakeTracer([])
+    tracer.finish_generation = lambda: {'mutation_ids': [], 'retained_mutations': 0,
+                                       'remaining_plans': 0}
+    server.attach_tracer(tracer)
+    server.update_generation(state='generating')
+    server.start()
+    try:
+        inventory = server.finish_generation(tracer)
+        assert inventory['mutation_ids'] == []
+        status = send(Path(server.path), {'op': 'status'})[0]
+        assert status['state'] == 'ready' and status['retained_mutations'] == 0
+        assert status['mutation_ids'] == [] and status['replay_available'] is False
+    finally:
+        server.close()
+
+
 def test_evaluate_streams_case_rows_and_a_terminal_coverage_row(tmp_path):
     server = binradar_replay.ReplayServer(str(tmp_path), "generic-erm", 0)
     tracer = FakeTracer([

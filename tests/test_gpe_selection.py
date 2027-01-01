@@ -46,7 +46,7 @@ def memory_generation(**changes):
             'memory_count': 2, 'memory_widths': [8, 4], 'memory_access': [1, 2],
             'callee': None, 'ranges': []}
     providers = {'allocator': 'main-libc-plt', 'lifetime': 'requested-bytes',
-                 'permissions': 'native-linux-proc-self-maps', 'quarantine_bytes': 4096}
+                 'permissions': 'guest-mapping-query-v1', 'quarantine_bytes': 4096}
     return generation(plan, site=site, providers={**providers, **changes})
 
 
@@ -73,6 +73,28 @@ def test_zero_divisor_uses_actual_operand_recipe_not_full_register():
     assert compile_patch(statement, plan).hex() == '475045012005000200'
     g.manifest['site']['mnemonic'] = 'mov'
     assert fixed_templates('CWE-369', g) == ()
+
+
+def test_memory_divisor_short_circuits_unavailable_scalar():
+    from binradar.gpe_capture import Frame, decode_program, evaluate_program
+    plan = Plan(memory_count=1, operands=(Operand('mem', 8),))
+    g = generation(plan, site={'mnemonic': 'idiv'})
+    statement, = fixed_templates('CWE-369', g)
+    assert statement == 'if (valid(op[0]) && op[0] == 0) goto error_handling;'
+    program = decode_program(compile_patch(statement, plan), plan)
+    assert evaluate_program(program, Frame(plan, operands=(0,), status=(2,))) == 0
+    assert evaluate_program(program, Frame(plan, operands=(0,), status=(0,))) == 1
+    assert evaluate_program(program, Frame(plan, operands=(7,), status=(0,))) == 0
+
+
+def test_wrapper_spatial_template_checks_both_requested_ranges():
+    g = generation(Plan(memory_count=2, heap_mask=3), site={
+        'mnemonic': 'call', 'callee': 'memcpy', 'memory_kind': 'wrapper',
+        'memory_count': 2, 'memory_widths': [0, 0], 'memory_access': [1, 2]},
+        providers={'allocator': 'trace-ring'})
+    assert fixed_templates('CWE-805', g) == (
+        'if (heap_oob(mem[0]) || heap_oob(mem[1])) goto error_handling;',)
+    assert fixed_templates('CWE-805', replace(g, plan=replace(g.plan, heap_mask=1))) == ()
 
 
 @pytest.mark.parametrize(('weakness', 'predicate'), [

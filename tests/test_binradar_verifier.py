@@ -202,7 +202,9 @@ def test_exact_concrete_normalization_roundtrip(tmp_path, raw, canonical, source
 
 
 @pytest.mark.parametrize('artifact', ['brpatched', 'brcached', 'brgpatched'])
-def test_rewritten_qasan_command_uses_authenticated_original_entrypoint(tmp_path, artifact):
+def test_rewritten_qasan_command_uses_authenticated_original_entrypoint(tmp_path, artifact, monkeypatch):
+    from binradar import qasan_compat
+    monkeypatch.setattr(qasan_compat, 'require_options', lambda *args: None)
     runner, binary, _, _ = _identity_runner(tmp_path, artifact=artifact)
     command = runner.get_qemu_stacktrace_command_for_binary(binary, 'input')
     assert command[command.index('--e9-original-entrypoint') + 1] == '0x1100'

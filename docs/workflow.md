@@ -26,6 +26,15 @@ with the caller's permissions; a separate working directory is not a sandbox.
 
 ## Prepare and select
 
+Use a matching concrete QEMU and `libqasan.so` throughout init, collection,
+selection, SYSTEM evaluation and FINAL. Set `BINRADAR_QASAN_QEMU` before launching
+BinRadar to select another engine; its runtime is resolved beside the real
+executable or under that prefix's `lib/afl/`. Rewritten E9 artifacts require
+`--e9-original-entrypoint` to preserve their authenticated original entrypoint.
+An older engine lacking that option fails explicitly, rather than dropping it
+or treating missing outcomes as normal. Changing engine/runtime bytes requires
+fresh init and producer evidence, not relabelled historical workdirs.
+
 From the repository root after init, set `SUBJECT` to the directory containing
 `config.env`, `INIT` to the init workdir and `RUN` to a **new, unused** output
 path. Keep the original, invocation and representative bytes fixed.
@@ -89,7 +98,9 @@ or deduplicate equivalent program states. Look for:
 The independent [observation planner](observations.md#plan-from-a-live-concrete-run)
 can consume committed prefixes with `--stream`. It does not read unpublished
 rows, partial lines or orphan files. A snapshot pins an exact boundary and case
-IDs; later inputs do not change the planning sample.
+IDs; later inputs do not change the planning sample. Diagnostic-only try/skip
+logging does not advance an active watermark. A later input commit authenticates
+all intervening prefix bytes; closure and identity invalidation publish immediately.
 
 A producer failure leaves the last committed prefix explicitly partial. Identity
 invalidation makes it unusable. A restarted consumer can restore its pinned
@@ -102,6 +113,9 @@ ignores metadata-only permission/link changes and rechecks content only when an
 input's recorded file version changed. Ordinary metadata checks are not a
 continuous audit of already consumed bytes. Missing or unusable representative
 inputs retain their specific diagnostic instead of a generic watermark mismatch.
+Read-only local stage evidence may use symlinks; the resolved file must still have
+valid content and matching artifact identity. Missing, malformed or changing
+evidence remains an operational failure.
 
 The selector and existing synthesis runner still require completed evidence.
 A watermark is not a completion marker, and interrupted historical runs without

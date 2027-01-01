@@ -60,12 +60,11 @@ def test_precedence_and_omitted_options_are_distinct(tmp_path):
 def test_direct_defaults_do_not_confuse_mutation_child_with_concrete_cap():
     policy = resolve_execution_policy(environ={"BINRADAR_FORKSERVER_CHILD_TIMEOUT": "11"},
                                       options={"child_timeout": 7})
-    assert policy["effective"] == {
-        "case_timeout": 60.0, "memory_mb": 6144, "concrete_child_timeout": 900,
-        "planner_timeout": 1800.0, "warm_timeout": 7200.0, "mount_namespace": False,
-        "capture_max_bytes": 8388608, "lifetime_source": "plt",
-    }
-    assert set(policy["origins"].values()) == {"default"}
+    assert policy['effective']['child_timeout'] == 7
+    assert policy['origins']['child_timeout'] == 'option'
+    assert policy['effective']['concrete_child_timeout'] == 900
+    assert policy['effective']['replay_child_timeout'] == 60
+    assert policy['origins']['replay_child_timeout'] == 'default'
     overridden = resolve_execution_policy(environ={"BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP": "999"})
     assert overridden["effective"]["concrete_child_timeout"] == 999
 
@@ -80,6 +79,11 @@ def test_direct_defaults_do_not_confuse_mutation_child_with_concrete_cap():
     ("concrete_child_timeout", "BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP", "-1"),
     ("concrete_child_timeout", "BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP", "1.5"),
     ("concrete_child_timeout", "BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP", str(1 << 31)),
+    ("child_timeout", "BINRADAR_FORKSERVER_CHILD_TIMEOUT", "0"),
+    ("replay_child_timeout", "BINRADAR_REPLAY_CHILD_TIMEOUT", "1.5"),
+    ("replay_no_observation_limit", "BINRADAR_REPLAY_NO_OBSERVATION_LIMIT", "-1"),
+    ("qemu_rand_seed", "QEMU_RAND_SEED", "invalid"),
+    ("e9patch", "E9PATCH", ""),
     ("planner_timeout", "TAOSC_LLM_OBSERVATION_TIMEOUT", "3600.1"),
     ("planner_timeout", "TAOSC_LLM_OBSERVATION_TIMEOUT", ""),
     ("warm_timeout", "TAOSC_LLM_WARM_TIMEOUT", "-1"),
@@ -203,3 +207,52 @@ def test_runtime_generation_identity_remains_supported():
     policy = resolve_execution_policy(options={'case_timeout': 180, 'mount_namespace': True}, environ={})
     loaded = runtime_policy({'execution_policy': execution_identity(policy)})
     assert execution_identity(loaded) == execution_identity(policy)
+
+
+def test_replay_controls_precedence_is_independent_of_concrete_and_case_caps(tmp_path):
+    source = subject(tmp_path, {
+        'BINRADAR_FORKSERVER_CHILD_TIMEOUT': '180',
+        'BINRADAR_REPLAY_CHILD_TIMEOUT': '210',
+        'BINRADAR_REPLAY_NO_OBSERVATION_LIMIT': '256',
+        'QEMU_RAND_SEED': '17', 'E9PATCH': '/subject/e9patch',
+    })
+    recipe = {'BINRADAR_FORKSERVER_CHILD_TIMEOUT': '190',
+        'BINRADAR_REPLAY_CHILD_TIMEOUT': '220',
+        'BINRADAR_REPLAY_NO_OBSERVATION_LIMIT': '512',
+        'QEMU_RAND_SEED': '23', 'E9PATCH': '/recipe/e9patch'}
+    policy = resolve_execution_policy(source, environ=recipe,
+        options={'child_timeout': 200, 'replay_child_timeout': None, 'qemu_rand_seed': '29'})
+    assert policy['effective']['child_timeout'] == 200
+    assert policy['effective']['replay_child_timeout'] == 220
+    assert policy['effective']['replay_no_observation_limit'] == 512
+    assert policy['effective']['qemu_rand_seed'] == '29'
+    assert policy['effective']['e9patch'] == '/recipe/e9patch'
+    assert policy['effective']['case_timeout'] == 60
+    assert policy['effective']['concrete_child_timeout'] == 900
+    assert policy['origins']['replay_child_timeout'] == 'environment'
+    assert resolve_execution_policy(source, environ={})['effective']['replay_child_timeout'] == 210
+
+
+def test_historical_policy_upgrade_uses_saved_defaults_not_current_environment(monkeypatch):
+    policy = resolve_execution_policy(environ={})
+    added = ('child_timeout', 'replay_child_timeout', 'replay_no_observation_limit',
+             'qemu_rand_seed', 'e9patch')
+    historical = {**policy, **{section: {key: value for key, value in policy[section].items()
+        if key not in added} for section in ('requested', 'effective', 'origins')}}
+    monkeypatch.setenv('BINRADAR_FORKSERVER_CHILD_TIMEOUT', '900')
+    monkeypatch.setenv('QEMU_RAND_SEED', '42')
+    upgraded = validate_execution_policy(historical)
+    assert upgraded == policy
+    assert execution_identity(upgraded) == execution_identity(historical)
+    changed = resolve_execution_policy(environ={}, options={'qemu_rand_seed': '42'})
+    assert execution_identity(changed) != execution_identity(policy)
+    assert 'qemu_rand_seed' not in execution_identity(policy)
+
+
+def test_selected_relative_e9patch_stays_frozen_across_worker_cwds(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    policy = resolve_execution_policy(environ={'E9PATCH': 'tools/e9patch'})
+    other = tmp_path / 'scratch'
+    other.mkdir()
+    monkeypatch.chdir(other)
+    assert validate_execution_policy(policy)['effective']['e9patch'] == str(tmp_path / 'tools/e9patch')

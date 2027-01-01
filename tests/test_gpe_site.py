@@ -1,6 +1,8 @@
 """Exercise original-image site capabilities on real AMD64 ELF instructions."""
 from dataclasses import FrozenInstanceError
 from pathlib import Path
+import os
+import shutil
 import subprocess
 
 from elftools.elf.elffile import ELFFile
@@ -70,6 +72,22 @@ site_vector_store: movq %xmm0,(%rdi)
 site_prefetch: prefetcht0 (%rax)
 site_unknown: vzeroupper
 site_nop: nopl (%rax)
+.globl site_avx_load, site_avx_store, site_sse_add, site_sse_compare, site_avx_compare
+site_avx_load: vmovups (%rdi),%ymm0
+site_avx_store: vmovdqu %ymm0,(%rdi)
+site_sse_add: addss (%rdi),%xmm0
+site_sse_compare: cmpps $0,(%rdi),%xmm0
+site_avx_compare: vcmpps $3,(%rdi),%ymm0,%ymm1
+.globl site_x87_load, site_x87_store, site_x87_add, site_x87_int
+site_x87_load: fldt (%rdi)
+site_x87_store: fstpl (%rdi)
+site_x87_add: fadds (%rdi)
+site_x87_int: fildl (%rdi)
+.globl site_repeat_wide, site_repeat_addr32, site_stos, site_string_once
+site_repeat_wide: rep movsq
+site_repeat_addr32: addr32 rep movsw
+site_stos: rep stosq
+site_string_once: movsb
 .globl site_jump, site_indirect, site_indirect_mem, site_tail, site_invalid
 site_jump: jmp main
 site_indirect: call *%rax
@@ -178,6 +196,15 @@ def test_e9_operand_order_width_and_slices(native_image, name, encoded, operands
     ("cmpxchg", 8, 3, (Operand("reg", 8, 2), Operand("mem", 8))),
     ("movss", 4, 1, (Operand("mem", 4),)),
     ("movsd", 8, 1, (Operand("mem", 8),)),
+    ("avx_load", 32, 1, ()),
+    ("avx_store", 32, 2, ()),
+    ("sse_add", 4, 1, (Operand("mem", 4),)),
+    ("sse_compare", 16, 1, ()),
+    ("avx_compare", 32, 1, ()),
+    ("x87_load", 10, 1, ()),
+    ("x87_store", 8, 2, ()),
+    ("x87_add", 4, 1, (Operand("mem", 4),)),
+    ("x87_int", 4, 1, (Operand("mem", 4),)),
 ])
 def test_real_accesses_have_separate_memory_ordinals(native_image, name, width, access, operands):
     site = _site(native_image, name)
@@ -196,7 +223,7 @@ def test_real_accesses_have_separate_memory_ordinals(native_image, name, width, 
             compile_patch("if (op[1] == 0) goto error_handling;", plan)
 
 
-@pytest.mark.parametrize("name", ["lea", "segment", "repeat", "prefetch", "unknown", "nop", "bit", "pop_rsp"])
+@pytest.mark.parametrize("name", ["lea", "segment", "prefetch", "unknown", "nop", "bit", "pop_rsp"])
 def test_unsupported_memory_leaves_scalar_guards_eligible(native_image, name):
     site = _site(native_image, name)
     assert site.gaps
@@ -224,7 +251,11 @@ def test_only_proven_libc_calls_authorize_ordered_ranges(native_image, name, ran
     site = _site(native_image, name)
     assert site.callee == name
     assert site.ranges == ranges
-    assert site.memory_count == 0
+    assert site.memory_kind == 'wrapper'
+    assert site.memory_count == len(ranges)
+    assert site.memory_widths == (0,) * len(ranges)
+    assert site.memory_access == ((1, 2) if name in ('memcpy', 'memmove') else
+                                  (1,) if name == 'write' else (2,))
     plan = Plan(ranges=site.ranges)
     for base, size in ranges:
         compile_patch(f"if (freed_range({base}, {size})) goto error_handling;", plan)
@@ -236,7 +267,7 @@ def test_near_call_prefixes_preserve_proven_wrapper_ranges(native_image):
     site = _site(native_image, "prefixed_copy")
     assert site.callee == "memcpy"
     assert site.ranges == (("rsi", "rdx"), ("rdi", "rdx"))
-    assert site.memory_count == 0
+    assert site.memory_count == 2 and site.memory_kind == 'wrapper'
 
 
 @pytest.mark.parametrize("name", ["jump", "tail", "indirect", "local", "malloc"])
@@ -247,6 +278,22 @@ def test_no_invented_callee_or_call_memory(native_image, name):
     assert site.memory_count == 0
 
 
+@pytest.mark.parametrize(('name', 'width', 'count', 'bits', 'repeated'), [
+    ('repeat', 1, 2, 64, True), ('repeat_wide', 8, 2, 64, True),
+    ('repeat_addr32', 2, 2, 32, True), ('stos', 8, 1, 64, True),
+    ('string_once', 1, 2, 64, False),
+])
+def test_string_accesses_have_runtime_range_recipes(native_image, name, width, count, bits, repeated):
+    site = _site(native_image, name)
+    assert site.memory_count == count
+    assert site.memory_widths == (width,) * count
+    assert site.memory_access == ((1, 2) if count == 2 else (2,))
+    assert site.memory_kind == ('movs' if count == 2 else 'stos')
+    assert site.string_width == width and site.address_bits == bits
+    assert site.repeated is repeated and site.operands == ()
+    assert not site.gaps
+
+
 def test_hidden_operands_do_not_shift_e9_ordinals(native_image):
     site = _site(native_image, "cqo")
     assert site.operands == ()
@@ -255,6 +302,13 @@ def test_hidden_operands_do_not_shift_e9_ordinals(native_image):
     compile_patch("if (rax == 0) goto error_handling;", plan)
     with pytest.raises(ValueError):
         compile_patch("if (op[0] == 0) goto error_handling;", plan)
+
+
+@pytest.mark.parametrize('name', ['malloc', 'calloc', 'realloc', 'free'])
+def test_allocator_call_abi_is_independent_from_wrapper_ranges(native_image, name):
+    site = _site(native_image, name)
+    assert site.allocator_callee == name
+    assert site.callee is None and site.ranges == ()
 
 
 def test_batched_plt_proof_includes_allocators_not_call_addresses(native_image):
@@ -297,6 +351,50 @@ def test_same_named_non_libc_function_is_not_a_wrapper(tmp_path, kind):
     assert libc_plt_symbols(image, {target}) == {}
 
 
+@pytest.mark.parametrize('kind', ['static', 'musl-style-unversioned', 'dso-glibc-label'])
+def test_unproved_allocator_bindings_remove_only_dependent_capabilities(tmp_path, kind):
+    from binradar import gpe_generation as generation
+    from binradar.gpe_selection import fixed_templates
+    image, source = tmp_path / 'original', tmp_path / 'main.S'
+    assembly = ('.text\n.globl main, site_memory, site_allocate, site_copy\n'
+                'main: xor %eax,%eax\nret\nsite_memory: mov (%rdi),%eax\nret\n'
+                'site_allocate: call malloc@PLT\nret\nsite_copy: call memcpy@PLT\nret\n')
+    options = ['-no-pie']
+    if kind == 'static':
+        assembly += ('.globl malloc, memcpy\n.type malloc,@function\nmalloc: ret\n'
+                     '.type memcpy,@function\nmemcpy: ret\n')
+        options += ['-nostdlib', '-static', '-Wl,-e,main']
+    else:
+        library_source, library = tmp_path / 'library.c', tmp_path / 'libother.so'
+        library_source.write_text('void *malloc(unsigned long n) { return (void *)0; }\n'
+                                  'void *memcpy(void *d,const void *s,unsigned long n) { return d; }\n')
+        soname = 'libc.musl-x86_64.so.1' if kind == 'musl-style-unversioned' else 'libother.so'
+        library_options = ['-shared', '-fPIC', '-nostdlib', '-Wl,-soname,' + soname]
+        if kind == 'dso-glibc-label':
+            versions = tmp_path / 'versions'
+            versions.write_text('GLIBC_2.2.5 { global: malloc; memcpy; };\n')
+            library_options.append('-Wl,--version-script=' + str(versions))
+        _build(library_source, library, *library_options)
+        options += ['-L' + str(tmp_path), '-Wl,--no-as-needed', '-lother']
+    source.write_text(assembly + '.section .note.GNU-stack,"",@progbits\n')
+    _build(source, image, *options)
+    symbols = _symbols(image)
+    assert decode_site(image, symbols['site_allocate']).allocator_callee is None
+    assert decode_site(image, symbols['site_copy']).callee is None
+    site = decode_site(image, symbols['site_memory'])
+    inputs = generation.Inputs(heap='plt', projection=True, lifetime=True)
+    plan, _, _, providers = generation._instrument(tmp_path, image, symbols['site_memory'],
+        inputs.resolve(site, []), inputs, generation.observations.ObservationLayout())
+    assert plan.memory_count == 1 and not (plan.heap_mask or plan.freed_mask or plan.projection)
+    assert providers['allocator'] is None
+    assert providers['allocator_availability']['status'] == 'unavailable'
+    assert providers['unavailable_coverage']
+    frozen = generation.Generation('unproved-binding', image, plan, 0,
+        manifest={'providers': providers, 'site': {'memory_count': 1}})
+    assert not fixed_templates('CWE-805', frozen) and not fixed_templates('CWE-416', frozen)
+    compile_patch('if (rax == 0) goto error_handling;', plan)
+
+
 @pytest.mark.parametrize("address", [-1, 1 << 64, True, "0x10"])
 def test_rejects_invalid_address(native_image, address):
     with pytest.raises(ValueError, match="address"):
@@ -309,6 +407,24 @@ def test_rejects_non_executable_and_invalid_instruction(native_image):
         decode_site(image, symbols["data"])
     with pytest.raises(ValueError, match="invalid|decode"):
         decode_site(image, symbols["site_invalid"])
+
+
+def test_site_cache_redecodes_changed_native_instruction(native_image, tmp_path):
+    original, symbols = native_image
+    image = tmp_path / 'changed-original'
+    shutil.copyfile(original, image)
+    address = symbols['site_div']
+    assert decode_site(image, address).operands == (Operand('reg', 1, 2),)
+    state = image.stat()
+    with image.open('r+b') as stream:
+        elf = ELFFile(stream)
+        segment = next(segment for segment in elf.iter_segments()
+                       if segment['p_type'] == 'PT_LOAD'
+                       and segment['p_vaddr'] <= address < segment['p_vaddr'] + segment['p_filesz'])
+        stream.seek(segment['p_offset'] + address - segment['p_vaddr'])
+        stream.write(bytes.fromhex('f6f2'))  # div dl, not the original div cl.
+    os.utime(image, ns=(state.st_atime_ns, state.st_mtime_ns + 1))
+    assert decode_site(image, address).operands == (Operand('reg', 1, 3),)
 
 
 def test_rejects_non_amd64_image(native_image, tmp_path):

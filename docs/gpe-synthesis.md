@@ -114,36 +114,46 @@ trials as executions or absent evidence as repair.
 ## Search, epochs and ranking
 
 No-LLM search constructs typed atoms from declared operands, observations,
-registers and provider facts. In coordinator-built generations, stack fields are
-[ordinary observation slots](observations.md#stack-values-in-gpe). A narrow
-unsigned slot can be sign-extended at its recorded width, for example
-`sext(obs[0], 16)` for two bytes. Only an explicitly built raw window enables
-additional `stack()` sources. Admitted unsigned scalar recipes also supply
-status-guarded count-versus-capacity hypotheses at scales 1, 2, 4 and 8. Direct
-RSP scalars precede other scalar observations; remaining-byte bounds precede
-weaker total-object-size tests, and short register paths precede deeper bounds.
-Within each priority tier, diagonal traversal gives early distinct counts and
-bounds turns before aliases, completing all four scales for each pair. Total
-size is not remaining capacity at an interior pointer. Division avoids
-multiplication overflow. Projection alternatives require the bound's actual
-zero-hop register pointer, reject nonempty overflow first, and remain limited
-to the ordered projection rather than the full live table. At most 32 distinct
-scaled atoms share the existing atom budget. Four ordinary provider/scalar/relation
-atoms precede each four-atom scaled group, preserving the ordinary first seed
-when slow sampling consumes the preparation window. No trace or fault-width
-input is available to synthesis. A recovered count is not separation: a normal
-with the same inputs activates the same guard. Ordered Boolean composition
-uses truth/trap masks, not eager Boolean algebra. Quantifiers evaluate the whole
-body on one projected slot, in native order including empty slots. Trap-prone
-parts can form a safe guarded expression; a witnessed trap in the complete
-candidate remains a veto. Predictions order work, never supply executed outcomes.
-The bounded sample interleaves targets and controls, prioritizing the representative
-and counterexamples within each label. Projection tests include the actual memory
-access width, not just one byte or a register length. Observed address-like
-values and thresholds derived from them are excluded from no-LLM constants;
-state relations, NULL and ordinary scalar boundaries remain available. Slow sample retrieval can
-leave a first proposal ready before the execution deadline. New epochs rebuild
-predictions so old aliases can be distinguished.
+registers and provider facts. Equality, observed inequalities, scalar relations,
+projection, guarded nullable observations, sign tests and arithmetic receive
+interleaved budget turns; a large raw stack cannot exhaust the budget with one
+family. Arithmetic includes `+`, `-`, `%`, supported overflow predicates and
+`&`, `|`, `^`, `<<`, `>>`. Nullable arithmetic reads follow validity guards;
+variable remainder excludes trapping divisors. No proposal introduces a new
+memory read. In coordinator-built generations, stack fields are
+[ordinary observation slots](observations.md#stack-values-in-gpe). Narrow unsigned
+slots use their recorded sign-extension width, for example `sext(obs[0], 16)`.
+Only an explicitly built raw window enables additional `stack()` sources.
+
+Admitted scalar recipes supply status-guarded count-versus-capacity hypotheses
+at scales 1, 2, 4 and 8. Signed counts must be nonnegative before conversion to
+unsigned sizes. Direct RSP scalars and remaining-byte bounds have priority;
+diagonal traversal gives distinct counts and bounds turns before aliases.
+Division avoids multiplication overflow. Total object size remains weaker than
+remaining capacity at an interior pointer. Projection alternatives use the
+bound's actual zero-hop register pointer and test nonempty overflow first;
+they describe the ordered projection, not the full live table. Four ordinary
+atoms alternate with four scaled atoms under the shared atom cap. There is no
+separate four-pair/32-scaled-atom cutoff. No trace or fault-width input is supplied
+to synthesis. Identical available inputs cannot separate a normal from a target.
+
+At most 64 sampled hits interleave labels and cases, prioritizing the
+representative and counterexamples, with up to 32 active case streams per label.
+Exhausted batches refill; distinct-state primary hits vary deterministically by
+case, and priority cases receive two early state opportunities. Distinct-state
+discovery scans repeated hit prefixes, retaining late changes as well as bounded
+stratified fallback positions; it does not stop at a case's first two hits.
+Cutpoints consider all retained hits, not just the first eight. Discovery positions
+are reused within the frozen epoch. Address-like constants and derived thresholds
+are excluded, while state relations, NULL and ordinary scalar boundaries remain.
+Projection tests include the actual memory access width. Predictions prioritize
+target activation opportunities before normal branch regressions, subject to trap
+admission; they never claim an executed recovery outcome. Every atom remains a
+composition component, including nonvacuous and trap-prone alternatives. Ordered
+Boolean composition preserves short-circuit truth/trap semantics, and quantifiers
+evaluate the whole body on one slot in native order, including empty slots.
+New epochs and newly retained same-epoch counterexamples refresh the prediction
+frontier without forgetting settled admissions.
 
 `archive.sqlite3` retains host-approved origins, compressed host assessments,
 the incumbent, bounded diverse shortlist, host counterexamples, pending work and
@@ -156,14 +166,15 @@ Late warm completion cannot enter a running comparison. No candidate-specific
 failure removes an obligation.
 
 Fixed and no-LLM traversal retain their live iterator/frontier across host slices
-and remember settled proposals by epoch and search settings. A completed partial
-assessment is settled work in that sweep, not a reason to retry the same timeout
-on every slice. Process resume rebuilds traversal once and skips settled IDs
-without restoring their reports or spending fresh admissions. The
-`gpe-beam-atoms-v3` scheduling identity reopens a frontier exhausted under v2;
-recorded evaluation and elapsed-time spending is retained, not reset. A changed
-epoch or explicit independent recheck can retry transient gaps. Only admitted evaluations
-are pending work; a denied draft cannot consume the final shortlist allowance.
+and remember settled proposals by epoch and search settings. Preparation pauses
+preserve fetched samples, partial atom masks and composition progress; the next
+slice resumes instead of restarting the same expensive prefix. A completed partial
+assessment is settled work, not a reason to retry its timeout on every slice.
+Process resume rebuilds traversal once and skips settled IDs without fresh
+admissions. The `gpe-beam-atoms-v4` scheduling identity reopens older exhausted
+frontiers while retaining evaluation and elapsed-time spending. New epochs or an
+explicit independent recheck can retry transient gaps. Only admitted evaluations
+are pending work; completed rechecks remove exactly their matching pending entry.
 Closing reconciliation can reuse a completed same-scope partial host assessment
 without another admission, including at a budget cap. It cannot discard a newer
 admitted recheck, and all trap/fixed vetoes still apply; gaps remain partial coverage.
@@ -229,11 +240,35 @@ Only these GPE tools are exposed:
 | `evaluate_gpe` | Offline canonical evaluation; no target execution or resident access |
 | `get_gpe_result` | Issued result feedback, without rerunning evaluation |
 
+`get_gpe_analysis` supports `function`, `instructions`, `references` and
+`decompilation` views. Function view defaults to a facet inventory; facets include
+`cfg`, `callers`, `callees`, `strings`, `references`, `native_api` and `value_flow`.
+Only function view accepts a facet or top-level address; an address requires a
+facet other than `native_api`. Instruction windows use an exact frozen instruction
+address and `before`/`after` decoded-instruction counts (default 20, range 0–100),
+confined to one saved body range. References require `site=patch|destination`
+belonging to the procedure. Pages retain the 120-record/8,192-byte limits and a
+32,768-byte final envelope ceiling. Query-bound cursors expire with the context.
+
+`get_gpe_case` accepts an existing captured `hit_index` (integer 0–2,147,483,647)
+or `tail=true` for the final at-most-three neutral hits. Tail excludes
+`hit_index` and `state_id`; `tail=false` may accompany either. Case cursors bind
+these selectors. Detail pages expose at most 256 raw stack bytes or 16 exact
+projection pairs, never both. Stack offsets range from 0–1,048,575 and projection
+indices from 0–255; stack detail requires a nonempty declared raw window.
+
+Offline result rows and summaries separate actual known/unknown activity and
+comparable regression denominators from predicted target/normal firing, predicted
+traps and the first divergence index. Unknown actual activity is not a
+nonregression claim. Predicted post-divergence behavior never becomes a witnessed
+outcome or trap.
+
 Static views are published only after the complete frozen context is ready.
-Cancelling preparation discards its temporary output; a later operation can retry,
-including recovery of incomplete output from an older interrupted preparation.
-Completed contexts are reused only for their bound original, site and action;
-changed frozen files remain unavailable rather than being silently regenerated.
+Cancelling preparation discards temporary output; a later operation can retry.
+A host-selected shared cache reuses authenticated original-binary/site/schema
+facts across destination operations. Each action retains its own bound context;
+new destinations require their own uncached views. Changed or corrupt frozen
+evidence remains unavailable rather than being silently regenerated.
 
 There is no shell, arbitrary path, analysis launcher, provider/plan/action change
 or model-owned execution switch. Readouts are data, not instructions. Context,
@@ -262,11 +297,20 @@ A completed `normal_target_fault` exclusion can coexist with an otherwise eligib
 zero-slot diagnostic, but does not waive the required original target or permit
 failed or unfinished planner attempts.
 
-Reaching the host deadline stops new work without discarding an eligible incumbent;
-unrelated provider or adapter failures still surface as errors. Malformed final
-JSON or unissued citations consume a round (`invalid_proposal_rounds`) but do not
-replace the incumbent or prevent publication. An invalid statement is distinct
-from a stale context or unavailable evidence.
+Reaching the host deadline stops new work without discarding an eligible incumbent.
+HTTP 429 permits at most two same-provider retries within the existing provider
+and operation deadlines. `Retry-After` is used only when its delay is at most
+30 seconds and fits the remaining window; without that header the delays are
+0.25 and 0.5 seconds. Optional review does not retry, and authentication or other
+terminal errors never retry. Settled expected provider/transport failures return
+`model-operation-error` with an explicit error code and retry policy, retaining
+any incumbent; protocol or integrity failures still surface as errors.
+Malformed final JSON or unissued citations consume a round
+(`invalid_proposal_rounds`) but cannot replace the incumbent. Invalid, repeated,
+guard-independently rejected and abstaining operations report settled status so
+the coordinator can yield to evidence collection or another action rather than
+restart them indefinitely. Preparation pauses remain resumable. Invalid syntax
+is distinct from stale context or unavailable evidence.
 
 `--session-feedback` explicitly requests one bounded, tool-free review after the
 host has frozen its decision, for LLM mode or the paired LLM arm only. It is off

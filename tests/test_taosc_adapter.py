@@ -447,20 +447,30 @@ def test_indirect805_rejects_inconsistent_init_evidence(indirect, name, value, m
 
 
 @pytest.mark.parametrize('name', ['trace/crash.address', 'trace/crash.log', 'trace/crash.calls'])
-@pytest.mark.parametrize('kind', ['missing', 'symlink', 'directory'])
+@pytest.mark.parametrize('kind', ['missing', 'directory'])
 def test_indirect805_requires_regular_evidence_even_for_empty_fault(indirect, name, kind):
     work, _, _ = indirect
     path = work / name
     path.unlink()
-    if kind == 'symlink':
-        target = work / 'empty'
-        target.touch()
-        path.symlink_to(target)
-    elif kind == 'directory':
+    if kind == 'directory':
         path.mkdir()
-    with pytest.raises(TaoscError, match='regular.*file'):
+    with pytest.raises(TaoscError, match=path.name):
         invoke(indirect, 'ERM CWE-805')
     assert not (work / 'events').exists()
+
+
+@pytest.mark.parametrize('name', ['trace/crash.address', 'trace/crash.log', 'trace/crash.calls'])
+def test_indirect805_accepts_unchanged_local_evidence_aliases(indirect, name):
+    work, _, _ = indirect
+    path = work / name
+    content = path.read_bytes()
+    target = path.with_name(path.name + '.saved')
+    path.rename(target)
+    path.symlink_to(target.name)
+    result = invoke(indirect, 'ERM CWE-805')
+    assert result['status'] == 'prepared' and result['verified'] is False
+    assert (work / 'trace/malloc.calls').read_text() == '0 20\n1 25\n'
+    assert target.read_bytes() == content
 
 
 def test_single805_does_not_accept_indirect_empty_fault(indirect):
@@ -503,7 +513,7 @@ def test_verbose_guard_failure_retains_bounded_tail(installed):
 @pytest.mark.parametrize(('mode', 'message'), [
     ('missing', 'fixture.patched'), ('partial', 'fixture.brpatched'),
     ('error', r'failed \(7\): upstream failure'), ('json', 'invalid E9 JSON'),
-    ('symlink', 'regular stage file'),
+    ('symlink', 'invalid E9 JSON'),
     ('mutate-original', 'changed the frozen original'), ('wrong-selection', 'changed selected'),
 ])
 def test_single_operational_failures_are_not_rejections(installed, mode, message):
@@ -513,7 +523,7 @@ def test_single_operational_failures_are_not_rejections(installed, mode, message
 
 @pytest.mark.parametrize(('mode', 'message'), [
     ('stack-error', r'failed \(9\)'), ('stack-missing', 'stack-size'),
-    ('stack-symlink', 'regular stage file'), ('allocator-error', r'failed \(8\)'),
+    ('stack-symlink', 'stack-size must be decimal'), ('allocator-error', r'failed \(8\)'),
     ('allocator-missing', 'complete allocator trace'),
     ('allocator-partial', 'incomplete allocator trace'),
     ('allocator-malformed', '64-bit trace mask'), ('refresh-error', r'failed \(7\)'),

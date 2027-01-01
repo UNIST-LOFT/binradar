@@ -124,12 +124,9 @@ def _sha256(path: Path) -> str:
 def _copy_frozen(source: Path, destination: Path) -> str:
     if source.is_symlink() or not source.is_file():
         raise AnalysisError(f"not a regular immutable input: {source}")
-    before = source.stat()
     shutil.copyfile(source, destination)
-    after = source.stat()
-    identity = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
     digest = _sha256(destination)
-    if identity(before) != identity(after) or digest != _sha256(source):
+    if digest != _sha256(source):
         raise AnalysisError(f"input changed during capture: {source}")
     return digest
 
@@ -242,9 +239,14 @@ def _wait_for_snapshot(args, plan: dict, started: float) -> tuple[ConcreteReader
     """Pin exactly one committed prefix; waiting does not spend analyzer time."""
     reader = ConcreteReader(args.concrete_run.absolute())
     digest = _sha256(args.binary)
+    # A short collection window must leave useful time for native collection
+    # and analysis. The timer only relaxes counts, never the authenticated
+    # representative prerequisite; a target arriving after it can still start.
+    trigger_seconds = (min(300.0, .75 * min(args.wait_timeout, args.subject_timeout))
+                       if args.subject_timeout is not None else 300.0)
     waiting = plan["planning_wait"] = {
         "status": "waiting", "timeout_seconds": args.wait_timeout,
-        "target_threshold": 8, "normal_threshold": 8, "trigger_seconds": 300,
+        "target_threshold": 8, "normal_threshold": 8, "trigger_seconds": trigger_seconds,
         "subject_timeout_seconds": args.subject_timeout}
     deadline = started + args.wait_timeout
     if args.subject_timeout is not None:
@@ -280,7 +282,7 @@ def _wait_for_snapshot(args, plan: dict, started: float) -> tuple[ConcreteReader
         waiting.update(elapsed_seconds=now - started, concrete_elapsed_seconds=elapsed,
                        targets=targets, normals=normals)
         expired = now >= deadline
-        due = targets >= 8 and normals >= 8 or elapsed >= 300 or reader.closed
+        due = targets >= 8 and normals >= 8 or elapsed >= trigger_seconds or reader.closed
         if not expired and corpus is not None and corpus.target is not None and due:
             waiting.update(status="ready", trigger="counts" if targets >= 8 and normals >= 8
                            else "closed" if reader.closed else "timer")
@@ -308,8 +310,8 @@ def _wait_for_snapshot(args, plan: dict, started: float) -> tuple[ConcreteReader
             return None
         # Poll both commits and time: a quiet producer must still hit the timer.
         delay = min(1.0, deadline - time.monotonic())
-        if elapsed < 300:
-            delay = min(delay, 300 - elapsed)
+        if elapsed < trigger_seconds:
+            delay = min(delay, trigger_seconds - elapsed)
         if delay > 0:
             time.sleep(delay)
 
@@ -431,10 +433,10 @@ class _TraceBudget:
         self.exhausted = False
         self.lock = threading.Lock()
 
-    def acquire(self, paired=True, seed=None):
+    def acquire(self, paired=True, seed=None, *, solo=False):
         with self.lock:
             available = self.limit - self.retained - self.reserved
-            amount = min(self.worker_limit, available)
+            amount = min(_MAX_NATIVE_TRACE_BYTES if solo else self.worker_limit, available)
             if seed in (51, 170):
                 amount = min(amount, _MAX_PARTNER_TRACE_BYTES)
             paired = paired and seed is None
@@ -858,22 +860,29 @@ def _records_loader(path: Path, allowance: int, *, result: int | None, patch_loc
         if path.is_symlink() or not path.is_file():
             raise _SharedFailure("retained analysis trace changed after admission")
         state = path.stat()
-        return state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns
+        return state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns
 
     admitted = identity()
+    admitted_digest = _sha256(path)
 
     def verify():
-        if identity() != admitted:
-            raise _SharedFailure("retained analysis trace changed after admission")
+        nonlocal admitted
+        current = identity()
+        if current != admitted:
+            if _sha256(path) != admitted_digest:
+                raise _SharedFailure("retained analysis trace changed after admission")
+            admitted = current
 
     def load():
         verify()
         records, _ = _read_trace_configured(
             path, allowance, max_decompressed_bytes=max_decompressed_bytes,
             max_events=max_events, max_objects=max_objects)
-        if identity() != admitted:
+        try:
+            verify()
+        except _SharedFailure:
             records.clear()
-            raise _SharedFailure("retained analysis trace changed during loading")
+            raise
         if records[-1].get("status") != "ok":
             raise _SharedFailure("retained analysis trace lost complete capture")
         fault = _replay_fault(records, result, patch_location, target_pc)
@@ -982,11 +991,18 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
         workers = min(args.workers, len(seeds) * len(selected))
         width = max(2, len(str(workers - 1)))
         scratches = [root / f"run-{index:0{width}d}" for index in range(workers)]
+        executable_versions = {}
+
+        def executable_version(scratch):
+            state = (scratch / "subject.orig").stat()
+            return state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns
+
         for scratch in scratches:
             scratch.mkdir(mode=0o700)
+            shutil.copyfile(frozen, scratch / "subject.orig")
+            os.chmod(scratch / "subject.orig", 0o500)
+            executable_versions[scratch] = executable_version(scratch)
         scratch = scratches[0]
-        shutil.copyfile(frozen, scratch / "subject.orig")
-        os.chmod(scratch / "subject.orig", 0o700)
         plt = scratch / "plt_info.txt"
         if dynamic:
             budget.phase = "models"
@@ -1008,10 +1024,15 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
 
         def replay(scratch, case, perturb, prefix, attempt, allowance, reference, lease, oracle=False,
                    deadline=None, stop_at_finding=True, required_hit=_NO_REQUIRED_HIT):
-            shutil.rmtree(scratch)
-            scratch.mkdir(mode=0o700)
-            shutil.copyfile(frozen, scratch / "subject.orig")
-            os.chmod(scratch / "subject.orig", 0o500)
+            # The owned worker retains its immutable executable. All mutable
+            # replay inputs, outputs and guest-created files remain isolated.
+            for child in scratch.iterdir():
+                if child.name == "subject.orig":
+                    continue
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
             staged_input = scratch / input_name
             shutil.copyfile(case["path"], staged_input)
             plt = scratch / "plt_info.txt"
@@ -1063,8 +1084,12 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
                 finally:
                     attempt["elapsed_seconds"] = time.monotonic() - started
                     attempt["telemetry"] = _read_telemetry(scratch / "diagnostics.jsonl")
-                    if (_sha256(scratch / "subject.orig") != digest
-                            or _sha256(staged_input) != case["sha256"]):
+                    version = executable_version(scratch)
+                    if version != executable_versions[scratch]:
+                        if _sha256(scratch / "subject.orig") != digest:
+                            raise _SharedFailure("guest modified original/input during analysis")
+                        executable_versions[scratch] = version
+                    if _sha256(staged_input) != case["sha256"]:
                         raise _SharedFailure("guest modified original/input during analysis")
                 try:
                     records, _ = _read_trace_configured(
@@ -1207,7 +1232,7 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
             "case_id": representative["case_id"], "perturb": 85, "status": "running"}
 
         def probe_worker(scratch):
-            lease = trace_budget.acquire(paired=False)
+            lease = trace_budget.acquire(paired=False, solo=True)
             complete = False
             try:
                 if lease is None:
@@ -1701,12 +1726,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--wait-timeout", type=float,
                         help="stream wait ceiling in seconds, separate from --timeout (default: 7200)")
     parser.add_argument("--subject-timeout", type=float,
-                        help="remaining subject seconds at entry; stream analysis gets at most 25%% of what remains")
+                        help="remaining subject seconds at entry; bounds explicit --timeout; "
+                             "default analysis gets at most 25%% of what remains")
     parser.add_argument("--crash-input", type=Path, action="append", default=[])
     parser.add_argument("--normal-input", type=Path, action="append", default=[])
     parser.add_argument("--test-cmd", help="shell-quoted argv, not a shell command; @@ substitutes the input")
     parser.add_argument("--output-dir", type=Path, default=Path("observation-analysis"), help="new private output directory")
-    parser.add_argument("--timeout", type=float, default=1800,
+    parser.add_argument("--timeout", type=float,
                         help="planning wall-time budget in seconds (default: 1800; maximum: 3600); "
                              "collection reserves "
                              "min(60, timeout/4) seconds for analysis")
@@ -1728,6 +1754,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-decompressed-trace-bytes", type=int)
     parser.add_argument("--max-slots", type=int, default=64)
     args = parser.parse_args(argv)
+    explicit_timeout = args.timeout is not None
+    if args.timeout is None:
+        args.timeout = 1800
     started = time.monotonic()
     if not args.stream and args.fault_reference is None:
         parser.error("--fault-reference is required without --stream")
@@ -1829,7 +1858,7 @@ def main(argv: list[str] | None = None) -> int:
                     remaining = args.subject_timeout - (time.monotonic() - started)
                     if remaining <= 0:
                         raise PlanningTimeout("subject budget exhausted while waiting for planning snapshot")
-                    seconds = min(seconds, remaining / 4)
+                    seconds = min(seconds, remaining if explicit_timeout else remaining / 4)
                 budget = _Budget(seconds)
                 plan["collection"].update(timeout_seconds=seconds,
                                           analysis_reserve_seconds=budget.analysis_reserve,

@@ -69,7 +69,8 @@ class SubjectClock:
     """One charged clock, including downtime, queueing, FINAL and cleanup."""
 
     def __init__(self, requested: float, *, verify: bool = True, final_cap: float = 1800,
-                 saved: dict | None = None, clock=time.monotonic, wall_clock=time.time,
+                 saved: dict | None = None, extend_budget: bool = False,
+                 clock=time.monotonic, wall_clock=time.time,
                  host: dict | None = None):
         if not math.isfinite(requested) or requested <= 0 or not math.isfinite(final_cap) or final_cap <= 0:
             raise ValueError("subject timeout and FINAL cap must be positive finite seconds")
@@ -84,16 +85,28 @@ class SubjectClock:
                        "final_reserve": reserve, "cleanup_reserve": cleanup}
         now, wall = self._now()
         self.anchor = {"host": self.host, "monotonic": now, "wall": wall, "elapsed": 0.0}
+        self.amendments = copy.deepcopy(saved.get('amendments', [])) if saved is not None else []
         if saved is not None:
-            if saved.get("requested") != self.requested:
-                raise ValueError("named resume cannot change the requested subject schedule")
+            previous = saved.get('requested')
+            extended = previous != self.requested
+            if extended and not (extend_budget and isinstance(previous, dict)
+                    and requested > previous['subject_timeout']
+                    and all(previous.get(key) == value for key, value in self.requested.items()
+                            if key != 'subject_timeout')):
+                raise ValueError("named resume cannot change the requested subject schedule without an explicit budget extension")
             old = saved["clock"]
             same_boot = self.host.get("boot") is not None and self.host == old["host"]
             delta = now - old["monotonic"] if same_boot else wall - old["wall"]
             if delta < 0:
                 raise ValueError("clock regression prevents safe subject resume")
             self.anchor["elapsed"] = old["elapsed"] + delta
-            self.bounds = {key: min(value, saved["bounds"][key]) for key, value in self.bounds.items()}
+            if extended:
+                self.amendments.append({'previous_requested': copy.deepcopy(previous),
+                    'requested': dict(self.requested), 'previous_bounds': copy.deepcopy(saved['bounds']),
+                    'bounds': dict(self.bounds), 'elapsed_seconds': self.anchor['elapsed'],
+                    'wall': wall, 'reason': 'explicit named-resume subject budget extension'})
+            else:
+                self.bounds = {key: min(value, saved["bounds"][key]) for key, value in self.bounds.items()}
         self._last = now
 
     def _now(self):
@@ -108,7 +121,7 @@ class SubjectClock:
             raise ValueError("monotonic clock regression prevents safe subject accounting")
         self._last = now
         elapsed = self.anchor["elapsed"] + now - self.anchor["monotonic"]
-        return {"requested": self.requested, "bounds": self.bounds,
+        return {"requested": self.requested, "bounds": self.bounds, "amendments": self.amendments,
                 "elapsed_charges": {"subject_seconds": elapsed, "includes_downtime_and_admitted_queue": True},
                 "clock": {"host": self.host, "monotonic": now, "wall": wall, "elapsed": elapsed},
                 "effective_deadlines": {key: self.anchor["monotonic"] + self.bounds[key] - self.anchor["elapsed"]
@@ -145,11 +158,14 @@ def _new_attempt(path: Path, *, attempt_id: str, mode: str, requested_arms: tupl
         previous = _load_attempt(source)
         data["source"] = _reference(source, path.parent)
         data["source_attempt_id"] = previous["attempt_id"]
+        data['source_status'] = previous.get('status')
         if policy != previous["execution_policy"]:
             data["source_execution_policy"] = previous["execution_policy"]
         if reuse_publications:
             if previous["mode"] != mode:
                 raise ValueError("source attempt mode does not match requested mode")
+            if previous.get('preparation_cleanup'):
+                data['preparation_cleanup'] = copy.deepcopy(previous['preparation_cleanup'])
             if previous.get("preparation"):
                 ref = previous["preparation"]
                 data["preparation"] = {**ref, "path": os.path.relpath(source.parent / ref["path"], path.parent)}
@@ -260,7 +276,8 @@ def _setup(work: Path, policy_path: Path | None = None) -> None:
             else:
                 _atomic(policy_path, policy)
         if not (work / "generate-concrete.env").is_file():
-            subprocess.run(["binradar-setup", "-w", str(work), "--generate-concrete"],
+            subprocess.run(["binradar-setup", "-c", str(_policy_source(work)),
+                            "-w", str(work), "--generate-concrete"],
                            stdout=sys.stderr, check=True)
 
 
@@ -314,6 +331,10 @@ def _verify(work: Path, receipt_path: Path, out: Path, *, mode: str | None = Non
                "attempt_id": receipt["attempt_id"], "source_attempt_id": receipt.get("source_attempt_id", receipt["attempt_id"]),
                "verification_attempt_id": verification_id, "source": _reference(out / "source-attempt.json", out),
                "execution_policy": receipt["execution_policy"], "arms": arms}
+    if receipt.get('preparation_cleanup') or 'source_status' in receipt:
+        summary['upstream_source'] = copy.deepcopy(receipt.get('preparation_cleanup', {}))
+        if 'source_status' in receipt:
+            summary['upstream_source']['attempt_status'] = receipt['source_status']
 
     def save():
         verdicts = [arm["verdict"] for arm in arms.values()]
@@ -370,10 +391,14 @@ def _verify(work: Path, receipt_path: Path, out: Path, *, mode: str | None = Non
                 if verify_published is None:
                     from binradar.gpe_verification import verify_published
                 fallback = source_arm.get('plan_admission', {}).get('k0_fallback') is True
+                arm_timeout = arm_deadline - time.monotonic()
+                if arm_timeout <= 0:
+                    raise TimeoutError('arm verification deadline exhausted before verifier launch')
                 rec = verify_published(path, out / name, source=work,
                     concrete_engine="native" if native else "qasan", disable_binradar=disable_binradar or fallback,
                     overwrite=False, execution_policy=receipt["execution_policy"],
                     expected_publication_sha256=publication["sha256"],
+                    timeout=arm_timeout, mutation_timeout=arm_timeout,
                     deadline_monotonic=arm_deadline, held_out_inputs=controls)
                 final = out / name / "gpe-final.json"
                 if final.is_file():
@@ -384,6 +409,10 @@ def _verify(work: Path, receipt_path: Path, out: Path, *, mode: str | None = Non
                     arm.update(status='completed', verdict=committed['verdict'],
                                verified=committed['verified'], coverage=committed['coverage'])
                     arm["verification"] = {**_reference(final, out), "attempt_id": verification_id}
+                    _atomic(final.parent / '.gpe-final.pinned', {
+                        'receipt': os.path.relpath(receipt_path, final.parent),
+                        'verification_attempt_id': verification_id,
+                        'final_sha256': arm['verification']['sha256']})
                     arm['budget']['return_overrun_seconds'] = max(0.0, time.monotonic() - allocation_end)
                 else:
                     arm.update(status="unavailable", verdict="unavailable", verified=False,
@@ -409,7 +438,9 @@ def _launch(work: Path, out: Path, project: Path, subcommand: str, arguments: li
     policy_parser.add_argument("--preparation", type=Path)
     policy_parser.add_argument('--overwrite', action='store_true')
     for name, kind in (("case-timeout", float), ("memory-mb", int), ("concrete-child-timeout", int),
-                       ("planner-timeout", float), ("warm-timeout", float), ("capture-max-bytes", int)):
+                       ("planner-timeout", float), ("warm-timeout", float), ("capture-max-bytes", int),
+                       ('child-timeout', int), ('replay-child-timeout', int),
+                       ('replay-no-observation-limit', int), ('qemu-rand-seed', str), ('e9patch', str)):
         policy_parser.add_argument("--" + name, type=kind)
     policy_parser.add_argument("--mount-namespace", action=argparse.BooleanOptionalAction, default=None)
     policy_parser.add_argument("--lifetime-source", choices=("plt", "qasan"))

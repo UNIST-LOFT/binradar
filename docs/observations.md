@@ -69,7 +69,11 @@ collection closes. In `--seq` mode, the 300-second planning window starts when
 minimizer admission begins, not before the sequential producers; a long producer
 phase therefore cannot immediately freeze a PoC-only sample. Counts and closure
 can still trigger earlier. The actual generation start remains recorded.
-The representative counts once. Other crashes do not count.
+With a supplied remaining subject budget, the timer is
+`min(300, 0.75 × min(wait-timeout, subject-timeout))` seconds, leaving an analysis
+window for short subjects. The timer relaxes population counts, never the
+representative prerequisite; a later usable target can still trigger before the
+hard waiting bound. The representative counts once. Other crashes do not count.
 A timer can trigger without another commit; if it fires before a target exists,
 the first subsequent usable target can satisfy the prerequisite. Native target
 reproduction remains required during analysis. No normals is allowed for
@@ -79,8 +83,10 @@ reproduction remains required during analysis. No normals is allowed for
 analysis `--timeout`. `--subject-timeout` optionally supplies the remaining
 subject budget at planner entry. Analysis defaults to 1,800 seconds; an explicit
 `--timeout` is honored up to the existing 3,600-second limit in both modes.
-When `--subject-timeout` is supplied, analysis is additionally bounded by one
-quarter of the remaining subject budget. These two options require `--stream`.
+When `--subject-timeout` is supplied, an explicit analysis timeout is capped by
+actual remaining subject time; the default analysis allowance is at most one
+quarter of that remainder. A solo representative probe receives the available
+aggregate trace allowance rather than a worker-divided share. These two options require `--stream`.
 Closure without a target or an expired wait records the missing prerequisite;
 it does not produce an accepted empty plan or claim `target_only=true`.
 Producer startup failure is reported immediately even before a watermark exists.
@@ -89,9 +95,12 @@ Producer startup failure is reported immediately even before a watermark exists.
 `available_ids`, `sampled_ids` and `usable_ids`. The same inventories and
 per-class counts are exposed in `corpus_inventory` and `corpus_counts` when
 collection starts. Later inputs, including late normals, do not change this
-sample. Producer identity invalidation still rejects the plan. A subsequent
-producer failure does not turn an already committed prefix into a completed
-run.
+sample. Producer identity invalidation still rejects the plan. A same-size log timestamp
+change alone does not invalidate evidence: the reader checks the pinned bytes
+against their published digest, without admitting the uncommitted tail or
+rehashing retained inputs. Changed committed bytes, replacement and truncation
+remain errors. A subsequent producer failure does not turn an already committed
+prefix into a completed run.
 
 This is a standalone planning interface. It does not start a coordinator,
 synthesis, GPE setup or resident replay. Streaming plans bind a prefix rather

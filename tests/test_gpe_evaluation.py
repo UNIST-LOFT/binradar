@@ -61,6 +61,49 @@ def recording(evaluator, case, actual, values=(0, 1, 2), *, branches=None,
         completed=completed, outcome=outcome)
 
 
+@pytest.mark.parametrize('ending', ['marker', 'partial'])
+def test_direct_complete_outcome_survives_scalar_cap_without_counterfactual_reuse(evaluator, tmp_path, ending):
+    from binradar.branch_runs import BranchRuns
+    case = system_case(evaluator, tmp_path)
+    actual = evaluator.selection(statement('false'), id=9)
+    saved = recording(evaluator, case, actual, values=(0, 1), complete=False)
+    raw = saved.capture if ending == 'marker' else saved.capture[:-5]
+    saved = replace(saved, capture=raw,
+                    branch_log=BranchLog(actual, BranchRuns(((0, 65537),)), True))
+    direct = evaluator._direct_result(case, actual, saved)
+    assert direct.verdict == 'pass' and direct.outcome == Outcome('normal', 17)
+    assert len(direct.recording.branch_log.branches) == 65537
+    assert evaluator.compare(case, actual, saved).reason == 'incomplete-capture'
+    alternative = evaluator.selection(statement('rax == 99'))
+    assert evaluator.compare(case, alternative, saved).reason == 'incomplete-capture'
+    incomplete = replace(saved, branch_log=BranchLog(actual, (0,), False))
+    assert evaluator._direct_result(case, actual, incomplete).verdict == 'unavailable'
+
+
+def test_direct_scalar_cap_keeps_traps_and_rejects_malformed_prefix(evaluator, tmp_path):
+    case = system_case(evaluator, tmp_path)
+    actual = evaluator.selection(statement('false'), id=9)
+    saved = recording(evaluator, case, actual, values=(0,), complete=False)
+    trapped = replace(saved, branch_log=BranchLog(actual, (0, 2), False),
+                      completed=False, outcome=None, gap='timeout')
+    assert evaluator._direct_result(case, actual, trapped).verdict == 'rejected'
+    malformed = replace(saved, capture=saved.capture + b'extra')
+    assert evaluator._direct_result(case, actual, malformed).verdict == 'unavailable'
+    mismatched = replace(saved, branch_log=BranchLog(actual, (1, 0), True))
+    assert evaluator._direct_result(case, actual, mismatched).reason == 'capture-independent-vector-mismatch'
+
+
+def test_system_input_suffix_uses_frozen_poc_not_queue_name(evaluator, tmp_path):
+    evaluator.generation.manifest['run']['identity']['poc'] = {'path': 'input/representative.json'}
+    queue = tmp_path / 'id-000001.queue'
+    queue.write_bytes(b'normal input')
+    case = evaluator.system_case(queue)
+    assert case.suffix == '.json'
+    renamed = tmp_path / 'another.bin'
+    renamed.write_bytes(queue.read_bytes())
+    assert evaluator.system_case(renamed).identity == case.identity
+
+
 def test_only_complete_equal_ordered_vector_reuses_actual_representative(evaluator, tmp_path):
     case = system_case(evaluator, tmp_path)
     actual = evaluator.selection(statement('false'), id=0)
@@ -383,7 +426,7 @@ def test_oversize_admission_preserves_small_cached_evidence(evaluator, tmp_path,
     assert reads == 2
 
 
-def test_sparse_projection_is_charged_as_expanded_frames(evaluator, tmp_path, monkeypatch):
+def test_sparse_projection_retains_hot_evidence_without_expanded_slot_charge(evaluator, tmp_path, monkeypatch):
     plan = Plan(projection=True)
     evaluator = Evaluator(generation(evaluator.artifact, plan=plan), cache_bytes=24 * 1024)
     case = system_case(evaluator, tmp_path)
@@ -405,9 +448,9 @@ def test_sparse_projection_is_charged_as_expanded_frames(evaluator, tmp_path, mo
     for value in (100, 101):
         candidate = evaluator.selection(statement(f'rax == {value}'))
         assert evaluator.compare(case, candidate, record).verdict == 'pass'
-    # A tiny wire capture still expands to 256 Python projection slots, so its
-    # authenticated frames cannot be retained in this budget.
-    assert reads == 2
+    # Empty projection is packed, not 256 Python objects or a 40 KiB charge.
+    assert reads == 1
+    assert evaluator._cache.bytes <= evaluator._cache.limit
 
 
 @pytest.mark.parametrize('cache_bytes, hits', [(0, 3), (32 * 1024, 256)])
@@ -625,6 +668,26 @@ def test_real_native_divergence_execution_and_offline_reuse(native_generation, t
     assert not (native_generation.artifact.parent / 'guest-created').exists()
     assert not (tmp_path / 'guest-created').exists()
     assert list((tmp_path / 'private').iterdir()) == []
+
+
+def test_real_native_normal_memory_byte_cap_preserves_direct_outcome(native_generation, tmp_path):
+    from binradar.gpe_policy import resolve_execution_policy
+    policy = resolve_execution_policy(None, options={'capture_max_bytes': 1}, environ={})
+    engine = Evaluator(native_generation, cache_bytes=0, execution_policy=policy)
+    try:
+        path = tmp_path / 'benign-input'
+        path.write_bytes(b'3')
+        case = engine.system_case(path, oracle=Oracle('normal', 17), timeout=2, memory_mb=128)
+        candidate = engine.selection(statement('false'), id=1)
+        result = engine.evaluate(case, candidate)
+        assert result.verdict == 'pass' and result.source == 'executed'
+        assert result.recording.branch_log.complete
+        assert result.recording.branch_log.branches == (0, 0, 0)
+        assert not codec.read_capture(result.recording.capture, engine.binding).complete
+        different = engine.selection(statement('rax == 99'))
+        assert engine.compare(case, different, result.recording).reason == 'incomplete-capture'
+    finally:
+        engine.close()
 
 
 def test_native_system_stages_only_inputs(native_generation, tmp_path, monkeypatch):
@@ -977,8 +1040,15 @@ def test_qasan_evidence_gaps_never_become_native_success(evaluator, tmp_path, mo
     monkeypatch.setattr(native.qasan_execution, 'spawn',
                         lambda *a, **kw: pytest.fail('missing QASAN evidence cannot use native outcomes'))
     result = evaluator.evaluate(case, candidate)
-    assert result.verdict == 'unavailable' and result.reason == gap
-    assert evaluator.evaluate(case, candidate).source == 'executed'
+    if gap == 'incomplete-capture':
+        assert result.verdict == 'pass' and result.reason == 'scalar-capture-truncated'
+        assert result.outcome == Outcome('qasan-normal')
+        assert evaluator.evaluate(case, candidate).source == 'reuse'
+        different = evaluator.selection(statement('rax == 99'))
+        assert evaluator.compare(case, different, result.recording).reason == 'incomplete-capture'
+    else:
+        assert result.verdict == 'unavailable' and result.reason == gap
+        assert evaluator.evaluate(case, candidate).source == 'executed'
 
 
 def test_qasan_observed_trap_survives_missing_completion(evaluator, tmp_path):

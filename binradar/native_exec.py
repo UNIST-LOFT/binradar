@@ -7,6 +7,8 @@ import shutil
 import signal
 import subprocess
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
@@ -28,7 +30,7 @@ def safe_input_suffix(path: str | Path | None) -> str:
 def native_environment() -> dict[str, str]:
     """Do not inherit credentials, HOME, preload hooks, or SDK discovery state."""
     allowed = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES",
-               "LC_NUMERIC", "LC_TIME", "E9TOOL", "E9COMPILE",
+               "LC_NUMERIC", "LC_TIME", "E9TOOL", "E9COMPILE", "E9PATCH",
                "C_INCLUDE_PATH", "LIBRARY_PATH")
     return {name: os.environ[name] for name in allowed if name in os.environ}
 
@@ -71,10 +73,13 @@ def run_native(command: list[str], scratch: Path, *, timeout: int = 300,
                 raise
             output.seek(0)
             errors.seek(0)
-            stdout = output.read(65537)
-            stderr = errors.read(65537)
-            if len(stdout) > 65536 or len(stderr) > 65536:
-                raise RuntimeError("native diagnostic output exceeded 64 KiB")
+            # Native tools spool to disk while running, so verbose objdump/ldd
+            # output cannot block the child or turn success into a failure.
+            # stdout is a parser input and must remain complete. Only the
+            # human-facing stderr diagnostic is reduced to its bounded tail.
+            stdout = output.read()
+            errors.seek(max(0, os.fstat(errors.fileno()).st_size - 65536))
+            stderr = errors.read()
             result = subprocess.CompletedProcess(command, returncode, stdout, stderr)
     if check and returncode:
         if stderr:
@@ -96,12 +101,28 @@ def sha256(path: Path) -> str:
 
 
 def file_version(state: os.stat_result) -> tuple[int, ...]:
-    return (state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns)
+    return (state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns)
 
 
 @lru_cache(maxsize=4096)
 def _digest_at_stat(path: Path, version: tuple[int, ...], scope: object) -> str:
     return sha256(path)
+
+
+_DIGEST_SCOPE = ContextVar('native_digest_scope', default=None)
+
+
+@contextmanager
+def digest_scope():
+    """Fresh outer admission; nested calls share its bounded stat-bound cache."""
+    if _DIGEST_SCOPE.get() is not None:
+        yield
+        return
+    token = _DIGEST_SCOPE.set(object())
+    try:
+        yield
+    finally:
+        _DIGEST_SCOPE.reset(token)
 
 
 def cached_sha256(path: Path, *, scope: object = None) -> str:
@@ -111,6 +132,8 @@ def cached_sha256(path: Path, *, scope: object = None) -> str:
     distinct tokens: same-size writes can share one filesystem timestamp.
     Explicit audits and publication still use fresh hashes.
     """
+    if scope is None:
+        scope = _DIGEST_SCOPE.get()
     return _digest_at_stat(path.absolute(), file_version(path.stat()), scope)
 
 

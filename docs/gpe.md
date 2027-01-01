@@ -154,13 +154,40 @@ CWE-416 fixed templates accept explicit provider 3 for direct accesses and
 complete proved wrapper ranges, independently of the spatial provider.
 
 Missing capabilities are reported as gaps, not invented facts. Unrelated scalar
-guards remain eligible. Proven libc PLT entries are retained even when other
-allocator-named entries cannot be proved; excluded entries remain scope gaps.
+guards remain eligible. Fresh manifests record `requested_inputs`, proved
+`hookable_routes`, `unavailable_coverage` and `providers.allocator_availability`.
+The Python `fresh_generation_fallback(generation, source)` API returns a new
+`Inputs` choice only for recorded allocator unavailability, never an arbitrary
+build failure. Build it into a fresh output and retain the original gap. A
+complete supported trace can supply ring-scoped bounds only when its primary
+call proves the matching versioned libc allocator ABI; arbitrary same-name or
+wrapper ABIs remain `unproved-trace-allocator-abi` gaps. A ring cannot replace
+PLT free history. Otherwise the fallback omits unavailable local allocator
+capabilities while preserving independent permissions, observations and QASAN
+lifetime facts. Static, musl, unversioned and unobserved DSO/custom allocator
+routes are not silently promoted to proved main-image libc coverage.
+Proven libc PLT entries are retained even when other allocator-named entries
+cannot be proved; excluded entries remain scope gaps.
 A release whose old extent is unknown makes lifetime queries unavailable, not
 independent heap bounds or projection. Full live-table loss still invalidates
 those capabilities. A repeated release of an already retired known object does
 not invent an extent or newly lose lifetime history, with or without quarantine;
 the guest allocator still determines the outcome of an actual double free.
+Supported fixed-width memory accesses include ordinary AVX `vmov` forms,
+SSE arithmetic/comparison operands and x87 scalar loads, stores and arithmetic.
+Masked/broadcast or otherwise unsupported semantics remain explicit site gaps.
+`movs`/`stos`, including `rep`, use runtime ranges from the original index
+registers, address size, count and direction flag. Descending ranges include
+whole elements; zero iterations are empty. Address/count overflow or a wrap
+splitting an access into disjoint ranges is explicitly unavailable, never a
+fabricated contiguous span. No BRGC/BRGM layout change is needed.
+
+Proved versioned libc `memcpy`/`memmove`, `memset`, `read` and `write` calls
+also offer requested-byte `mem[]` ranges with their actual read/write direction.
+Copy guards cover source and destination together. For I/O these are requested
+bounds, not a claim that a short operation transferred every byte. These recipes
+do not establish allocator visibility inside libc or another DSO.
+
 Unsupported memory operands never become synthetic zero-width accesses.
 `op[]` follows E9 operand ordinals; `mem[]` separately names actual supported
 memory accesses. Memory scalar values use the fault-contained
@@ -258,7 +285,12 @@ malformed descriptors; they never reinterpret GPH/BRCH as BRGC. Structural EOF
 is not execution completion. Outcome reuse also requires an independent complete
 branch channel, exact recorded-program reproduction, and an equal **entire
 ordered vector**. Zero-hit reuse needs the binding plus independent no-hit
-completion. Capture failures remain gaps even when guest execution completes.
+completion. Malformed captures and runtime failures remain gaps even when execution completes.
+A byte or 65,536-hit scalar cap does not erase a completed exact direct SYSTEM
+execution's independently complete branch vector and outcome. Its recorded prefix
+must remain valid and agree with that actual descriptor and vector. Such results
+carry `reason=scalar-capture-truncated`; they cannot predict another descriptor
+or supply full-vector reuse, and neutral warming still requires full capture.
 `[gpe-error]` and `[gpe-capture-error]` invalidate evidence; exit 125 by itself
 does not, because a program may legitimately return that value.
 
@@ -288,7 +320,9 @@ finally:
 ```
 
 A divergent system case executes the **same admitted artifact directly**, with
-its frozen invocation and a private working directory/input copy. Keep the
+its frozen invocation and a private working directory/input copy. Every SYSTEM
+input uses the frozen representative PoC's safe suffix, not its queue filename,
+matching preflight and native FINAL. Keep the
 generation immutable while an evaluator uses it; do not concurrently overwrite
 it. Execution checks its admitted file version without copying or rehashing the
 binary per case. `Case` retains an input path and digest, not the payload.
@@ -306,7 +340,10 @@ are labels, not cache keys. SYSTEM and FUNCTION case identities treat equivalent
 integer and floating-point timeouts as the same limit, while preserving fractional
 seconds. The evaluator admits artifacts/inputs once and caches
 programs, decoded captures, comparisons and SYSTEM results under one estimated
-byte budget (`Evaluator(..., cache_bytes=64 * 1024 * 1024)` by default). Set it
+byte budget (`Evaluator(..., cache_bytes=64 * 1024 * 1024)` by default). Decoded
+projections retain packed sparse slots, with their actual storage charged rather
+than expanding each hit into 256 Python slots. Ordered evaluation still visits
+implicit empty slots and preserves their short-circuit and trap behavior. Set it
 to zero to disable retention. Oversized evidence remains usable for the current
 comparison; eviction can cost another decode or execution. The budget is not a
 process RSS limit and does not cover results kept by the caller. Execution gaps
@@ -337,17 +374,21 @@ The matching concrete probe supplies the containing-function entrypoint.
 `--timeout` must be finite and nonnegative; 0 disables the overall deadline.
 A failed baseline and a later resource failure have distinct diagnostics; the
 latter names the failed attempt and native stop reason.
-`--child-timeout` sets the mutation child budget and replay cap. The separate
-baseline allowance, adaptive mutation scaling and native phase limits still
-apply. Set `BINRADAR_REPLAY_STRICT_AUDIT=1` to opt into the stricter external-state
+`--child-timeout` sets only the mutation child budget. `--execution-policy FILE`
+loads a frozen run-owned receipt, including the separate replay child timeout,
+no-observation limit and QEMU random seed. Omitted mutation budgets use that
+receipt's value; replay is not silently reset to the mutation budget. The separate
+baseline allowance, adaptive mutation scaling and native phase limits still apply. Set `BINRADAR_REPLAY_STRICT_AUDIT=1` to opt into the stricter external-state
 checks. The resident generates `plt_info.txt` from the matching original using
 BinRadar's model tools (`objdump`, `nm`, `ldd`); failure stops startup. These
 tracer models are independent of any allocator facts offered to GPE guards.
 
 `--mount-namespace` opts into a proven private Linux mount view (default off,
 including recipe `TAOSC_LLM_MOUNT_NAMESPACE=0`). A fresh single-threaded worker
-owns writable scratch and binds it at `/mnt`; executable, input, cwd and `PWD`
-are stable, while logs, sockets, locks and evidence keep host paths. Input bytes
+owns writable scratch and normally binds it at `/mnt`; a workspace or control
+path under `/mnt` instead selects the first nonoverlapping existing mountpoint
+from `/media` and `/srv`. Executable, input, cwd and `PWD` remain coherent with
+the recorded guest layout, while logs, sockets, locks and evidence keep host paths. Input bytes
 and output visibility are checked before launch. Denied namespaces fail
 explicitly, never fall back to unstable paths. The parent/coordinator is not
 remounted. SYSTEM evaluation reuses a single-threaded resident per calling
@@ -401,7 +442,9 @@ deltas without returning a copied full ID list; `client.inventory()` returns
 the admitted immutable prefix without another request. `ready_only=True` retains
 its separate wait-until-READY inventory behavior.
 Evaluation requires distinct retained cases; zero
-retained mutations are zero coverage. The tracer first authenticates the actual
+retained mutations are zero coverage. FINISH closes even an empty inventory at
+READY before a context caller enters the service loop; FINAL reports this domain
+unavailable, not an invalid resident state. The tracer first authenticates the actual
 recorded program and independent vector, then either reuses it or executes the
 candidate on that same retained parent. Returned capture metadata preserves the
 actual descriptor/selector, including neutral representatives. Repeating a
@@ -448,8 +491,8 @@ identities and cannot silently move to the new parent.
 Native `/proc/self/maps` permission plans are not admitted by this tracer: it
 needs an actual guest-mapping provider. Artifacts with E9 B0 loader traps also
 remain unsupported. Other scalar/observation/scoped allocator capabilities need
-no such restriction. A missing target oracle, timeout, incomplete capture or
-unretained case never becomes a successful repair. The opt-in
+no such restriction. A missing target oracle, timeout, counterfactual inference
+from incomplete capture or unretained case never becomes a successful repair. The opt-in
 [subject coordinator](coordinator.md) still imports FUNCTION evidence from a
 closed generation record; the live replay interface does not change that import
 contract or ordinary campaign entry points. Provider coverage, campaign adoption

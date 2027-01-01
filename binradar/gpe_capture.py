@@ -349,6 +349,72 @@ def decode_program(descriptor: bytes, plan: Plan) -> Program:
     return Program(descriptor, plan, root)
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class _Projection:
+    """Canonical sparse wire slots with the historical 256-slot sequence view."""
+    data: bytes
+
+    @property
+    def storage_bytes(self):
+        return 96 + len(self.data)
+
+    def __len__(self):
+        return 256
+
+    def __iter__(self):
+        cursor = 0
+        for index, begin, end in _SPARSE.iter_unpack(self.data):
+            for _ in range(cursor, index):
+                yield (0, 0)
+            yield (begin, end)
+            cursor = index + 1
+        for _ in range(cursor, 256):
+            yield (0, 0)
+
+    def __reversed__(self):
+        cursor = 255
+        for offset in range(len(self.data) - _SPARSE.size, -1, -_SPARSE.size):
+            index, begin, end = _SPARSE.unpack_from(self.data, offset)
+            for _ in range(cursor, index, -1):
+                yield (0, 0)
+            yield (begin, end)
+            cursor = index - 1
+        for _ in range(cursor, -1, -1):
+            yield (0, 0)
+
+    def visits(self):
+        cursor = 255
+        for offset in range(len(self.data) - _SPARSE.size, -1, -_SPARSE.size):
+            index, begin, end = _SPARSE.unpack_from(self.data, offset)
+            # Repeated identical slots cannot change this pure expression's
+            # answer. Visit the first empty slot, including its possible trap.
+            if cursor > index:
+                yield (0, 0)
+            yield (begin, end)
+            cursor = index - 1
+        if cursor >= 0:
+            yield (0, 0)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return tuple(self)[index]
+        if index < 0:
+            index += 256
+        if not 0 <= index < 256:
+            raise IndexError(index)
+        for slot, begin, end in _SPARSE.iter_unpack(self.data):
+            if slot == index:
+                return (begin, end)
+            if slot > index:
+                break
+        return (0, 0)
+
+    def __eq__(self, other):
+        if isinstance(other, _Projection):
+            return self.data == other.data
+        return isinstance(other, tuple) and tuple(self) == other
+
+
 @dataclass(frozen=True, slots=True)
 class Frame:
     plan: Plan
@@ -365,7 +431,7 @@ class Frame:
     denied: int | None = None
     life: tuple[int, ...] = ()
     stack: bytes = b''
-    projection: tuple[tuple[int, int], ...] | None = None
+    projection: tuple[tuple[int, int], ...] | _Projection | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -442,7 +508,7 @@ def read_capture(data: bytes, binding: Binding, selected_id: int | None = None,
             return Capture(binding, tuple(records), False)
         if length < base:
             raise ValueError('invalid record length')
-        if cursor + length > len(data):
+        if cursor + _RECORD.size > len(data):
             return Capture(binding, tuple(records), False)
         _, identity, actual_iteration, branch, count, reserved = _RECORD.unpack_from(data, cursor)
         if (reserved or branch > 2 or (not identity and branch) or
@@ -451,17 +517,18 @@ def read_capture(data: bytes, binding: Binding, selected_id: int | None = None,
         if ((selected_id is not None and identity != selected_id) or
                 (iteration is not None and actual_iteration != iteration)):
             raise ValueError('capture selector mismatch')
-        projection = [(0, 0)] * 256 if binding.plan.projection else None
+        if cursor + length > len(data):
+            return Capture(binding, tuple(records), False)
         last = -1
         for i in range(count):
             index, begin, end = _SPARSE.unpack_from(data, cursor + base + i * 20)
             if not last < index < 256 or not (begin or end):
                 raise ValueError('invalid sparse projection')
-            projection[index] = (begin, end)
             last = index
+        projection = (_Projection(data[cursor + base:cursor + length])
+                      if binding.plan.projection else None)
         records.append(_decode_frame(data, cursor + 24, binding.plan, layout,
-                                      identity, actual_iteration, branch,
-                                      tuple(projection) if projection is not None else None))
+                                      identity, actual_iteration, branch, projection))
         cursor += length
     return Capture(binding, tuple(records), True)
 
@@ -533,133 +600,135 @@ class _Trap(Exception):
     pass
 
 
+def _at(sequence, index):
+    if index >= len(sequence):
+        raise ValueError('missing captured input')
+    return sequence[index]
+
+
+def _scalar(frame, node, validity=False):
+    op, index = node.op, node.value
+    if op in ('literal', 'signed'):
+        return index & _MASK
+    if op == 'reg':
+        return _at(frame.regs, index)
+    if op in ('op', 'obs'):
+        status = _at(frame.status if op == 'op' else frame.observation_status, index)
+        value = _at(frame.operands if op == 'op' else frame.observations, index)
+    elif op == 'stack':
+        if index + node.width > len(frame.stack):
+            raise ValueError('missing captured stack bytes')
+        status = 0
+        value = int.from_bytes(frame.stack[index:index + node.width], 'little')
+    elif op in ('addr', 'size', 'access'):
+        return _at(frame.mem, index)[('addr', 'size', 'access').index(op)]
+    else:
+        raise ValueError('invalid captured scalar')
+    if not 0 <= status <= 4 or (status and value):
+        raise ValueError('invalid captured scalar status')
+    if validity:
+        return status == 0
+    if status:
+        raise _Trap
+    return value
+
+
+def _signed(value):
+    return value - (1 << 64) if value >> 63 else value
+
+
+def _run(frame, node, clamp=None):
+    op, args = node.op, node.args
+    if op == 'false':
+        return 0
+    if op == 'true':
+        return 1
+    if op in ('literal', 'signed', 'reg', 'op', 'obs', 'stack', 'addr', 'size', 'access'):
+        return _scalar(frame, node)
+    if op in ('valid', 'invalid'):
+        valid = _scalar(frame, args[0], True)
+        return int(valid if op == 'valid' else not valid)
+    if op in ('heap_oob', 'access_denied'):
+        bits = frame.heap if op == 'heap_oob' else frame.denied
+        if bits is None:
+            raise ValueError('missing captured memory facts')
+        return int(bool(bits & (1 << node.value)))
+    if op in ('freed', 'freed_range'):
+        index = ((frame.plan.freed_mask & ((1 << node.value) - 1)).bit_count()
+                 if op == 'freed' else node.value)
+        fact = _at(frame.life, index)
+        if fact == 2:
+            raise _Trap
+        if fact not in (0, 1):
+            raise ValueError('unavailable captured lifetime fact')
+        return fact
+    if op in ('any', 'none'):
+        if frame.projection is None or len(frame.projection) != 256:
+            raise ValueError('missing captured projection')
+        slots = (frame.projection.visits() if isinstance(frame.projection, _Projection)
+                 else reversed(frame.projection))
+        for slot in slots:
+            if _run(frame, args[0], slot):
+                return int(op == 'any')
+        return int(op == 'none')
+    if op in ('begin', 'end'):
+        return clamp[op == 'end']
+    a = _run(frame, args[0], clamp)
+    if op == '!':
+        return int(not a)
+    if op == '~':
+        return a ^ _MASK
+    if op in ('i64', 'u64'):
+        return a
+    if op == 'sext':
+        sign = 1 << (node.value - 1)
+        return ((a & (sign - 1)) - (a & sign)) & _MASK
+    if op == '&&' and not a:
+        return 0
+    if op == '||' and a:
+        return 1
+    b = _run(frame, args[1], clamp)
+    if op in ('&&', '||'):
+        return b
+    if op == 'fits':
+        return int(bool(b and clamp[0] <= a < clamp[1] and b <= clamp[1] - a))
+    sign = args[0].type == 'i64'
+    x, y = (_signed(a), _signed(b)) if sign else (a, b)
+    if op == '==': return int(a == b)
+    if op == '!=': return int(a != b)
+    if op == '<': return int(x < y)
+    if op == '<=': return int(x <= y)
+    if op == '>': return int(x > y)
+    if op == '>=': return int(x >= y)
+    if op == '&': return a & b
+    if op == '|': return a | b
+    if op == '^': return a ^ b
+    if op == '<<': return (a << b) & _MASK if b < 64 else 0
+    if op == '>>': return ((x >> b) & _MASK) if b < 64 else (_MASK if sign and x < 0 else 0)
+    if op in ('/', '%'):
+        if not b or (sign and x == -(1 << 63) and y == -1):
+            raise _Trap
+        quotient = abs(x) // abs(y)
+        if (x < 0) != (y < 0):
+            quotient = -quotient
+        return (quotient if op == '/' else x - quotient * y) & _MASK
+    operation = op.split('_', 1)[0] if op.endswith('_overflow') else op.rsplit('_', 1)[-1]
+    if op in ('+', '-', '*'):
+        operation = 'add' if op == '+' else 'sub' if op == '-' else 'mul'
+    value = x + y if operation == 'add' else x - y if operation == 'sub' else x * y
+    overflow = not (-(1 << 63) <= value < (1 << 63) if sign else 0 <= value <= _MASK)
+    if op.endswith('_overflow'):
+        return int(overflow)
+    if op.startswith('checked_') and overflow:
+        raise _Trap
+    return value & _MASK
+
+
 def evaluate_program(program: Program, frame: Frame) -> int:
     """Evaluate ordered frozen inputs. Missing bytes/facts raise ValueError."""
     if program.plan != frame.plan:
         raise ValueError('program/frame plan mismatch')
-    plan = program.plan
-
-    def at(sequence, index):
-        if index >= len(sequence):
-            raise ValueError('missing captured input')
-        return sequence[index]
-
-    def scalar(node, validity=False):
-        op, index = node.op, node.value
-        if op in ('literal', 'signed'):
-            return node.value & _MASK
-        if op == 'reg':
-            return at(frame.regs, index)
-        if op in ('op', 'obs'):
-            status = at(frame.status if op == 'op' else frame.observation_status, index)
-            value = at(frame.operands if op == 'op' else frame.observations, index)
-        elif op == 'stack':
-            if index + node.width > len(frame.stack):
-                raise ValueError('missing captured stack bytes')
-            status = 0
-            value = int.from_bytes(frame.stack[index:index + node.width], 'little')
-        elif op in ('addr', 'size', 'access'):
-            return at(frame.mem, index)[('addr', 'size', 'access').index(op)]
-        else:
-            raise ValueError('invalid captured scalar')
-        if status not in range(5) or (status and value):
-            raise ValueError('invalid captured scalar status')
-        if validity:
-            return status == 0
-        if status:
-            raise _Trap
-        return value
-
-    def signed(value):
-        return value - (1 << 64) if value >> 63 else value
-
-    def run(node, clamp=None):
-        op, args = node.op, node.args
-        if op == 'false':
-            return 0
-        if op == 'true':
-            return 1
-        if op in ('literal', 'signed', 'reg', 'op', 'obs', 'stack', 'addr', 'size', 'access'):
-            return scalar(node)
-        if op in ('valid', 'invalid'):
-            valid = scalar(args[0], True)
-            return int(valid if op == 'valid' else not valid)
-        if op in ('heap_oob', 'access_denied'):
-            bits = frame.heap if op == 'heap_oob' else frame.denied
-            if bits is None:
-                raise ValueError('missing captured memory facts')
-            return int(bool(bits & (1 << node.value)))
-        if op in ('freed', 'freed_range'):
-            if op == 'freed':
-                index = (plan.freed_mask & ((1 << node.value) - 1)).bit_count()
-            else:
-                index = node.value
-            fact = at(frame.life, index)
-            if fact == 2:
-                raise _Trap
-            if fact not in (0, 1):
-                raise ValueError('unavailable captured lifetime fact')
-            return fact
-        if op in ('any', 'none'):
-            if frame.projection is None or len(frame.projection) != 256:
-                raise ValueError('missing captured projection')
-            for slot in reversed(frame.projection):
-                if run(args[0], slot):
-                    return int(op == 'any')
-            return int(op == 'none')
-        if op in ('begin', 'end'):
-            return clamp[op == 'end']
-        a = run(args[0], clamp)
-        if op == '!':
-            return int(not a)
-        if op == '~':
-            return a ^ _MASK
-        if op in ('i64', 'u64'):
-            return a
-        if op == 'sext':
-            sign = 1 << (node.value - 1)
-            return ((a & (sign - 1)) - (a & sign)) & _MASK
-        if op == '&&' and not a:
-            return 0
-        if op == '||' and a:
-            return 1
-        b = run(args[1], clamp)
-        if op in ('&&', '||'):
-            return b
-        if op == 'fits':
-            return int(bool(b and clamp[0] <= a < clamp[1] and b <= clamp[1] - a))
-        sign = args[0].type == 'i64'
-        x, y = (signed(a), signed(b)) if sign else (a, b)
-        if op == '==': return int(a == b)
-        if op == '!=': return int(a != b)
-        if op == '<': return int(x < y)
-        if op == '<=': return int(x <= y)
-        if op == '>': return int(x > y)
-        if op == '>=': return int(x >= y)
-        if op == '&': return a & b
-        if op == '|': return a | b
-        if op == '^': return a ^ b
-        if op == '<<': return (a << b) & _MASK if b < 64 else 0
-        if op == '>>': return ((x >> b) & _MASK) if b < 64 else (_MASK if sign and x < 0 else 0)
-        if op in ('/', '%'):
-            if not b or (sign and x == -(1 << 63) and y == -1):
-                raise _Trap
-            quotient = abs(x) // abs(y)
-            if (x < 0) != (y < 0):
-                quotient = -quotient
-            return (quotient if op == '/' else x - quotient * y) & _MASK
-        operation = op.split('_', 1)[0] if op.endswith('_overflow') else op.rsplit('_', 1)[-1]
-        if op in ('+', '-', '*'):
-            operation = {'+': 'add', '-': 'sub', '*': 'mul'}[op]
-        value = x + y if operation == 'add' else x - y if operation == 'sub' else x * y
-        overflow = not (-(1 << 63) <= value < (1 << 63) if sign else 0 <= value <= _MASK)
-        if op.endswith('_overflow'):
-            return int(overflow)
-        if op.startswith('checked_') and overflow:
-            raise _Trap
-        return value & _MASK
-
     try:
-        return int(run(program.root))
+        return int(_run(frame, program.root))
     except _Trap:
         return 2

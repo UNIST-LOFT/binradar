@@ -5,7 +5,6 @@ Guard status 1 alone proves neither acceptance nor rejection.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -19,6 +18,7 @@ import time
 from binradar.binradar_taosc_predicates import ALLOCATOR_KINDS, parse_allocator_trace
 
 from .process_supervisor import RunnerTimeout, Supervisor
+from .native_exec import cached_sha256, file_version
 
 
 class TaoscError(ValueError):
@@ -57,39 +57,39 @@ _STACK = _BIND + '\nmeasure_stack_size\n'
 
 def _record(path: Path, *, limit: int | None = None, executable: bool = False,
             allow_empty: bool = False) -> dict:
-    """Hash a stable regular file without following a replaced leaf symlink."""
+    """Record local content once per file version; retain artifact agreement."""
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(descriptor, "rb") as stream:
-            before = os.fstat(stream.fileno())
-            if not stat.S_ISREG(before.st_mode) or (before.st_size == 0 and not allow_empty):
-                raise TaoscError(f"required nonempty regular file: {path.name}")
-            if executable and not before.st_mode & 0o111:
-                raise TaoscError(f"required executable file: {path.name}")
-            if limit is not None and before.st_size > limit:
-                raise TaoscError(f"oversized stage file: {path.name}")
-            digest = hashlib.sha256()
-            while chunk := stream.read(1024 * 1024):
-                digest.update(chunk)
-            after = os.fstat(stream.fileno())
-        current = path.lstat()
-        fields = lambda item: (item.st_dev, item.st_ino, item.st_size,
-                               item.st_mtime_ns, item.st_ctime_ns, item.st_mode)
-        if fields(before) != fields(after) or fields(before) != fields(current):
+        before = path.stat()
+        if not stat.S_ISREG(before.st_mode):
+            raise TaoscError(f"required regular stage file: {path.name}")
+        if before.st_size == 0 and not allow_empty:
+            raise TaoscError(f"required nonempty regular file: {path.name}")
+        if executable and not before.st_mode & 0o111:
+            raise TaoscError(f"required executable file: {path.name}")
+        if limit is not None and before.st_size > limit:
+            raise TaoscError(f"oversized stage file: {path.name}")
+        digest = cached_sha256(path)
+        if file_version(before) != file_version(path.stat()):
             raise TaoscError(f"stage file changed while reading: {path.name}")
-        return {"sha256": digest.hexdigest(), "bytes": before.st_size}
+        return {"sha256": digest, "bytes": before.st_size}
     except OSError as error:
         raise TaoscError(f"required regular stage file {path.name}: {error}") from error
 
 
 def _text(path: Path, *, encoding: str | None = None) -> str:
-    expected = _record(path, limit=_METADATA_LIMIT)
     try:
+        before = path.stat()
+        if not stat.S_ISREG(before.st_mode):
+            raise TaoscError(f"required regular stage file: {path.name}")
+        if not before.st_size:
+            raise TaoscError(f"required nonempty regular file: {path.name}")
+        if before.st_size > _METADATA_LIMIT:
+            raise TaoscError(f"oversized stage file: {path.name}")
         value = path.read_text(encoding=encoding)
+        if file_version(before) != file_version(path.stat()):
+            raise TaoscError(f"stage text changed while reading: {path.name}")
     except (OSError, UnicodeError) as error:
         raise TaoscError(f"invalid stage text {path.name}: {error}") from error
-    if _record(path, limit=_METADATA_LIMIT) != expected:
-        raise TaoscError(f"stage text changed while reading: {path.name}")
     return value.strip()
 
 

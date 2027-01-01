@@ -432,16 +432,23 @@ def _run_campaign(bench, env, *args):
     return result, root, json.loads((root / "state.json").read_bytes())
 
 
-def test_scheduler_services_admitted_subject_before_starting_next_clock(tmp_path):
-    subjects = {f"proj/bug{index}": {"no-llm_sleep": .05, "llm_sleep": .05} for index in range(3)}
+def test_scheduler_uses_jobs_for_cpu_startup_and_llm_jobs_only_for_model_stage(tmp_path):
+    subjects = {f"proj/bug{index}": {"no-llm_sleep": .2, "llm_sleep": .1} for index in range(3)}
     bench, env, events_path = _campaign_fixture(tmp_path, subjects)
     result, root, state = _run_campaign(bench, env, "--subject-timeout", "2.4", "--no-gpe-verify")
     assert result.returncode == 0, result.stderr
     events = [json.loads(line) for line in events_path.read_text().splitlines()]
-    for previous, next_subject in zip(subjects, list(subjects)[1:]):
-        previous_end = max(event["time"] for event in events if event["subject"] == previous and event["kind"] == "arm-done")
-        next_start = next(event["time"] for event in events if event["subject"] == next_subject and event["kind"] == "taosc-init")
-        assert next_start >= previous_end
+    first_completed_arm = next(event['time'] for event in events if event['kind'] == 'arm-done')
+    initial_subjects = {event['subject'] for event in events
+                        if event['kind'] == 'taosc-init' and event['time'] < first_completed_arm}
+    assert initial_subjects == set(list(subjects)[:2])
+    llm_running = 0
+    for event in events:
+        if event['kind'] == 'gpe-run' and event['args'][0] == 'llm':
+            llm_running += 1
+            assert llm_running <= 1
+        elif event['kind'] == 'arm-done' and event['mode'] == 'llm':
+            llm_running -= 1
     for cells in state["subjects"].values():
         assert cells["gpe-verify"]["reason"] == "verification disabled"
         receipt = json.loads((root / cells["gpe-no-llm"]["attempt_receipt"]).read_bytes())
@@ -589,7 +596,62 @@ def test_resume_in_final_reservation_preserves_publications_and_held_out(tmp_pat
     assert json.loads(saved.read_bytes()) == restored
 
 
-@pytest.mark.parametrize('options', [('--from-stage', 'gpe-no-llm'), ('--fixed-only',)])
+@pytest.mark.parametrize('combined', [False, True])
+@pytest.mark.parametrize('shared', [False, True])
+def test_no_llm_keeps_fresh_init_full_search_and_final(tmp_path, combined, shared):
+    subjects = {'loftix/proj/a': {}, 'arvo/proj/b': {}} if combined else {'proj/bug': {}}
+    bench, env, events = _campaign_fixture(tmp_path, subjects)
+    options = ['--combined', '--exp-list', 'exp.list'] if combined else []
+    if shared:
+        options.append('--shared-original')
+    result, root, state = _run_campaign(bench, env, '--no-llm', '--jobs', '64', *options)
+    assert result.returncode == 0, result.stderr
+    rows = [json.loads(line) for line in events.read_text().splitlines()]
+    for subject, cells in state['subjects'].items():
+        stages = [row for row in rows if row['subject'] == subject]
+        assert stages[0]['kind'] == 'taosc-init'
+        arm, = [row for row in stages if row['kind'] == 'gpe-run']
+        assert arm['args'][0] == 'no-llm' and '--fixed-only' not in arm['args']
+        assert any(row['kind'] == 'gpe-verify' for row in stages)
+        assert cells['gpe-llm']['status'] == 'skipped'
+        assert '--no-llm' in cells['gpe-llm']['reason']
+        receipt = json.loads(_canonical_receipt(bench, root, cells['gpe-verify'], subject).read_bytes())
+        assert list(receipt['arms']) == ['no-llm']
+        assert receipt['dispatch']['no_llm'] is True
+        assert receipt['arms']['no-llm']['verification']['status'] == 'completed'
+        if combined:
+            cohort, name = subject.split('/', 1)
+            local = bench / cohort / 'logs/experiment-taosc-llm' / root.name
+            local_cells = json.loads((local / 'state.json').read_bytes())['subjects'][name]
+            assert local_cells['gpe-llm']['status'] == 'skipped'
+            assert local_cells['gpe-verify']['status'] == 'ok'
+            assert json.loads((local / 'manifest.json').read_bytes())['no_llm'] is True
+    assert json.loads((root / 'manifest.json').read_bytes())['no_llm'] is True
+
+
+@pytest.mark.parametrize('options', [('--workflow', 'staged'), ('--paired',),
+                                    ('--from-stage', 'gpe-llm'), ('--from-stage', 'gpe-paired'),
+                                    ('--session-feedback',)])
+def test_no_llm_rejects_conflicting_modes_before_dispatch(tmp_path, options):
+    bench, env, events = _campaign_fixture(tmp_path)
+    result = subprocess.run([sys.executable, str(SCRIPTS / 'experiment.py'), 'run', 'init',
+        '--workflow', 'gpe', '--no-llm', *options], cwd=bench, env=env,
+        capture_output=True, text=True, timeout=5)
+    assert result.returncode != 0 and '--no-llm' in result.stderr
+    assert not events.exists() and not (bench / 'logs').exists()
+
+
+def test_no_llm_refuses_resume_that_would_reenable_model(tmp_path, helper):
+    bench, env, events = _campaign_fixture(tmp_path)
+    source = _attempt(helper, bench / 'proj/bug/init-gpe/attempts/old')
+    before = source.read_bytes()
+    result, _, state = _run_campaign(bench, env, '--no-llm', '--resume-attempt', 'old')
+    assert result.returncode == 1
+    assert '--no-llm cannot resume' in state['subjects']['proj/bug']['taosc-init']['error']
+    assert not events.exists() and source.read_bytes() == before
+
+
+@pytest.mark.parametrize('options', [('--from-stage', 'gpe-no-llm'), ('--fixed-only',), ('--no-llm',)])
 def test_provider_free_attempts_use_ordinary_job_capacity(tmp_path, options):
     subjects = {f'proj/bug{i}': {'no-llm_sleep': .5} for i in range(2)}
     bench, env, events = _campaign_fixture(tmp_path, subjects)
@@ -675,6 +737,9 @@ from binradar.qasan_execution import execute, Limits
 out = Path(args[args.index('--output') + 1]); out.mkdir(parents=True, exist_ok=True)
 policy = load_execution_policy(Path(args[args.index('--execution-policy') + 1]))
 effective = policy['effective']
+if args[4] == 'coordinate-paired' or '--mode' in args and args[args.index('--mode') + 1] == 'llm':
+    assert args[args.index('--rea') + 1].endswith('/bin/rea')
+    assert '--session-feedback' not in args
 # A bounded worker, not just argv inspection: the configured RSS watchdog kills
 # a large harmless allocation; its independent execution timeout kills a sleep.
 memory = execute([sys.executable, '-c', 'import time; x=bytearray(96*1024*1024); time.sleep(3)'],
@@ -734,7 +799,7 @@ def test_actual_recipes_freeze_policy_and_enforce_benign_guest_limits(tmp_path, 
     setup.write_text(f'#!{sys.executable}\nfrom pathlib import Path\nimport os,sys\n'
                      'from binradar.binradar_setup import _generate_concrete\n'
                      'with open(os.environ["SETUP_CALLS"], "a") as stream: stream.write("setup\\n")\n'
-                     '_generate_concrete(Path.cwd(), Path(sys.argv[sys.argv.index("-w") + 1]))\n')
+                     '_generate_concrete(Path(sys.argv[sys.argv.index("-c") + 1]), Path(sys.argv[sys.argv.index("-w") + 1]))\n')
     setup.chmod(0o755)
     env = {**_clean_environment(), "PATH": f'{tools}:{os.environ["PATH"]}',
            "PYTHONPATH": os.pathsep.join((str(ROOT), str(ROOT / "utils/taosc-llm/src"))),
@@ -949,7 +1014,7 @@ def test_init_exhaustion_does_not_launch_arms_or_unbounded_final(tmp_path):
 
 def test_fixed_diagnostic_stays_no_llm_and_exposes_all_actions(tmp_path):
     bench, env, events_path = _campaign_fixture(tmp_path)
-    result, root, state = _run_campaign(bench, env, "--fixed-only", "--max-destinations", "all", "--no-gpe-verify")
+    result, root, state = _run_campaign(bench, env, "--fixed-only", "--max-destinations", "all")
     assert result.returncode == 0, result.stderr
     events = [json.loads(line) for line in events_path.read_text().splitlines()]
     modes = [event["args"][0] for event in events if event["kind"] == "gpe-run"]
@@ -958,6 +1023,9 @@ def test_fixed_diagnostic_stays_no_llm_and_exposes_all_actions(tmp_path):
     assert list(receipt["arms"]) == ["no-llm"]
     assert receipt["dispatch"]["max_destinations"] == "all"
     assert receipt["dispatch"]["fixed_only"] is True
+    assert receipt['schedule']['bounds']['final_reserve'] == 0
+    assert receipt['schedule']['requested']['verification_enabled'] is False
+    assert state['subjects']['proj/bug']['gpe-verify']['status'] == 'skipped'
 
 
 def test_campaign_snapshot_retains_original_data_after_named_attempt_changes(tmp_path):
@@ -987,9 +1055,14 @@ def test_interrupt_and_named_resume_preserve_old_card_and_completed_arm(tmp_path
         limit = time.monotonic() + 5
         while time.monotonic() < limit and process.poll() is None:
             events = [json.loads(line) for line in events_path.read_text().splitlines()] if events_path.exists() else []
-            if any(event["kind"] == "arm-done" and event["mode"] == "no-llm" for event in events) and any(
-                    event["kind"] == "gpe-run" and event["args"][0] == "llm" for event in events):
-                break
+            if any(event["kind"] == "gpe-run" and event["args"][0] == "llm" for event in events):
+                live_root = (bench / 'logs/experiment-taosc-llm/latest').resolve()
+                live_state = json.loads((live_root / 'state.json').read_bytes())
+                completed = live_state['subjects']['proj/bug']['gpe-no-llm']
+                if completed['status'] == 'ok':
+                    live_receipt = json.loads((live_root / completed['attempt_receipt']).read_bytes())
+                    if live_receipt['arms']['no-llm'].get('publication'):
+                        break
             time.sleep(.01)
         else:
             pytest.fail("benign arms did not reach deterministic interrupt point")
@@ -1009,6 +1082,8 @@ def test_interrupt_and_named_resume_preserve_old_card_and_completed_arm(tmp_path
     canonical = _canonical_receipt(bench, original_root, original_cell)
     saved = json.loads(canonical.read_bytes())
     assert saved["status"] == "interrupted"
+    assert original_cell['status'] == 'ok'
+    assert saved['arms']['no-llm']['publication']
     policy = canonical.parent / "execution-policy.json"
     original_policy = policy.read_bytes()
     behavior = events_path.parent / "behavior.json"
@@ -1041,17 +1116,20 @@ def test_named_verification_override_records_source_and_final_policies(tmp_path)
     assert source.read_bytes() == before
 
 
-def test_campaign_prefers_subject_config_to_stripped_init_environment(tmp_path):
+@pytest.mark.parametrize('work_config', [False, True])
+def test_campaign_prefers_subject_config_to_stripped_init_environment(tmp_path, work_config):
     bench, env, _ = _campaign_fixture(tmp_path)
     subject = bench / 'proj/bug'
     (subject / 'config.env').write_text('BINRADAR_QEMU_MEMORY_MB="12288"\nBRCACHE_MAX_CAPTURE_BYTES="67108864"\n')
     (subject / 'init').mkdir()
     (subject / 'init/generate-concrete.env').write_text('BINRADAR_QEMU_MEMORY_MB="6144"\n')
+    if work_config:
+        (subject / 'init/config.env').write_text('BINRADAR_QEMU_MEMORY_MB="8192"\nBRCACHE_MAX_CAPTURE_BYTES="1024"\n')
     result, root, state = _run_campaign(bench, env, '--from-stage', 'gpe-no-llm', '--no-gpe-verify')
     assert result.returncode == 0, result.stderr
     saved = json.loads((root / state['subjects']['proj/bug']['gpe-no-llm']['attempt_receipt']).read_bytes())
-    assert saved['execution_policy']['effective']['memory_mb'] == 12288
-    assert saved['execution_policy']['effective']['capture_max_bytes'] == 67108864
+    assert saved['execution_policy']['effective']['memory_mb'] == (8192 if work_config else 12288)
+    assert saved['execution_policy']['effective']['capture_max_bytes'] == (1024 if work_config else 67108864)
 
 
 def _launch_fixture(tmp_path, monkeypatch, helper):
@@ -1190,9 +1268,10 @@ def test_reuse_classifies_policy_changes_before_child_launch(tmp_path, options, 
     assert source.read_bytes() == before
 
 
-def test_resume_retries_uncompleted_init_before_arms(tmp_path):
+@pytest.mark.parametrize('no_llm', [False, True])
+def test_resume_retries_uncompleted_init_before_arms(tmp_path, no_llm):
     bench, env, events = _campaign_fixture(tmp_path)
-    first, root, state = _run_campaign(bench, env, '--no-gpe-verify')
+    first, root, state = _run_campaign(bench, env, '--no-gpe-verify', *(['--no-llm'] if no_llm else []))
     assert first.returncode == 0, first.stderr
     source = _canonical_receipt(bench, root, state['subjects']['proj/bug']['gpe-no-llm'])
     saved = json.loads(source.read_bytes())
@@ -1204,17 +1283,19 @@ def test_resume_retries_uncompleted_init_before_arms(tmp_path):
     assert resumed.returncode == 0, resumed.stderr
     added = [json.loads(line) for line in events.read_text().splitlines()[start:]]
     assert added[0]['kind'] == 'taosc-init' and added[0]['retry_partial'] == '1'
+    assert sorted(row['args'][0] for row in added if row['kind'] == 'gpe-run') == (
+        ['no-llm'] if no_llm else ['llm', 'no-llm'])
     assert json.loads(source.read_bytes())['init_completed'] is True
 
 
 def test_subject_settlement_releases_named_attempt_lock(tmp_path):
     bench, env, events = _campaign_fixture(tmp_path, {'proj/a': {}, 'proj/b': {'previous_subject': 'proj/a'}})
-    result, _, _ = _run_campaign(bench, env, '--no-gpe-verify')
+    result, _, _ = _run_campaign(bench, env, '--no-gpe-verify', '--jobs', '1')
     assert result.returncode == 0, result.stderr
     assert any(json.loads(line)['kind'] == 'previous-attempt-unlocked' for line in events.read_text().splitlines())
 
 
-def test_terminal_llm_work_releases_admission_while_shared_owner_drains(tmp_path):
+def test_shared_owner_cpu_admission_is_not_throttled_by_llm_jobs(tmp_path):
     bench, env, events = _campaign_fixture(tmp_path, {'proj/a': {'owner_seconds': 1}, 'proj/b': {'owner_seconds': .1}})
     result, _, _ = _run_campaign(bench, env, '--shared-original')
     assert result.returncode == 0, result.stderr
@@ -1227,7 +1308,7 @@ def test_terminal_llm_work_releases_admission_while_shared_owner_drains(tmp_path
 def test_shared_owner_stays_in_subject_limit_without_extra_foreground_slot(tmp_path):
     subjects = {'proj/a': {'owner_seconds': .6}, 'proj/b': {'owner_seconds': .6}}
     bench, env, events = _campaign_fixture(tmp_path, subjects)
-    result, root, _ = _run_campaign(bench, env, '--shared-original', '--fixed-only', '--jobs', '1')
+    result, root, _ = _run_campaign(bench, env, '--shared-original', '--fixed-only', '--gpe-verify', '--jobs', '1')
     assert result.returncode == 0, result.stderr
     rows = [json.loads(line) for line in events.read_text().splitlines()]
     first = [row for row in rows if row['subject'] == 'proj/a']
@@ -1275,8 +1356,8 @@ def test_combined_gpe_joblogs_keep_cohort_relative_justfiles(tmp_path):
     assert 'loftix/proj/a/Justfile' in combined and 'arvo/proj/b/Justfile' in combined
 
 
-@pytest.mark.parametrize('paired', [False, True])
-def test_ordinary_campaign_starts_arms_without_resolving_stack_helper(tmp_path, paired):
+@pytest.mark.parametrize('paired,no_llm', [(False, False), (True, False), (False, True)])
+def test_ordinary_campaign_starts_arms_without_resolving_stack_helper(tmp_path, paired, no_llm):
     native_just = shutil.which('just')
     if native_just is None:
         pytest.skip('just is not installed')
@@ -1298,11 +1379,115 @@ def test_ordinary_campaign_starts_arms_without_resolving_stack_helper(tmp_path, 
     guix.chmod(0o755)
     recipe = 'experiment-gpe-paired' if paired else 'experiment-gpe'
     result = subprocess.run([native_just, '--justfile', str(justfile), recipe, 'init',
-        '--jobs', '2', '--llm-jobs', '1', '--no-gpe-verify'], cwd=bench, env=env,
+        '--jobs', '2', '--llm-jobs', '1', '--no-gpe-verify', *(['--no-llm'] if no_llm else [])], cwd=bench, env=env,
         capture_output=True, text=True, timeout=5)
     assert result.returncode == 0, result.stderr
     assert not calls.exists()
     arms = [json.loads(line) for line in events.read_text().splitlines() if json.loads(line)['kind'] == 'gpe-run']
-    assert sorted(row['args'][0] for row in arms) == (['paired'] if paired else ['llm', 'no-llm'])
+    assert sorted(row['args'][0] for row in arms) == (['paired'] if paired else ['no-llm'] if no_llm else ['llm', 'no-llm'])
     assert all(row['guard'] is None for row in arms)
+
+
+@pytest.mark.parametrize('paired', [False, True])
+@pytest.mark.parametrize('source_names', [('no-llm', 'llm'), ('llm',)])
+def test_no_llm_verification_filters_only_named_saved_arm(tmp_path, helper, paired, source_names):
+    bench, env, events = _campaign_fixture(tmp_path)
+    source = _attempt(helper, bench / 'proj/bug/init-gpe/attempts/old', source_names,
+                      mode='paired' if paired else 'independent')
+    before = source.read_bytes()
+    options = ['--paired'] if paired else []
+    result, root, state = _run_campaign(bench, env, '--no-llm', '--from-stage', 'gpe-verify',
+                                      '--source-attempt', 'old', *options)
+    assert result.returncode == 0, result.stderr
+    receipt = json.loads((root / state['subjects']['proj/bug']['gpe-verify']['attempt_receipt']).read_bytes())
+    assert list(receipt['arms']) == ['no-llm']
+    arm = receipt['arms']['no-llm']
+    assert arm['verification']['verified'] is ('no-llm' in source_names)
+    if 'no-llm' not in source_names:
+        assert arm['status'] == 'missing' and 'publication' not in arm
+    assert source.read_bytes() == before
+    assert [json.loads(line)['kind'] for line in events.read_text().splitlines()] == ['gpe-verify', 'verify-done']
+
+
+@pytest.mark.parametrize('owner_exit,owner_seconds', [(9, .5), (0, 3)])
+def test_partial_shared_owner_does_not_suppress_completed_candidate_final(tmp_path, owner_exit, owner_seconds):
+    bench, env, _ = _campaign_fixture(tmp_path, {'proj/bug': {
+        'owner_exit': owner_exit, 'owner_seconds': owner_seconds}})
+    result, root, state = _run_campaign(bench, env, '--shared-original', '--no-llm', '--subject-timeout', '2')
+    assert result.returncode == 1
+    cells = state['subjects']['proj/bug']
+    assert cells['gpe-prepare']['status'] == 'failed'
+    assert cells['gpe-no-llm']['status'] == cells['gpe-verify']['status'] == 'ok'
+    summary = json.loads((root / cells['gpe-verify']['verification_summary']).read_bytes())
+    assert summary['arms']['no-llm']['verified'] is True
+    assert summary['upstream_source']['status'] == 'partial'
+    assert summary['upstream_source']['budget_stop'] is (owner_exit == 0)
+
+
+def test_explicit_named_resume_budget_extension_preserves_spent_clock(tmp_path, helper):
+    bench, env, events = _campaign_fixture(tmp_path)
+    source = _attempt(helper, bench / 'proj/bug/init-gpe/attempts/old', ('no-llm',))
+    saved = helper._load_attempt(source)
+    saved['status'] = 'interrupted'
+    saved['schedule']['clock']['elapsed'] = 500
+    helper._atomic(source, saved)
+    result, _, _ = _run_campaign(bench, env, '--resume-attempt', 'old', '--subject-timeout', '900')
+    assert result.returncode == 0, result.stderr
+    amended = helper._load_attempt(source)['schedule']
+    assert amended['requested']['subject_timeout'] == 900
+    assert amended['clock']['elapsed'] >= 500
+    assert amended['bounds']['subject_end'] == 900
+    amendment, = amended['amendments']
+    assert amendment['previous_requested']['subject_timeout'] == 600
+    assert amendment['elapsed_seconds'] >= 500
+    rows = [json.loads(line) for line in events.read_text().splitlines()]
+    assert not any(row['kind'] == 'gpe-run' for row in rows)
+
+
+def test_subject_clock_explicit_extension_remains_durable_without_refund(helper):
+    now = [10.0]
+    options = dict(clock=lambda: now[0], wall_clock=lambda: 1000, host={'host': 'h', 'boot': 'b'})
+    clock = helper.SubjectClock(600, **options)
+    now[0] += 50
+    saved = clock.snapshot()
+    now[0] += 20
+    extended = helper.SubjectClock(900, saved=saved, extend_budget=True, **options)
+    assert extended.remaining() == 830
+    assert extended.bounds['coordinator_end'] == 900 - 135 - 7.5
+    now[0] += 10
+    resumed = helper.SubjectClock(900, saved=extended.snapshot(), **options)
+    assert resumed.remaining() == 820
+    assert resumed.amendments == extended.amendments
+    with pytest.raises(ValueError, match='requested'):
+        helper.SubjectClock(599, saved=saved, extend_budget=True, **options)
+
+
+def test_final_arm_caps_above_1800_reach_all_timeout_layers(helper, tmp_path, monkeypatch):
+    receipt = _attempt(helper, tmp_path / 'selected', ('no-llm',))
+    calls = _install_verifier(monkeypatch)
+    summary = helper._verify(tmp_path, receipt, tmp_path / 'out', deadline_monotonic=time.monotonic() + 4000)
+    assert summary['verified'] is True
+    options = calls[0][2]
+    assert options['timeout'] == options['mutation_timeout']
+    assert 1800 < options['timeout'] < 4000
+    assert (tmp_path / 'out/no-llm/.gpe-final.pinned').is_file()
+
+
+@pytest.mark.parametrize('work_config', [False, True])
+def test_setup_passes_preferred_configuration_and_preserves_observation_controls(helper, tmp_path, monkeypatch, work_config):
+    work = tmp_path / 'init'
+    work.mkdir()
+    (tmp_path / 'config.env').write_text('BINARY="benign"\n')
+    if work_config:
+        (work / 'config.env').write_text('BINARY="frozen-benign"\n')
+    monkeypatch.chdir(tmp_path)
+    commands = []
+    monkeypatch.setenv('TAOSC_LLM_OBSERVATION_TIMEOUT', '123')
+    monkeypatch.setenv('BRCACHE_MAX_CAPTURE_BYTES', '1024')
+    monkeypatch.setattr(helper.subprocess, 'run', lambda command, **kwargs: commands.append(command))
+    helper._setup(work)
+    command, = commands
+    assert command[command.index('-c') + 1] == str(work if work_config else tmp_path)
+    assert os.environ['TAOSC_LLM_OBSERVATION_TIMEOUT'] == '123'
+    assert os.environ['BRCACHE_MAX_CAPTURE_BYTES'] == '1024'
 

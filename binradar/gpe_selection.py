@@ -72,7 +72,8 @@ def fixed_templates(weakness: str | None, generation: Generation) -> tuple[str, 
         expressions.append('true')
     elif weakness == 'CWE-369':
         if site.get('mnemonic') in ('div', 'idiv') and plan.operands:
-            expressions.append('op[0] == 0')
+            expressions.append('valid(op[0]) && op[0] == 0' if plan.operands[0].kind == 'mem'
+                               else 'op[0] == 0')
     elif weakness in ('CWE-416', 'CWE-805', 'CWE-823'):
         if weakness == 'CWE-416':
             supported = (providers.get('lifetime') == 'qasan-heap-freed-shadow-v1'
@@ -83,16 +84,21 @@ def fixed_templates(weakness: str | None, generation: Generation) -> tuple[str, 
             supported = providers.get('allocator') in ('main-libc-plt', 'trace-ring')
             mask, predicate = plan.heap_mask, 'heap_oob'
         else:
-            supported = providers.get('permissions') == 'native-linux-proc-self-maps'
+            supported = providers.get('permissions') in (
+                'guest-mapping-query-v1', 'native-linux-proc-self-maps')
             mask, predicate = plan.denied_mask, 'access_denied'
         if supported:
             widths, accesses = site.get('memory_widths', ()), site.get('memory_access', ())
             direct_count = (0 if weakness == 'CWE-416' and site.get('callee') else
                             min(plan.memory_count, site.get('memory_count', 0)))
-            for ordinal in range(direct_count):
-                if (mask & (1 << ordinal) and ordinal < len(widths)
-                        and ordinal < len(accesses) and accesses[ordinal] & 3):
-                    expressions.append(f'{predicate}(mem[{ordinal}])')
+            direct = [f'{predicate}(mem[{ordinal}])' for ordinal in range(direct_count)
+                      if (mask & (1 << ordinal) and ordinal < len(widths)
+                          and ordinal < len(accesses) and accesses[ordinal] & 3)]
+            if site.get('memory_kind') in ('wrapper', 'movs', 'stos'):
+                if direct_count and len(direct) == direct_count:
+                    expressions.append(' || '.join(direct))
+            else:
+                expressions.extend(direct)
             if weakness == 'CWE-416' and site.get('callee'):
                 ranges = tuple(tuple(pair) for pair in site.get('ranges', ()))
                 if ranges and all(pair in plan.ranges for pair in ranges):

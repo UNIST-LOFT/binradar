@@ -189,6 +189,67 @@ int main(int argc, char **argv, char **envp) {{
         assert result.returncode == 125 and b'site operand mismatch' in result.stderr
 
 
+@pytest.mark.parametrize(('movs', 'width', 'bits', 'repeated'), [
+    (True, 8, 64, True), (False, 4, 32, True),
+    (True, 1, 32, True), (False, 2, 64, False),
+])
+def test_string_callbacks_publish_exact_ranges(tmp_path, movs, width, bits, repeated):
+    count = 2 if movs else 1
+    plan = Plan(memory_count=count)
+    (tmp_path / 'br_general_plan.inc').write_text(render_plan(statement('false'), plan))
+    prepare_observation_plan(tmp_path, tmp_path / 'fixture.orig', 0x1000)
+    source = tmp_path / 'string.c'
+    source.write_text('''#define TAOSC_DEST 0
+#include "br_general_patch.c"
+int main(int argc, char **argv, char **envp) {
+    struct STATE s = {.rip=0x1000};
+    if (argc != 5) return 3;
+    s.rdi = strtoull(argv[1],NULL,0);
+    s.rsi = strtoull(argv[2],NULL,0);
+    s.rcx = strtoull(argv[3],NULL,0);
+    uint64_t flags = strtoull(argv[4],NULL,0);
+    init(argc,(const char *const *)argv,envp);
+    dest_string(&s,flags);
+    return 17;
+}
+''')
+    binary = tmp_path / 'string'
+    build(['cc', *FLAGS, '-DGPE_SELECTABLE', f'-DGPE_STRING_MOVS={int(movs)}',
+           f'-DGPE_STRING_WIDTH={width}', f'-DGPE_STRING_ADDRESS_BITS={bits}',
+           f'-DGPE_STRING_REP={int(repeated)}', '-I' + str(tmp_path),
+           '-I' + str(PLUGIN.parent), str(source), '-o', binary], tmp_path)
+
+    def check(destination, source, iterations, flags, address, size, expected=128):
+        clauses = [f'mem[{i}].addr == {address[i]} && mem[{i}].size == {size} '
+                   f'&& mem[{i}].access == {1 if movs and i == 0 else 2}' for i in range(count)]
+        descriptor = compile_patch(statement(' && '.join(clauses)), plan).hex()
+        result = run(binary, str(destination), str(source), str(iterations), str(flags),
+                     env={'PATCH_ID': '1', 'TAOSC_PRED': descriptor})
+        assert result.returncode == expected, result.stderr
+        return result
+
+    elements = 3 if repeated else 1
+    addresses = (0x1000, 0x2000) if movs else (0x2000,)
+    check(0x2000, 0x1000, 3, 0, addresses, elements * width)
+    back = (elements - 1) * width
+    check(0x2000 + back, 0x1000 + back, 3, 1024, addresses, elements * width)
+    if repeated:
+        empty = ((1 << bits) - 1,) * count
+        check(2**64 - 1, 2**64 - 1, 0, 1024, empty, 0)
+        result = check(0, 0, 3, 1024, (0,) * count, 0, expected=125)
+        assert b'string range wraps address space' in result.stderr
+        result = check(2**bits - width, 2**bits - width, 3, 0, (0,) * count, 0, expected=125)
+        assert b'required input unavailable' in result.stderr
+        if bits == 64:
+            result = check(0x2000, 0x1000, 2**64 - 1, 0, (0,) * count, 0, expected=125)
+            assert b'required input unavailable' in result.stderr
+    if bits == 32:
+        # Address-size override uses ESI/EDI/ECX, not the high GPR halves.
+        check(2**32 + 0x2000, 2**32 + 0x1000, 2**32 + 3, 0, addresses, 3 * width)
+        edge = (2**32 - 1,) * count
+        check(2**32 - 1, 2**32 - 1, 1, 0, edge, width)
+
+
 @pytest.fixture(scope='module', params=['scalar', 'facts'])
 def brgc_abi(request, tmp_path_factory):
     work = tmp_path_factory.mktemp('gpe-brgc-abi')

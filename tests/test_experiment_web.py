@@ -577,6 +577,106 @@ def embedded_gpe_rows(page, get):
     return get.export(page)
 
 
+@pytest.mark.parametrize('status', ['queued', 'running', 'ok', 'failed'])
+def test_gpe_prepare_http_is_status_not_candidate_evidence(tmp_path, dashboard, status):
+    root = campaign(tmp_path, 'prepare', 1, {'pkg/case': {
+        'gpe-prepare': {'status': status}}}, workflow='gpe')
+    with dashboard(root) as get:
+        progress, _ = get('/', root.name)
+        assert 'GPE preparation' in progress and 'Missing or unpinned run_directory' not in progress
+        page, _ = get('/patches', root.name, subject='pkg/case')
+        assert 'GPE preparation status only' in page
+        row, = get.export(page)
+        assert row['evidence_stage'] == 'preparation' and row['preparation_status'] == status
+        assert not row.get('collection_error') and not row.get('run_directory')
+        assert not row.get('candidate_id') and not row.get('gpe_case_rows')
+        assert not row.get('verified')
+
+
+@pytest.mark.parametrize('other,expected', [('failed', 'failed'), ('running', 'running'),
+                                           ('queued', 'queued'), ('blocked', 'blocked')])
+def test_gpe_overall_status_does_not_hide_failed_or_unfinished_arm(tmp_path, other, expected):
+    root, _, _ = gpe_campaign_fixture(tmp_path)
+    state = json.loads((root / 'state.json').read_text())
+    state['subjects']['pkg/case']['gpe-llm']['status'] = other
+    save_gpe_json(root / 'state.json', state)
+    monitor = import_module('experiment_monitor').Monitor(root, ())
+    row, = monitor.wait_snapshot().rows
+    assert row.gpe['synthesis_status'] == expected
+    assert row.gpe['named_arms']['no-llm']['candidate_role'] == 'selected'
+    assert row.gpe['named_arms'].get('llm', {}).get('scheduler_status', other) == other
+
+
+def test_gpe_worker_reads_shared_scheduler_once_per_identity(tmp_path, monkeypatch):
+    root, _, _ = gpe_campaign_fixture(tmp_path)
+    data = import_module('experiment_patch_data')
+    data._state_json.cache_clear()
+    original = Path.read_bytes
+    reads = []
+    def read(path):
+        if path == root / 'state.json':
+            reads.append(path)
+        return original(path)
+    monkeypatch.setattr(Path, 'read_bytes', read)
+    for stage in ('gpe-no-llm', 'gpe-llm', 'gpe-no-llm'):
+        result, dependencies = data.read_stage(root, 'pkg/case', stage, '')
+        assert 'error' not in result and root / 'state.json' not in dependencies
+    assert reads == [root / 'state.json']
+    state = json.loads((root / 'state.json').read_text())
+    state['subjects']['pkg/case']['gpe-llm']['attempt_id'] = 'different-attempt'
+    save_gpe_json(root / 'state.json', state)
+    result, _ = data.read_stage(root, 'pkg/case', 'gpe-llm', '')
+    assert 'attempt identity mismatch' in result['error']
+    assert len(reads) == 2
+
+
+def test_gpe_poll_decodes_scheduler_only_on_source_identity_changes(tmp_path, monkeypatch):
+    root, _, _ = gpe_campaign_fixture(tmp_path)
+    module = import_module('experiment_monitor')
+    monitor = module.Monitor(root, ())
+    monitor.wait_snapshot()
+    original = module._read_json
+    reads = []
+    def read(path):
+        if path == root / 'state.json':
+            reads.append(path)
+        return original(path)
+    monkeypatch.setattr(module, '_read_json', read)
+    monitor.snapshot()
+    monitor.snapshot()
+    assert reads == []
+    state = json.loads((root / 'state.json').read_text())
+    state['subjects']['pkg/case']['gpe-llm']['status'] = 'failed'
+    save_gpe_json(root / 'state.json', state)
+    assert monitor.wait_snapshot().rows[0].gpe['synthesis_status'] == 'failed'
+    assert reads == [root / 'state.json']
+
+
+def test_gpe_http_required_final_domain_gap_is_not_a_sibling_success(tmp_path, dashboard):
+    root, attempt_root, _ = gpe_campaign_fixture(tmp_path, verify=True)
+    summary_root = attempt_root / 'verification/verify-1'
+    path = summary_root / 'llm/gpe-final.json'
+    final = json.loads(path.read_text())
+    final.update(required_domains=['concrete', 'mutation'], disabled_domains=[],
+                 verdict='unavailable', verified=False)
+    final['concrete'].update(status='not_rejected', coverage='complete', fault_reference={'valid': True})
+    final['mutation'].update(status='unavailable', coverage='unavailable', fault_reference=None)
+    reference = save_gpe_json(path, final)
+    reference.update(path='llm/gpe-final.json', attempt_id='verify-1')
+    summary = json.loads((summary_root / 'summary.json').read_text())
+    summary['arms']['llm'].update(verdict='unavailable', verification=reference)
+    save_gpe_json(summary_root / 'summary.json', summary)
+    with dashboard(root) as get:
+        page, _ = get('/patches', root.name, subject='pkg/case')
+        finals = {row['arm']: row for row in get.export(page) if row['evidence_stage'] == 'final'}
+        assert finals['llm']['verification_status'] == 'unavailable' and not finals['llm']['verified']
+        assert finals['llm']['verification_contract'] == 'required-domains-v1'
+        assert not finals['llm'].get('collection_error')
+        assert finals['no-llm']['verification_contract'] == 'historical-domain-or'
+        progress, _ = get('/', root.name)
+        assert 'llm / final / unavailable' in progress and 'required-domains-v1' in progress
+
+
 def test_gpe_http_opposite_final_verdicts_keep_named_arms_and_full_source(tmp_path, dashboard):
     root, attempt_root, receipt = gpe_campaign_fixture(tmp_path, verify=True)
     with dashboard(root) as get:
@@ -603,6 +703,11 @@ def test_gpe_http_opposite_final_verdicts_keep_named_arms_and_full_source(tmp_pa
         assert {row['arm'] for row in embedded_gpe_rows(overview, get)} == {'no-llm', 'llm'}
         progress, _ = get('/', root.name)
         assert '<progress value="1" max="1"' in progress
+        assert 'no-llm / final / not_rejected' in progress
+        assert 'llm / final / rejected' in progress
+        assert 'Verification: <b>not_rejected</b>' in progress
+        assert 'Verification: <b>rejected</b>' in progress
+        assert 'Saved GPE synthesis · unverified · not_run · not FINAL;' not in progress
 
 
 @pytest.mark.parametrize('statuses', [
@@ -662,6 +767,27 @@ def test_gpe_archive_relative_receipts_remain_pinned_after_source_changes(tmp_pa
         after = embedded_gpe_rows(get('/patches', (), subject='pkg/case')[0], get)
         assert [(row['arm'], row['evidence_stage'], row.get('saved_metadata')) for row in after] == [
             (row['arm'], row['evidence_stage'], row.get('saved_metadata')) for row in before]
+
+
+@pytest.mark.parametrize('alias', ['metadata', 'workdir'])
+def test_gpe_preserve_contains_local_saved_aliases_with_pinned_bytes(tmp_path, dashboard, alias):
+    root, attempt_root, _ = gpe_campaign_fixture(tmp_path, verify=True)
+    (tmp_path / 'pkg/case/work-parity').mkdir()
+    source = attempt_root / 'no-llm/result.json' if alias == 'metadata' else attempt_root.parent.parent
+    target = source.with_name(source.name + '.saved')
+    source.rename(target)
+    source.symlink_to(target.name, target_is_directory=target.is_dir())
+    with dashboard(root) as get:
+        before = get.export(get('/patches', root.name, subject='pkg/case')[0])
+        payload = get.preserve([root.name], compression='gz')
+    archived, index = unpack(payload, tmp_path / 'relocated', 'gz')
+    assert not index['missing'] and not index['omitted']
+    source.unlink()
+    with dashboard(archived) as get:
+        after = get.export(get('/patches', (), subject='pkg/case')[0])
+    assert [(row['arm'], row['evidence_stage'], row.get('saved_metadata')) for row in after] == [
+        (row['arm'], row['evidence_stage'], row.get('saved_metadata')) for row in before]
+    assert all(not row.get('collection_error') for row in after)
 
 
 @pytest.mark.parametrize('no_candidate', [False, True])

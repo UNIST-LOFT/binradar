@@ -5,6 +5,7 @@ import multiprocessing
 import pickle
 import signal
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
@@ -21,6 +22,18 @@ def _stamp(path: Path) -> tuple:
         return (exc.errno,)
     return (stat.st_dev, stat.st_ino, stat.st_size,
             stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+def _matches(stamps, probes=None):
+    for path, expected in stamps:
+        current = probes.get(path) if probes is not None else None
+        if current is None:
+            current = _stamp(path)
+            if probes is not None:
+                probes[path] = current
+        if current != expected:
+            return False
+    return True
 
 
 def _error(exc: BaseException) -> dict:
@@ -67,6 +80,8 @@ class PatchCache:
     _SUMMARY_LIMIT = 1024
     _DETAIL_LIMIT = 2
     _PENDING_LIMIT = 256
+    _FOREGROUND_PROBES = 32
+    _VALIDATION_INTERVAL = 2.0
 
     def __init__(self, worker: Worker):
         self._worker = worker
@@ -75,13 +90,14 @@ class PatchCache:
         self._details = OrderedDict()
         self._pending_summaries = OrderedDict()
         self._pending_details = OrderedDict()
+        self._pending_validations = OrderedDict()
         self._active: Key | None = None
         self._thread: threading.Thread | None = None
         self._process = None
         self._connection = None
         self._closed = False
 
-    def lookup(self, key: Key, *, priority: bool = False, version=None) -> dict | None:
+    def lookup(self, key: Key, *, priority: bool = False, version=None, probes=None) -> dict | None:
         """Queue a saved projection, binding only its relevant scheduler receipt."""
         with self._condition:
             if self._closed:
@@ -89,11 +105,24 @@ class PatchCache:
             cache = self._details if key[3] else self._summaries
             entry = cache.get(key)
             if entry is not None:
-                value, stamps, saved_version = entry
-                if saved_version == version and all(_stamp(path) == stamp for path, stamp in stamps):
-                    cache.move_to_end(key)
-                    return value
+                value, stamps, saved_version, checked = entry
+                if saved_version == version:
+                    large = len(stamps) > self._FOREGROUND_PROBES
+                    if large and time.monotonic() - checked >= self._VALIDATION_INTERVAL:
+                        # Never scan a case-sized dependency list in HTTP/PTY
+                        # callers, or substitute its previous verdict while due.
+                        self._pending_validations[key] = entry
+                        del cache[key]
+                        self._condition.notify()
+                        return None
+                    if large or _matches(stamps, probes):
+                        cache.move_to_end(key)
+                        return value
                 del cache[key]
+            if key in self._pending_validations:
+                if self._pending_validations[key][2] == version:
+                    return None
+                del self._pending_validations[key]
             urgent = priority or bool(key[3])
             if key == self._active:
                 return None
@@ -122,7 +151,8 @@ class PatchCache:
     def wait_for_change(self, timeout: float) -> None:
         """Allow noninteractive owners to await work without blocking snapshots."""
         with self._condition:
-            if not self._closed and (self._active or self._pending_details or self._pending_summaries):
+            if not self._closed and (self._active or self._pending_details or self._pending_summaries
+                                     or self._pending_validations):
                 self._condition.wait(timeout)
 
     @staticmethod
@@ -177,27 +207,38 @@ class PatchCache:
         detail_streak = 0
         while True:
             with self._condition:
-                while not self._closed and not (self._pending_details or self._pending_summaries):
+                while not self._closed and not (self._pending_details or self._pending_summaries
+                                                or self._pending_validations):
                     self._condition.wait()
                 if self._closed:
                     return
+                validation = None
                 # Details jump the overview queue, but cannot starve it indefinitely.
                 if self._pending_details and (detail_streak < 4 or not self._pending_summaries):
                     pending = self._pending_details
                     detail_streak += 1
-                else:
+                elif self._pending_summaries:
                     pending = self._pending_summaries
                     detail_streak = 0
-                key, version = pending.popitem(last=False)
+                else:
+                    pending = None
+                if pending is None:
+                    key, validation = self._pending_validations.popitem(last=False)
+                    version = validation[2]
+                else:
+                    key, version = pending.popitem(last=False)
                 self._active = key
-            value, stamps = self._evaluate(key)
+            if validation is not None and _matches(validation[1]):
+                value, stamps = validation[:2]
+            else:
+                value, stamps = self._evaluate(key)
             with self._condition:
                 self._active = None
                 if self._closed:
                     return
                 cache = self._details if key[3] else self._summaries
                 limit = self._DETAIL_LIMIT if key[3] else self._SUMMARY_LIMIT
-                cache[key] = value, stamps, version
+                cache[key] = value, stamps, version, time.monotonic()
                 while len(cache) > limit:
                     cache.popitem(last=False)
                 self._condition.notify_all()
@@ -208,6 +249,7 @@ class PatchCache:
             self._closed = True
             self._pending_summaries.clear()
             self._pending_details.clear()
+            self._pending_validations.clear()
             self._summaries.clear()
             self._details.clear()
             thread = self._thread

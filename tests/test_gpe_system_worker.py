@@ -221,6 +221,34 @@ def test_real_namespace_paths_mount_cleanup_and_concurrent_workdirs(tmp_path):
     assert all(not Path(f'/proc/{pid}').exists() for pid in pids)
 
 
+def test_real_namespace_workspace_under_mnt_keeps_output_and_control_visible():
+    import tempfile
+    try:
+        temporary = tempfile.TemporaryDirectory(prefix='gpe-system-test-', dir='/mnt')
+    except OSError as exc:
+        pytest.skip(f'no writable /mnt fixture directory: {exc}')
+    workers = worker.NamespaceWorkers()
+    with temporary:
+        root = Path(temporary.name)
+        staged = root / '.input'
+        staged.write_bytes(b'benign')
+        try:
+            with (root / 'stdout').open('w+b') as output:
+                with worker.spawn(['/bin/sh', '-c', 'printf "%s|" "$PWD"; cat .input; printf visible > result'],
+                        env=native_environment(), work=root, binary=Path('/bin/sh'), staged=staged,
+                        enabled=True, workers=workers, deadline=time.monotonic() + 5,
+                        memory_mb=128, stdout=output) as run:
+                    assert run.process.wait(timeout=2) == 0
+                output.seek(0)
+                assert output.read() == b'/media|benign'
+            assert (root / 'result').read_bytes() == b'visible'
+            assert staged.read_bytes() == b'benign'
+        except worker.NamespaceUnavailable as exc:
+            pytest.skip(f'kernel denies requested user/mount namespace: {exc}')
+        finally:
+            workers.close()
+
+
 def test_real_namespace_concurrent_close_reaps_active_guest(tmp_path):
     workers = worker.NamespaceWorkers()
     staged = tmp_path / 'input'

@@ -428,7 +428,9 @@ def _guardian() -> None:
     stop_signal = [False, False]
 
     def interrupted(number, frame):
-        if stop_signal[0]:
+        # SIGINT is an idempotent cooperative wakeup for reattached owners;
+        # escalation is explicit, not an accidental duplicate cancellation.
+        if number == signal.SIGTERM:
             stop_signal[1] = True
         stop_signal[0] = True
 
@@ -465,8 +467,9 @@ def _watch(command: subprocess.Popen, channel: _Channel, reader: int,
     events.register(reader, select.POLLIN)
     owned: dict[int, tuple[int, int]] = {}
     sent: dict[int, int] = {}
-    stopping = kill_started = None
+    stopping = None
     disconnected = False
+    force_at = None
 
     def notify(event):
         nonlocal disconnected
@@ -507,6 +510,9 @@ def _watch(command: subprocess.Popen, channel: _Channel, reader: int,
                     stop_signal[0] = True
                 if request.get("force"):
                     stop_signal[1] = True
+                requested_force = request.get("force_at")
+                if isinstance(requested_force, (int, float)) and math.isfinite(requested_force):
+                    force_at = requested_force if force_at is None else min(force_at, requested_force)
             requests.clear()
             if stop_signal[0] or channel.eof or disconnected:
                 # Only shutdown needs signal targets. Rescan through escalation
@@ -520,14 +526,26 @@ def _watch(command: subprocess.Popen, channel: _Channel, reader: int,
                 now = time.monotonic()
                 if stopping is None:
                     stopping = now
+                # Reattached owners have no status socket. Their authenticated
+                # control file carries the same absolute shutdown budget; the
+                # signal merely wakes this guardian to consume it.
+                if terminal is not None and terminal.get("control_path"):
+                    try:
+                        control = json.loads(Path(terminal["control_path"]).read_bytes())
+                        requested_force = control.get("force_at")
+                        if (control.get("token") == terminal["token"]
+                                and isinstance(requested_force, (int, float))
+                                and math.isfinite(requested_force)):
+                            force_at = requested_force if force_at is None else min(force_at, requested_force)
+                    except FileNotFoundError:
+                        pass
                 elapsed = now - stopping
                 signum = signal.SIGINT
-                if elapsed >= grace:
+                if force_at is None and elapsed >= grace:
                     signum = signal.SIGTERM
-                if stop_signal[1] or elapsed >= grace + min(grace, 1):
+                if stop_signal[1] or (now >= force_at if force_at is not None
+                                      else elapsed >= grace + min(grace, 1)):
                     signum = signal.SIGKILL
-                    if kill_started is None:
-                        kill_started = now
                 for pid, (_, descriptor) in owned.items():
                     if sent.get(pid) != signum:
                         try:
@@ -535,9 +553,11 @@ def _watch(command: subprocess.Popen, channel: _Channel, reader: int,
                         except ProcessLookupError:
                             pass
                         sent[pid] = signum
-                if kill_started is not None and now - kill_started >= _KILL_WAIT:
-                    notify({"survivors": sorted(owned)})
-                    return
+                # Only ECHILD above establishes a drained tree. A fixed local
+                # post-kill timer can expire while adopted children are still
+                # being discovered/reaped, and its pre-signal PID snapshot is
+                # not proof that SIGKILL failed. The caller bounds its wait;
+                # retain the subreaper and writer lock until cleanup completes.
             for fd, _ in events.poll(None if stopping is None else int(_POLL * 1000)):
                 if fd == reader:
                     os.read(reader, 65536)

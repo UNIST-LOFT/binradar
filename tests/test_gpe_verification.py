@@ -458,7 +458,7 @@ def test_partial_concrete_source_never_claims_complete_coverage(native_fixture, 
         concrete_engine="native",
         disable_binradar=True,
     )
-    assert rec["verdict"] == "not_rejected"
+    assert rec['verdict'] == 'unavailable' and rec['verified'] is False
     assert rec["concrete"]["coverage"] == "partial"
     assert rec["coverage"] == "partial"
 
@@ -484,6 +484,30 @@ def test_authentication_rejects_unreconciled_tampered_and_overlapping_paths(nati
     _publish(pub_valid, native_fixture, "if (rax == 66) goto error_handling;")
     with pytest.raises(ValueError, match="overlaps"):
         verify.verify_published(pub_valid, pub_valid / "nested", concrete_engine="native", disable_binradar=True)
+
+
+def test_real_fresh_nonnamespace_empty_resident_is_closed_ready_and_final_unavailable(native_fixture, tmp_path):
+    import time
+    from binradar import paths
+    if not Path(paths.TRACER_BIN).is_file():
+        pytest.skip('matching native tracer required')
+    pub = _publish(tmp_path / 'empty-resident-publication', native_fixture,
+                   'if (rax == 66) goto error_handling;')
+    selection = verify.load_published_selection(pub)
+    output = tmp_path / 'fresh-empty-resident'
+    with verify.replay.resident(selection.generation, native_fixture['source'],
+            native_fixture['concrete_run'], output, timeout=10, child_timeout=2,
+            attempts=1, entrypoint=native_fixture['site'], mount_namespace=False,
+            deadline_monotonic=time.monotonic() + 15) as active:
+        client = verify.replay.GPEReplayClient(output / 'replay.sock', selection.generation, timeout=2)
+        inventory = client.inventory()
+        assert client.inventory_closed and inventory.mutation_ids == ()
+        assert client.status()['state'] == 'ready'
+        result = verify._evaluate_resident_mutations(selection, output, output / 'replay.sock', timeout=2,
+                                                      generation_stop=active.stop_reason)
+        assert result['status'] == result['coverage'] == 'unavailable'
+        assert result['reason'] == 'zero-retained-mutations'
+        assert result['counts']['retained'] == 0
 
 
 def test_mutation_verification_with_resident_peer_handles_rejection_and_empty_inventory(
@@ -743,6 +767,102 @@ def test_cli_help_and_invocation(native_fixture, tmp_path):
     assert summary["verified"] is True
 
 
+@pytest.mark.parametrize('gap', ['concrete', 'mutation', 'reference', None])
+def test_final_not_rejected_requires_every_required_domain_and_reference(inert_publication, tmp_path, monkeypatch, gap):
+    def concrete(selection, cases, held_out, scratch, **kwargs):
+        rows = [{'id': case.case_id, 'scope': case.scope, 'status': 'evaluated',
+                 'outcome': 'normal', 'fired': case.scope == 'target', 'hits': 1}
+                for case in cases]
+        if gap == 'concrete':
+            rows[-1] = {**rows[-1], 'status': 'gap', 'reason': 'bounded-fixture-gap'}
+        return verify._summarize_concrete('native', {'valid': gap != 'reference'}, rows, [])
+    monkeypatch.setattr(verify, '_verify_concrete_native', concrete)
+    monkeypatch.setattr(verify, '_verify_mutation', lambda *a, **k: {
+        'status': 'unavailable' if gap == 'mutation' else 'not_rejected',
+        'coverage': 'unavailable' if gap == 'mutation' else 'complete',
+        'fault_reference': {'valid': True}, 'counts': {'evaluated': int(gap != 'mutation')},
+        'rejections': []})
+    record = verify.verify_published(inert_publication['publication'], tmp_path / 'required-domains',
+        source=inert_publication['source'], concrete_engine='native')
+    assert record['verdict'] == ('not_rejected' if gap is None else 'unavailable')
+    assert record['verified'] is (gap is None)
+    assert record['required_domains'] == ['concrete', 'mutation']
+    assert record['disabled_domains'] == []
+
+
+def test_explicit_final_deadline_above_1800_is_not_default_clipped(inert_publication, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(verify, 'time', SimpleNamespace(monotonic=lambda: 100.0))
+    seen = []
+    def concrete(selection, cases, held, scratch, **kwargs):
+        seen.append(kwargs['deadline'])
+        return verify._summarize_concrete('native', {'valid': False}, [], [])
+    def mutation(*args, **kwargs):
+        seen.append(kwargs['timeout'])
+        return {'status': 'unavailable', 'coverage': 'unavailable', 'counts': {}, 'rejections': []}
+    monkeypatch.setattr(verify, '_verify_concrete_native', concrete)
+    monkeypatch.setattr(verify, '_verify_mutation', mutation)
+    record = verify.verify_published(inert_publication['publication'], tmp_path / 'long-final',
+        source=inert_publication['source'], concrete_engine='native', deadline_monotonic=7300)
+    assert seen == [7300, 7200] and record['deadline_monotonic'] == 7300
+
+
+def test_unpinned_final_overwrite_replaces_only_inactive_output(inert_publication, tmp_path):
+    output = tmp_path / 'replaceable-final'
+    args = dict(source=inert_publication['source'], concrete_engine='native', deadline_monotonic=0)
+    first = verify.verify_published(inert_publication['publication'], output, **args)
+    stale = output / 'stale-owned-file'
+    stale.write_text('obsolete output')
+    with gpe._output_lock(output):
+        with pytest.raises(ValueError, match='active writer'):
+            verify.verify_published(inert_publication['publication'], output, overwrite=True, **args)
+        assert stale.is_file()
+    second = verify.verify_published(inert_publication['publication'], output, overwrite=True, **args)
+    assert second['verification_id'] != first['verification_id'] and not stale.exists()
+    assert json.loads((output / 'gpe-final.json').read_bytes())['verification_id'] == second['verification_id']
+
+
+def test_final_overwrite_preserves_another_publication_directory(inert_publication, tmp_path):
+    output = tmp_path / 'another-publication'
+    output.mkdir()
+    publication = output / 'candidate.json'
+    publication.write_bytes(b'preserve another published selection')
+    with pytest.raises(ValueError, match='fresh attempt'):
+        verify.verify_published(inert_publication['publication'], output, overwrite=True,
+            source=inert_publication['source'], concrete_engine='native', deadline_monotonic=0)
+    assert publication.read_bytes() == b'preserve another published selection'
+
+
+def test_final_overwrite_protects_explicit_held_out_input_inside_output(inert_publication, tmp_path):
+    output = tmp_path / 'held-source'
+    output.mkdir()
+    held = output / 'normal.bin'
+    held.write_bytes(b'preserve actual evidence')
+    with pytest.raises(ValueError, match='overlaps'):
+        verify.verify_published(inert_publication['publication'], output, overwrite=True,
+            source=inert_publication['source'], concrete_engine='native',
+            deadline_monotonic=0, held_out_inputs=[held])
+    assert held.read_bytes() == b'preserve actual evidence'
+
+
+def test_independent_verification_hashes_each_native_identity_once_per_admission(inert_publication, tmp_path, monkeypatch):
+    from collections import Counter
+    from binradar import native_exec
+    calls = Counter()
+    original = native_exec.sha256
+    def digest(path):
+        calls[Path(path).resolve()] += 1
+        return original(path)
+    monkeypatch.setattr(native_exec, 'sha256', digest)
+    files = [inert_publication['generation'].artifact,
+             inert_publication['gen_dir'] / 'generation.json',
+             inert_publication['source'] / 'prog.orig']
+    for index in range(2):
+        verify.verify_published(inert_publication['publication'], tmp_path / f'hash-final-{index}',
+            source=inert_publication['source'], concrete_engine='native', deadline_monotonic=0)
+        assert [calls[path.resolve()] for path in files] == [index + 1] * len(files)
+
+
 def test_expired_final_never_promotes_unrun_domains(inert_publication, tmp_path, monkeypatch):
     monkeypatch.setattr(verify.evaluation.Evaluator, '_execute_system',
                         lambda *args: pytest.fail('expired concrete execution'))
@@ -757,17 +877,30 @@ def test_expired_final_never_promotes_unrun_domains(inert_publication, tmp_path,
     assert record['coverage'] == 'unavailable'
 
 
-def test_final_output_cannot_replace_retained_attempt_even_with_overwrite(inert_publication, tmp_path):
+def test_final_output_cannot_replace_pinned_attempt_even_with_overwrite(inert_publication, tmp_path):
     output = tmp_path / 'retained-final'
     first = verify.verify_published(inert_publication['publication'], output,
         source=inert_publication['source'], concrete_engine='native', deadline_monotonic=0)
     before = (output / 'gpe-final.json').read_bytes()
+    (output / '.gpe-final.pinned').write_text(json.dumps({'verification_id': first['verification_id']}))
     with pytest.raises(ValueError, match='fresh attempt'):
         verify.verify_published(inert_publication['publication'], output,
             source=inert_publication['source'], concrete_engine='native',
             deadline_monotonic=0, overwrite=True)
     assert (output / 'gpe-final.json').read_bytes() == before
     assert json.loads(before)['verification_id'] == first['verification_id']
+
+
+def test_independent_admission_detects_same_stat_artifact_rewrite(inert_publication):
+    import os
+    artifact = inert_publication['generation'].artifact
+    verify.load_published_selection(inert_publication['publication'])
+    state = artifact.stat()
+    data = artifact.read_bytes()
+    artifact.write_bytes(bytes((data[0] ^ 1,)) + data[1:])
+    os.utime(artifact, ns=(state.st_atime_ns, state.st_mtime_ns))
+    with pytest.raises(ValueError, match='artifact changed'):
+        verify.load_published_selection(inert_publication['publication'])
 
 
 def test_final_publication_pin_detects_replaced_selection(inert_publication, tmp_path):
@@ -836,7 +969,8 @@ def test_mutation_final_keeps_completed_batch_when_later_replay_stops(
     selection = verify.load_published_selection(inert_publication['publication'])
     clock = SimpleNamespace(now=1.0)
     monkeypatch.setattr(verify, 'time', SimpleNamespace(monotonic=lambda: clock.now))
-    monkeypatch.setattr(verify, '_neutral_mutation_outcomes', lambda path: ({'valid': True}, {}))
+    monkeypatch.setattr(verify, '_neutral_mutation_outcomes', lambda path: (
+        {'valid': True}, {mid: {'outcome': 'normal'} for mid in range(1, 258)}))
     calls = []
     class Client:
         def __init__(self, endpoint, generation, **kwargs):

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 
 import os
-import glob
 import tempfile
 import shutil
 import hashlib
@@ -44,8 +43,8 @@ class TestcaseInfo:
     def __lt__(self, other):
         # The identity-bound representative is observed before producer
         # inputs so a deadline cannot defer the one snapshot selection needs.
-        return ((not self.representative, self.filename, self.discovery_sequence)
-                < (not other.representative, other.filename, other.discovery_sequence))
+        return ((not self.representative, self.discovery_sequence)
+                < (not other.representative, other.discovery_sequence))
     
 
 
@@ -63,7 +62,7 @@ class BinRadarMinimizer:
     probe_result: binradar_verifier.BinRadarProbeResult
     minimized_dir: str
     testcases_dirs: List[str]
-    files: Dict[str, Tuple[int, int, int, int, int]]
+    files: Dict[str, Tuple[int, int, int, int]]
     seen_hashes: Set[str]
     pending: List[TestcaseInfo]
     min_file_age: float
@@ -95,6 +94,7 @@ class BinRadarMinimizer:
         self.minimized_dir = os.path.join(run_dir, "minimized")
         self.testcases_dirs = testcases_dirs
         self.files = {}
+        self._discovery = {}
         self.seen_hashes = set()
         self.pending = list()
         self.min_file_age = min_file_age
@@ -150,23 +150,41 @@ class BinRadarMinimizer:
         self.scan_testcases(producers_alive=False)
 
     def scan_testcases(self, producers_alive: bool = False):
-        """Discover testcase files not seen before and queue the new unique
-        ones for processing.
+        """Incrementally discover new and modified published producer inputs.
 
-        Producers write ``*.binradar-part`` and atomically rename/link the
-        completed file into its final name. Partial names are ignored. While
-        ``producers_alive`` is true, the additional ``min_file_age`` guard
-        defers recently modified final files from unknown/external writers;
-        files that vanish between glob and open are retried. Once every
-        producer has ended, the final scan reads every published final file.
+        Live rounds visit at most 256 entries per producer, retaining scandir
+        cursors instead of allocating/sorting/statting the entire corpus every
+        second. Every directory gets a turn, and repeated sweeps also discover
+        in-place modifications and files deferred by the age guard. A final
+        standalone scan drains a fresh complete sweep without the age guard.
         """
+        if not producers_alive:
+            self._close_discovery()
         for testcases_dir in self.testcases_dirs:
-            for testcase_file in sorted(glob.glob(os.path.join(testcases_dir, "*"))):
-                if (testcase_file.endswith(".binradar-part")
-                        or os.path.basename(testcase_file) == "README.txt"):
+            iterator = self._discovery.get(testcases_dir)
+            if iterator is None:
+                try:
+                    iterator = os.scandir(testcases_dir)
+                except FileNotFoundError:
+                    # Producers may not have created their output directory yet.
+                    continue
+                self._discovery[testcases_dir] = iterator
+            remaining = 256 if producers_alive else None
+            while remaining is None or remaining > 0:
+                try:
+                    entry = next(iterator)
+                except StopIteration:
+                    iterator.close()
+                    del self._discovery[testcases_dir]
+                    break
+                if remaining is not None:
+                    remaining -= 1
+                testcase_file = entry.path
+                if (entry.name.startswith(".") or entry.name.endswith(".binradar-part")
+                        or entry.name == "README.txt"):
                     continue
                 try:
-                    path_stat = os.stat(testcase_file)
+                    path_stat = entry.stat()
                     if self.files.get(testcase_file) == self._file_version(path_stat):
                         continue
                     if producers_alive and time.time() - path_stat.st_mtime < self.min_file_age:
@@ -178,11 +196,15 @@ class BinRadarMinimizer:
                     if producers_alive:
                         continue
                     raise
-                # Remember the inode actually read, not the pre-open path.
-                # If an atomic producer replacement won the race with open(),
-                # the next scan sees the new path version and consumes it too.
+                # Bind the opened version, so a replacement racing open is
+                # reconsidered on a subsequent sweep rather than lost.
                 self.files[testcase_file] = opened_version
                 self._enqueue(TestcaseInfo(data, testcase_file))
+
+    def _close_discovery(self) -> None:
+        for iterator in self._discovery.values():
+            iterator.close()
+        self._discovery.clear()
 
     def _enqueue(self, testcase: TestcaseInfo) -> None:
         if testcase.hash not in self.seen_hashes:
@@ -191,8 +213,8 @@ class BinRadarMinimizer:
             heapq.heappush(self.pending, testcase)
 
     @staticmethod
-    def _file_version(stat: os.stat_result) -> Tuple[int, int, int, int, int]:
-        return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    def _file_version(stat: os.stat_result) -> Tuple[int, int, int, int]:
+        return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
 
     def run_testcases(self,
                       producer_threads: Optional[List[threading.Thread]] = None,
@@ -247,6 +269,7 @@ class BinRadarMinimizer:
                             logger.warning(f"Concrete failure publication: {cleanup_error}")
                 raise
             finally:
+                self._close_discovery()
                 if self._concrete_stream is not None:
                     try:
                         self._concrete_stream._stop_publisher()
@@ -442,6 +465,10 @@ class BinRadarMinimizer:
         finally:
             temporary.unlink(missing_ok=True)
         self._original_execution_files[path] = self._identity_file_version(path)
+        self._original_identity_path = path
+        self._original_execution_digests = {
+            Path(runner.original_binary()): self._original_execution_identity["original_sha256"],
+            Path(self.work_dir) / self.config["POC_INPUT"]: self._original_execution_identity["poc"]["sha256"]}
         execution = None
         # Stub runners and deliberately replaced execution methods are the
         # controlled test seam; native runs must identify their real engine.
@@ -462,6 +489,8 @@ class BinRadarMinimizer:
                          "settings": {"engine_path": str(engine), "runtime_path": str(runtime),
                                       "timeout": runner.exec_timeout, "memory_mb": runner.limits.memory,
                                       "environment": self._native_environment(environment)}}
+            self._original_execution_digests.update({engine: execution["engine"]["sha256"],
+                                                      runtime: execution["runtime"]["sha256"]})
             self._original_native_stability = self._native_stability(runner)
         self._original_native_execution = execution
         self._concrete_stream = ConcreteWriter(
@@ -489,17 +518,31 @@ class BinRadarMinimizer:
                 cls._native_environment(os.environ))
 
     def _check_original_identity(self, runner, *, final: bool = False) -> None:
+        from .native_exec import sha256
+
         try:
             changed = (
                 (runner.binary, runner.test_cmd, runner.patch_loc, self.config["POC_INPUT"])
                 != self._original_execution_settings
-                or any(path.is_symlink() or self._identity_file_version(path) != version
-                       for path, version in self._original_execution_files.items())
                 or (self._original_native_execution is not None
-                    and self._native_stability(runner) != self._original_native_stability)
-                or (final and (self._original_identity(runner) != self._original_execution_identity
-                               or json.loads((Path(self.run_dir) / "original-identity.json").read_text())
-                               != self._original_execution_identity)))
+                    and self._native_stability(runner) != self._original_native_stability))
+            for path, version in self._original_execution_files.items():
+                if changed:
+                    break
+                current = self._identity_file_version(path)
+                if path.is_symlink():
+                    changed = True
+                elif current != version:
+                    if path == self._original_identity_path:
+                        changed = json.loads(path.read_text()) != self._original_execution_identity
+                    else:
+                        changed = sha256(path) != self._original_execution_digests[path]
+                    if not changed:
+                        self._original_execution_files[path] = current
+            if final and not changed:
+                changed = (self._original_identity(runner) != self._original_execution_identity
+                           or json.loads(self._original_identity_path.read_text())
+                           != self._original_execution_identity)
         except (OSError, ValueError, KeyError, RuntimeError):
             changed = True
         if changed:

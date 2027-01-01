@@ -24,6 +24,8 @@ SOURCE = r'''
 #include <stdlib.h>
 extern int scalar(void), memory(unsigned char *, unsigned long);
 extern void *allocate(unsigned long);
+extern void copy_memory(void *, const void *, unsigned long);
+extern void copy_string(void *, const void *, unsigned long);
 extern int stack_observe(void);
 unsigned long stack_value = 7;
 __asm__(
@@ -39,6 +41,10 @@ __asm__(
 ".type allocation_inner,@function\nallocation_inner:\nsub $8,%rsp\n"
 ".globl allocation_call\nallocation_call:\ncall malloc@PLT\n"
 ".globl allocation_return\nallocation_return:\nadd $8,%rsp\nret\n.size allocate,.-allocate\n"
+".globl copy_memory\n.type copy_memory,@function\ncopy_memory:\nsub $8,%rsp\n"
+".globl copy_site\ncopy_site:\ncall memcpy@PLT\nadd $8,%rsp\nret\n"
+".globl copy_string\n.type copy_string,@function\ncopy_string:\nmov %rdx,%rcx\n"
+".globl string_site\nstring_site:\nrep movsb\nret\n"
 ".globl stack_observe\n.type stack_observe,@function\nstack_observe:\n"
 "sub $4120,%rsp\nlea stack_value(%rip),%rax\n"
 "mov %rax,4088(%rsp)\nmov %rax,4096(%rsp)\nmov $7,%eax\n"
@@ -56,6 +62,14 @@ int main(int argc, char **argv) {
         p = q;
     }
     p[7] = 7;
+    if (argv[1][0] == 'c' || argv[1][0] == 'z') {
+        unsigned char *q = allocate(32);
+        if (!q) { free(p); return 92; }
+        for (unsigned i = 0; i < 32; ++i) q[i] = 7;
+        if (argv[1][0] == 'c') copy_memory(p, q, 8);
+        else copy_string(p, q, 8);
+        free(q);
+    }
     int result = memory(p, 2);
     free(p);
     return result;
@@ -559,11 +573,35 @@ def test_actual_memory_inputs_and_bound_providers(original, e9_tools, tmp_path, 
         manifest = json.loads((generation.artifact.parent / 'generation.json').read_text())
         assert manifest['site']['memory_widths'] == [1]
         assert manifest['providers']['permissions_binding']['capability'] == 'guest-mapping-query-v1'
+        from binradar.gpe_selection import fixed_templates
+        assert fixed_templates('CWE-823', generation) == (
+            'if (access_denied(mem[0])) goto error_handling;',)
         assert manifest['providers']['quarantine_bytes'] == (32 if provider == 'plt' else 0)
         assert manifest['providers']['allocator'] == ('main-libc-plt' if provider == 'plt' else 'trace-ring')
         assert 'not process-wide' in manifest['providers']['scope']
     finally:
         writer.close('cancelled')
+
+
+@pytest.mark.parametrize(('site', 'mode', 'kind'), [
+    ('copy_site', 'c', 'wrapper'), ('string_site', 'z', 'movs'),
+])
+def test_generated_dynamic_ranges_cover_both_safe_heap_buffers(original, e9_tools, tmp_path,
+                                                               site, mode, kind):
+    from binradar.gpe_selection import fixed_templates
+    source, run, _ = prepared(tmp_path, original, site=site, streamed=False)
+    built = gpe.build_generation(source, run, tmp_path / 'generation',
+                                 inputs=gpe.Inputs(heap='plt'))
+    saved = gpe.load_generation(built.artifact.parent, run)
+    assert saved.manifest['site']['memory_kind'] == kind
+    assert saved.plan.memory_count == 2 and saved.plan.heap_mask == 3
+    fixed, = fixed_templates('CWE-805', saved)
+    assert fixed == 'if (heap_oob(mem[0]) || heap_oob(mem[1])) goto error_handling;'
+    assert execute(saved, mode).returncode == 7
+    assert execute(saved, mode, saved.selection(1, fixed)).returncode == 7
+    span = ('mem[0].addr == rsi && mem[0].size == 8 && mem[0].access == READ '
+            '&& mem[1].addr == rdi && mem[1].size == 8 && mem[1].access == WRITE')
+    assert execute(saved, mode, saved.selection(2, f'if ({span}) goto error_handling;')).returncode == 128
 
 
 def observation(original, location, **extra):
@@ -799,6 +837,43 @@ def test_unavailable_allocator_preserves_memory_and_scalar_inputs(tmp_path, monk
     assert providers['capability_gaps'] and len(spec.entries) == 1
 
 
+def test_trace_ring_does_not_assume_a_wrapper_uses_allocator_arguments(tmp_path, monkeypatch):
+    from binradar.binradar_taosc_predicates import AllocatorTrace
+    site = Site(b'\x8b\x07', (), 1, None, (), 'mov', memory_widths=(4,), memory_access=(1,))
+    trace = AllocatorTrace('malloc', [(0, '1100'), (1, '1200')], ['1105'])
+    monkeypatch.setattr(gpe, 'parse_allocator_trace', lambda *a: trace)
+    monkeypatch.setattr(gpe, 'decode_site', lambda *a: Site(b'\xe8\0\0\0\0', (), 0, None, (), 'call'))
+    inputs = gpe.Inputs(heap='ring', lifetime=True, lifetime_source='qasan')
+    plan, _, _, providers = gpe._instrument(tmp_path, tmp_path / 'unused', 0x1000,
+        inputs.resolve(site, []), inputs, gpe.observations.ObservationLayout())
+    assert plan.heap_mask == 0 and plan.freed_mask == 1
+    assert providers['allocator'] is None
+    assert providers['allocator_availability']['reason'] == 'unproved-trace-allocator-abi'
+
+
+@pytest.mark.parametrize('qasan', [False, True])
+def test_fresh_provider_fallback_preserves_only_available_independent_capabilities(tmp_path, monkeypatch,
+                                                                                 qasan):
+    site = Site(b'\x8b\x07', (), 1, None, (), 'mov', memory_widths=(4,), memory_access=(1,))
+    inputs = gpe.Inputs(heap='plt', projection=True, lifetime=True,
+                        lifetime_source='qasan' if qasan else 'plt', permissions=True)
+    monkeypatch.setattr(gpe.observations, '_allocator_routes', lambda *a, **k: ([], []))
+    monkeypatch.setattr(gpe, 'libc_plt_symbols', lambda *a: {})
+    plan, _, _, providers = gpe._instrument(tmp_path, tmp_path / 'unused', 0x1000,
+        inputs.resolve(site, []), inputs, gpe.observations.ObservationLayout())
+    manifest = {'providers': providers, 'requested_inputs': asdict(inputs)}
+    generation = gpe.Generation('incomplete-provider', tmp_path / 'unused', plan, 0,
+                                 manifest=manifest)
+    assert providers['allocator_availability']['status'] == 'unavailable'
+    fallback = gpe.fresh_generation_fallback(generation, tmp_path)
+    assert fallback.heap is None and not fallback.projection and fallback.permissions
+    assert fallback.lifetime is qasan
+    assert fallback.lifetime_source == inputs.lifetime_source
+    assert plan.denied_mask == 1 and plan.freed_mask == int(qasan)
+    manifest['providers']['allocator_availability']['status'] = 'available'
+    assert gpe.fresh_generation_fallback(generation, tmp_path) is None
+
+
 @pytest.mark.parametrize('proved_free', [False, True])
 def test_mixed_allocator_entries_preserve_proved_capabilities(tmp_path, monkeypatch, proved_free):
     site = Site(b'\x8b\x07', (), 1, None, (), 'mov', memory_widths=(4,), memory_access=(1,))
@@ -944,8 +1019,7 @@ def test_build_records_extracted_native_traps(original, tmp_path, monkeypatch, c
 
     for name in ('e9tool', 'e9compile', 'e9patch'):
         monkeypatch.setattr(gpe.paths, name, lambda: sys.executable)
-    monkeypatch.setattr(gpe.subprocess, 'run', lambda *args, **kwargs:
-                        subprocess.CompletedProcess(args[0], 0))
+    monkeypatch.setattr(gpe, '_compile_plugin', lambda *args, **kwargs: None)
     monkeypatch.setattr(setup, 'parse_e9patch_config', parse_once)
     monkeypatch.setattr(setup, '_build_e9_and_extract_metadata', synthetic_backend)
     monkeypatch.setattr(gpe, '_check_hooks', lambda *args: None)
@@ -1115,6 +1189,7 @@ def plt_builder(tmp_path, monkeypatch):
     def compile_guest(argv, *, cwd, **kwargs):
         include = (cwd / 'br_general_plan.inc').read_text()
         compiled.append(include.split('#define GPE_EXECUTION_SHA256 "')[1].split('"')[0])
+        (cwd / gpe._PLUGIN).write_bytes(b'controlled inert plugin')
         return subprocess.CompletedProcess(argv, 0)
 
     monkeypatch.setattr(gpe.subprocess, 'run', compile_guest)

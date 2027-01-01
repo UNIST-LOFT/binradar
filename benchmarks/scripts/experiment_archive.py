@@ -45,6 +45,7 @@ def open_archive(root: Path) -> tuple[dict[str, Path], tuple[Path, Path]]:
 def _inventory(root: Path, view: _View, cohort: str) -> tuple[dict, set[Path]]:
     runs = {}
     paths = set()
+    metadata = set()
     missing = set()
     for key, monitor in view.monitors.items():
         campaign, manifest = monitor.campaign, monitor.manifest
@@ -74,16 +75,18 @@ def _inventory(root: Path, view: _View, cohort: str) -> tuple[dict, set[Path]]:
                 _, dependencies = read_stage(campaign, subject, stage, 'all')
                 for dependency in dependencies:
                     dependency = Path(os.path.normpath(dependency))
-                    if not dependency.is_relative_to(root) or dependency.is_symlink():
+                    if (not dependency.is_relative_to(root)
+                            or not dependency.resolve().is_relative_to(root)):
                         raise ValueError(f'Pinned metadata outside the archive root: {dependency}')
                     if dependency.is_file():
+                        metadata.add(str(dependency.relative_to(root)))
                         if not dependency.is_relative_to(campaign):
                             paths.add(dependency)
                     elif not dependency.exists():
                         missing.add(str(dependency.relative_to(root)))
             for directory in directories:
                 path = subject_root / directory
-                if not path.resolve().is_relative_to(root) or path.is_symlink():
+                if not path.resolve().is_relative_to(root):
                     raise ValueError(f'Expected a local directory: {path}')
                 if path.is_dir():
                     paths.add(path)
@@ -95,7 +98,7 @@ def _inventory(root: Path, view: _View, cohort: str) -> tuple[dict, set[Path]]:
     index = dict(format='binradar-experiment-v1', source_root=str(root), cohort=cohort,
                  runs=runs, subjects=sources,
                  directories=sorted(str(p.relative_to(root)) for p in trees if p.is_dir()),
-                 metadata_files=sorted(str(p.relative_to(root)) for p in trees if p.is_file()),
+                 metadata_files=sorted(metadata | {str(p.relative_to(root)) for p in trees if p.is_file()}),
                  missing=sorted(missing), omitted=[])
     return index, trees
 
@@ -114,6 +117,7 @@ class ArchiveJob:
         self.requested = requested
         self.siblings = siblings
         self._logs: dict[Path, str] = {}
+        self._metadata: set[str] = set()
         self.count = 0
         self.warnings = 0
         self.path: Path | None = None
@@ -124,6 +128,7 @@ class ArchiveJob:
     def _run(self) -> None:
         try:
             index, trees = _inventory(self.root, self.view, self.cohort)
+            self._metadata = set(index['metadata_files'])
             index['requested_runs'] = self.requested
             logs = set(index['runs'].values())
             logs.update(str(p.relative_to(self.root)) for p in self.siblings)
@@ -156,13 +161,21 @@ class ArchiveJob:
             self.error = str(exc)
         finally:
             self._logs.clear()
+            self._metadata.clear()
 
     def _add(self, tar: tarfile.TarFile, path: Path, name: str, index: dict, trees: set[Path], *, log: bool) -> None:
         if self.cancel.is_set():
             raise InterruptedError('Preservation cancelled.')
+        # Explicit saved metadata and selected local tree roots retain their
+        # archive names even when stored through aliases. Ordinary guest links
+        # and unrelated log rules remain unchanged.
+        pinned = path.is_symlink() and (
+            str(path.relative_to(self.root)) in self._metadata or path in trees and path.is_dir())
+        if pinned and not path.resolve().is_relative_to(self.root):
+            raise ValueError(f'Pinned metadata outside the archive root: {path}')
         # Stage directories, TSVs and combined streams point into other log directories.
         # Materialize those pinned targets; never dereference a guest workdir link.
-        if log and path.is_symlink():
+        if log and path.is_symlink() and not pinned:
             target = path.resolve()
             if not any(target.is_relative_to(self.root / scope / 'logs') for scope in ('', 'loftix', 'arvo')):
                 raise ValueError(f'Log link points outside the campaign logs: {path}')
@@ -170,7 +183,7 @@ class ArchiveJob:
                 index['omitted'].append(str(path.relative_to(self.root)))
                 return
             path = target
-        info = tar.gettarinfo(str(path), arcname=name)
+        info = tar.gettarinfo(str(path.resolve() if pinned else path), arcname=name)
         if info is None or not (info.isfile() or info.isdir() or info.islnk() or info.issym()):
             index['omitted'].append(str(path.relative_to(self.root)))
             return

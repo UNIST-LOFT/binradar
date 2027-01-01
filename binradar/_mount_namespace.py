@@ -64,20 +64,31 @@ def bind(source: Path, target: Path) -> None:
     _mount(source, target, _MS_BIND)
 
 
-def _private_bind(source: Path) -> None:
+def _target_for(*paths: Path) -> Path:
+    # Preserve the usual stable layout. If a workspace lives below /mnt,
+    # overmounting it would hide its Python modules, manifests and host outputs.
+    candidates = (_TARGET, Path('/media'), Path('/srv')) if _TARGET == Path('/mnt') else (_TARGET,)
+    protected = (*paths, Path(__file__).resolve())
+    for target in candidates:
+        if (target.is_dir() and not target.is_symlink()
+                and not any(path.is_relative_to(target) or target.is_relative_to(path)
+                            for path in protected)):
+            return target
+    raise ValueError('no existing stable mountpoint outside workdir and control paths')
+
+
+def _private_bind(source: Path, target: Path | None = None) -> None:
     unshare()
-    bind(source, _TARGET)
+    bind(source, _TARGET if target is None else target)
 
 
-def enter(workdir: str, outdir: str, env: dict[str, str]) -> str:
+def enter(workdir: str, outdir: str, env: dict[str, str], *,
+          control_paths: tuple[Path, ...] = ()) -> str:
     """Bind only the workdir. Outputs and replay paths keep their host names."""
     source = Path(workdir).resolve(strict=True)
     output = Path(outdir)
     destination = output.resolve()
-    if (source.is_relative_to(_TARGET) or _TARGET.is_relative_to(source)
-            or output.is_relative_to(_TARGET) or destination.is_relative_to(_TARGET)
-            or output.parent.resolve().is_relative_to(_TARGET)):
-        raise ValueError(f"workdir and output must be outside {_TARGET}")
+    target = _target_for(source, destination, *(path.resolve() for path in control_paths))
     # The usual exact-output guard cannot recognize the original host name
     # after overmounting. Check it now, before allowing any output replacement.
     if source.is_relative_to(destination):
@@ -89,12 +100,15 @@ def enter(workdir: str, outdir: str, env: dict[str, str]) -> str:
     if not poc.is_file() or not poc.is_relative_to(source):
         raise ValueError("requires POC_INPUT inside the generation workdir")
     relative = poc.relative_to(source)
-    _private_bind(source)
+    if target == _TARGET:
+        _private_bind(source)
+    else:
+        _private_bind(source, target)
     if output.resolve() != destination:
         raise ValueError("bind mount changed the output destination")
-    if not _TARGET.samefile(source) or not (_TARGET / relative).samefile(poc):
+    if not target.samefile(source) or not (target / relative).samefile(poc):
         raise ValueError("bind mount changed workdir or testcase identity")
     env["POC_INPUT"] = str(relative)
-    os.environ["PWD"] = str(_TARGET)
+    os.environ["PWD"] = str(target)
     os.environ.pop("OLDPWD", None)
-    return str(_TARGET)
+    return str(target)

@@ -260,9 +260,15 @@ def spawn(command, *, env, work, binary, staged, enabled=False, workers=None,
     work = Path(work).resolve(strict=True)
     binary_argument, input_argument = str(binary), str(staged)
     binary, staged = Path(binary).resolve(strict=True), Path(staged).resolve(strict=True)
-    if (work.is_relative_to('/mnt') or Path('/mnt').is_relative_to(work)
-            or binary.is_relative_to('/mnt') or not staged.is_relative_to(work)):
-        raise NamespaceUnavailable('mount-namespace-unavailable: SYSTEM requires private scratch and inputs outside /mnt')
+    if not staged.is_relative_to(work):
+        raise NamespaceUnavailable('mount-namespace-unavailable: SYSTEM input requires private scratch')
+    from ._mount_namespace import _target_for
+    try:
+        control_paths = [Path(value).resolve() for value in (*command, *env.values())
+                         if isinstance(value, str) and value.startswith('/')]
+        target = _target_for(work, binary, *control_paths)
+    except ValueError as exc:
+        raise NamespaceUnavailable(f'mount-namespace-unavailable: {exc}') from exc
     owned = workers is None
     workers = NamespaceWorkers() if owned else workers
     opened = []
@@ -279,6 +285,7 @@ def spawn(command, *, env, work, binary, staged, enabled=False, workers=None,
         guest_env.pop(qasan_execution.MEMORY_KEY, None)
         guest_env.pop('QASAN_MAX_ALLOC_MB', None)
         config = {'command': command, 'env': guest_env, 'work': str(work),
+                  'target': str(target),
                   'binary': str(binary), 'input': str(staged), 'pass_fds': list(pass_fds),
                   'binary_argument': binary_argument, 'input_argument': input_argument}
         keeper = workers.acquire(deadline, memory_mb)
@@ -310,26 +317,27 @@ def _exec_guest(config, fds, parent):
         work, binary, staged = (Path(config[key]) for key in ('work', 'binary', 'input'))
         identity = staged.stat()
         name = Path(config['binary_argument']).name
-        guest_binary = Path('/mnt') / name
+        target = Path(config['target'])
+        guest_binary = target / name
         local_binary = work / name
         if local_binary.exists():
             raise ValueError('SYSTEM executable collides with scratch input')
         local_binary.touch(mode=0o700)
-        mounts.bind(work, Path('/mnt'))
-        if (not Path('/mnt').samefile(work)
-                or (Path('/mnt') / staged.relative_to(work)).stat() != identity):
+        mounts.bind(work, target)
+        if (not target.samefile(work)
+                or (target / staged.relative_to(work)).stat() != identity):
             raise ValueError('SYSTEM mount changed input identity or output visibility')
         mounts.bind(binary, guest_binary)
         mounts.readonly(guest_binary)
-        guest_input = str(Path('/mnt') / staged.relative_to(work))
+        guest_input = str(target / staged.relative_to(work))
         replacements = {str(binary): str(guest_binary), str(staged): guest_input,
                         config['binary_argument']: str(guest_binary),
                         config['input_argument']: guest_input}
-        command = [replacements[arg] if arg in replacements else arg.replace(str(work) + '/', '/mnt/')
+        command = [replacements[arg] if arg in replacements else arg.replace(str(work) + '/', str(target) + '/')
                    for arg in config['command']]
-        os.chdir('/mnt')
+        os.chdir(target)
         env = config['env']
-        env.update(HOME='/mnt', TMPDIR='/mnt', PWD='/mnt')
+        env.update(HOME=str(target), TMPDIR=str(target), PWD=str(target))
         env.pop('OLDPWD', None)
         os.execvpe(command[0], command, env)
     except (OSError, ValueError, RuntimeError) as exc:

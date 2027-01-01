@@ -39,7 +39,7 @@ from threading import Lock
 from time import monotonic
 
 from .binradar_taosc_predicates import RUNTIME_MANIFEST_NAME
-from .native_exec import ExecutionUnavailable, cached_sha256
+from .native_exec import ExecutionUnavailable, cached_sha256, digest_scope
 from .patch_execution import observe
 from .process_supervisor import RunnerInterrupted, RunnerTimeout, Supervisor
 from .qasan_execution import MEMORY_KEY
@@ -65,11 +65,7 @@ class SelectionError(RuntimeError):
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    return cached_sha256(path)
 
 
 def _canonical(value) -> bytes:
@@ -83,13 +79,11 @@ def _reference(root: Path, path: Path) -> dict:
 
 def _atomic_json(path: Path, value) -> None:
     temporary = path.with_name(path.name + ".tmp")
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         with os.fdopen(descriptor, "w") as stream:
             json.dump(value, stream, indent=2, sort_keys=True)
             stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -919,6 +913,7 @@ def _erm_destination(metadata: dict, trial_records: list[dict]) -> int:
     return destinations[0]
 
 
+@digest_scope()
 def select(args) -> int:
     source = args.workdir.resolve(strict=True)
     run = args.concrete_run.resolve(strict=True)
@@ -1136,12 +1131,14 @@ def _publish_directory(staging: Path, output: Path, *, overwrite=False) -> None:
             raise
         shutil.rmtree(backup)
         return
-    import ctypes
-
-    libc = ctypes.CDLL(None, use_errno=True)
-    if libc.renameat2(-100, os.fsencode(staging), -100, os.fsencode(output), 1) != 0:
-        error = ctypes.get_errno()
-        raise SelectionError(f"cannot publish fresh output {output}: {os.strerror(error)}")
+    # Callers serialize active writers. In this bounded local workflow an
+    # ordinary rename is sufficient; never depend on a libc renameat2 symbol.
+    if output.exists() or output.is_symlink():
+        raise SelectionError(f"cannot publish fresh output {output}: output already exists")
+    try:
+        staging.rename(output)
+    except OSError as error:
+        raise SelectionError(f"cannot publish fresh output {output}: {error}") from error
 
 
 def _selected_reference(root: Path, reference: object) -> Path:
@@ -1302,6 +1299,7 @@ def _authenticate_reobservation(value: dict, evaluation: dict, rows: list[dict],
         raise SelectionError("selected-site proof lacks a target repair or has inconsistent totals")
 
 
+@digest_scope()
 def load_patch_selection(workdir: Path, *, strict_verify: bool = False) -> dict:
     """Load an owned selection; explicitly opt into whole-source authentication."""
     path = Path(workdir) / _SELECTION

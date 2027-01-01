@@ -330,14 +330,24 @@ class Campaign:
         self.max_destinations = getattr(args, "max_destinations", "16")
         self.session_feedback = bool(getattr(args, "session_feedback", False))
         self.fixed_only = bool(getattr(args, "fixed_only", False))
+        self.no_llm = bool(getattr(args, "no_llm", False))
+        if self.no_llm and self.session_feedback:
+            raise ValueError("--no-llm is incompatible with --session-feedback")
+        if self.no_llm and self.workflow != "gpe":
+            raise ValueError("--no-llm requires --workflow gpe")
+        paired_verification_only = args.from_stage == GPE_VERIFY and self.source_attempt is not None
+        if self.no_llm and (self.paired and not paired_verification_only
+                            or args.from_stage in ("gpe-llm", GPE_PAIRED)):
+            raise ValueError("--no-llm is incompatible with LLM or paired mode")
         if self.fixed_only and (self.paired or args.from_stage == "gpe-llm"):
             raise ValueError("fixed-only diagnostic uses only the no-LLM arm, not LLM or paired mode")
         self.policy_options = {name: getattr(args, name, None) for name in (
             "case_timeout", "memory_mb", "concrete_child_timeout", "planner_timeout",
-            "warm_timeout", "mount_namespace", "capture_max_bytes", "lifetime_source")}
+            "warm_timeout", "mount_namespace", "capture_max_bytes", "lifetime_source",
+            "child_timeout", "replay_child_timeout", "replay_no_observation_limit", "qemu_rand_seed", "e9patch")}
         if self.prepare_only or args.from_stage == GPE_PREPARE:
             self.shared_original = True
-        if self.prepare_only:
+        if self.prepare_only or self.fixed_only and not getattr(args, 'gpe_verify', False) and args.from_stage != GPE_VERIFY:
             self.no_gpe_verify = True
         if sum(value is not None for value in (self.source_attempt, self.reuse_attempt, self.resume_attempt)) > 1:
             raise ValueError("select only one of --source-attempt, --reuse-attempt or --resume-attempt")
@@ -369,6 +379,8 @@ class Campaign:
             jobs=self.jobs, llm_jobs=self.llm_jobs, llm_slots=self.llm_slots,
             mode="paired" if self.paired else "independent", stages=self.stages,
             llm_slot_dir=str(self.llm_slot_dir),
+            no_llm=self.no_llm, fixed_only=self.fixed_only, prepare_only=self.prepare_only,
+            shared_original=self.shared_original, max_destinations=self.max_destinations,
         )
         if self.subject_timeout is not None:
             manifest["budget_scope"] = "subject-end-to-end"
@@ -387,6 +399,7 @@ class Campaign:
                             requested_execution_policy={key: value for key, value in self.policy_options.items()
                                                         if value is not None},
                             max_destinations=self.max_destinations, fixed_only=self.fixed_only,
+                            no_llm=self.no_llm,
                             session_feedback=self.session_feedback)
         manifest["resource_cap_enforcement"] = {
             "cpu": "declared-only", "memory_bytes": "declared-only", "disk_bytes": "declared-only",
@@ -410,6 +423,7 @@ class Campaign:
         else:
             source = source or Path("exp.list")
         self.output = _RunLog(roots[""], self.subjects, source, **manifest)
+        self._batch_transitions = False
         self.ready: deque[tuple[str, str]] = deque()
         self.active: dict[asyncio.Task, tuple[str, str]] = {}
         self.processes: set[asyncio.subprocess.Process] = set()
@@ -443,16 +457,17 @@ class Campaign:
         source_name = self.source_attempt or self.reuse_attempt or self.resume_attempt
         source = self._named_attempt(subject, source_name) if source_name else None
         previous = _load_attempt(source) if source else None
-        requested_arms = (("no-llm",) if self.from_stage == "gpe-no-llm" or self.fixed_only else ("llm",)
+        requested_arms = (("no-llm",) if self.from_stage == "gpe-no-llm" or self.fixed_only or self.no_llm else ("llm",)
                           if self.from_stage == "gpe-llm" else ("no-llm", "llm"))
-        if self.source_attempt and previous:
+        if self.source_attempt and previous and not (self.no_llm or self.fixed_only):
             requested_arms = tuple(previous["arms"])
         if self.resume_attempt:
             receipt_path = source
             requested = previous["schedule"]["requested"]
             clock = SubjectClock(self.requested_subject_timeout or requested["subject_timeout"],
                                  verify=False if self.no_gpe_verify else requested["verification_enabled"],
-                                 final_cap=self.requested_final_cap or requested["final_cap"], saved=previous["schedule"])
+                                 final_cap=self.requested_final_cap or requested["final_cap"], saved=previous["schedule"],
+                                 extend_budget=self.requested_subject_timeout is not None)
             if previous["mode"] != ("paired" if self.paired else "independent"):
                 raise ValueError("named resume cannot change attempt mode")
             if any(value is not None for value in self.policy_options.values()):
@@ -465,9 +480,8 @@ class Campaign:
             source_work = Path(subject) / self.work
             if receipt_path.parent.is_relative_to(source_work.resolve()) or source is not None and receipt_path.parent.is_relative_to(source.parent):
                 raise ValueError("fresh attempt output overlaps immutable source evidence")
-            policy_source = (Path(subject) if (Path(subject) / "config.env").is_file() else
-                             source_work if (source_work / "config.env").is_file() or
-                             (source_work / "generate-concrete.env").is_file() else Path(subject))
+            policy_source = (source_work if (source_work / "config.env").is_file() else
+                             Path(subject) if (Path(subject) / "config.env").is_file() else source_work)
             if self.source_attempt or self.reuse_attempt:
                 policy = {**previous["execution_policy"], **{key: dict(previous["execution_policy"][key])
                           for key in ("requested", "effective", "origins")}}
@@ -503,6 +517,11 @@ class Campaign:
             lock.close()
             raise ValueError("named attempt already has an active campaign writer") from None
         self.attempt_locks[subject] = lock
+        if self.resume_attempt and clock.requested != previous['schedule']['requested']:
+            if previous.get('status') == 'completed':
+                raise ValueError('completed named attempt cannot extend its subject budget')
+            data['schedule'] = clock.snapshot()
+            _atomic(receipt_path, data)
         self.attempts[subject], self.clocks[subject] = receipt_path, clock
         if not self.resume_attempt:
             data["dispatch"] = self.dispatch[subject]
@@ -626,7 +645,7 @@ class Campaign:
                               attempt_id=receipt.parent.name)
                 if stage == GPE_VERIFY and status in ('running', 'ok') and subject in self.verification_outputs:
                     pinned["verification_summary"] = os.path.relpath(self.verification_outputs[subject] / "summary.json", view.root.resolve())
-            view.transition(name, stage, status, when, pinned)
+            view.transition(name, stage, status, when, pinned, save=not self._batch_transitions)
 
     def enqueue(self, subject: str, stage: str) -> None:
         if self.stop_signal is not None:
@@ -673,9 +692,12 @@ class Campaign:
         dispatch = {"shared_original": self.shared_original, "prepare_only": self.prepare_only,
                     "max_destinations": self.max_destinations, "fixed_only": self.fixed_only,
                     "session_feedback": self.session_feedback, "from_stage": self.from_stage,
+                    "no_llm": self.no_llm,
                     "held_out_inputs": [str(path) for path in self.held_out_inputs]}
         if self.resume_attempt:
             saved = _load_attempt(self._named_attempt(subject, self.resume_attempt))
+            if self.no_llm and "llm" in saved["arms"]:
+                raise ValueError("--no-llm cannot resume an attempt with an LLM arm; start a fresh attempt")
             prior = saved.get("dispatch", {})
             if (self.held_out_inputs and "held_out_inputs" in prior
                     and prior["held_out_inputs"] != dispatch["held_out_inputs"]):
@@ -722,8 +744,10 @@ class Campaign:
         if self.resume_attempt:
             saved = _load_attempt(self._named_attempt(subject, self.resume_attempt))
             requested = (GPE_PAIRED,) if self.paired else tuple("gpe-" + name for name in saved["arms"])
-        elif self.fixed_only:
+        elif self.fixed_only or self.no_llm:
             requested = ("gpe-no-llm",)
+        if self.dispatch[subject].get("no_llm", False):
+            reason = "not requested (--no-llm)"
         for arm in self.arms:
             if arm in requested:
                 self.enqueue(subject, arm)
@@ -834,6 +858,8 @@ class Campaign:
             if stage == GPE_PREPARE:
                 return command + ["gpe-prepare", self.work, str(root / "preparation"), *options]
             mode = stage.removeprefix("gpe-")
+            if self.resume_attempt and self.clocks[subject].amendments:
+                options.append('--extend-budget')
             if dispatch['fixed_only']:
                 options.append("--fixed-only")
             if dispatch['session_feedback'] and mode in ("llm", "paired"):
@@ -900,19 +926,21 @@ class Campaign:
             self.processes.discard(process)
         cleanup = {"exit": code, "budget_stop": timed_out, "reaped": True}
         status = None
+        reference = None
         try:
             prepared = json.loads(manifest.read_bytes())
             if not isinstance(prepared, dict):
                 raise ValueError('invalid preparation receipt')
             status = prepared.get('status')
-            self._save_attempt(subject, preparation=_reference(manifest, self.attempts[subject].parent),
-                               preparation_cleanup=cleanup)
+            reference = _reference(manifest, self.attempts[subject].parent)
         except (OSError, ValueError) as exc:
             cleanup['error'] = str(exc)
-            self._save_attempt(subject, preparation_cleanup=cleanup)
         success = not code and not timed_out and status in ('completed', 'closed') and 'error' not in cleanup
         details = self._log_outcome(logs, started, started_mono, code if code or success else 1)
         details.update(preparation_status=status, budget_stop=timed_out)
+        cleanup.update(status='completed' if success else 'partial', preparation_status=status)
+        self._save_attempt(subject, preparation_cleanup=cleanup,
+                           **({'preparation': reference} if reference is not None else {}))
         if not success:
             details['error'] = cleanup.get('error') or ('preparation owner exceeded deadline' if timed_out else
                 f'preparation owner exited {code}, final boundary: {status}')
@@ -1046,7 +1074,7 @@ class Campaign:
                         # A terminal manifest does not establish a successful exit.
                         await owner
                         break
-                    await asyncio.sleep(.02)
+                    await asyncio.sleep(.2)
                 if self.stop_signal is None and (not owner.done() or owner.result()):
                     self.preparations[subject] = manifest
                     self._enqueue_gpe_arms(subject)
@@ -1166,8 +1194,8 @@ class Campaign:
             if any(cell["status"] in ("running", "queued") for cell in cells.values()):
                 continue
             if any(cells[stage]["status"] == "failed" for stage in ("taosc-init", GPE_PREPARE)):
-                for stage, cell in cells.items():
-                    if cell["status"] == "blocked":
+                for stage in self.arms:
+                    if cells[stage]['status'] == 'blocked':
                         self.transition(subject, stage, "skipped", reason="subject preparation failed")
                 receipt_path = self.attempts.get(subject)
                 if receipt_path:
@@ -1176,7 +1204,7 @@ class Campaign:
                         if arm["status"] == "pending":
                             arm.update(status="unavailable", reason="subject preparation failed")
                     _atomic(receipt_path, receipt)
-            elif cells[GPE_VERIFY]["status"] == "blocked":
+            if cells[GPE_VERIFY]["status"] == "blocked":
                 self._maybe_enqueue_gpe_verify(subject)
                 if cells[GPE_VERIFY]["status"] == "queued":
                     continue
@@ -1199,21 +1227,13 @@ class Campaign:
             if lock is not None:
                 lock.close()
 
-    def _needs_llm(self, subject: str) -> bool:
-        if self.workflow != 'gpe' or self.paired:
-            return False
-        options = self.dispatch[subject]
-        return (not options['prepare_only'] and not options['fixed_only']
-                and options['from_stage'] not in ('gpe-no-llm', GPE_VERIFY)
-                and self.output.state['subjects'][subject]['gpe-llm']['status']
-                in ('blocked', 'queued', 'running'))
-
     async def run(self) -> int:
         loop = asyncio.get_running_loop()
         for signum in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(signum, self.stop, signum)
         print(f"Campaign: {self.output.root}\nMonitor: just experiment-watch {self.output.run_id}", flush=True)
         try:
+            self._batch_transitions = True
             for subject in self.subjects:
                 try:
                     self.start_subject(subject)
@@ -1223,6 +1243,9 @@ class Campaign:
                     for stage, cell in self.output.state["subjects"][subject].items():
                         if cell["status"] == "blocked":
                             self.transition(subject, stage, "skipped", reason="named subject evidence unavailable")
+            self._batch_transitions = False
+            for view in (self.output, *self.cohorts.values()):
+                view.save()
             while True:
                 self._settle_subjects()
                 if self.stop_signal is not None:
@@ -1245,11 +1268,7 @@ class Campaign:
                     llm = stage in ("post-patch-llm", "gpe-llm")
                     admitted = self.workflow != 'gpe' or subject in self.admitted_subjects
                     if not admitted:
-                        # Reserve downstream service only for subjects which will
-                        # actually submit an independent LLM arm.
-                        llm_subjects = sum(self._needs_llm(name) for name in self.admitted_subjects)
-                        admitted = (len(self.admitted_subjects) < self.jobs and
-                                    (not self._needs_llm(subject) or llm_subjects < self.llm_jobs))
+                        admitted = len(self.admitted_subjects) < self.jobs
                     if slots[llm] > 0 and admitted:
                         self.admitted_subjects.add(subject)
                         task = asyncio.create_task(self.execute(subject, stage))
@@ -1340,15 +1359,20 @@ def main() -> int:
                      default=STAGES[0],
                      help="start stage for the selected workflow (default taosc-init)")
     run.add_argument("--paired", action="store_true", help="share one resident across no-LLM then gated LLM synthesis")
-    run.add_argument("--no-gpe-verify", action="store_true",
-                     help="for --workflow gpe, skip independent gpe-verify stage")
+    run.add_argument("--no-llm", action="store_true",
+                     help="for --workflow gpe, run only no-LLM synthesis without skipping init or independent verification")
+    verification = run.add_mutually_exclusive_group()
+    verification.add_argument("--no-gpe-verify", action="store_true",
+                              help="for --workflow gpe, skip independent gpe-verify stage")
+    verification.add_argument('--gpe-verify', action='store_true',
+                              help='explicitly enable independent FINAL, including fixed-only diagnostics')
     run.add_argument("--gpe-final-cap", type=positive_seconds, default=None,
                      help="FINAL reservation cap; reserve 15%% of subject allowance, inside the subject clock")
     run.add_argument("--shared-original", action="store_true", help="one producer/planner owner, private arm consumers")
     run.add_argument("--prepare-only", action="store_true", help="publish shared preparation without running arms")
     run.add_argument("--source-attempt", help="named attempt ID or subject-relative attempt.json for verification-only")
     run.add_argument("--reuse-attempt", help="named attempt whose authenticated shared preparation is reused in a fresh attempt")
-    run.add_argument("--resume-attempt", help="explicit named attempt to resume with its original schedule and journals")
+    run.add_argument("--resume-attempt", help="named attempt to resume; an explicit larger --subject-timeout durably extends its spent clock")
     run.add_argument("--held-out-input", action="append", type=Path, default=[], help="subject-relative held-out FINAL input; repeatable")
     run.add_argument("--max-destinations", default="16", help="ordered admitted action limit, or all for parity")
     run.add_argument("--session-feedback", action="store_true", help="explicit optional tool-free review for LLM only; may incur a provider call")
@@ -1356,6 +1380,11 @@ def main() -> int:
     run.add_argument("--case-timeout", type=positive_seconds, default=None)
     run.add_argument("--memory-mb", type=positive, default=None)
     run.add_argument("--concrete-child-timeout", type=positive, default=None)
+    run.add_argument('--child-timeout', type=positive, default=None)
+    run.add_argument('--replay-child-timeout', type=positive, default=None)
+    run.add_argument('--replay-no-observation-limit', type=int, default=None)
+    run.add_argument('--qemu-rand-seed', default=None)
+    run.add_argument('--e9patch', default=None)
     run.add_argument("--planner-timeout", type=positive_seconds, default=None)
     run.add_argument("--warm-timeout", type=float, default=None, help="soft warm-admission seconds; 0 disables only this cap")
     run.add_argument("--mount-namespace", action=argparse.BooleanOptionalAction, default=None)
@@ -1378,7 +1407,7 @@ def main() -> int:
     run.add_argument("--jobs", type=positive, default=os.environ.get("BINRADAR_EXPERIMENT_JOBS") or "50",
                      help="ordinary foreground stage slots and GPE admitted-subject limit; one shared owner per admitted subject, not an extra foreground slot (default 50)")
     run.add_argument("--llm-jobs", type=positive, default=os.environ.get("BINRADAR_EXPERIMENT_LLM_JOBS") or "10",
-                     help="independent LLM runner slots; GPE also bounds subjects with nonterminal LLM work, excluding verify-only subjects (default 10)")
+                     help="independent LLM stage slots only; init, preparation, no-LLM and FINAL use --jobs (default 10)")
     run.add_argument("--llm-slots", type=positive, default=os.environ.get("BINRADAR_EXPERIMENT_LLM_SLOTS") or "3",
                      help="concurrent provider operations per shared slot directory, independent or paired (default 3)")
     run.add_argument("--graceful-timeout", type=positive_seconds,

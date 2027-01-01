@@ -319,8 +319,12 @@ def test_live_manifest_replacement_and_regression_are_rejected(tmp_path, monkeyp
         reader.poll()
     reader = concrete.ConcreteReader(tmp_path)
     reader.poll()
-    writer.sequence = 0
-    writer.publish()
+    # Regress the actual published receipt. The writer's committed prefix is
+    # immutable between commits, independent of its internal append counter.
+    watermark = tmp_path / concrete.WATERMARK
+    boundary = json.loads(watermark.read_text())
+    boundary["sequence"] = 0
+    watermark.write_text(json.dumps(boundary))
     with pytest.raises(concrete.ConcreteError, match="continuity"):
         reader.poll()
 
@@ -614,8 +618,12 @@ def test_timer_publishes_completed_prefix_during_slow_execution(tmp_path, monkey
                 assert not reader.closed
         return _observation()
     minimizer, runner, inputs = _producer(tmp_path, monkeypatch, observe)
-    (inputs / "a-ready").write_bytes(b"ready")
-    (inputs / "b-slow").write_bytes(b"slow")
+    from binradar.binradar_minimizer import TestcaseInfo
+
+    # Establish the timer's prerequisite explicitly: the ready case commits
+    # before the slow execution blocks. Directory enumeration is not ordered.
+    minimizer._enqueue(TestcaseInfo(b"ready", str(inputs / "a-ready")))
+    minimizer._enqueue(TestcaseInfo(b"slow", str(inputs / "b-slow")))
     if drift:
         with pytest.raises(RuntimeError, match="identity changed"):
             minimizer.run_testcases()
@@ -647,8 +655,180 @@ def test_timer_cannot_publish_a_staged_original_result(tmp_path, monkeypatch):
     assert reader.poll() == [] and reader.closed
 
 
+@pytest.mark.parametrize("operation", ["poll", "stream_metadata"])
+def test_append_mtime_visible_before_size_keeps_committed_prefix(tmp_path, monkeypatch, operation):
+    import os
+    from types import SimpleNamespace
+
+    writer, _ = _create(tmp_path, monkeypatch)
+    _commit(writer)
+    reader = concrete.ConcreteReader(tmp_path)
+    reader.poll()
+    pinned = reader.snapshot()
+    path = tmp_path / "minimizer.sbsv"
+    prefix = path.read_bytes()
+    before = path.stat()
+    _commit(writer, 1, b"pending")
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
+    after = path.stat()
+    # Model append's timestamp update becoming visible before its size update.
+    # The next result exists on disk but its watermark has not been published.
+    mixed = SimpleNamespace(st_mode=after.st_mode, st_dev=after.st_dev,
+                            st_ino=after.st_ino, st_size=before.st_size,
+                            st_mtime_ns=after.st_mtime_ns)
+    opened = Path.open
+    reads = []
+
+    class TrackedManifest:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return self.stream.__exit__(*args)
+
+        def __getattr__(self, name):
+            return getattr(self.stream, name)
+
+        def read(self, size=-1):
+            value = self.stream.read(size)
+            reads.append(value)
+            return value
+
+        def readline(self, size=-1):
+            value = self.stream.readline(size)
+            reads.append(value)
+            return value
+
+    def track_open(source, *args, **kwargs):
+        stream = opened(source, *args, **kwargs)
+        return TrackedManifest(stream) if source == path else stream
+
+    monkeypatch.setattr(Path, "open", track_open)
+    with monkeypatch.context() as timing:
+        if operation == "poll":
+            fstat = os.fstat
+            sampled = False
+
+            def append_fstat(fd):
+                nonlocal sampled
+                stat = fstat(fd)
+                if not sampled and (stat.st_dev, stat.st_ino) == (after.st_dev, after.st_ino):
+                    sampled = True
+                    return mixed
+                return stat
+
+            timing.setattr(os, "fstat", append_fstat)
+            assert reader.poll() == []
+        else:
+            stat = Path.stat
+            timing.setattr(Path, "stat", lambda source, *args, **kwargs:
+                           mixed if source == path else stat(source, *args, **kwargs))
+            assert reader.stream_metadata()[1] == pinned["boundary"]
+    assert reader.snapshot() == pinned
+    assert b"".join(reads) == prefix
+    reads.clear()
+    for _ in range(3):
+        assert reader.poll() == []
+        assert reader.stream_metadata()[1] == pinned["boundary"]
+    assert reads == []  # Stable idle versions never replay the committed log.
+
+    restored = concrete.ConcreteReader.from_snapshot(tmp_path, pinned)
+    assert restored.poll() == []
+    writer.publish()
+    assert [row["id"] for row in reader.poll()] == [1]
+    assert [row["id"] for row in restored.poll()] == [1]
+    _append(writer, b"[minimizer] [done]\n")
+    writer.close("done")
+    assert reader.poll() == [] and reader.closed
+    assert restored.poll() == [] and restored.closed
+
+
+@pytest.mark.parametrize("operation", ["poll", "stream_metadata"])
+def test_published_append_uses_audited_size_after_mixed_stat(tmp_path, monkeypatch, operation):
+    import os
+    from types import SimpleNamespace
+
+    writer, _ = _create(tmp_path, monkeypatch)
+    _commit(writer)
+    reader = concrete.ConcreteReader(tmp_path)
+    reader.poll()
+    pinned = reader.snapshot()
+    path = tmp_path / "minimizer.sbsv"
+    before = path.stat()
+    _commit(writer, 1, b"published", publish=True)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
+    after = path.stat()
+    mixed = SimpleNamespace(st_mode=after.st_mode, st_dev=after.st_dev,
+                            st_ino=after.st_ino, st_size=before.st_size,
+                            st_mtime_ns=after.st_mtime_ns)
+    with monkeypatch.context() as timing:
+        if operation == "poll":
+            fstat = os.fstat
+            sampled = False
+
+            def append_fstat(fd):
+                nonlocal sampled
+                stat = fstat(fd)
+                if not sampled and (stat.st_dev, stat.st_ino) == (after.st_dev, after.st_ino):
+                    sampled = True
+                    return mixed
+                return stat
+
+            timing.setattr(os, "fstat", append_fstat)
+            assert [row["id"] for row in reader.poll()] == [1]
+        else:
+            stat = Path.stat
+            timing.setattr(Path, "stat", lambda source, *args, **kwargs:
+                           mixed if source == path else stat(source, *args, **kwargs))
+            assert reader.stream_metadata()[1]["sequence"] == 2
+            assert reader.snapshot() == pinned
+    if operation == "stream_metadata":
+        assert [row["id"] for row in reader.poll()] == [1]
+    assert reader.poll() == []
+    assert [row["id"] for row in reader.snapshot()["rows"]] == [0, 1]
+
+
+@pytest.mark.parametrize("operation", ["poll", "stream_metadata"])
+@pytest.mark.parametrize("change", ["touch", "uncommitted-tail", "committed-prefix"])
+def test_mtime_change_audits_only_committed_bytes(tmp_path, monkeypatch, operation, change):
+    import os
+
+    writer, _ = _create(tmp_path, monkeypatch)
+    _commit(writer)
+    reader = concrete.ConcreteReader(tmp_path)
+    reader.poll()
+    path = tmp_path / "minimizer.sbsv"
+    with path.open("ab") as stream:
+        stream.write(b"[testcase] [try] [file pending] [time 1]\n")
+    assert reader.poll() == []
+    pinned = reader.snapshot()
+    before = path.stat()
+    if change != "touch":
+        raw = path.read_bytes()
+        changed = (raw.replace(b"pending", b"changed") if change == "uncommitted-tail"
+                   else raw.replace(b"[time 1]", b"[time 2]", 1))
+        path.write_bytes(changed)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
+    monkeypatch.setattr(concrete, "_sha256", lambda source: pytest.fail("admitted input rehashed"))
+    if change == "committed-prefix":
+        with pytest.raises(concrete.ConcreteError, match="changed in place"):
+            getattr(reader, operation)()
+        with pytest.raises(concrete.ConcreteError, match="changed in place"):
+            reader.snapshot()
+    else:
+        getattr(reader, operation)()
+        assert reader.snapshot() == pinned
+        writer.close("failed")
+        assert reader.poll() == [] and reader.closed
+        restored = concrete.ConcreteReader.from_snapshot(tmp_path, pinned)
+        assert restored.poll() == [] and restored.closed
+
+
 @pytest.mark.parametrize("damage", ["same-size-edit", "truncate"])
-def test_metadata_checks_pinned_manifest_without_reading_it(tmp_path, monkeypatch, damage):
+def test_metadata_checks_pinned_manifest_edits_and_truncation(tmp_path, monkeypatch, damage):
     writer, _ = _create(tmp_path, monkeypatch)
     _commit(writer)
     reader = concrete.ConcreteReader(tmp_path)
@@ -754,11 +934,11 @@ def test_marker_text_in_filenames_and_diagnostics_is_not_an_event(tmp_path, monk
     writer, _ = _create(tmp_path, monkeypatch)
     diagnostic = timestamp + b"[testcase] [try] [file x[minimizer] [done][original-result]] [time 1]\n"
     _append(writer, diagnostic)
-    # A diagnostic cannot stage a result and hide this otherwise safe prefix.
+    # Diagnostics neither stage a result nor publish an empty transaction.
     writer.publish()
     reader = concrete.ConcreteReader(tmp_path)
     assert reader.poll() == [] and not reader.closed
-    assert reader.boundary["offset"] == len(concrete.HEADER) + len(diagnostic)
+    assert reader.boundary["offset"] == len(concrete.HEADER)
     filename = "0_[minimizer] [done]_[original-result]"
     (tmp_path / "minimized" / filename).write_bytes(POC)
     _append(writer, timestamp + _case(0, POC, filename=filename))
@@ -1040,3 +1220,89 @@ def test_invalid_planning_start_is_not_admitted(tmp_path, monkeypatch, value):
     path.write_text(json.dumps(boundary))
     with pytest.raises(concrete.ConcreteError, match="invalid committed concrete boundary"):
         concrete.ConcreteReader(tmp_path).poll()
+
+
+@pytest.mark.parametrize("with_poc", [False, True])
+def test_log_only_growth_never_publishes_idle_watermark(tmp_path, monkeypatch, with_poc):
+    writer, clock = _create(tmp_path, monkeypatch)
+    if with_poc:
+        _commit(writer)
+    reader = concrete.ConcreteReader(tmp_path)
+    assert len(reader.poll()) == int(with_poc)
+    snapshot = reader.snapshot()
+    boundary_bytes = (tmp_path / concrete.WATERMARK).read_bytes()
+    publications = []
+    atomic = concrete._atomic_json
+    monkeypatch.setattr(concrete, "_atomic_json",
+                        lambda path, value: (publications.append(value), atomic(path, value))[1])
+    for index in range(20):
+        _append(writer, f"[testcase] [try] [id {index}] [file skipped]\n".encode())
+        _append(writer, f"[testcase] [skip] [id {index}] [reason missed-site]\n".encode())
+        clock[0] += 6
+        writer.tick()
+        writer.publish()
+        assert reader.poll() == []
+    assert publications == []
+    assert (tmp_path / concrete.WATERMARK).read_bytes() == boundary_bytes
+    restored = concrete.ConcreteReader.from_snapshot(tmp_path, snapshot)
+    assert restored.poll() == [] and restored.snapshot() == snapshot
+    # A real commit authenticates all preceding diagnostic bytes without
+    # admitting an empty warm transaction at every diagnostic-only timer tick.
+    case_id = int(with_poc)
+    _commit(writer, case_id, b"next input" if with_poc else POC)
+    assert [row["id"] for row in restored.poll()] == [case_id]
+    assert publications[-1]["prefix_sha256"] == _sha((tmp_path / "minimizer.sbsv").read_bytes())
+    assert publications[-1]["sequence"] == case_id + 1
+    writer.close("failed", invalidated=True)
+    with pytest.raises(concrete.ConcreteError, match="invalidated"):
+        restored.stream_metadata()
+
+
+def test_log_only_terminal_is_immediate_and_keeps_missing_evidence_gap(tmp_path, monkeypatch):
+    writer, clock = _create(tmp_path, monkeypatch)
+    reader = concrete.ConcreteReader(tmp_path)
+    reader.poll()
+    _append(writer, b"[testcase] [skip] [reason missing-site]\n")
+    clock[0] = 100
+    writer.tick()
+    assert reader.poll() == [] and reader.boundary["offset"] == len(concrete.HEADER)
+    _append(writer, b"[minimizer] [done]\n")
+    writer.close("done")
+    assert reader.poll() == [] and reader.closed
+    assert reader.boundary["sequence"] == 0
+    assert reader.boundary["prefix_sha256"] == _sha((tmp_path / "minimizer.sbsv").read_bytes())
+    assert reader.snapshot()["rows"] == []
+
+
+def test_metadata_only_poll_authenticates_manifest_without_payload_hashes(tmp_path, monkeypatch):
+    writer, _ = _create(tmp_path, monkeypatch)
+    _commit(writer)
+    source = tmp_path / "minimized/0_input"
+    source.write_bytes(b"changed payload remains unauthenticated")
+    monkeypatch.setattr(concrete, "_sha256", lambda path: pytest.fail("metadata-only payload read"))
+    reader = concrete.ConcreteReader(tmp_path)
+    rows = reader.poll(check_inputs=False)
+    assert [row["id"] for row in rows] == [0]
+    assert rows[0]["sha256"] == _sha(POC)
+    assert _sha(source.read_bytes()) != rows[0]["sha256"]
+    assert reader.poll(check_inputs=False) == []
+
+
+def test_metadata_only_poll_latches_failed_source_after_boundary_repair(tmp_path, monkeypatch):
+    writer, _ = _create(tmp_path, monkeypatch)
+    _commit(writer)
+    path = tmp_path / concrete.WATERMARK
+    published = path.read_bytes()
+    damaged = json.loads(published)
+    damaged["prefix_sha256"] = "0" * 64
+    path.write_text(json.dumps(damaged))
+    monkeypatch.setattr(concrete, "_sha256", lambda source: pytest.fail("metadata-only payload read"))
+    reader = concrete.ConcreteReader(tmp_path)
+    with pytest.raises(concrete.ConcreteError, match="prefix digest changed") as failed:
+        reader.poll(check_inputs=False)
+    path.write_bytes(published)
+    for action in (lambda: reader.poll(check_inputs=False), reader.poll,
+                   reader.snapshot, reader.stream_metadata):
+        with pytest.raises(concrete.ConcreteError) as retried:
+            action()
+        assert str(retried.value) == str(failed.value)

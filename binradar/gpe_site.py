@@ -7,6 +7,7 @@ This module establishes instruction facts, not runtime-provider availability.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 import re
 
@@ -14,6 +15,7 @@ from elftools.elf.elffile import ELFFile
 
 from .general_patch import Operand
 from .observation_plan import REGISTERS
+from .native_exec import file_version
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,12 +29,55 @@ class Site:
     memory_widths: tuple[int, ...] = ()
     memory_access: tuple[int, ...] = ()
     gaps: tuple[str, ...] = ()
+    memory_kind: str = 'explicit'
+    string_width: int = 0
+    address_bits: int = 64
+    repeated: bool = False
+    allocator_callee: str | None = None
 
 
 # These instructions have fixed-width, ordinary explicit memory accesses.
 _MOVES = frozenset(("mov", "movabs", "movzx", "movsx", "movsxd", "movbe",
                     "movd", "movq", "movdqa", "movdqu", "movaps", "movups",
                     "movapd", "movupd", "movss", "movsd", "movntdq", "movnti"))
+_VECTOR_MOVES = frozenset(('vmovd', 'vmovq', 'vmovdqa', 'vmovdqu', 'vmovdqa32',
+                           'vmovdqa64', 'vmovdqu8', 'vmovdqu16', 'vmovdqu32', 'vmovdqu64',
+                           'vmovaps', 'vmovups', 'vmovapd', 'vmovupd', 'vmovss', 'vmovsd',
+                           'vmovntdq', 'vmovntdqa', 'vmovntps', 'vmovntpd'))
+_SIMD_READ = frozenset(prefix + operation + suffix
+                       for prefix in ('', 'v')
+                       for operation in ('add', 'sub', 'mul', 'div', 'min', 'max', 'sqrt',
+                                         'cmp', 'comi', 'ucomi', 'and', 'andn', 'or', 'xor',
+                                         'rcp', 'rsqrt')
+                       for suffix in ('ps', 'pd', 'ss', 'sd'))
+_X87_READ = frozenset(('fld', 'fild', 'fbld', 'fadd', 'fiadd', 'fmul', 'fimul',
+                       'fcom', 'ficom', 'fcomp', 'ficomp', 'fsub', 'fisub', 'fsubr',
+                       'fisubr', 'fdiv', 'fidiv', 'fdivr', 'fidivr'))
+_X87_WRITE = frozenset(('fst', 'fstp', 'fist', 'fistp', 'fisttp', 'fbstp'))
+_MOVES |= _VECTOR_MOVES | frozenset(prefix + name for prefix in ('', 'v') for name in
+    ('movhps', 'movlps', 'movhpd', 'movlpd', 'movddup', 'movsldup', 'movshdup',
+     'movntps', 'movntpd', 'movntdqa'))
+_SIMD_READ |= frozenset(prefix + name for prefix in ('', 'v') for name in
+    ('addsubps', 'addsubpd', 'haddps', 'haddpd', 'hsubps', 'hsubpd',
+     'paddb', 'paddw', 'paddd', 'paddq', 'paddsb', 'paddsw', 'paddusb', 'paddusw',
+     'psubb', 'psubw', 'psubd', 'psubq', 'psubsb', 'psubsw', 'psubusb', 'psubusw',
+     'pmullw', 'pmulld', 'pmulhw', 'pmulhuw', 'pmuludq', 'pmuldq', 'pmaddwd',
+     'pminub', 'pminuw', 'pminud', 'pminsb', 'pminsw', 'pminsd',
+     'pmaxub', 'pmaxuw', 'pmaxud', 'pmaxsb', 'pmaxsw', 'pmaxsd',
+     'pcmpeqb', 'pcmpeqw', 'pcmpeqd', 'pcmpeqq', 'pcmpgtb', 'pcmpgtw', 'pcmpgtd', 'pcmpgtq',
+     'psllw', 'pslld', 'psllq', 'psrlw', 'psrld', 'psrlq', 'psraw', 'psrad',
+     'pand', 'pandn', 'por', 'pxor', 'psadbw', 'pavgb', 'pavgw',
+     'cvtsi2ss', 'cvtsi2sd', 'cvtss2sd', 'cvtsd2ss', 'cvtps2pd', 'cvtpd2ps',
+     'cvtps2dq', 'cvtpd2dq', 'cvttps2dq', 'cvttpd2dq', 'cvtdq2ps', 'cvtdq2pd',
+     'cvtss2si', 'cvtsd2si', 'cvttss2si', 'cvttsd2si'))
+
+
+def _simd_read(mnemonic: str) -> bool:
+    # Objdump renders immediate comparisons using predicate aliases such as
+    # cmpeqps/vcmpunordss rather than the generic cmpps mnemonic.
+    return mnemonic in _SIMD_READ or re.fullmatch(r'v?cmp[a-z_]*(?:ps|pd|ss|sd)', mnemonic) is not None
+
+
 _READ = frozenset(("cmp", "test", "div", "idiv", "mul", "imul", "bsf", "bsr",
                    "popcnt", "lzcnt", "tzcnt", "crc32", "call", "jmp", "push"))
 _RMW = frozenset(("add", "adc", "sub", "sbb", "and", "or", "xor", "inc", "dec",
@@ -42,15 +87,16 @@ _REGISTER_ONLY = frozenset(("bt", "bts", "btr", "btc", "bswap"))
 _NO_INPUTS = frozenset(("nop", "endbr64", "ud2", "hlt", "leave", "cld", "std",
                         "cdqe", "cqo", "cwde", "cdq", "cbw", "cwd"))
 _WIDTHS = {"BYTE": 1, "WORD": 2, "DWORD": 4, "QWORD": 8, "XMMWORD": 16,
-           "YMMWORD": 32, "ZMMWORD": 64}
+           "YMMWORD": 32, "ZMMWORD": 64, "TBYTE": 10}
 _RANGES = {"memcpy": (("rsi", "rdx"), ("rdi", "rdx")),
            "memmove": (("rsi", "rdx"), ("rdi", "rdx")),
            "memset": (("rdi", "rdx"),),
            "read": (("rsi", "rdx"),), "write": (("rsi", "rdx"),)}
 _SEGMENTS = frozenset((0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65))
 _LEGACY = _SEGMENTS | {0x66, 0x67, 0xf0, 0xf2, 0xf3}
-_MEMORY = re.compile(r"(?:(BYTE|WORD|DWORD|QWORD|XMMWORD|YMMWORD|ZMMWORD) PTR )?"
+_MEMORY = re.compile(r"(?:(BYTE|WORD|DWORD|QWORD|XMMWORD|YMMWORD|ZMMWORD|TBYTE) PTR )?"
                      r"(?:(?:cs|ds|es|ss):)?\[([^\]]+)\]\Z")
+_KNOWN = _MOVES | _READ | _RMW | _REGISTER_ONLY | _NO_INPUTS | _SIMD_READ | _X87_READ | _X87_WRITE
 
 
 def _registers() -> dict[str, Operand]:
@@ -150,8 +196,11 @@ def _immediate(encoded: bytes) -> Operand | None:
 def _memory_access(mnemonic: str, intel_index: int) -> int:
     if mnemonic in _MOVES:
         return 2 if intel_index == 0 else 1
-    if mnemonic in _READ or mnemonic == "bt" or mnemonic.startswith("cmov"):
+    if (mnemonic in _READ or mnemonic in _X87_READ or _simd_read(mnemonic)
+            or mnemonic == "bt" or mnemonic.startswith("cmov")):
         return 1
+    if mnemonic in _X87_WRITE:
+        return 2
     if mnemonic in ("xchg", "bts", "btr", "btc"):
         return 3
     if mnemonic in _RMW:
@@ -163,10 +212,12 @@ def _memory_access(mnemonic: str, intel_index: int) -> int:
 
 def _inputs(encoded: bytes, mnemonic: str, intel: list[str]):
     prefixes, _, _ = _prefixes(encoded)
-    known = (mnemonic in _MOVES | _READ | _RMW | _REGISTER_ONLY | _NO_INPUTS
-             or mnemonic in ("pop", "ret") or mnemonic.startswith(("cmov", "set", "j")))
+    known = (mnemonic in _KNOWN or _simd_read(mnemonic) or mnemonic in ("pop", "ret")
+             or mnemonic.startswith(("cmov", "set", "j")))
     if not known:
-        return (), (), (), ("unsupported instruction inputs",)
+        return (), (), (), (f"unsupported instruction semantics: {mnemonic}",)
+    if any('{' in operand or '}' in operand for operand in intel):
+        return (), (), (), ('unsupported masked or broadcast memory semantics',)
     if mnemonic in _NO_INPUTS:
         return (), (), (), ("non-access instruction operands",) if intel else ()
     # LEA is deliberately not admitted: its address expression is not a load.
@@ -287,6 +338,14 @@ def _image(stream):
     return elf, segments
 
 
+@lru_cache(maxsize=64)
+def _image_metadata(original: Path, version: tuple[int, ...]):
+    with original.open('rb') as stream:
+        elf, segments = _image(stream)
+        # Retain values, never ELFFile/stream handles across admissions.
+        return tuple(dict(segment.header) for segment in segments), _libc_slots(elf)
+
+
 def libc_plt_symbols(original: Path, addresses: set[int]) -> dict[int, str]:
     """Resolve approved versioned libc PLT entry PCs in one ELF metadata pass.
 
@@ -296,9 +355,9 @@ def libc_plt_symbols(original: Path, addresses: set[int]) -> dict[int, str]:
     """
     if not addresses:
         return {}
+    original = original.absolute()
+    segments, slots = _image_metadata(original, file_version(original.stat()))
     with original.open("rb") as stream:
-        elf, segments = _image(stream)
-        slots = _libc_slots(elf)
         return {address: slots[slot] for address in addresses
                 if (slot := _plt_slot(stream, segments, address)) in slots}
 
@@ -313,22 +372,54 @@ def decode_site(original: Path, address: int) -> Site:
     """
     if type(address) is not int or not 0 <= address < 1 << 64:
         raise ValueError("invalid original-image patch address")
+    original = original.absolute()
+    return _decode_site(original, file_version(original.stat()), address)
+
+
+@lru_cache(maxsize=2048)
+def _decode_site(original: Path, version: tuple[int, ...], address: int) -> Site:
+    segments, slots = _image_metadata(original, version)
     with original.open("rb") as stream:
-        elf, segments = _image(stream)
         data = _window(stream, segments, address)
         if not data:
             raise ValueError("patch address is not uniquely file-backed executable code")
         encoded, mnemonic, intel = _instruction(data, address)
+        prefixes, opcode, rex = _prefixes(encoded)
+        address_bits = 32 if 0x67 in prefixes else 64
+        # MOVS/STOS have implicit accesses. A repeated access is a runtime
+        # range, never one element with E9's static mem[].size. Operand values
+        # are deliberately absent: string operands are not scalar loads.
+        if opcode and opcode[0] in (0xa4, 0xa5, 0xaa, 0xab):
+            segment = next((p for p in reversed(prefixes) if p in _SEGMENTS), None)
+            if segment in (0x64, 0x65) and opcode[0] in (0xa4, 0xa5):
+                return Site(encoded, (), 0, None, (), mnemonic,
+                            gaps=('segment-dependent string source',))
+            width = 1 if opcode[0] in (0xa4, 0xaa) else 8 if rex & 8 else 2 if 0x66 in prefixes else 4
+            access = (1, 2) if opcode[0] in (0xa4, 0xa5) else (2,)
+            return Site(encoded, (), len(access), None, (), mnemonic,
+                        memory_widths=(width,) * len(access), memory_access=access,
+                        memory_kind='movs' if len(access) == 2 else 'stos',
+                        string_width=width, address_bits=address_bits,
+                        repeated=any(p in (0xf2, 0xf3) for p in prefixes))
         operands, widths, access, gaps = _inputs(encoded, mnemonic, intel)
-        _, opcode, _ = _prefixes(encoded)
-        callee = None
-        # Address-size and segment prefixes do not alter a near rel32 call's
-        # target in long mode. Prove the route rather than vetoing prefixes.
+        callee, allocator_callee = None, None
+        # Only the actual versioned libc route proves the wrapper ABI.
         if mnemonic == "call" and len(opcode) == 5 and opcode[0] == 0xe8:
             target = (address + len(encoded) + int.from_bytes(opcode[1:], "little", signed=True)) % (1 << 64)
-            name = _libc_slots(elf).get(_plt_slot(stream, segments, target))
+            name = slots.get(_plt_slot(stream, segments, target))
             if name in _RANGES:
                 callee = name
-    return Site(encoded=encoded, operands=operands, memory_count=len(widths), callee=callee,
-                ranges=_RANGES[callee] if callee else (), mnemonic=mnemonic,
-                memory_widths=widths, memory_access=access, gaps=gaps)
+            elif name in ('malloc', 'calloc', 'realloc', 'free', '__libc_malloc',
+                          '__libc_calloc', '__libc_realloc', '__libc_free'):
+                allocator_callee = name
+            else:
+                gaps += ('direct call has no proved supported libc wrapper range',)
+    if callee:
+        ranges = _RANGES[callee]
+        access = (1, 2) if callee in ('memcpy', 'memmove') else (1,) if callee == 'write' else (2,)
+        return Site(encoded, operands, len(ranges), callee, ranges, mnemonic,
+                    memory_widths=(0,) * len(ranges), memory_access=access, gaps=gaps,
+                    memory_kind='wrapper')
+    return Site(encoded=encoded, operands=operands, memory_count=len(widths), callee=None,
+                ranges=(), mnemonic=mnemonic, memory_widths=widths, memory_access=access, gaps=gaps,
+                allocator_callee=allocator_callee)

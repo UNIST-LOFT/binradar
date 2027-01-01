@@ -2262,6 +2262,21 @@ def test_selector_overwrite_replaces_only_completed_output(tmp_path, monkeypatch
     assert (source / 'fixture.orig').read_bytes() == b'original'
 
 
+def test_fresh_publication_does_not_require_libc_renameat2(tmp_path, monkeypatch):
+    import ctypes
+    staging, output = tmp_path / 'staging', tmp_path / 'output'
+    staging.mkdir()
+    (staging / 'selected').write_bytes(b'completed artifact')
+
+    def unavailable(*args, **kwargs):
+        raise AttributeError('libc does not expose renameat2')
+
+    monkeypatch.setattr(ctypes, 'CDLL', unavailable)
+    selector._publish_directory(staging, output)
+    assert (output / 'selected').read_bytes() == b'completed artifact'
+    assert not staging.exists()
+
+
 def test_atomic_publication_never_replaces_concurrent_empty_directory(tmp_path):
     staging, output = tmp_path / "staging", tmp_path / "output"
     staging.mkdir()

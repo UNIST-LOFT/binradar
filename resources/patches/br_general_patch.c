@@ -1222,3 +1222,79 @@ const void *dest_mem2(const struct STATE *state, const void *a, uint64_t an, uin
 	const struct gpe_memory mem[] = {{(uintptr_t)a, an, af & 0x7fu}, {(uintptr_t)b, bn, bf & 0x7fu}};
 	return gpe_dispatch(state, mem, 2);
 }
+
+#ifdef GPE_WRAPPER
+/* Only a proved versioned libc call authorizes these SysV argument recipes.
+ * These are requested ranges, not a claim that a short read/write touched all
+ * bytes or that a main-image allocator hook observes DSO allocation routes. */
+_Static_assert(GPE_WRAPPER >= 1 && GPE_WRAPPER <= 5, "unsupported wrapper recipe");
+const void *dest_wrapper(const struct STATE *state)
+{
+	const uint64_t size = state->rdx;
+#if GPE_WRAPPER <= 2
+	const struct gpe_memory mem[] = {{state->rsi, size, 1}, {state->rdi, size, 2}};
+	return gpe_dispatch(state, mem, 2);
+#elif GPE_WRAPPER == 3
+	const struct gpe_memory mem = {state->rdi, size, 2};
+	return gpe_dispatch(state, &mem, 1);
+#else
+	const struct gpe_memory mem = {state->rsi, size, GPE_WRAPPER == 4 ? 2 : 1};
+	return gpe_dispatch(state, &mem, 1);
+#endif
+}
+#endif
+
+#ifdef GPE_STRING_WIDTH
+_Static_assert(GPE_STRING_WIDTH == 1 || GPE_STRING_WIDTH == 2 ||
+               GPE_STRING_WIDTH == 4 || GPE_STRING_WIDTH == 8, "string element width");
+_Static_assert(GPE_STRING_ADDRESS_BITS == 32 || GPE_STRING_ADDRESS_BITS == 64,
+               "string address width");
+
+/* A wrap splits a string into disjoint ranges, which this two-access plan
+ * cannot encode. Report unavailable rather than publishing a fabricated span.
+ * Zero count is genuinely empty, even with unusable source/destination pointers.
+ * A descending string includes the whole final element, not just its address. */
+static int gpe_string_range(struct gpe_memory *mem, uint64_t pointer,
+                            uint64_t count, uint64_t flags, uint64_t access)
+{
+#if GPE_STRING_ADDRESS_BITS == 32
+	pointer = (uint32_t)pointer;
+	count = (uint32_t)count;
+#endif
+	mem->address = pointer;
+	mem->size = 0;
+	mem->access = access;
+	if (!count) return 0;
+	if (count > UINT64_MAX / GPE_STRING_WIDTH) return -1;
+	const uint64_t size = count * GPE_STRING_WIDTH;
+	if (flags & (1u << 10)) {
+		const uint64_t back = size - GPE_STRING_WIDTH;
+		if (pointer < back) return -1;
+		mem->address = pointer - back;
+	}
+	if (size - 1 > UINT64_MAX - mem->address) return -1;
+#if GPE_STRING_ADDRESS_BITS == 32
+	/* Address size wraps successive element starts, not the bytes inside
+	 * the last element. A single element may straddle the 4 GiB boundary. */
+	if (!(flags & (1u << 10)) && size - GPE_STRING_WIDTH > UINT32_MAX - pointer)
+		return -1;
+#endif
+	mem->size = size;
+	return 0;
+}
+
+const void *dest_string(const struct STATE *state, uint64_t rflags)
+{
+	const uint64_t count = GPE_STRING_REP ? (uint64_t)state->rcx : 1;
+	struct gpe_memory mem[GPE_STRING_MOVS ? 2 : 1];
+#if GPE_STRING_MOVS
+	if (gpe_string_range(&mem[0], state->rsi, count, rflags, 1) ||
+	    gpe_string_range(&mem[1], state->rdi, count, rflags, 2))
+		gpe_fail("string range wraps address space; required input unavailable");
+#else
+	if (gpe_string_range(&mem[0], state->rdi, count, rflags, 2))
+		gpe_fail("string range wraps address space; required input unavailable");
+#endif
+	return gpe_dispatch(state, mem, GPE_STRING_MOVS ? 2 : 1);
+}
+#endif

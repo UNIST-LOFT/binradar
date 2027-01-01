@@ -242,6 +242,41 @@ class PatchCacheTests(unittest.TestCase):
         self.assertEqual(self.calls().count('row|blocked|'), 2)
         self.assertIs(self.cache.lookup(sibling), retained)
 
+    def test_shared_frame_probes_do_not_restat_common_dependencies(self):
+        from unittest.mock import patch
+        from benchmarks.scripts import experiment_patch_cache as module
+        keys = [self.key(subject=f'row{i}') for i in range(8)]
+        for key in keys:
+            self.value(key)
+        probes = {}
+        with patch.object(module, '_stamp', wraps=module._stamp) as stamp:
+            for key in keys:
+                self.assertIsNotNone(self.cache.lookup(key, probes=probes))
+            self.assertEqual(stamp.call_count, 2)
+        optional = self.campaign / 'optional'
+        optional.write_text('new evidence')
+        self.assertIsNone(self.cache.lookup(keys[0], probes={}))
+        self.assertEqual(self.value(keys[0])['optional'], 'new evidence')
+
+    def test_large_dependency_refresh_reuses_projection_but_not_stale_verdicts(self):
+        self.cache._FOREGROUND_PROBES = 1
+        self.cache._VALIDATION_INTERVAL = 0.05
+        key = self.key()
+        first = self.value(key)
+        time.sleep(0.06)
+        self.assertIsNone(self.cache.lookup(key))
+        self.assertIs(self.value(key), first)
+        self.assertEqual(len(self.calls()), 1)
+        # A settled refresh remains readable on the next consecutive poll.
+        self.assertIs(self.cache.lookup(key), first)
+        (self.campaign / 'optional').write_text('arrived')
+        time.sleep(0.06)
+        self.assertIsNone(self.cache.lookup(key))
+        self.assertEqual(self.value(key)['optional'], 'arrived')
+        self.assertEqual(len(self.calls()), 2)
+        current = self.cache.lookup(key)
+        self.assertIs(self.cache.lookup(key), current)
+
     def test_close_before_first_lookup_is_safe(self):
         self.cache.close()
         self.cache.close()
