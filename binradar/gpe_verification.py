@@ -990,11 +990,13 @@ def _neutral_mutation_outcomes(resident_run: Path) -> tuple[dict | None, dict[in
             ref_key = ref.exact_fault_key
             ref_dict = {
                 "valid": True,
-                "fault_addr": hex(ref.fault_addr),
+                "fault_addr": hex(ref.address),
                 "source": ref.source,
                 "image_id": ref.image_id,
                 "image_offset": None if ref.image_offset is None else hex(ref.image_offset),
-                "fault_signal": ref.fault_signal,
+                "fault_signal": ref.signal,
+                "callee_image_id": ref.callee_image_id,
+                "callee_image_offset": None if ref.callee_image_offset is None else hex(ref.callee_image_offset),
             }
         for frame in frames:
             orig_group = next((g for g in frame.groups if 0 in g.members), None)
@@ -1181,6 +1183,7 @@ def _verify_mutation(
         return empty
     if timeout <= 0 or (deadline_monotonic is not None and time.monotonic() >= deadline_monotonic):
         return {**empty, "status": "unavailable", "reason": "verification-deadline"}
+    evaluated = None
     try:
         from . import paths
         from .gpe_mapping import admit_mapping_peer
@@ -1195,12 +1198,17 @@ def _verify_mutation(
         if source is None or concrete_run is None:
             return {**empty, "status": "unavailable", "reason": "missing-source-or-concrete-run-for-mutation"}
         mut_out = output / "mutation"
+        # Generation has its own relative clock. Leave time inside the absolute
+        # mutation deadline for FINISH, candidate replay and orderly shutdown.
+        generation_timeout = timeout * 0.8
+        replay_deadline = (None if deadline_monotonic is None else
+                           deadline_monotonic - min(2.0, timeout * 0.05))
         with replay.resident(
             selection.generation,
             source,
             concrete_run,
             mut_out,
-            timeout=timeout,
+            timeout=generation_timeout,
             child_timeout=child_timeout,
             attempts=attempts,
             entrypoint=entrypoint,
@@ -1210,16 +1218,23 @@ def _verify_mutation(
             capture_max_bytes=execution_policy["effective"]["capture_max_bytes"] if execution_policy is not None else None,
             execution_policy=execution_policy,
         ) as run:
-            return _evaluate_resident_mutations(
+            evaluated = _evaluate_resident_mutations(
                 selection,
                 mut_out,
                 mut_out / "replay.sock",
                 timeout=timeout,
-                deadline_monotonic=deadline_monotonic,
+                deadline_monotonic=replay_deadline,
                 generation_stop=run.stop_reason,
             )
-    except (OSError, ValueError, RuntimeError, InterruptedError, TimeoutError) as exc:
-        return {**empty, "status": "unavailable", "reason": str(exc)}
+        return evaluated
+    except (OSError, ValueError, RuntimeError, EOFError) as exc:
+        if evaluated is not None:
+            return {**evaluated, 'cleanup_gap': str(exc)}
+        detail = str(exc)
+        if '[snapshot] [exit] [normal] [entrypoint-hit 0]' in detail:
+            return {**empty, 'status': 'unavailable', 'reason': 'resident-entrypoint-not-reached',
+                    'diagnostic': detail}
+        return {**empty, "status": "unavailable", "reason": detail}
 
 
 def _render_sbsv(record: dict) -> str:
@@ -1465,9 +1480,15 @@ def verify_published(
                 concrete_res['status'] = 'unavailable'
                 concrete_res['reason'] = 'empty-held-out-population'
 
-        rem_mut = max(0.0, deadline - time.monotonic())
+        mutation_start = time.monotonic()
+        mutation_deadline = deadline
+        if verify_frozen_tail and sel.frozen_view.summary['excluded_count']:
+            # The temporal holdout is a requested independent obligation. Give
+            # it at least a quarter of the remaining post-concrete window.
+            mutation_deadline -= max(0.0, deadline - mutation_start) / 4
         if mutation_timeout is not None:
-            rem_mut = min(mutation_timeout, rem_mut)
+            mutation_deadline = min(mutation_deadline, mutation_start + mutation_timeout)
+        rem_mut = max(0.0, mutation_deadline - mutation_start)
         mutation_res = _verify_mutation(
             sel,
             source=source,
@@ -1479,7 +1500,7 @@ def verify_published(
             attempts=attempts,
             entrypoint=entrypoint,
             disable_binradar=disable_binradar,
-            deadline_monotonic=deadline,
+            deadline_monotonic=mutation_deadline,
             execution_policy=policy,
         )
 
@@ -1540,6 +1561,10 @@ def verify_published(
             "verdict": verdict,
             "verification_status": verdict,
             "binradar_verification": mutation_res["status"],
+            "unavailable_domains": {name: domain.get('reason') for name, domain in (
+                ('concrete', concrete_res), ('mutation', mutation_res), ('frozen-tail', tail_res))
+                if domain['status'] == 'unavailable'},
+            "mutation_deadline_monotonic": None if disable_binradar else mutation_deadline,
             "coverage": coverage,
             "elapsed_seconds": elapsed,
             "execution_policy": policy,

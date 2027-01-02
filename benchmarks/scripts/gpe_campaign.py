@@ -68,18 +68,27 @@ def _host_binding() -> dict:
 class SubjectClock:
     """One charged clock, including downtime, queueing, FINAL and cleanup."""
 
+    LIVE_FINAL_FRACTION = .15
+    FROZEN_FINAL_FRACTION = 1 / 3
+
     def __init__(self, requested: float, *, verify: bool = True, final_cap: float = 1800,
-                 saved: dict | None = None, extend_budget: bool = False,
+                 frozen: bool = False, saved: dict | None = None, extend_budget: bool = False,
                  clock=time.monotonic, wall_clock=time.time,
                  host: dict | None = None):
         if not math.isfinite(requested) or requested <= 0 or not math.isfinite(final_cap) or final_cap <= 0:
             raise ValueError("subject timeout and FINAL cap must be positive finite seconds")
         self._clock, self._wall_clock = clock, wall_clock
         self.host = _host_binding() if host is None else host
-        reserve = min(requested * .15, final_cap) if verify else 0.0
+        fraction = self.FROZEN_FINAL_FRACTION if frozen else self.LIVE_FINAL_FRACTION
+        if saved is not None:
+            # Never shorten an existing synthesis window or refund spent time.
+            fraction = saved['requested']['final_fraction']
+            if fraction not in (self.LIVE_FINAL_FRACTION, self.FROZEN_FINAL_FRACTION):
+                raise ValueError('invalid saved FINAL reservation fraction')
+        reserve = min(requested * fraction, final_cap) if verify else 0.0
         cleanup = min(60.0, requested / 120)
         self.requested = {"subject_timeout": requested, "verification_enabled": verify,
-                          "final_fraction": .15, "final_cap": final_cap}
+                          "final_fraction": fraction, "final_cap": final_cap}
         self.bounds = {"coordinator_end": requested - reserve - cleanup,
                        "verification_end": requested - cleanup, "subject_end": requested,
                        "final_reserve": reserve, "cleanup_reserve": cleanup}
@@ -261,7 +270,11 @@ def _frozen_receipt(attempt: dict, base: Path) -> tuple[Path, dict]:
     if (not isinstance(view, dict) or view.get('format') != 'gpe-frozen-view-v1'
             or not isinstance(view.get('source'), str) or not isinstance(summary, dict)
             or not isinstance(view.get('selection'), dict)
-            or view['selection'].get('cutoff_ms') != summary.get('cutoff_ms')
+            or not isinstance(view.get('concrete_run'), str)
+            or any(summary.get(key) != str((path.parent / view[locator]).resolve())
+                   for key, locator in (('source', 'source'), ('concrete_run', 'concrete_run')))
+            or any(summary.get(key) != value for key, value in view['selection'].items())
+            or any(view.get(key) != summary.get(key) for key in ('format', 'time_basis'))
             or any(not view.get(key) or ref.get(key) != view[key] or summary.get(key) != view[key]
                    for key in ('view_id', 'input_digest'))):
         raise ValueError('named attempt frozen view binding mismatch')
@@ -314,7 +327,7 @@ def _setup(work: Path, policy_path: Path | None = None) -> None:
 def _verify(work: Path, receipt_path: Path, out: Path, *, mode: str | None = None,
             native: bool = False, disable_binradar: bool = False,
             deadline_monotonic: float | None = None, held_out_inputs=(),
-            verify_frozen_tail: bool = False) -> dict:
+            verify_frozen_tail: bool | None = None) -> dict:
     verify_published = None
     work, receipt_path, out = work.resolve(), receipt_path.resolve(strict=True), out.resolve()
     receipt = _load_attempt(receipt_path)
@@ -333,7 +346,8 @@ def _verify(work: Path, receipt_path: Path, out: Path, *, mode: str | None = Non
         # arms. Only a verifier with work remaining may open the inventory.
         view_path, view = _frozen_receipt(receipt, receipt_path.parent)
         work = (view_path.parent / view['source']).resolve()
-    verify_frozen_tail = verify_frozen_tail or receipt.get('verify_frozen_tail', False)
+    if verify_frozen_tail is None:
+        verify_frozen_tail = receipt.get('verify_frozen_tail', False)
     if verify_frozen_tail and (view is None or view['selection']['cutoff_ms'] is None
             or not receipt['schedule']['requested']['verification_enabled']):
         raise ValueError('frozen tail verification requires a timed view and enabled FINAL')
@@ -501,8 +515,18 @@ def _launch(work: Path, out: Path, project: Path, subcommand: str, arguments: li
         policy_parser.add_argument("--" + name, type=kind)
     policy_parser.add_argument("--mount-namespace", action=argparse.BooleanOptionalAction, default=None)
     policy_parser.add_argument("--lifetime-source", choices=("plt", "qasan"))
+    policy_parser.add_argument('--mode')
+    policy_parser.add_argument('--session-feedback', action=argparse.BooleanOptionalAction, default=None)
     options, remaining = policy_parser.parse_known_args(arguments)
     supplied = vars(options)
+    mode = supplied.pop('mode')
+    if mode is not None:
+        remaining += ['--mode', mode]
+    feedback = supplied.pop('session_feedback')
+    if feedback is None:
+        feedback = (subcommand == 'coordinate-paired' or mode == 'llm') and '--fixed-only' not in remaining
+    if feedback:
+        remaining.append('--session-feedback')
     existing = supplied.pop("execution_policy")
     preparation = supplied.pop("preparation")
     frozen_view = supplied.pop('frozen_view')
@@ -605,7 +629,7 @@ def main() -> int:
     verify.add_argument("--deadline-monotonic", type=float,
                         default=os.environ.get("BINRADAR_EXPERIMENT_VERIFICATION_DEADLINE"))
     verify.add_argument("--held-out-input", action="append", type=Path, default=[])
-    verify.add_argument('--verify-frozen-tail', action='store_true')
+    verify.add_argument('--verify-frozen-tail', action=argparse.BooleanOptionalAction, default=None)
     args = parser.parse_args()
     try:
         if args.command == 'frozen-view':
@@ -616,7 +640,7 @@ def main() -> int:
             else:
                 if args.cutoff_ms is not None:
                     raise ValueError('restoring a saved view cannot change its cutoff')
-                view = load_view(args.receipt)
+                view = load_view(args.receipt, verify_inputs=False)
             print(json.dumps({'reference': view.reference(args.receipt.parent), 'summary': view.summary}))
         elif args.command == "setup":
             _setup(args.work, args.policy_output)

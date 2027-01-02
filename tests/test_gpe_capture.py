@@ -145,6 +145,8 @@ def test_packed_projection_preserves_all_logical_slots_and_first_gap_trap():
     original = scalar_frame(plan, projection=tuple(slots))
     frozen = read_capture(encode_capture(binding(plan), [original]), binding(plan)).records[0]
     assert frozen == original
+    assert len({frozen, original}) == 1
+    assert original.projection in {frozen.projection}
     assert tuple(frozen.projection) == tuple(slots)
     assert tuple(reversed(frozen.projection)) == tuple(reversed(slots))
     assert frozen.projection[7] == (30, 40) and frozen.projection[-1] == (10, 20)

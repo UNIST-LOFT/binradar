@@ -271,7 +271,7 @@ def test_native_generation_resident_zero_inventory(original, e9_tools, tmp_path,
             assert active.tracer.env['BINRADAR_GPE_QASAN_LIBRARY_SHA256'] == generation.manifest['qasan_system']['runtime']
         assert (active.tracer.env.get('BINRADAR_REPLAY_STRICT_AUDIT') == '1') is audit
         assert active.tracer.env['BINRADAR_FORKSERVER_CHILD_TIMEOUT'] == '120'
-        assert active.tracer.env['BINRADAR_REPLAY_CHILD_TIMEOUT'] == '120'
+        assert active.tracer.env['BINRADAR_REPLAY_CHILD_TIMEOUT'] == '60'
         table = Path(active.tracer.env['PLT_INFO_FILE'])
         assert 'fixture.orig,malloc,' in table.read_text()
         assert active.service.model_sha256 == digest(table.read_bytes())
@@ -287,7 +287,7 @@ def test_native_generation_resident_zero_inventory(original, e9_tools, tmp_path,
             assert baseline.groups[0].outcome == 'normal'
             assert baseline.groups[0].source is None
         client = GPEReplayClient(output / 'replay.sock', generation)
-        assert client.status()['state'] == 'generating'
+        assert client.status()['state'] == 'ready'
         metadata = json.loads((output / 'gpe-run.json').read_bytes())
         assert metadata['verified'] is False
         assert metadata['generation_id'] == generation.generation_id
@@ -703,13 +703,65 @@ def test_frozen_plan_membership_is_metadata_only_and_cached(frozen_inputs, tmp_p
         assert path != view.inventory_path, 'plan admission decoded the whole inventory'
         return original_open(path, *args, **kwargs)
     monkeypatch.setattr(Path, 'open', no_inventory)
+    loads = []
+    load_view = frozen_corpus.load_view
+    def loaded(*args, **kwargs):
+        loads.append(args[0])
+        return load_view(*args, **kwargs)
+    monkeypatch.setattr(frozen_corpus, 'load_view', loaded)
     first = gpe.validate_frozen_plan(analysis, view.path, base=tmp_path)
-    assert first._rows is None
-    assert gpe.validate_frozen_plan(analysis, view.path, base=tmp_path) is first
+    assert first._rows is None and loads == [view.path]
+    with monkeypatch.context() as patch:
+        def no_work(*args, **kwargs):
+            pytest.fail('repeated plan binding performed admission or serialization')
+        patch.setattr(gpe, '_admitted_view', no_work)
+        patch.setattr(gpe, '_referenced_view', no_work)
+        patch.setattr(gpe, '_digest', no_work)
+        patch.setattr(Path, 'stat', no_work)
+        for _ in range(5):
+            assert gpe.validate_frozen_plan(analysis, view.path, base=tmp_path) is first
     assert len(gpe._FROZEN_PLAN_CHECKS) == 1
     analysis['corpus_inventory']['usable_ids'] = ['corpus:outside-cut']
     with pytest.raises(ValueError, match='different frozen inventory'):
         gpe.validate_frozen_plan(analysis, view.path, base=tmp_path)
+
+
+@pytest.mark.parametrize('old_receipt', ['missing', 'corrupt'])
+def test_equivalent_explicit_view_replaces_only_missing_receipt(frozen_inputs, tmp_path, old_receipt):
+    from binradar import frozen_corpus
+    _, _, view, later, _ = frozen_inputs
+    analysis = _frozen_analysis(view, tmp_path)
+    manifest = {'run': view.run_binding, 'input_mode': 'frozen',
+                'frozen_view': view.reference(tmp_path), 'frozen_inputs': view.binding}
+    replacement = view.path.with_name('equivalent.json')
+    replacement.write_bytes(view.path.read_bytes() + b' ')
+    alternate = frozen_corpus.load_view(replacement, verify_inputs=False)
+    assert alternate.binding == view.binding and alternate.run_binding == view.run_binding
+    if old_receipt == 'missing':
+        view.path.unlink()
+        assert gpe.generation_frozen_view(tmp_path, manifest, frozen_view=alternate) is alternate
+        assert gpe.validate_frozen_plan(analysis, alternate, base=tmp_path) is alternate
+        with pytest.raises(ValueError, match='frozen view'):
+            gpe.generation_frozen_view(tmp_path, manifest, frozen_view=later)
+        with pytest.raises(ValueError, match='frozen view'):
+            gpe.validate_frozen_plan(analysis, later, base=tmp_path)
+    else:
+        view.path.write_bytes(b'{}')
+        with pytest.raises(ValueError, match='checksum'):
+            gpe.generation_frozen_view(tmp_path, manifest, frozen_view=alternate)
+        with pytest.raises(ValueError, match='checksum'):
+            gpe.validate_frozen_plan(analysis, alternate, base=tmp_path)
+
+
+def test_cached_plan_does_not_replace_generation_boundary_validation(frozen_inputs, tmp_path):
+    source, _, view, _, _ = frozen_inputs
+    analysis = _frozen_analysis(view, tmp_path)
+    manifest = {'run': view.run_binding, 'input_mode': 'frozen',
+                'frozen_view': view.reference(tmp_path), 'frozen_inputs': view.binding}
+    assert gpe.validate_frozen_plan(analysis, view, base=tmp_path) is view
+    (source / 'destinations').write_text('1\n')
+    with pytest.raises(ValueError, match='frozen init identity changed'):
+        gpe.generation_frozen_view(tmp_path, manifest, frozen_view=view)
 
 
 @pytest.mark.parametrize('defect', ['missing-reference', 'checksum', 'binding', 'mode'])
@@ -1309,8 +1361,9 @@ def test_new_generation_manifest_matches_saved_json_without_reread(tmp_path, mon
         # A bound but unavailable peer is a gap, not a native outcome. No
         # process, toolchain or QASAN guest is started by this controlled seam.
         from types import SimpleNamespace
-        from binradar import gpe_qasan
+        from binradar import gpe_qasan, qasan_compat
         monkeypatch.setattr(gpe_qasan.PrivateQemuRunner, '__init__', lambda *a, **kw: None)
+        monkeypatch.setattr(qasan_compat, 'require_options', lambda *a, **kw: None)
         monkeypatch.setattr(gpe_qasan.paths, 'QASAN_QEMU_BIN', str(tmp_path / 'missing-qemu'))
         monkeypatch.setattr(gpe_qasan.paths, 'qasan_library', lambda: tmp_path / 'missing-runtime')
         evaluator = SimpleNamespace(_qasan=None, generation=generation, artifact=generation.artifact,
@@ -1362,6 +1415,7 @@ def plt_builder(tmp_path, monkeypatch):
 
     for name in ('e9compile', 'e9tool', 'e9patch'):
         monkeypatch.setattr(gpe.paths, name, lambda: sys.executable)
+    monkeypatch.setattr(gpe, '_COMPILED_PLUGINS', {})
     monkeypatch.setattr(gpe, 'libc_plt_symbols', lambda *args: {0x1100: 'malloc', 0x1120: 'free'})
     monkeypatch.setattr(gpe.observations, '_probe_pc', lambda *args: 0x8888)
 

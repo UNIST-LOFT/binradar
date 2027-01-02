@@ -51,7 +51,8 @@ and site. For shared-library faults attributed to a main caller, the library and
 enclosing function must also match; without symbols the instruction offset is used.
 
 Rebuild `afl-qemu-trace` with the matching `libqasan.so` when upgrading the
-concrete verifier. E9 probes require `--e9-original-entrypoint`: the shadow
+concrete verifier. [Temporary campaigns](docs/workflow.md#frozen-system-inputs)
+build both from checkout sources in Guix by default. E9 probes require `--e9-original-entrypoint`: the shadow
 stack can fall back to the original ELF entry only after it executes. Use the
 same build for init, concrete generation, selection and synthesis, including
 any `BINRADAR_QASAN_QEMU` override. Start a fresh campaign after changing

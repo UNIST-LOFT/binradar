@@ -414,6 +414,10 @@ class _Projection:
             return self.data == other.data
         return isinstance(other, tuple) and tuple(self) == other
 
+    def __hash__(self):
+        # A decoded projection and its dense tuple compare equal in Frame keys.
+        return hash(tuple(self))
+
 
 @dataclass(frozen=True, slots=True)
 class Frame:

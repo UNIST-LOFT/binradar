@@ -63,6 +63,9 @@ QEMU executable. Library resolution follows the resolved QEMU: first its sibling
 `libqasan.so`, then the installation's `lib/afl/libqasan.so`. Keep initialization,
 concrete generation, selection and synthesis on the same engine/library pair.
 A checkout rebuild does not update an independently installed dependency.
+[Temporary campaign wrappers](workflow.md#frozen-system-inputs) instead compile
+both components from checkout sources in Guix unless an override is supplied;
+the host build instructions below are not prerequisites for those wrappers.
 
 Loader compatibility matters separately from engine identity. In particular, a
 Guix-built preload can require a newer glibc than a host-compiler-built guest

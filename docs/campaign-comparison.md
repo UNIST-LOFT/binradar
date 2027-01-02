@@ -67,9 +67,14 @@ is unknown, not zero. Independent two-arm launches can charge queue contention;
 use separate single-arm campaigns for independent wall-clock windows.
 
 `compare` reports `same_frozen_inputs=equal|different|unknown`, both overall and
-in `frozen_subjects`, independently of `configured_parity`. Each subject compares
+in `frozen_subjects`, independently of `configured_parity`. Comparing a live
+campaign against a frozen campaign reports `input_mode=different` and
+`same_frozen_inputs=different` without adding spurious per-subject frozen policy
+unknowns for the non-frozen side. Each subject compares
 its namespace, source binding, `minimizer-result-ms-v1` time basis, **requested**
-cutoff and ordered input digest. An omitted cutoff means all admitted inputs; it
+cutoff and ordered input digest, reading compact `state.json` cells together
+with `manifest.json` `frozen_inputs` and `execution_policies` when a stage fails
+before saving an attempt receipt. An omitted cutoff means all admitted inputs; it
 is not a missing declaration. Different requested cuts remain different even
 when they offer identical membership. Missing or ambiguous saved declarations,
 including different views across retries, remain unknown. Per-subject execution

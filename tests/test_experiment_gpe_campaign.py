@@ -263,6 +263,19 @@ def test_subject_clock_reserves_final_and_cleanup_inside_allowance(helper, secon
     assert clock.snapshot()["effective_deadlines"]["subject_end"] == 100 + seconds
 
 
+@pytest.mark.parametrize('frozen,cap,reserved', [(False, 1800, 540), (True, 1800, 1200), (True, 600, 600)])
+def test_frozen_final_window_survives_named_resume(helper, frozen, cap, reserved):
+    now = [10.0]
+    options = dict(clock=lambda: now[0], wall_clock=lambda: 1000, host={'host': 'h', 'boot': 'b'}, final_cap=cap)
+    original = helper.SubjectClock(3600, frozen=frozen, **options)
+    saved = original.snapshot()
+    now[0] += 3600 - reserved - 30
+    restored = helper.SubjectClock(3600, saved=saved, **options)
+    assert restored.remaining('coordinator_end') == 0
+    assert restored.remaining('verification_end') == reserved
+    assert restored.remaining() == reserved + 30
+
+
 def test_resume_charges_downtime_and_does_not_refund_schedule(helper):
     now, wall = [10.0], [1000.0]
     host = {"host": "h", "boot": "b"}
@@ -421,7 +434,9 @@ if stage == 'gpe-verify':
     sys.modules['binradar.gpe_verification'] = types.SimpleNamespace(verify_published=verify)
     mode = 'paired' if '--paired' in rest else 'independent'
     rec = gpe_campaign._verify(Path(subject) / rest[0], Path(rest[1]), Path(rest[2]), mode=mode,
-              deadline_monotonic=float(os.environ['BINRADAR_EXPERIMENT_VERIFICATION_DEADLINE']))
+              deadline_monotonic=float(os.environ['BINRADAR_EXPERIMENT_VERIFICATION_DEADLINE']),
+              verify_frozen_tail=False if '--no-verify-frozen-tail' in rest else
+                  True if '--verify-frozen-tail' in rest else None)
     event('verify-done')
     print(json.dumps(rec)); sys.exit(0)
 sys.exit(2)
@@ -769,6 +784,8 @@ policy = load_execution_policy(Path(args[args.index('--execution-policy') + 1]))
 effective = policy['effective']
 if args[4] == 'coordinate-paired' or '--mode' in args and args[args.index('--mode') + 1] == 'llm':
     assert args[args.index('--rea') + 1].endswith('/bin/rea')
+    assert ('--session-feedback' in args) == (os.environ['EXPECT_REVIEW'] == 'yes')
+else:
     assert '--session-feedback' not in args
 # A bounded worker, not just argv inspection: the configured RSS watchdog kills
 # a large harmless allocation; its independent execution timeout kills a sleep.
@@ -835,7 +852,9 @@ def test_actual_recipes_freeze_policy_and_enforce_benign_guest_limits(tmp_path, 
            "PYTHONPATH": os.pathsep.join((str(ROOT), str(ROOT / "utils/taosc-llm/src"))),
            "BINARY": "prog", "POC_INPUT": "input/poc/benign", "POC_DIR": "input/poc", "GUIX_SPEC": "fixture",
            "TEST_CMD": "@@", "SETUP_CALLS": str(tmp_path / "setup-calls")}
-    options = (["--paired"] if paired else []) + (["--case-timeout", ".5", "--memory-mb", "32"] if override else [])
+    env['EXPECT_REVIEW'] = 'no' if override else 'yes'
+    options = (["--paired"] if paired else []) + (
+        ["--case-timeout", ".5", "--memory-mb", "32", "--no-session-feedback"] if override else [])
     result, root, state = _run_campaign(bench, env, "--from-stage", "gpe-synthesis", *options)
     assert result.returncode == 0, result.stderr
     assert (tmp_path / "setup-calls").read_text().splitlines() == ["setup"]

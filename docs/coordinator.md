@@ -513,10 +513,10 @@ both preload identity and `AFL_PATH`.
 QASAN SYSTEM requires a matching engine/runtime pair with the rewritten-artifact
 CLI capabilities, including `--e9-original-entrypoint`. Incompatible peers fail
 explicitly rather than dropping required arguments or accepting missing outcomes.
-Temporary checkout campaigns use the built checkout pair, or an explicit
-`BINRADAR_QASAN_QEMU` and its matching runtime, through an immutable temporary
-package shared by init, producer, warming, candidate execution and FINAL. This
-is host-built temporary deployment, not a channel update. Changed engine/runtime
+[Temporary campaigns](workflow.md#frozen-system-inputs) build the checkout
+pair in Guix by default. An explicit `BINRADAR_QASAN_QEMU` selects a prebuilt
+pair instead. Init, producer, warming, candidate execution and FINAL share the
+same immutable package. This does not update the channel. Changed engine/runtime
 identities require fresh init and producer evidence.
 
 To run an opt-in incremental GPE campaign alongside the existing staged default,

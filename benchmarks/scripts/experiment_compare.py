@@ -35,6 +35,20 @@ def _frozen_subject(root, manifest, subject):
     return subject, _scope(root, manifest)
 
 
+def _manifest_frozen_entry(manifest: dict, subject: str) -> dict | None:
+    entries = manifest.get('frozen_inputs')
+    if isinstance(entries, dict) and isinstance(entries.get(subject), dict):
+        return entries[subject]
+    return None
+
+
+def _manifest_execution_policy(manifest: dict, subject: str) -> dict | None:
+    policies = manifest.get('execution_policies')
+    if isinstance(policies, dict) and isinstance(policies.get(subject), dict):
+        return policies[subject]
+    return None
+
+
 def _frozen_comparison(roots, manifests, saved, states):
     """Compare offered inputs, not independently evolving arm evidence."""
     declarations = []
@@ -47,20 +61,55 @@ def _frozen_comparison(roots, manifests, saved, states):
         state_subjects = state.get('subjects')
         if not isinstance(state_subjects, dict):
             state_subjects = {}
-        for subject, stages in state_subjects.items():
-            subject = _frozen_subject(root, manifest, subject)[0]
+        for raw_subject, stages in state_subjects.items():
+            subject = _frozen_subject(root, manifest, raw_subject)[0]
             names.add(subject)
             if not isinstance(stages, dict):
                 continue
-            subjects.setdefault(subject, []).extend(cell for cell in stages.values()
-                if isinstance(cell, dict) and (cell.get('input_mode') == 'frozen'
-                                              or isinstance(cell.get('frozen_inputs'), dict)))
+            manifest_summary = _manifest_frozen_entry(manifest, raw_subject)
+            manifest_policy = _manifest_execution_policy(manifest, raw_subject)
+            for cell in stages.values():
+                if not isinstance(cell, dict):
+                    continue
+                if cell.get('input_mode') == 'frozen' or isinstance(cell.get('frozen_inputs'), dict):
+                    entry = dict(cell)
+                    if not isinstance(entry.get('frozen_inputs'), dict) and manifest_summary is not None:
+                        entry['frozen_inputs'] = manifest_summary
+                    if entry.get('execution_policy') is None and manifest_policy is not None:
+                        entry['execution_policy'] = manifest_policy
+                    subjects.setdefault(subject, []).append(entry)
         for row in saved.get(side, {}).get('rows', []):
             if row.get('input_mode') == 'frozen' or isinstance(row.get('frozen_inputs'), dict):
-                subject = _frozen_subject(root, manifest, row['subject'])[0]
+                raw_subject = row['subject']
+                subject = _frozen_subject(root, manifest, raw_subject)[0]
                 names.add(subject)
-                subjects.setdefault(subject, []).append(row)
+                entry = dict(row)
+                if not isinstance(entry.get('frozen_inputs'), dict):
+                    manifest_summary = _manifest_frozen_entry(manifest, raw_subject)
+                    if manifest_summary is not None:
+                        entry['frozen_inputs'] = manifest_summary
+                if entry.get('execution_policy') is None:
+                    manifest_policy = _manifest_execution_policy(manifest, raw_subject)
+                    if manifest_policy is not None:
+                        entry['execution_policy'] = manifest_policy
+                subjects.setdefault(subject, []).append(entry)
+        manifest_frozen = manifest.get('frozen_inputs')
+        if isinstance(manifest_frozen, dict):
+            for raw_subject, summary in manifest_frozen.items():
+                if not isinstance(raw_subject, str) or not isinstance(summary, dict):
+                    continue
+                subject = _frozen_subject(root, manifest, raw_subject)[0]
+                names.add(subject)
+                if not subjects.get(subject):
+                    entry = {'input_mode': 'frozen', 'frozen_inputs': summary,
+                             'budget_scope': manifest.get('budget_scope')}
+                    manifest_policy = _manifest_execution_policy(manifest, raw_subject)
+                    if manifest_policy is not None:
+                        entry['execution_policy'] = manifest_policy
+                    subjects.setdefault(subject, []).append(entry)
         declarations.append(subjects)
+    input_modes = [manifest.get('input_mode') for manifest in manifests]
+    live_vs_frozen = (set(input_modes) == {'live', 'frozen'})
     fields = ('subject_namespace', 'source_binding', 'time_basis', 'cutoff_ms', 'input_digest')
     reports = []
     for subject in sorted(names):
@@ -97,7 +146,10 @@ def _frozen_comparison(roots, manifests, saved, states):
                            'reason': 'Missing or ambiguous saved frozen declaration' if status == 'unknown' else
                                      'Frozen declarations differ' if status == 'different' else None})
         statuses = {check['status'] for check in checks}
-        status = 'different' if 'different' in statuses else 'unknown' if 'unknown' in statuses else 'equal'
+        if live_vs_frozen:
+            status = 'different'
+        else:
+            status = 'different' if 'different' in statuses else 'unknown' if 'unknown' in statuses else 'equal'
         policy = []
         for subjects, manifest in zip(declarations, manifests):
             entries = []
@@ -213,9 +265,12 @@ def compare(baseline: str, candidate: str) -> dict:
           isinstance(value, str) and value.isdecimal() and int(value) > 0,
           normalize=lambda value: 'all' if value == 'all' else int(value))
     field('budget_scope', lambda value: value in ('subject-end-to-end', 'frozen-consumer'))
-    if any(manifest.get('input_mode') == 'frozen' or manifest.get('collect_only') for manifest in manifests):
-        field('input_mode', lambda value: value in ('frozen', 'collection'))
-        field('verify_frozen_tail', lambda value: type(value) is bool)
+    if any(manifest.get('input_mode') in ('frozen', 'collection') or manifest.get('collect_only')
+           for manifest in manifests):
+        field('input_mode', lambda value: value in ('live', 'frozen', 'collection'))
+        if all(manifest.get('input_mode') in ('frozen', 'collection') or manifest.get('collect_only')
+               or 'verify_frozen_tail' in manifest for manifest in manifests):
+            field('verify_frozen_tail', lambda value: type(value) is bool)
     if any(manifest.get('collect_only') for manifest in manifests):
         field('collect_timeout', lambda value: _positive(value, integer=True))
     field('subject_timeout', _positive)
@@ -299,6 +354,12 @@ def compare(baseline: str, candidate: str) -> dict:
                             'termination': reason,
                             **{key: cell[key] for key in ('input_mode', 'frozen_inputs', 'frozen_view', 'budget_scope')
                                if key in cell}}
+                        if 'frozen_inputs' not in gap:
+                            manifest_summary = _manifest_frozen_entry(manifest, subject)
+                            if manifest_summary is not None:
+                                gap['frozen_inputs'] = manifest_summary
+                        if 'budget_scope' not in gap and manifest.get('budget_scope'):
+                            gap['budget_scope'] = manifest['budget_scope']
                     if stage not in GPE_STAGES or not pin:
                         if gap:
                             evidence.append(gap)
@@ -323,19 +384,27 @@ def compare(baseline: str, candidate: str) -> dict:
                         evidence.extend({**row, 'subject': subject, 'campaign_id': root.name} for row in rows)
             if manifest.get('input_mode') == 'frozen':
                 present = {row['subject'] for row in evidence}
-                evidence.extend({'subject': subject, 'campaign_id': root.name, 'mode': 'gpe',
-                    'input_mode': 'frozen', 'attempt_id': None, 'evidence_stage': 'synthesis',
-                    'collection_error': 'No pinned frozen attempt evidence for declared subject',
-                    'candidate_role': 'none', 'coverage': 'unavailable', 'verified': False,
-                    'final_observed': False, 'matched': False, 'pairing_key': None}
-                    for subject in manifest.get('subjects', []) if subject not in present)
+                for subject in manifest.get('subjects', []):
+                    if subject in present:
+                        continue
+                    missing_row = {'subject': subject, 'campaign_id': root.name, 'mode': 'gpe',
+                        'input_mode': 'frozen', 'attempt_id': None, 'evidence_stage': 'synthesis',
+                        'collection_error': 'No pinned frozen attempt evidence for declared subject',
+                        'candidate_role': 'none', 'coverage': 'unavailable', 'verified': False,
+                        'final_observed': False, 'matched': False, 'pairing_key': None}
+                    manifest_summary = _manifest_frozen_entry(manifest, subject)
+                    if manifest_summary is not None:
+                        missing_row['frozen_inputs'] = manifest_summary
+                    if manifest.get('budget_scope'):
+                        missing_row['budget_scope'] = manifest['budget_scope']
+                    evidence.append(missing_row)
             saved[side] = {'rows': projection.merge_saved_rows(evidence), 'scope': 'saved-attempts-only'}
         except (OSError, ValueError, KeyError, TypeError, _MonitorError) as exc:
             saved[side] = {'rows': [], 'collection_error': str(exc)}
     if saved:
         report['saved_evidence'] = saved
     report['same_frozen_inputs'], report['frozen_subjects'] = _frozen_comparison(roots, manifests, saved, states)
-    if any(manifest.get('input_mode') == 'frozen' for manifest in manifests):
+    if all(manifest.get('input_mode') == 'frozen' for manifest in manifests):
         for subject in report['frozen_subjects']:
             checks.extend({**check, 'field': f"subjects.{subject['subject']}.{check['field']}"}
                           for check in subject['policy_checks'])

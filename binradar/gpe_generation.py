@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager, redirect_stdout
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields, replace
 import fcntl
 from functools import lru_cache
@@ -208,20 +209,31 @@ def _source(source: Path, identity: dict) -> tuple[Path, int]:
     return original, location
 
 
-def _admitted_view(value, *, verify_inputs=False):
+def _admitted_view(value, *, verify_inputs=False, recheck=False):
     from .frozen_corpus import FrozenView, load_view
-    return load_view(value.path if isinstance(value, FrozenView) else Path(value),
-                     verify_inputs=verify_inputs)
+    if recheck and isinstance(value, FrozenView):
+        value = value.path
+    return load_view(value, verify_inputs=verify_inputs)
 
 
-def _referenced_view(reference: dict, base: Path, *, verify_inputs=False):
+def _referenced_view(reference: dict, base: Path, *, verify_inputs=False, admitted=None):
     if (not isinstance(reference, dict) or not isinstance(reference.get('path'), str)
-            or not reference['path']):
-        raise ValueError('missing frozen view reference')
+            or not reference['path']
+            or not concrete._DIGEST.fullmatch(str(reference.get('sha256')))):
+        raise ValueError('missing or invalid frozen view reference')
     path = base / reference['path']
-    if cached_sha256(path) != reference.get('sha256'):
-        raise ValueError('frozen view reference checksum mismatch')
-    view = _admitted_view(path, verify_inputs=verify_inputs)
+    try:
+        if cached_sha256(path) != reference['sha256']:
+            raise ValueError('frozen view reference checksum mismatch')
+    except FileNotFoundError:
+        # An explicitly admitted equivalent receipt can replace an unavailable
+        # locator, never an extant but corrupt receipt or a different selection.
+        if admitted is None:
+            raise
+        view = admitted
+    else:
+        view = (admitted if admitted is not None and path.resolve() == admitted.path else
+                _admitted_view(path, verify_inputs=verify_inputs))
     if (reference.get('view_id') != view.binding['view_id']
             or reference.get('input_digest') != view.binding['input_digest']):
         raise ValueError('frozen view reference binding mismatch')
@@ -236,32 +248,45 @@ def generation_frozen_view(output: Path, manifest: dict, *, frozen_view=None, ve
                 or 'frozen_inputs' in manifest):
             raise ValueError('missing generation frozen view reference')
         return None
-    view = _referenced_view(reference, output)
+    requested = (_admitted_view(frozen_view, recheck=True) if frozen_view is not None else None)
+    view = _referenced_view(reference, output, admitted=requested)
     if (manifest.get('input_mode') != 'frozen'
             or manifest.get('frozen_inputs') != view.binding
             or manifest.get('run') != view.run_binding):
         raise ValueError('generation has a different frozen view binding')
-    if frozen_view is not None:
-        requested = _admitted_view(frozen_view, verify_inputs=False)
+    if requested is not None:
         if requested.binding != view.binding or requested.run_binding != view.run_binding:
             raise ValueError('generation has a different frozen view')
+        view = requested
     if verify_inputs:
         view = _admitted_view(view, verify_inputs=True)
     return view
 
 
-_FROZEN_PLAN_CHECKS: dict[tuple[str, str], None] = {}
+_FROZEN_PLAN_FIELDS = ('frozen_view', 'frozen_inputs', 'concrete_snapshot',
+                       'concrete_source', 'corpus_inventory')
+_FROZEN_PLAN_CHECKS: dict[tuple, tuple] = {}
 
 
 def validate_frozen_plan(plan: dict, frozen_view, *, base: Path):
-    """Bind plan membership from the small receipt, including diagnostic K=0."""
+    """Bind membership once per admitted plan; detect mutable binding changes.
+
+    Repeated calls reuse the scoped admission, not a new filesystem audit.
+    Generation admission/publication explicitly rechecks the view at its boundary.
+    """
+    from .frozen_corpus import FrozenView
+    locator = frozen_view.path if isinstance(frozen_view, FrozenView) else Path(frozen_view).absolute()
+    key = id(plan), locator, Path(base).absolute()
+    saved = _FROZEN_PLAN_CHECKS.get(key)
+    if saved is not None:
+        previous, view, values = saved
+        if (previous is plan and all(plan.get(name) == value for name, value in values)
+                and (not isinstance(frozen_view, FrozenView) or frozen_view is view)):
+            return view
     view = _admitted_view(frozen_view, verify_inputs=False)
-    referenced = _referenced_view(plan.get('frozen_view'), base)
+    referenced = _referenced_view(plan.get('frozen_view'), base, admitted=view)
     if referenced.binding != view.binding or referenced.run_binding != view.run_binding:
         raise ValueError('observation plan has a different frozen view')
-    key = view.binding['view_id'], _digest(plan)
-    if key in _FROZEN_PLAN_CHECKS:
-        return view
     snapshot = plan.get('concrete_snapshot')
     inventory = plan.get('corpus_inventory')
     if (referenced.binding != view.binding or referenced.run_binding != view.run_binding
@@ -287,7 +312,8 @@ def validate_frozen_plan(plan: dict, frozen_view, *, base: Path):
         raise ValueError('observation plan has a different frozen inventory')
     if len(_FROZEN_PLAN_CHECKS) >= 128:
         _FROZEN_PLAN_CHECKS.pop(next(iter(_FROZEN_PLAN_CHECKS)))
-    _FROZEN_PLAN_CHECKS[key] = None
+    _FROZEN_PLAN_CHECKS[key] = (plan, view, tuple(
+        (name, deepcopy(plan.get(name))) for name in _FROZEN_PLAN_FIELDS))
     return view
 
 
@@ -609,7 +635,7 @@ def build_generation(source: Path, run: Path, output: Path, *, observation_plan:
     """Build privately, then publish one immutable plan/action/artifact binding."""
     source, run = source.resolve(strict=True), run.resolve(strict=True)
     output = output.resolve()
-    view = _admitted_view(frozen_view) if frozen_view is not None else None
+    view = _admitted_view(frozen_view, recheck=True) if frozen_view is not None else None
     if view is not None and (view.source.resolve() != source or view.run.resolve() != run):
         raise ValueError('generation source differs from frozen view')
     if (any(output.is_relative_to(p) or p.is_relative_to(output) for p in (source, run))
@@ -764,8 +790,6 @@ def load_generation(output: Path, run: Path, *, frozen_view=None) -> Generation:
             raise ValueError(f'GPE artifact changed: {name}')
     if view is not None and 'observation-plan.json' in manifest['files']:
         validate_frozen_plan(observations._read_json(output / 'observation-plan.json'), view, base=output)
-    elif view is not None:
-        view.validate(verify_inputs=False)
     manifest['generation_id'] = generation_id
     return _generation(output, manifest)
 

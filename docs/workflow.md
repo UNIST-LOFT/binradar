@@ -141,8 +141,21 @@ just experiment-gpe-tmp workdir-study --frozen-from workdir-inputs --freeze-at 1
   --subject-timeout 3600 --jobs 50 --llm-jobs 10 --llm-slots 3
 ```
 
-The regular and temporary GPE wrappers accept the same controls. Collection
-runs exactly `taosc-init` then `br-gen-con`, advancing only after recorded
+The regular and temporary GPE wrappers accept the same controls. For both GPE
+and staged campaigns, `-tmp` and `-tmp-bug` (including paired variants) first
+build QEMUAFL and `libqasan.so` **inside Guix** from the current tracked sources
+in `utils/binradar-aflplusplus`. Initialize the recursive submodules first.
+Guix reuses an unchanged build. Local build products are ignored. An explicit
+`BINRADAR_QASAN_QEMU` instead selects an existing executable and its matching
+runtime; unset it to use the Guix build. There is no fallback on build failure.
+
+The wrapper resolves Taosc with `guix shell taosc` and checks its actual QASAN
+pair before dispatch. Until `Temporary QASAN packaged pair` appears, no campaign
+jobs have started and `--collect-timeout` is not running. To check package
+setup without starting collection, run `just experiment-gpe-tmp --help`.
+Use a fresh workdir when switching from a host build to a different Guix build.
+
+Collection runs exactly `taosc-init` then `br-gen-con`, advancing only after recorded
 success. It does not configure a model, plan observations, select a patch,
 synthesize, warm inputs or reserve FINAL time. `--collect-timeout` is a positive
 integer producer limit, default 7,200 seconds, not an exact corpus duration.

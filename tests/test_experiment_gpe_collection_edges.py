@@ -356,9 +356,9 @@ def test_named_resume_recovers_exact_interrupted_frozen_admission(tmp_path, monk
     if phase in ('intent', 'inventory'):
         with monkeypatch.context() as interrupted:
             if phase == 'intent':
-                def fail_payload(*args, **kwargs):
+                def fail_scan(*args, **kwargs):
                     raise InterruptedError('interrupted before inventory')
-                interrupted.setattr(frozen_corpus, '_check_payload', fail_payload)
+                interrupted.setattr(frozen_corpus, '_scan', fail_scan)
             else:
                 publish = concrete_stream._atomic_json
                 def fail_receipt(destination, data):
@@ -411,3 +411,248 @@ def test_pending_frozen_resume_rejects_changed_request_without_admission(tmp_pat
     assert not (path.parent / 'frozen-view.json').exists()
     assert path.read_bytes() == before
     assert len(events.read_text().splitlines()) == offset
+
+
+def test_partial_frozen_resume_inside_final_window_keeps_committed_arm(tmp_path, helper):
+    bench, env, events, _ = _collect_frozen_campaign_source(tmp_path)
+    result, root, state = _run_campaign(bench, env, '--frozen-from', 'init', '--freeze-at', '.900',
+                                       '--subject-timeout', '120', workdir='consume')
+    assert result.returncode == 0, result.stderr
+    pinned = json.loads((root / state['subjects']['proj/bug']['gpe-verify']['attempt_receipt']).read_bytes())
+    path = bench / 'proj/bug/consume-gpe/attempts' / pinned['attempt_id'] / 'attempt.json'
+    saved = helper._load_attempt(path)
+    committed = saved['arms']['no-llm'].copy()
+    saved.update(status='interrupted')
+    saved.pop('verification_summary')
+    saved['arms']['llm'] = {'status': 'interrupted'}
+    saved['schedule']['clock']['elapsed'] = 105
+    helper._atomic(path, saved)
+    offset = len(events.read_text().splitlines())
+    resumed, resumed_root, resumed_state = _run_campaign(bench, env, '--resume-attempt', path.parent.name,
+                                                        workdir='consume')
+    assert resumed.returncode == 1
+    arms = helper._load_attempt(path)['arms']
+    assert arms['no-llm']['publication'] == committed['publication']
+    assert arms['no-llm']['result'] == committed['result']
+    assert arms['no-llm']['verification']['verified'] is True
+    assert 'publication' not in arms['llm']
+    assert not list(path.parent.glob('frozen-admission-*.json'))
+    rows = [json.loads(line) for line in events.read_text().splitlines()[offset:]]
+    assert [row['kind'] for row in rows] == ['gpe-verify', 'verify-done']
+    cells = resumed_state['subjects']['proj/bug']
+    assert cells['gpe-no-llm']['status'] == 'ok'
+    assert cells['gpe-llm']['budget_stop'] and cells['gpe-verify']['status'] == 'ok'
+    manifest = json.loads((resumed_root / 'manifest.json').read_bytes())
+    assert manifest['frozen_inputs']['proj/bug']['view_id'] == saved['frozen_inputs']['view_id']
+    assert all('frozen_inputs' not in cell for cell in cells.values())
+    assert all('frozen_inputs' not in json.loads(line)
+               for line in (resumed_root / 'events.jsonl').read_text().splitlines())
+
+
+@pytest.mark.parametrize('mismatch', ['summary', 'source', 'cutoff', 'metadata-source'])
+def test_partial_frozen_resume_binding_failure_cannot_erase_committed_result(tmp_path, helper, mismatch):
+    bench, env, events, _ = _collect_frozen_campaign_source(tmp_path)
+    result, root, state = _run_campaign(bench, env, '--frozen-from', 'init', '--freeze-at', '.900',
+                                       workdir='consume')
+    assert result.returncode == 0, result.stderr
+    pinned = json.loads((root / state['subjects']['proj/bug']['gpe-verify']['attempt_receipt']).read_bytes())
+    path = bench / 'proj/bug/consume-gpe/attempts' / pinned['attempt_id'] / 'attempt.json'
+    saved = helper._load_attempt(path)
+    saved.update(status='interrupted')
+    saved['arms']['llm'] = {'status': 'interrupted'}
+    if mismatch == 'summary':
+        saved['frozen_inputs']['offered_count'] += 1
+    elif mismatch == 'source':
+        saved['dispatch']['frozen_from'] = 'different-inputs'
+    elif mismatch == 'metadata-source':
+        saved['frozen_inputs']['source'] = str(bench / 'different-inputs')
+    else:
+        saved['dispatch']['cutoff_ms'] += 1
+    helper._atomic(path, saved)
+    before, offset = path.read_bytes(), len(events.read_text().splitlines())
+    resumed, _, _ = _run_campaign(bench, env, '--resume-attempt', path.parent.name, workdir='consume')
+    assert resumed.returncode == 1
+    assert path.read_bytes() == before
+    assert len(events.read_text().splitlines()) == offset
+
+
+def test_admission_error_does_not_withdraw_a_previously_committed_arm(tmp_path, helper, monkeypatch):
+    bench, env, events, _ = _collect_frozen_campaign_source(tmp_path)
+    result, root, state = _run_campaign(bench, env, '--frozen-from', 'init', '--freeze-at', '.900',
+                                       workdir='consume')
+    assert result.returncode == 0, result.stderr
+    pinned = json.loads((root / state['subjects']['proj/bug']['gpe-verify']['attempt_receipt']).read_bytes())
+    path = bench / 'proj/bug/consume-gpe/attempts' / pinned['attempt_id'] / 'attempt.json'
+    saved = helper._load_attempt(path)
+    committed = saved['arms']['no-llm'].copy()
+    saved.update(status='interrupted')
+    saved['arms']['llm'] = {'status': 'interrupted'}
+    helper._atomic(path, saved)
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    monkeypatch.chdir(bench)
+    for key in ('PATH', 'PYTHONPATH'):
+        monkeypatch.setenv(key, env[key])
+    module = import_module('experiment')
+    campaign = module.Campaign(argparse.Namespace(
+        workflow='gpe', workdir='consume', patchdir=None, plan=None, paired=False,
+        resume_attempt=path.parent.name, from_stage='taosc-init', combined=False,
+        exp_list=None, jobs=1, llm_jobs=1, llm_slots=1, graceful_timeout=.05,
+        llm_slot_dir=tmp_path / 'slots'))
+
+    async def fail_admission(subject):
+        raise ValueError('saved input unavailable during admission')
+
+    monkeypatch.setattr(campaign, '_admit_frozen', fail_admission)
+    assert asyncio.run(campaign.run()) == 1
+    after = helper._load_attempt(path)['arms']
+    assert after['no-llm']['publication'] == committed['publication']
+    assert after['no-llm']['result'] == committed['result']
+    assert after['no-llm']['verification']['verified'] is True
+    assert 'publication' not in after['llm']
+    assert campaign.output.state['subjects']['proj/bug']['gpe-verify']['status'] == 'ok'
+
+
+def test_frozen_source_attempt_without_candidate_remains_unavailable(tmp_path):
+    bench, env, events, _ = _collect_frozen_campaign_source(tmp_path,
+        subjects={'proj/bug': {'no-llm': 'no_candidate'}})
+    first, root, state = _run_campaign(bench, env, '--frozen-from', 'init', '--freeze-at', '.900',
+                                      '--no-llm', workdir='consume')
+    assert first.returncode == 0, first.stderr
+    receipt = json.loads((root / state['subjects']['proj/bug']['gpe-verify']['attempt_receipt']).read_bytes())
+    offset = len(events.read_text().splitlines())
+    result, verify_root, verified = _run_campaign(bench, env, '--from-stage', 'gpe-verify',
+        '--source-attempt', f"consume-gpe/attempts/{receipt['attempt_id']}/attempt.json", workdir='retry')
+    assert result.returncode == 0, result.stderr
+    cell = verified['subjects']['proj/bug']['gpe-verify']
+    assert cell['status'] == 'ok' and cell['verification'] == 'unavailable' and not cell['verified']
+    final = json.loads((verify_root / cell['verification_summary']).read_bytes())
+    assert final['arms']['no-llm']['status'] == 'unavailable'
+    assert [json.loads(line)['kind'] for line in events.read_text().splitlines()[offset:]] == ['gpe-verify', 'verify-done']
+
+
+def test_fresh_frozen_verification_can_disable_inherited_tail_but_resume_cannot(tmp_path):
+    bench, env, events, _ = _collect_frozen_campaign_source(tmp_path)
+    first, root, state = _run_campaign(bench, env, '--frozen-from', 'init', '--freeze-at', '.900',
+                                      '--no-llm', '--verify-frozen-tail', workdir='consume')
+    assert first.returncode == 0, first.stderr
+    receipt = json.loads((root / state['subjects']['proj/bug']['gpe-verify']['attempt_receipt']).read_bytes())
+    source = f"consume-gpe/attempts/{receipt['attempt_id']}/attempt.json"
+    offset = len(events.read_text().splitlines())
+    result, verify_root, verified = _run_campaign(bench, env, '--from-stage', 'gpe-verify',
+        '--source-attempt', source, '--no-verify-frozen-tail', workdir='retry')
+    assert result.returncode == 0, result.stderr
+    cell = verified['subjects']['proj/bug']['gpe-verify']
+    saved = json.loads((verify_root / cell['attempt_receipt']).read_bytes())
+    assert saved['verify_frozen_tail'] is saved['dispatch']['verify_frozen_tail'] is False
+    assert cell['verified']
+    assert not any(json.loads(line)['kind'] == 'verify-tail' for line in events.read_text().splitlines()[offset:])
+    refused, _, _ = _run_campaign(bench, env, '--resume-attempt', receipt['attempt_id'],
+                                  '--no-verify-frozen-tail', workdir='consume')
+    assert refused.returncode == 1
+
+
+def test_direct_frozen_verifier_can_disable_inherited_tail(tmp_path, helper, monkeypatch):
+    from binradar import frozen_corpus
+    from test_frozen_corpus import source
+    init, _, _ = source(tmp_path)
+    path = _attempt(helper, tmp_path / 'selected', ('no-llm',))
+    view = frozen_corpus.create_view(init, path.parent / 'frozen-view.json', cutoff_ms=900)
+    saved = helper._load_attempt(path)
+    result = path.parent / saved['arms']['no-llm']['result']['path']
+    record = json.loads(result.read_bytes())
+    record['candidate']['frozen_view'] = view.reference(result.parent)
+    result.write_text(json.dumps(record))
+    saved.update(input_mode='frozen', frozen_view=view.reference(path.parent),
+                 frozen_inputs=view.summary, verify_frozen_tail=True)
+    helper._atomic(path, saved)
+    helper._record_result(path, {'no-llm': result})
+    calls = _install_verifier(monkeypatch)
+    summary = helper._verify(init, path, tmp_path / 'out', verify_frozen_tail=False)
+    assert summary['verified'] and summary['verify_frozen_tail'] is False
+    assert calls[0][2]['verify_frozen_tail'] is False
+
+
+def test_frozen_verification_output_can_use_consumer_work_not_actual_source(tmp_path):
+    bench, env, _, _ = _collect_frozen_campaign_source(tmp_path)
+    command = [sys.executable, str(SCRIPTS / 'experiment.py'), 'run']
+    options = ['--workflow', 'gpe', '--frozen-from', 'init', '--freeze-at', '.900', '--no-llm']
+    result = subprocess.run([*command, 'consume', 'consume-gpe', 'consume/verify', *options],
+                            cwd=bench, env=env, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    root = (bench / 'logs/experiment-taosc-llm/latest').resolve()
+    state = json.loads((root / 'state.json').read_bytes())
+    assert state['subjects']['proj/bug']['gpe-verify']['verified']
+    refused = subprocess.run([*command, 'other', 'other-gpe', 'init/verify', *options],
+                             cwd=bench, env=env, capture_output=True, text=True, timeout=15)
+    assert refused.returncode != 0
+
+
+def test_sigint_during_frozen_admission_records_cancelled_not_failed(tmp_path, monkeypatch):
+    import signal
+    bench, _, _, _ = _collect_frozen_campaign_source(tmp_path)
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    module = import_module('experiment')
+    monkeypatch.chdir(bench)
+    campaign = module.Campaign(argparse.Namespace(
+        workflow='gpe', workdir='consume', patchdir=None, plan=None, paired=False,
+        frozen_from='init', freeze_at='.900', from_stage='taosc-init', combined=False,
+        exp_list=None, jobs=1, llm_jobs=1, llm_slots=1, graceful_timeout=.05,
+        llm_slot_dir=tmp_path / 'slots'))
+    create = asyncio.create_subprocess_exec
+
+    async def admission_process(*args, **kwargs):
+        assert args[2] == 'frozen-view'
+        process = await create(sys.executable, '-c', 'import time; time.sleep(10)', **kwargs)
+        campaign.stop(signal.SIGINT)
+        return process
+
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', admission_process)
+    assert asyncio.run(campaign.run()) == 128 + signal.SIGINT
+    cells = campaign.output.state['subjects']['proj/bug']
+    assert cells['gpe-no-llm']['status'] == 'cancelled'
+    assert not any(cell['status'] == 'failed' for cell in cells.values())
+    attempt = json.loads(campaign.attempts['proj/bug'].read_bytes())
+    assert attempt['status'] == 'interrupted'
+    assert all(arm['status'] == 'interrupted' for arm in attempt['arms'].values())
+
+
+def test_transition_persistence_is_ordered_coalesced_and_nonblocking(tmp_path, monkeypatch):
+    import threading
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    RunLog = import_module('experiment')._RunLog
+    root = tmp_path / 'logs/run'
+    root.mkdir(parents=True)
+    view = RunLog(root, ['subject'], None, created=0, workdir='init', stages=['stage'], workflow='staged')
+    entered, release = threading.Event(), threading.Event()
+    write = view._persist_snapshot
+    writes = []
+
+    def gated(state, events, manifest=None):
+        writes.append((state['subjects']['subject']['stage']['status'], threading.get_ident()))
+        if len(writes) == 1:
+            entered.set()
+            assert release.wait(3)
+        write(state, events, manifest)
+
+    monkeypatch.setattr(view, '_persist_snapshot', gated)
+
+    async def exercise():
+        view.transition('subject', 'stage', 'queued', 1, {})
+        view.transition('subject', 'stage', 'running', 2, {})
+        assert await asyncio.to_thread(entered.wait, 2)
+        try:
+            assert json.loads((root / 'state.json').read_bytes())['subjects']['subject']['stage']['status'] == 'blocked'
+            view.transition('subject', 'stage', 'ok', 3, {})
+        finally:
+            release.set()
+        await view.flush()
+
+    try:
+        asyncio.run(exercise())
+        assert [status for status, _ in writes] == ['running', 'ok']
+        assert all(worker != threading.get_ident() for _, worker in writes)
+        assert json.loads((root / 'state.json').read_bytes())['subjects']['subject']['stage']['status'] == 'ok'
+        assert [json.loads(line)['status'] for line in (root / 'events.jsonl').read_text().splitlines()] == ['queued', 'running', 'ok']
+    finally:
+        release.set()
+        view.events.close()

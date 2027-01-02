@@ -386,6 +386,7 @@ class FrozenView:
     _source_binding: str = field(init=False, repr=False)
     _available_ids: tuple[str, ...] | None = field(default=None, repr=False)
     _collection_record: dict | None = field(default=None, repr=False)
+    _metadata_versions: tuple | None = field(default=None, repr=False)
 
     def __post_init__(self):
         self._source_binding = _digest(_parent_semantics(self._data['parent']))
@@ -465,18 +466,27 @@ class FrozenView:
                  deadline_monotonic: float | None = None) -> None:
         _deadline(deadline_monotonic)
         with _inactive(self.run, self.source):
-            metadata = concrete.stream_metadata(self.run)
-            if self.boundary['kind'] == 'completed-source':
-                if metadata is not None or concrete.execution_identity(self.run) != self.identity:
-                    raise ConcreteError('frozen legacy producer identity changed')
-            else:
-                if metadata is None or metadata[0] != self.identity:
-                    raise ConcreteError('frozen producer identity changed')
-                if ({key: value for key, value in metadata[1].items() if key != 'published_at'} !=
-                        {key: value for key, value in self.boundary.items() if key != 'published_at'}):
-                    raise ConcreteError('frozen producer boundary changed')
-            self._collection_record = collection_receipt(
-                self.source, run_binding=self.run_binding, boundary=self.boundary)
+            versions = []
+            for path in (self.run / 'original-identity.json', self.run / concrete.WATERMARK,
+                         self.source / 'frozen-corpus.json'):
+                try:
+                    versions.append(_version(path))
+                except FileNotFoundError:
+                    versions.append(None)
+            metadata_versions = tuple(versions)
+            if audit or metadata_versions != self._metadata_versions:
+                metadata = concrete.stream_metadata(self.run)
+                if self.boundary['kind'] == 'completed-source':
+                    if metadata is not None or concrete.execution_identity(self.run) != self.identity:
+                        raise ConcreteError('frozen legacy producer identity changed')
+                else:
+                    if metadata is None or metadata[0] != self.identity:
+                        raise ConcreteError('frozen producer identity changed')
+                    if ({key: value for key, value in metadata[1].items() if key != 'published_at'} !=
+                            {key: value for key, value in self.boundary.items() if key != 'published_at'}):
+                        raise ConcreteError('frozen producer boundary changed')
+                self._collection_record = collection_receipt(
+                    self.source, run_binding=self.run_binding, boundary=self.boundary)
             version = _version(self.run / 'minimizer.sbsv')
             if audit or version != self._log_version:
                 selected, _, selection, _, checked = _scan(
@@ -504,9 +514,10 @@ class FrozenView:
             if verify_inputs or audit:
                 for row in self.rows:
                     if audit:
-                        row.pop('input_version', None)
+                        row['input_version'] = None
                     _check_payload(row, deadline_monotonic=deadline_monotonic)
                 self._inputs_checked = True
+            self._metadata_versions = metadata_versions
 
     def snapshot(self) -> dict:
         return json.loads(concrete._canonical({
@@ -638,8 +649,10 @@ def create_view(source: Path, receipt: Path, *, cutoff_ms: int | None = None,
             selected, _, selection, parent_digest, log_version = _scan(run, identity, boundary, cutoff_ms)
             _source(source, identity)
             boundary = {**boundary, 'prefix_sha256': parent_digest}
+            # Membership authenticates the logged digest, not the current file.
+            # Only a payload consumer (or an explicit audit) may certify a version.
             for row in selected:
-                _check_payload(row)
+                row['input_version'] = None
             parent = {'identity': identity, 'run_binding': run_binding, 'boundary': boundary,
                       'log_version': log_version, 'source_files': _source_files(source, identity)}
         if recorded is not None:
@@ -668,7 +681,7 @@ def create_view(source: Path, receipt: Path, *, cutoff_ms: int | None = None,
             intent.unlink(missing_ok=True)
         finally:
             temporary.unlink(missing_ok=True)
-    view = FrozenView(receipt, source, run, tuple(selected), data, log_version, True,
+    view = FrozenView(receipt, source, run, tuple(selected), data, log_version,
                       _available_ids=available_ids, _collection_record=recorded)
     _remember(view)
     return view
@@ -700,8 +713,9 @@ def _load_rows(view: FrozenView) -> tuple[dict, ...]:
                     or not isinstance(row['path'], str) or row['path'] in ('', '.', '..')
                     or Path(row['path']).name != row['path']
                     or not concrete._DIGEST.fullmatch(str(row['sha256']))
-                    or not isinstance(row['input_version'], list) or len(row['input_version']) != 4
-                    or any(type(value) is not int for value in row['input_version'])):
+                    or row['input_version'] is not None and (
+                        not isinstance(row['input_version'], list) or len(row['input_version']) != 4
+                        or any(type(value) is not int for value in row['input_version']))):
                 raise ConcreteError('invalid frozen inventory row')
             concrete._validate_original_observation(row['original'], int(view.identity['patch_location'], 16))
             ids.add(row['id'])
@@ -723,19 +737,25 @@ def _load_rows(view: FrozenView) -> tuple[dict, ...]:
         raise ConcreteError(f'invalid frozen inventory: {error}') from error
 
 
-def load_view(receipt: Path, *, verify_inputs: bool = True, audit: bool = False) -> FrozenView:
+def load_view(receipt: Path | FrozenView, *, verify_inputs: bool = True, audit: bool = False) -> FrozenView:
     """Restore metadata lazily; payload consumers authenticate rows when needed.
 
-    ``verify_inputs=False`` does not read/decode the selected inventory. It is
-    appropriate for build, resident and publication identities, not a payload
-    audit. Actual planning/warming/FINAL use ``rows`` and per-case validation.
+    A path always checks the source, writer exclusion and saved metadata.
+    Passing an admitted carrier with ``verify_inputs=False`` reuses that scoped
+    admission without filesystem work; it is not a new admission or an audit.
+    Build/publication boundaries must explicitly validate it. Payload consumers
+    authenticate their staged bytes or use ``validate_row`` immediately before use.
     """
+    if isinstance(receipt, FrozenView):
+        if not verify_inputs and not audit:
+            return receipt
+        receipt = receipt.path
     path = Path(receipt).resolve(strict=True)
     saved = _CACHE.get(path)
     if saved is not None:
         receipt_version, inventory_version, view = saved
         if _version(path) == receipt_version and _version(view.inventory_path) == inventory_version:
-            view.validate(audit=audit, verify_inputs=verify_inputs and not view._inputs_checked)
+            view.validate(audit=audit, verify_inputs=verify_inputs)
             return view
     data = _read_json(path)
     try:

@@ -438,3 +438,51 @@ def test_collection_comparison_is_source_status_without_candidate_or_final_parse
         assert row['evidence_stage'] == 'collection' and row['collection_status'] == status
         assert row['candidate_role'] == 'none' and not row['verified'] and not row['final_observed']
         assert row['synthesis_status'] is None and row['frozen_corpus']['retained_counts']['normal'] == 2
+
+
+def test_live_vs_frozen_comparison_reports_different_not_unknown(tmp_path, comparison, manifest):
+    live = tmp_path / 'live'
+    save(live, {**manifest, 'subjects': ['p/one'], 'workflow': 'gpe', 'cohort': 'fixture',
+                'input_mode': 'live', 'budget_scope': 'subject-end-to-end',
+                'verify_frozen_tail': False, 'requested_arms': {'p/one': ['no-llm', 'llm']}})
+    (live / 'state.json').write_text(json.dumps({'subjects': {'p/one': {'gpe-no-llm': {
+        'status': 'failed', 'error': 'live fixture'}}}}))
+    frozen = frozen_campaign(tmp_path / 'frozen', manifest)
+    result = comparison.compare(str(live), frozen)
+    checks = {entry['field']: entry['status'] for entry in result['checks']}
+    assert checks['input_mode'] == 'different'
+    assert checks['budget_scope'] == 'different'
+    assert not any(field.startswith('subjects.') for field in checks)
+    assert result['configured_parity'] == 'different'
+    assert result['same_frozen_inputs'] == 'different'
+    assert result['frozen_subjects'][0]['same_frozen_inputs'] == 'different'
+
+
+def test_compact_frozen_state_reads_manifest_frozen_inputs_and_policy(tmp_path, comparison, manifest):
+    summary = {'source_binding': 'a' * 64, 'time_basis': 'minimizer-result-ms-v1',
+               'cutoff_ms': 900, 'input_digest': 'b' * 64, 'view_id': 'c' * 64,
+               'offered_count': 3, 'excluded_count': 1, 'source': '/never/read/source'}
+    policy = {'effective': {'case_timeout': 60.0}}
+    roots = []
+    for side in ('baseline', 'candidate'):
+        root = tmp_path / side
+        save(root, {**manifest, 'subjects': ['p/one'], 'workflow': 'gpe', 'cohort': 'fixture',
+                    'input_mode': 'frozen', 'budget_scope': 'frozen-consumer',
+                    'verify_frozen_tail': False, 'frozen_inputs': {'p/one': summary},
+                    'execution_policies': {'p/one': policy},
+                    'requested_arms': {'p/one': ['no-llm', 'llm']}})
+        # Compact state.json omits frozen_inputs/execution_policy from individual stage cells.
+        (root / 'state.json').write_text(json.dumps({'subjects': {'p/one': {
+            'gpe-no-llm': {'status': 'failed', 'error': 'failed before receipt', 'input_mode': 'frozen'}}}}))
+        roots.append(str(root))
+    result = comparison.compare(*roots)
+    assert result['same_frozen_inputs'] == 'equal'
+    assert result['configured_parity'] == 'equal'
+    subject, = result['frozen_subjects']
+    assert subject['same_frozen_inputs'] == 'equal'
+    assert {c['field']: c['status'] for c in subject['policy_checks']} == {
+        'execution_policy': 'equal', 'budget_scope': 'equal'}
+    for side in ('baseline', 'candidate'):
+        row, = result['saved_evidence'][side]['rows']
+        assert row['frozen_inputs'] == summary
+        assert row['budget_scope'] == 'frozen-consumer'

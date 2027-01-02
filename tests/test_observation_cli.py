@@ -1764,9 +1764,12 @@ def synthetic_collection(tmp_path, monkeypatch):
         monkeypatch.setattr(planner, "_run_worker", worker)
         status = planner.main(command)
         plan = json.loads((tmp_path / "plan/observation-plan.json").read_text())
-        budget, = budgets
-        assert budget.reserved == 0
-        assert budget.retained == sum(path.stat().st_size for path in (tmp_path / "plan/traces").glob("*.jsonl"))
+        if budgets:
+            budget, = budgets
+            assert budget.reserved == 0
+            assert budget.retained == sum(path.stat().st_size for path in (tmp_path / "plan/traces").glob("*.jsonl"))
+        else:
+            assert status != 0
         return status, plan, admitted
 
     run.budgets, run.analyzed = budgets, analyzed
@@ -3307,7 +3310,8 @@ class _ConcretePlanningProducer:
 
 
 @pytest.mark.parametrize('cutoff_ms,expected', [(125, ['corpus:0']), (900, ['corpus:0', 'corpus:1'])])
-@pytest.mark.parametrize('suffix_state', ['unchanged', 'changed', 'missing'])
+@pytest.mark.parametrize('suffix_state', ['unchanged', 'changed', 'missing',
+                                         'selected-corrupt', 'copy-corrupt'])
 def test_frozen_plan_uses_only_selected_rows_without_waiting(
         tmp_path, synthetic_collection, monkeypatch, cutoff_ms, expected, suffix_state):
     import shutil
@@ -3351,12 +3355,25 @@ def test_frozen_plan_uses_only_selected_rows_without_waiting(
     view = create_view(source, receipt, cutoff_ms=cutoff_ms)
     from binradar import frozen_corpus
     frozen_corpus._CACHE.clear()
-    checks = []
-    check = frozen_corpus._check_payload
+    checks, staged_hashes = [], []
+    check, sha256, copyfile = frozen_corpus._check_payload, planner._sha256, planner.shutil.copyfile
     def checked(row, **kwargs):
         checks.append(f"corpus:{row['id']}")
         return check(row, **kwargs)
+    def staged_digest(path):
+        if path.parent.name == 'inputs':
+            staged_hashes.append(path)
+        return sha256(path)
+    def copied(source_path, destination, *args, **kwargs):
+        result = copyfile(source_path, destination, *args, **kwargs)
+        if suffix_state == 'copy-corrupt' and Path(source_path) == producer.run / 'minimized/0':
+            Path(destination).write_bytes(b'corrupt staged bytes')
+        return result
+    if suffix_state == 'selected-corrupt':
+        (producer.run / 'minimized/0').write_bytes(b'never authenticated selected bytes')
     monkeypatch.setattr(frozen_corpus, '_check_payload', checked)
+    monkeypatch.setattr(planner, '_sha256', staged_digest)
+    monkeypatch.setattr(planner.shutil, 'copyfile', copied)
 
     def forbidden(*args, **kwargs):
         raise AssertionError('frozen planning used unrestricted/live corpus admission')
@@ -3365,6 +3382,12 @@ def test_frozen_plan_uses_only_selected_rows_without_waiting(
     monkeypatch.setattr(planner, '_wait_for_snapshot', forbidden)
     status, plan, admitted = run(lambda *args: args[-1](), require_stability=False,
         extra_args=['--frozen-view', str(receipt), '--subject-timeout', '20'])
+    if suffix_state in ('selected-corrupt', 'copy-corrupt'):
+        assert status == 1 and plan['analysis_status'] == 'execution_error', plan
+        assert any('corpus input changed during snapshot' in row.get('detail', '')
+                   for row in plan['diagnostics'])
+        assert admitted == [] and checks == [] and len(staged_hashes) == 1
+        return
     assert status == 0 and plan['analysis_status'] == 'ok', plan
     assert plan['corpus_inventory'] == {key: expected for key in
                                       ('available_ids', 'sampled_ids', 'usable_ids')}
@@ -3372,7 +3395,8 @@ def test_frozen_plan_uses_only_selected_rows_without_waiting(
     assert plan['concrete_snapshot']['frozen_view'] == plan['frozen_inputs'] == view.binding
     assert plan['frozen_view']['view_id'] == view.binding['view_id']
     assert 'planning_wait' not in plan
-    assert set(checks) == set(expected) and len(checks) <= 2 * len(expected)
+    assert checks == []
+    assert len(staged_hashes) == len(set(staged_hashes)) == len(expected)
     assert plan['concrete_snapshot']['target_only'] == (cutoff_ms == 125)
     assert {case for case, seed in admitted} == set(expected)
     assert plan['corpus_counts']['available_by_outcome']['normal'] == (cutoff_ms == 900)

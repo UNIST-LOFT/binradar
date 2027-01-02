@@ -1,24 +1,24 @@
 # Shared campaign entry points; import from a benchmark's top-level Justfile.
 
-# New campaign on Loftix + upstream Taosc 0.3.0-alpha.16 (without local Taosc fixes; uses matching built checkout QASAN peers).
+# New campaign on Loftix + upstream Taosc 0.3.0-alpha.16 (without local Taosc fixes; uses Guix-built checkout QASAN peers).
 [positional-arguments]
 experiment-taosc-llm-tmp-bug *args:
     #!/usr/bin/env bash
     exec just --justfile {{quote(justfile())}} _experiment-taosc-llm-tmp bug experiment-taosc-llm "$@"
 
-# New paired campaign on Loftix + upstream Taosc 0.3.0-alpha.16 (without local Taosc fixes; uses matching built checkout QASAN peers).
+# New paired campaign on Loftix + upstream Taosc 0.3.0-alpha.16 (without local Taosc fixes; uses Guix-built checkout QASAN peers).
 [positional-arguments]
 experiment-taosc-llm-paired-tmp-bug *args:
     #!/usr/bin/env bash
     exec just --justfile {{quote(justfile())}} _experiment-taosc-llm-tmp bug experiment-taosc-llm-paired "$@"
 
-# New campaign on Loftix + Taosc 0.3.0-alpha.16 with local Taosc fixes and matching built checkout QASAN peers.
+# New campaign on Loftix + Taosc 0.3.0-alpha.16 with local Taosc fixes and Guix-built checkout QASAN peers.
 [positional-arguments]
 experiment-taosc-llm-tmp *args:
     #!/usr/bin/env bash
     exec just --justfile {{quote(justfile())}} _experiment-taosc-llm-tmp patched experiment-taosc-llm "$@"
 
-# New paired campaign on Loftix + Taosc 0.3.0-alpha.16 with local Taosc fixes and matching built checkout QASAN peers.
+# New paired campaign on Loftix + Taosc 0.3.0-alpha.16 with local Taosc fixes and Guix-built checkout QASAN peers.
 [positional-arguments]
 experiment-taosc-llm-paired-tmp *args:
     #!/usr/bin/env bash
@@ -63,24 +63,41 @@ _experiment-taosc-llm-tmp taosc_mode recipe *args:
     for p in "$repo/utils/loftix/"patches/*; do
         [[ -f "$p" ]] && cp "$p" "$overlay/patches/"
     done
-    # Temporary checkout campaigns deliberately bind the built checkout pair,
-    # not the older channel source pin. Preserve an explicit caller selection.
-    peers=$(uv run --project "$repo" python -m binradar.qasan_compat --engine "${BINRADAR_QASAN_QEMU:-$repo/utils/binradar-aflplusplus/afl-qemu-trace}")
+    engine=${BINRADAR_QASAN_QEMU:-}
+    unset BINRADAR_TMP_QASAN_DRV
+    if [[ -z "$engine" ]]; then
+        echo 'Building checkout QEMUAFL and libqasan with Guix...' >&2
+        drv=$(guix build --quiet -L "$overlay" --derivations --root="$overlay/qasan.drv" -f "$repo/benchmarks/scripts/qasan.scm")
+        prefix=$(guix build --quiet --root="$overlay/qasan" "$drv")
+        export BINRADAR_TMP_QASAN_DRV="$drv"
+        engine="$prefix/bin/afl-qemu-trace"
+    fi
+    peers=$(uv run --project "$repo" python -m binradar.qasan_compat --engine "$engine")
     mapfile -t peers <<< "$peers"
     export BINRADAR_TMP_QASAN_QEMU="${peers[0]}"
     export BINRADAR_TMP_QASAN_LIBRARY="${peers[1]}"
-    printf 'Temporary QASAN checkout pair: %s / %s\n' "${peers[@]}" >&2
+    printf 'Temporary QASAN selected pair: %s / %s\n' "${peers[@]}" >&2
     cat > "$overlay/loftix/qasan.scm" <<'SCM'
     (define-module (loftix qasan)
       #:use-module (guix build-system trivial)
+      #:use-module (guix derivations)
       #:use-module (guix gexp)
       #:use-module (guix packages)
       #:use-module (loftix fuzzing)
       #:export (aflplusplus-with-checkout-qasan))
     (define aflplusplus-with-checkout-qasan
-      (let ((base aflplusplus-for-binradar-stacktrace)
-            (qemu (local-file (getenv "BINRADAR_TMP_QASAN_QEMU") "afl-qemu-trace"))
-            (runtime (local-file (getenv "BINRADAR_TMP_QASAN_LIBRARY") "libqasan.so")))
+      (let* ((base aflplusplus-for-binradar-stacktrace)
+             (drv (getenv "BINRADAR_TMP_QASAN_DRV"))
+             (native (and drv (not (string-null? drv))
+                          (read-derivation-from-file drv)))
+             ;; Splice a derivation, not a literal path, so isolated builders
+             ;; receive the selected output and its runtime closure.
+             (peer (lambda (variable name)
+                     (if native
+                         #~(string-append #$native "/bin/" #$name)
+                         (local-file (getenv variable) name))))
+             (qemu (peer "BINRADAR_TMP_QASAN_QEMU" "afl-qemu-trace"))
+             (runtime (peer "BINRADAR_TMP_QASAN_LIBRARY" "libqasan.so")))
         (package
           (inherit base)
           (name "aflplusplus-with-checkout-qasan")
@@ -119,12 +136,14 @@ _experiment-taosc-llm-tmp taosc_mode recipe *args:
     SCM
     cat >> "$overlay/loftix/synthesis.scm" <<'SCM'
     (use-modules (loftix qasan))
-    (set! taosc
-      (package
-        (inherit taosc)
-        (inputs (modify-inputs (package-inputs taosc)
-                  (replace "aflplusplus-for-binradar-stacktrace"
-                           aflplusplus-with-checkout-qasan)))))
+    ;; Guix evaluates inputs lazily, after the module's taosc binding changes.
+    (let ((base taosc))
+      (set! taosc
+        (package
+          (inherit base)
+          (inputs (modify-inputs (package-inputs base)
+                    (replace "aflplusplus-for-binradar-stacktrace"
+                             aflplusplus-with-checkout-qasan))))))
     SCM
     if [[ "$taosc_mode" == patched ]]; then
         mapfile -t series < "$patches/taosc.series"
@@ -146,6 +165,7 @@ _experiment-taosc-llm-tmp taosc_mode recipe *args:
     fi
     # Both subject recipes start their own `guix shell taosc`.
     export GUIX_PACKAGE_PATH="$overlay${GUIX_PACKAGE_PATH:+:$GUIX_PACKAGE_PATH}"
+    echo 'Resolving temporary Taosc package with guix shell taosc...' >&2
     taosc_init=$(guix shell taosc -- sh -c 'readlink -f "$(command -v taosc-init)"')
     echo "$taosc_init"
     taosc_prefix=$(dirname "$(dirname "$taosc_init")")

@@ -205,7 +205,9 @@ def test_suffix_payloads_are_not_even_statted_before_explicit_tail(tmp_path, mon
 def test_unchanged_reload_does_not_rehash_payloads_or_rescan_log(tmp_path, monkeypatch):
     init, run, _ = source(tmp_path)
     saved = view(tmp_path, init)
-    frozen._CACHE.clear()
+    # Admission intentionally leaves payload versions unverified. A consumer
+    # certifies each version once; repeated checks need neither payload nor log IO.
+    saved.validate()
     original_open = Path.open
     def no_payload(path, *args, **kwargs):
         if path == run / 'minimizer.sbsv' or path.parent == run / 'minimized':
@@ -257,7 +259,10 @@ def test_version_change_rehashes_only_that_payload(tmp_path, monkeypatch):
     init, _, _ = source(tmp_path)
     saved = view(tmp_path, init)
     path = saved.rows[1]['path']
-    path.touch()
+    saved.validate_row(saved.rows[1])
+    import os
+    state = path.stat()
+    os.utime(path, ns=(state.st_atime_ns, state.st_mtime_ns + 1_000_000_000))
     hashes = []
     original = concrete._sha256
     monkeypatch.setattr(concrete, '_sha256', lambda path: hashes.append(path) or original(path))
@@ -520,3 +525,112 @@ def test_tail_metadata_does_not_prehash_or_drop_damaged_payloads(tmp_path, monke
     missing.unlink()
     monkeypatch.setattr(frozen, '_check_payload', lambda *a, **k: pytest.fail('tail prehashed payload'))
     assert [row['id'] for row in saved.tail_rows()] == [1, 2, 3]
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_create_and_resume_never_probe_selected_payloads(tmp_path, monkeypatch, legacy):
+    init, run, _ = source(tmp_path, legacy=legacy)
+    opened, stated = Path.open, Path.stat
+    def no_payload_open(path, *args, **kwargs):
+        assert path.parent != run / 'minimized', 'admission read selected bytes'
+        return opened(path, *args, **kwargs)
+    def no_payload_stat(path, *args, **kwargs):
+        assert path.parent != run / 'minimized', 'admission inspected selected bytes'
+        return stated(path, *args, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, 'open', no_payload_open)
+        patch.setattr(Path, 'stat', no_payload_stat)
+        saved = view(tmp_path, init)
+        assert all(row['input_version'] is None for row in saved.rows)
+        frozen._CACHE.clear()
+        restored = frozen.create_view(init, saved.path, cutoff_ms=900,
+                                      subject='cohort/fixture', resume=True)
+        assert all(row['input_version'] is None for row in restored.rows)
+    assert restored.binding == saved.binding
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+@pytest.mark.parametrize('consumer', ['row', 'load', 'audit'])
+def test_unseen_selected_corruption_cannot_gain_a_verified_version(tmp_path, legacy, consumer):
+    init, run, _ = source(tmp_path, legacy=legacy)
+    damaged = run / 'minimized/1_input'
+    damaged.write_bytes(b'damaged before admission')
+    saved = view(tmp_path, init)
+    assert saved.rows[1]['input_version'] is None
+    frozen._CACHE.clear()
+    restored = frozen.load_view(saved.path, verify_inputs=False)
+    row = restored.rows[1]
+    assert row['input_version'] is None
+    with pytest.raises(concrete.ConcreteError, match='identity changed'):
+        if consumer == 'row':
+            restored.validate_row(row)
+        else:
+            frozen.load_view(restored, verify_inputs=consumer == 'load', audit=consumer == 'audit')
+    assert row['input_version'] is None
+
+
+def test_admitted_carrier_reuse_has_no_filesystem_or_lock_io(tmp_path, monkeypatch):
+    init, _, _ = source(tmp_path)
+    saved = view(tmp_path, init)
+    def forbidden(*args, **kwargs):
+        pytest.fail('scoped carrier reuse performed filesystem IO')
+    monkeypatch.setattr(Path, 'stat', forbidden)
+    monkeypatch.setattr(Path, 'open', forbidden)
+    monkeypatch.setattr(fcntl, 'flock', forbidden)
+    for _ in range(10):
+        assert frozen.load_view(saved, verify_inputs=False) is saved
+
+
+@pytest.mark.parametrize('owner', ['producer', 'source'])
+def test_explicit_cached_load_still_excludes_active_writers(tmp_path, owner):
+    init, run, _ = source(tmp_path)
+    saved = view(tmp_path, init)
+    frozen.load_view(saved.path, verify_inputs=False)
+    lock = run / '.concrete-writer.lock' if owner == 'producer' else init.with_name(init.name + '.source.lock')
+    with lock.open('a') as writer:
+        fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(concrete.ConcreteError, match='active concrete writer'):
+            frozen.load_view(saved.path, verify_inputs=False)
+
+
+def test_cached_metadata_only_load_reparses_only_changed_metadata(tmp_path, monkeypatch):
+    init, run, _ = source(tmp_path)
+    saved = view(tmp_path, init)
+    frozen.load_view(saved.path, verify_inputs=False)
+    opened = Path.open
+    protected = {run / 'original-identity.json', run / concrete.WATERMARK}
+    def no_metadata_open(path, *args, **kwargs):
+        assert path not in protected, 'unchanged producer metadata reparsed'
+        return opened(path, *args, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, 'open', no_metadata_open)
+        for _ in range(5):
+            assert frozen.load_view(saved.path, verify_inputs=False) is saved
+    identity = run / 'original-identity.json'
+    data = json.loads(identity.read_bytes())
+    data['binary'] = 'foreign'
+    identity.write_text(json.dumps(data))
+    with pytest.raises(concrete.ConcreteError):
+        frozen.load_view(saved.path, verify_inputs=False)
+
+
+def test_explicit_verify_inputs_rechecks_after_cached_success(tmp_path):
+    init, _, _ = source(tmp_path)
+    saved = view(tmp_path, init)
+    frozen.load_view(saved.path)
+    saved.rows[1]['path'].write_bytes(b'changed after successful verification')
+    with pytest.raises(concrete.ConcreteError, match='identity changed'):
+        frozen.load_view(saved.path)
+
+
+def test_audit_ignores_authenticated_stat_versions(tmp_path):
+    import os
+    init, _, _ = source(tmp_path)
+    saved = view(tmp_path, init)
+    frozen.load_view(saved.path)
+    path = saved.rows[1]['path']
+    state = path.stat()
+    path.write_bytes(b'x' * state.st_size)
+    os.utime(path, ns=(state.st_atime_ns, state.st_mtime_ns))
+    with pytest.raises(concrete.ConcreteError, match='identity changed'):
+        frozen.load_view(saved.path, verify_inputs=False, audit=True)

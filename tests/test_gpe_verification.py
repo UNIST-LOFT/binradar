@@ -520,6 +520,25 @@ def test_real_fresh_nonnamespace_empty_resident_is_closed_ready_and_final_unavai
         assert result['counts']['retained'] == 0
 
 
+def test_committed_attempt_one_supplies_exact_typed_mutation_reference(tmp_path):
+    def frame(iteration, signal, callee):
+        payload = (evidence.BINRADAR_ITERATION_STRUCT.pack(iteration, 1)
+                   + evidence.BINRADAR_GROUP_STRUCT.pack(0, evidence.OUTCOME_CRASH,
+                       evidence.BINRADAR_GROUP_CALLEE_SITE, 1, 0x400123, 1, 1)
+                   + signal.to_bytes(2, 'little') + b'\xab' * 32 + callee.to_bytes(8, 'little')
+                   + b'\0\0')  # One neutral branch and the patch-0 member.
+        return evidence.RecordType.BINRADAR_ITERATION, payload, evidence.BINRADAR_ITERATION_TIMEOUT_EXCLUDED
+
+    evidence._atomic_writer(tmp_path / 'binradar.br', evidence.EvidenceKind.BINRADAR, [
+        frame(1, 11, 42), frame(2, 11, 42), frame(3, 6, 42), frame(4, 11, 43)])
+    reference, outcomes = verify._neutral_mutation_outcomes(tmp_path)
+    assert reference['valid'] and reference['fault_addr'] == '0x400123'
+    assert reference['source'] == 'guest-signal' and reference['fault_signal'] == 11
+    assert reference['callee_image_id'] == 'ab' * 32 and reference['callee_image_offset'] == '0x2a'
+    assert {key: row['outcome'] for key, row in outcomes.items()} == {
+        2: 'target-crash', 3: 'other-crash', 4: 'other-crash'}
+
+
 def test_mutation_verification_with_resident_peer_handles_rejection_and_empty_inventory(
     native_fixture, tmp_path, monkeypatch
 ):
@@ -1064,6 +1083,44 @@ def test_legacy_final_infers_source_before_resolving_limits(inert_publication, t
     assert result['execution_policy']['effective']['mount_namespace'] is True
 
 
+@pytest.mark.parametrize('namespace', [False, True])
+def test_resident_entrypoint_miss_retains_concrete_result(inert_publication, tmp_path, monkeypatch, namespace):
+    _independent_native_observations(monkeypatch)
+    def miss(*args, **kwargs):
+        assert kwargs['mount_namespace'] is namespace
+        error = RuntimeError if namespace else EOFError
+        raise error('forkserver EOF: [snapshot] [exit] [normal] [entrypoint-hit 0]')
+    monkeypatch.setattr(verify.replay, 'resident', miss)
+    result = verify.verify_published(inert_publication['publication'], tmp_path / 'missed-entry',
+        source=inert_publication['source'], concrete_engine='native', mount_namespace=namespace)
+    assert result['concrete']['status'] == 'not_rejected'
+    assert result['mutation']['reason'] == 'resident-entrypoint-not-reached'
+    assert result['verdict'] == 'unavailable' and not result['verified']
+
+
+def test_fresh_resident_reserves_replay_and_keeps_rejection_on_late_cleanup(
+        inert_publication, tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    selection = verify.load_published_selection(inert_publication['publication'])
+    monkeypatch.setattr(verify, 'time', SimpleNamespace(monotonic=lambda: 100))
+    @contextmanager
+    def resident(*args, timeout, deadline_monotonic, **kwargs):
+        assert 0 < timeout < deadline_monotonic - 100
+        yield SimpleNamespace(stop_reason='deadline')
+        raise TimeoutError('resident cleanup deadline')
+    def evaluate(*args, generation_stop, deadline_monotonic, **kwargs):
+        assert generation_stop == 'deadline' and 180 < deadline_monotonic < 200
+        return {'status': 'rejected', 'coverage': 'partial', 'reason': 'predicate-trap'}
+    monkeypatch.setattr(verify.replay, 'resident', resident)
+    monkeypatch.setattr(verify, '_evaluate_resident_mutations', evaluate)
+    result = verify._verify_mutation(selection, source=inert_publication['source'],
+        concrete_run=inert_publication['concrete_run'], resident_run=None, output=tmp_path / 'late-final',
+        timeout=100, child_timeout=1, attempts=0, entrypoint=None, disable_binradar=False, deadline_monotonic=200)
+    assert result['reason'] == 'predicate-trap' and result['coverage'] == 'partial'
+    assert result['cleanup_gap'] == 'resident cleanup deadline'
+
+
 def test_mutation_omitted_policy_preserves_manifest_fallback(inert_publication, tmp_path, monkeypatch):
     from contextlib import contextmanager
     from types import SimpleNamespace
@@ -1275,6 +1332,31 @@ def test_frozen_tail_runs_after_in_scope_domains_and_keeps_original_labels(
     assert events == [('execute', b'B', 0), ('execute', b'B', 1), ('execute', b'G', 1),
                       ('execute', b'H', 1), ('mutation',), ('execute', b'X', 1),
                       ('execute', b'C', 1), ('execute', b'O', 1)]
+
+
+@pytest.mark.parametrize('cap,allowance', [(None, 75), (12, 12)])
+def test_empty_mutation_inventory_cannot_starve_tail_or_claim_success(
+        inert_publication, tmp_path, monkeypatch, cap, allowance):
+    from types import SimpleNamespace
+    fixture = _freeze_inert_publication(inert_publication, tmp_path)
+    _independent_native_observations(monkeypatch)
+    start = verify.time.monotonic()
+    now = [start]
+    monkeypatch.setattr(verify, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+
+    def mutation(*args, timeout, deadline_monotonic, **kwargs):
+        assert timeout == allowance and deadline_monotonic == start + allowance
+        now[0] = deadline_monotonic
+        return {'status': 'unavailable', 'coverage': 'unavailable', 'reason': 'zero-retained-mutations',
+                'counts': {'retained': 0, 'evaluated': 0}, 'rejections': []}
+
+    monkeypatch.setattr(verify, '_verify_mutation', mutation)
+    result = verify.verify_published(fixture['publication'], tmp_path / 'bounded-phases',
+        concrete_engine='native', verify_frozen_tail=True, workers=1, timeout=100, mutation_timeout=cap)
+    assert result['frozen_tail']['counts']['evaluated'] == 3
+    assert result['concrete']['status'] == result['frozen_tail']['status'] == 'not_rejected'
+    assert result['unavailable_domains'] == {'mutation': 'zero-retained-mutations'}
+    assert result['verdict'] == 'unavailable' and not result['verified']
 
 
 def test_frozen_tail_empty_is_not_applicable(inert_publication, tmp_path, monkeypatch):

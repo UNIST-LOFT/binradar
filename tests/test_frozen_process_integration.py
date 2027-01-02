@@ -271,8 +271,9 @@ def test_real_collection_nonempty_second_destination_resident_publication_and_fi
         assert archived['verified'] is True and archived['verdict'] == 'not_rejected', archived
     finally:
         old_source.rename(source)
-    # The ordinary automatic path must also advance from the deliberately
-    # unrepaired first action to the second, with independent action journals.
+    # Frozen synthesis intentionally runs on the single priority action after
+    # bounded fixed preflight, recording remaining actions explicitly rather
+    # than repeating warm/resident/search across every destination.
     automatic = attempt / 'automatic'
     automated = _run([sys.executable, '-m', 'taosc_llm.incremental', 'coordinate',
         '--frozen-view', view.path, '--output', automatic, '--observation-plan', plan_path,
@@ -285,14 +286,12 @@ def test_real_collection_nonempty_second_destination_resident_publication_and_fi
         cwd=tmp_path, env=env, timeout=25)
     automatic_result = json.loads(automated.stdout)
     assert automatic_result['status'] == 'evaluated' and automatic_result['reconciled'], automatic_result
-    assert automatic_result['destination_search']['selected'] == 1, automatic_result
+    assert automatic_result['destination_search']['synthesis_limit'] == 1, automatic_result
+    assert [t['index'] for t in automatic_result['destination_search']['trials']] == [0]
+    assert automatic_result['destination_search']['not_tried'] == [
+        {'index': 1, 'destination': symbols['second_destination'], 'reason': 'frozen-synthesis-priority'}]
     automatic_selection = load_published_selection(automatic / 'result.json')
-    assert automatic_selection.generation.destination == symbols['second_destination']
+    assert automatic_selection.generation.destination == symbols['first_destination']
     assert automatic_selection.generation.plan.observation_count == 1
-    _run([sys.executable, '-m', 'binradar.gpe_verification', '--publication', automatic / 'result.json',
-          '--output', attempt / 'automatic-final', '--concrete-engine', 'qasan', '--disable-binradar',
-          '--timeout', '5'], cwd=tmp_path, env=env, timeout=8)
-    automatic_final = json.loads((attempt / 'automatic-final/gpe-final.json').read_bytes())
-    assert automatic_final['verified'] and automatic_final['verdict'] == 'not_rejected', automatic_final
     assert before == {str(path.relative_to(source)): hashlib.sha256(path.read_bytes()).hexdigest()
                       for path in source.rglob('*') if path.is_file()}

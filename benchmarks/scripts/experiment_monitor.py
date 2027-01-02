@@ -519,6 +519,7 @@ class Monitor:
             self.stages = tuple(self.manifest.get("stages") or stages)
         self.fallbacks: dict[str, str | None] = {}
         self._state_lock = threading.Lock()
+        self._manifest_stamp = None
         self._state_stamp = None
         self._state_value = None
         if cache is None:
@@ -543,6 +544,18 @@ class Monitor:
                             if name != stage and name.startswith('gpe-') and attempt
                             and job.get('attempt_id') == attempt and job.get('attempt_receipt'))
         return tuple((name, tuple(job.get(field) for field in fields)) for name, job in selected)
+
+    def _manifest(self):
+        if self.saved_file:
+            return self.manifest
+        from experiment_patch_cache import _stamp
+        path = self.campaign / 'manifest.json'
+        with self._state_lock:
+            stamp = _stamp(path)
+            if self._manifest_stamp is None or stamp != self._manifest_stamp:
+                self.manifest = _read_json(path)
+                self._manifest_stamp = stamp
+            return self.manifest
 
     def _state(self):
         from experiment_patch_cache import _stamp
@@ -597,9 +610,10 @@ class Monitor:
             # A saved coordinator status is not a scheduler job or campaign exit.
             return _Snapshot(self.campaign, (), [row], 'SAVED GPE', 'unknown', True, 0, 0, 0)
         state = self._state()
-        manifest = self.manifest if subjects is None else {**self.manifest, 'subjects': subjects}
+        current_manifest = self._manifest()
+        manifest = current_manifest if subjects is None else {**current_manifest, 'subjects': subjects}
         frame = _snapshot(self.campaign, manifest, state, self.stages, self.fallbacks)
-        if self.manifest.get('collect_only'):
+        if current_manifest.get('collect_only'):
             rows = []
             for row in frame.rows:
                 jobs = state.get('subjects', {}).get(row.subject, {})
@@ -645,9 +659,14 @@ class Monitor:
                     error = f'{stage}: {data["error"]}'
                     errors.append(error)
                     names = ('no-llm',) if stage == 'gpe-no-llm' else ('llm',) if stage == 'gpe-llm' else ('gpe',)
+                    frozen_summary = (current_manifest.get('frozen_inputs') or {}).get(row.subject)
+                    extra = ({'input_mode': 'frozen', 'frozen_inputs': frozen_summary}
+                             if isinstance(frozen_summary, dict)
+                             else ({'input_mode': current_manifest['input_mode']}
+                                   if current_manifest.get('input_mode') == 'frozen' else {}))
                     arms.update({name: {'mode': 'gpe', 'collection_error': error,
                         'source_stage': stage, 'scheduler_status': cell.status,
-                        'verified': False, 'coverage': 'unavailable'} for name in names})
+                        'verified': False, 'coverage': 'unavailable', **extra} for name in names})
                 else:
                     arms.update({name: {**arm, 'source_stage': stage, 'scheduler_status': cell.status}
                                  for name, arm in data.get('arms', {}).items()})

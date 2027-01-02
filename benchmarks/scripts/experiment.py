@@ -180,6 +180,10 @@ class _RunLog:
             subject: {stage: {"status": "blocked"} for stage in manifest["stages"]} for subject in subjects
         })
         self.events = (root / "events.jsonl").open("a", buffering=1)
+        self._pending_events: list[dict] = []
+        self._persist_task: asyncio.Task | None = None
+        self._dirty = False
+        self._manifest_dirty = False
         self.counts = {stage: 0 for stage in manifest["stages"]}
         self.failed = False
         self.save()
@@ -187,15 +191,52 @@ class _RunLog:
 
     def save(self, **changes) -> None:
         self.state.update(updated=time.time(), **changes)
+        self._dirty = True
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._persist_snapshot(self.state, self._pending_events,
+                                   self.manifest if self._manifest_dirty else None)
+            self._pending_events = []
+            self._dirty = self._manifest_dirty = False
+        else:
+            if self._persist_task is None:
+                self._persist_task = loop.create_task(self._persist())
+
+    def save_manifest(self) -> None:
+        self._manifest_dirty = True
+        self.save()
+
+    def _persist_snapshot(self, state: dict, events: list[dict], manifest: dict | None = None) -> None:
+        if manifest is not None:
+            _atomic(self.root / 'manifest.json', manifest)
+        if events:
+            self.events.write(''.join(json.dumps(event) + '\n' for event in events))
         temporary = self.root / "state.json.tmp"
-        temporary.write_text(json.dumps(self.state) + "\n")
+        temporary.write_text(json.dumps(state) + "\n")
         temporary.replace(self.root / "state.json")
+
+    async def _persist(self) -> None:
+        while self._dirty:
+            # Coalesce transitions produced in one scheduler turn. Only this
+            # worker writes a view, so an older snapshot cannot win a race.
+            await asyncio.sleep(0)
+            state = copy.deepcopy(self.state)
+            events, self._pending_events = self._pending_events, []
+            manifest = copy.deepcopy(self.manifest) if self._manifest_dirty else None
+            self._dirty = self._manifest_dirty = False
+            await asyncio.to_thread(self._persist_snapshot, state, events, manifest)
+        self._persist_task = None
+
+    async def flush(self) -> None:
+        while self._persist_task is not None:
+            await self._persist_task
 
     def transition(self, subject: str, stage: str, status: str, when: float, details: dict, *, save=True) -> None:
         entry = self.state["subjects"][subject][stage]
         entry.update(status=status, **details)
         self.failed |= status == "failed"
-        self.events.write(json.dumps(dict(time=when, subject=subject, stage=stage, **entry)) + "\n")
+        self._pending_events.append(dict(time=when, subject=subject, stage=stage, **entry))
         if save:
             self.save()
 
@@ -206,7 +247,7 @@ class _RunLog:
             allowances = {s["subject_timeout"] for s in self.manifest.get("subject_schedules", {}).values()}
             if allowances:
                 self.manifest["subject_timeout"] = next(iter(allowances)) if len(allowances) == 1 else None
-            _atomic(self.root / "manifest.json", self.manifest)
+            self._manifest_dirty = True
         status = "interrupted" if interrupted else "failed" if self.failed else "completed"
         finished = time.time()
         self.save(status=status, finished=finished)
@@ -304,7 +345,8 @@ class Campaign:
         if self.freeze_at is not None:
             from binradar.frozen_corpus import parse_cutoff
             self.cutoff_ms = parse_cutoff(self.freeze_at)
-        self.verify_frozen_tail = bool(getattr(args, "verify_frozen_tail", False))
+        self.requested_verify_frozen_tail = getattr(args, "verify_frozen_tail", None)
+        self.verify_frozen_tail = bool(self.requested_verify_frozen_tail)
         if (self.collect_only or self.frozen_from is not None or self.freeze_at is not None
                 or self.verify_frozen_tail or requested_collect_timeout is not None) and self.workflow != "gpe":
             raise ValueError("collection and frozen input controls require --workflow gpe")
@@ -371,9 +413,12 @@ class Campaign:
         self.resume_attempt = getattr(args, "resume_attempt", None)
         self.held_out_inputs = tuple(getattr(args, "held_out_input", ()))
         self.max_destinations = getattr(args, "max_destinations", "16")
-        self.session_feedback = bool(getattr(args, "session_feedback", False))
         self.fixed_only = bool(getattr(args, "fixed_only", False))
         self.no_llm = bool(getattr(args, "no_llm", False))
+        feedback = getattr(args, 'session_feedback', None)
+        self.session_feedback = (feedback if feedback is not None else
+            self.workflow == 'gpe' and not (self.no_llm or self.fixed_only or self.collect_only or self.prepare_only)
+            and args.from_stage not in ('gpe-no-llm', GPE_VERIFY))
         if self.no_llm and self.session_feedback:
             raise ValueError("--no-llm is incompatible with --session-feedback")
         if self.no_llm and self.workflow != "gpe":
@@ -456,8 +501,10 @@ class Campaign:
                                 'shared_preparation_owners': 'one-per-admitted-subject-not-an-additional-foreground-slot'},
                             prepare_only=self.prepare_only, source_attempt=self.source_attempt,
                             reuse_attempt=self.reuse_attempt, resume_attempt=self.resume_attempt,
-                            verification_reservation={"fraction": .15, "cap_seconds": self.final_cap,
-                                                      "enabled": not self.no_gpe_verify},
+                            verification_reservation={
+                                "fraction": (SubjectClock.FROZEN_FINAL_FRACTION if self.frozen_from is not None
+                                             else SubjectClock.LIVE_FINAL_FRACTION),
+                                "cap_seconds": self.final_cap, "enabled": not self.no_gpe_verify},
                             requested_execution_policy={key: value for key, value in self.policy_options.items()
                                                         if value is not None},
                             max_destinations=self.max_destinations, fixed_only=self.fixed_only,
@@ -546,15 +593,19 @@ class Campaign:
                 # the inherited cut. Only that absent declaration is recoverable.
                 inherited = (prior.get('from_stage') == GPE_VERIFY and prior.get('frozen_from') is None
                              and prior.get('cutoff_ms') is None)
-                if (prior.get('frozen_from') is not None
+                if (self.resume_attempt and not inherited and not isinstance(prior.get('frozen_from'), str)
+                        or prior.get('frozen_from') is not None
                         and (Path(subject) / prior['frozen_from']).resolve() != saved_source
                         or not inherited and 'cutoff_ms' in prior and prior['cutoff_ms'] != saved_cutoff):
                     raise ValueError('saved frozen dispatch differs from its committed view')
+                tail = previous.get('verify_frozen_tail', False)
+                if self.source_attempt and self.requested_verify_frozen_tail is not None:
+                    tail = self.requested_verify_frozen_tail
                 if self.source_attempt or inherited:
                     self.dispatch[subject].update(frozen_from=os.path.relpath(saved_source, Path(subject).resolve()),
-                        cutoff_ms=saved_cutoff, verify_frozen_tail=self.verify_frozen_tail or previous.get('verify_frozen_tail', False))
-                if self.source_attempt and not any(arm.get('publication') for arm in previous['arms'].values()):
-                    raise ValueError('verification requires a committed frozen publication')
+                                                 cutoff_ms=saved_cutoff, verify_frozen_tail=tail)
+                elif prior.get('verify_frozen_tail', False) != tail:
+                    raise ValueError('saved frozen dispatch differs from its committed tail policy')
             elif self.resume_attempt and self.from_stage != GPE_VERIFY:
                 pending = previous.get('dispatch', {})
                 if not isinstance(pending.get('frozen_from'), str):
@@ -569,7 +620,8 @@ class Campaign:
                 raise ValueError('named resume cannot change frozen cutoff')
             if self.verify_frozen_tail and saved_cutoff is None:
                 raise ValueError('--verify-frozen-tail requires a timed frozen view')
-            if self.resume_attempt and self.verify_frozen_tail and not previous.get('verify_frozen_tail'):
+            if (self.resume_attempt and self.requested_verify_frozen_tail is not None
+                    and self.requested_verify_frozen_tail != previous.get('verify_frozen_tail', False)):
                 raise ValueError('named resume cannot change frozen tail policy; use a fresh verification attempt')
         elif previous and (self.frozen_from is not None or self.freeze_at is not None or self.verify_frozen_tail):
             raise ValueError('named attempt does not contain frozen input evidence')
@@ -590,7 +642,8 @@ class Campaign:
                 raise ValueError("named resume uses its saved execution policy")
             data = previous
         else:
-            clock = SubjectClock(self.subject_timeout, verify=not self.no_gpe_verify, final_cap=self.final_cap)
+            clock = SubjectClock(self.subject_timeout, verify=not self.no_gpe_verify, final_cap=self.final_cap,
+                                 frozen=self.dispatch[subject].get('frozen_from') is not None)
             from binradar.gpe_policy import resolve_execution_policy
             receipt_path = (Path(subject) / self.gpe_dir / "attempts" / self.output.run_id / "attempt.json").resolve()
             source_work = ((view_path.parent / frozen['source']).resolve() if previous and previous.get('input_mode') == 'frozen'
@@ -650,8 +703,8 @@ class Campaign:
             self.frozen_summaries[subject] = data['frozen_inputs']
         elif self.frozen_from is not None:
             data.update(input_mode='frozen', verify_frozen_tail=self.verify_frozen_tail)
-        if self.verify_frozen_tail:
-            data['verify_frozen_tail'] = True
+        if not self.resume_attempt and data.get('input_mode') == 'frozen':
+            data['verify_frozen_tail'] = self.dispatch[subject].get('verify_frozen_tail', False)
         if not self.resume_attempt:
             data["dispatch"] = self.dispatch[subject]
             if self.reuse_attempt:
@@ -679,13 +732,17 @@ class Campaign:
                 manifest.update(input_mode='frozen', budget_scope='frozen-consumer')
             if subject in self.frozen_summaries:
                 summary = self.frozen_summaries[subject]
-                manifest.update(input_mode='frozen', budget_scope='frozen-consumer',
-                                cutoff_ms=summary.get('cutoff_ms'),
-                                verify_frozen_tail=data.get('verify_frozen_tail', False))
                 manifest.setdefault('frozen_inputs', {})[name] = summary
-            if self.resume_attempt:
+                cutoffs = {entry.get('cutoff_ms') for entry in manifest['frozen_inputs'].values()}
+                tails = {bool(entry.get('verify_frozen_tail', False))
+                         for entry in manifest.get('subject_dispatch', {}).values()}
+                manifest.update(input_mode='frozen', budget_scope='frozen-consumer',
+                                cutoff_ms=next(iter(cutoffs)) if len(cutoffs) == 1 else None,
+                                verify_frozen_tail=next(iter(tails)) if len(tails) == 1 else None)
+            if self.resume_attempt or self.source_attempt:
                 manifest["verification_reservation"] = {"fraction": clock.requested["final_fraction"],
                     "cap_seconds": clock.requested["final_cap"], "enabled": clock.requested["verification_enabled"]}
+            view.save_manifest()
         policy_path = receipt_path.parent / "execution-policy.json"
         if policy_path.exists():
             if json.loads(policy_path.read_bytes()) != data["execution_policy"]:
@@ -698,7 +755,16 @@ class Campaign:
             self.preparations[subject] = _referenced(data["preparation"], receipt_path.parent)
         verification_root = ((Path(subject) / self.verification_base).resolve() / receipt_path.parent.name
                              if self.verification_base else receipt_path.parent / "verification")
-        if verification_root.is_relative_to((Path(subject) / self.work).resolve()) or source is not None and not self.resume_attempt and verification_root.is_relative_to(source.parent):
+        input_root = (saved_source if data.get('input_mode') == 'frozen' and previous else
+                      (Path(subject) / (self.frozen_from or self.work)).resolve())
+        input_roots = [input_root]
+        if data.get('input_mode') == 'frozen':
+            input_roots.append((view_path.parent / frozen['concrete_run']).resolve()
+                               if previous and previous.get('frozen_view') else
+                               (input_root / 'out/br-gen-con').resolve())
+        if (any(verification_root.is_relative_to(root) or root.is_relative_to(verification_root)
+                for root in input_roots)
+                or source is not None and not self.resume_attempt and verification_root.is_relative_to(source.parent)):
             raise ValueError("verification output overlaps immutable source evidence")
         self.verification_outputs[subject] = verification_root / (self.output.run_id + "-" + str(time.time_ns()))
 
@@ -765,14 +831,14 @@ class Campaign:
         when = time.time()
         receipt = self.attempts.get(subject)
         if receipt is not None:
-            self._save_attempt(subject)
             if status in ("failed", "cancelled") and stage in self.arms and subject not in self.completed_resumes:
                 data = _load_attempt(receipt)
                 names = tuple(data["arms"]) if stage == GPE_PAIRED else (stage.removeprefix("gpe-"),)
                 for arm in names:
-                    if (stage == GPE_PAIRED and details.get('gpe_has_candidate')
-                            and data['arms'][arm].get('publication')):
-                        continue  # Independently committed, despite the sibling's infrastructure failure.
+                    committed = data['arms'][arm]
+                    if committed.get('result') and (committed.get('publication') or committed['status'] == 'no_candidate'):
+                        details['gpe_has_candidate'] = bool(details.get('gpe_has_candidate') or committed.get('publication'))
+                        continue  # A later dispatch failure cannot withdraw committed evidence.
                     data["arms"][arm].update(status="error" if status == "failed" else "interrupted",
                                              reason=details.get("error", details.get("reason", status)))
                     data["arms"][arm].pop("publication", None)
@@ -780,13 +846,16 @@ class Campaign:
         for view, name in self._views(subject):
             pinned = dict(details)
             if subject in self.frozen_summaries:
-                pinned.update(input_mode='frozen', frozen_inputs=self.frozen_summaries[subject])
+                pinned['input_mode'] = 'frozen'
             if receipt is not None:
                 pinned.update(attempt_receipt=os.path.relpath(receipt, view.root.resolve()),
                               attempt_id=receipt.parent.name)
                 if stage == GPE_VERIFY and status in ('running', 'ok') and subject in self.verification_outputs:
                     pinned["verification_summary"] = os.path.relpath(self.verification_outputs[subject] / "summary.json", view.root.resolve())
             view.transition(name, stage, status, when, pinned, save=not self._batch_transitions)
+
+    async def _flush_logs(self) -> None:
+        await asyncio.gather(*(view.flush() for view in (self.output, *self.cohorts.values())))
 
     def enqueue(self, subject: str, stage: str) -> None:
         if self.stop_signal is not None:
@@ -1035,8 +1104,8 @@ class Campaign:
                 options.append('--extend-budget')
             if dispatch['fixed_only']:
                 options.append("--fixed-only")
-            if dispatch['session_feedback'] and mode in ("llm", "paired"):
-                options.append("--session-feedback")
+            if mode in ("llm", "paired"):
+                options.append("--session-feedback" if dispatch['session_feedback'] else "--no-session-feedback")
             if subject in self.preparations:
                 options += ["--preparation", str(self.preparations[subject])]
             if subject in self.frozen_views:
@@ -1045,8 +1114,8 @@ class Campaign:
         if stage == GPE_VERIFY:
             mode = "--paired" if self.paired else "--independent"
             options = []
-            if self.dispatch[subject].get('verify_frozen_tail') or _load_attempt(self.attempts[subject]).get('verify_frozen_tail'):
-                options.append('--verify-frozen-tail')
+            options.append('--verify-frozen-tail' if self.dispatch[subject].get('verify_frozen_tail')
+                           else '--no-verify-frozen-tail')
             for path in self.dispatch[subject]['held_out_inputs']:
                 options += ["--held-out-input", str((Path(subject) / path).resolve())]
             return command + ["gpe-verify", self.work, str(self.attempts[subject]),
@@ -1334,6 +1403,25 @@ class Campaign:
                 command.append('--resume')
             if dispatch.get('cutoff_ms') is not None:
                 command += ['--cutoff-ms', str(dispatch['cutoff_ms'])]
+        if receipt.is_file():
+            # This receipt was already published after admission. Restore its
+            # metadata, not a second payload audit or a new native worker.
+            from binradar.frozen_corpus import load_view
+            if subject in self.frozen_views:
+                attempt = _load_attempt(self.attempts[subject])
+                view_path, view_data = _frozen_receipt(attempt, root)
+                admitted = {'reference': attempt['frozen_view'], 'summary': attempt['frozen_inputs']}
+            else:
+                view = await asyncio.to_thread(load_view, receipt, verify_inputs=False)
+                view_path, view_data = view.path, view._data
+                admitted = {'reference': view.reference(root), 'summary': view.summary}
+            if ((view_path.parent / view_data['source']).resolve()
+                    != (Path(subject) / dispatch['frozen_from']).resolve()
+                    or view_data['selection']['cutoff_ms'] != dispatch.get('cutoff_ms')
+                    or view_data.get('subject') not in (None, subject)):
+                raise ValueError('saved frozen dispatch differs from its committed view')
+            self._complete_frozen_admission(subject, admitted)
+            return
         record_name = 'frozen-admission' + ('-' + self.output.run_id if self.resume_attempt else '')
         output, errors = root / (record_name + '.json'), root / (record_name + '.log')
         started = time.monotonic()
@@ -1344,22 +1432,32 @@ class Campaign:
             process = await asyncio.create_subprocess_exec(*command, stdout=stdout, stderr=stderr,
                 stdin=asyncio.subprocess.DEVNULL, start_new_session=True)
         self.processes.add(process)
+        if self.stop_signal is not None:
+            self._signal_process(process, signal.SIGKILL if self.force_kill else self.stop_signal)
         try:
             code, expired = await self._bounded_wait(process, self._subject_remaining(subject))
         finally:
             self.processes.discard(process)
+        if self.stop_signal is not None:
+            raise InterruptedError('frozen source admission cancelled by campaign interruption')
         if code or expired:
             raise ValueError('frozen source admission failed: ' + errors.read_text()[:4096])
         admitted = json.loads(output.read_bytes())
+        self._complete_frozen_admission(subject, admitted,
+            frozen_admission_seconds=max(0.0, time.monotonic() - started))
+
+    def _complete_frozen_admission(self, subject: str, admitted: dict, **details) -> None:
+        root = self.attempts[subject].parent
+        dispatch = self.dispatch[subject]
         self.frozen_views[subject] = _referenced(admitted['reference'], root)
         self.frozen_summaries[subject] = admitted['summary']
         self._save_attempt(subject, input_mode='frozen', frozen_view=admitted['reference'],
                            frozen_inputs=admitted['summary'],
-                           verify_frozen_tail=dispatch.get('verify_frozen_tail', False),
-                           frozen_admission_seconds=max(0.0, time.monotonic() - started))
+                           verify_frozen_tail=dispatch.get('verify_frozen_tail', False), **details)
         for view, name in self._views(subject):
             view.manifest.update(input_mode='frozen', budget_scope='frozen-consumer')
             view.manifest.setdefault('frozen_inputs', {})[name] = admitted['summary']
+            view.save_manifest()
         for following in self.frozen_pending.pop(subject, ()):
             self.enqueue(subject, following)
             if self.fanout_wakeup is not None and not self.fanout_wakeup.done():
@@ -1375,26 +1473,36 @@ class Campaign:
                 self._ensure_collection(subject)
             else:
                 self._ensure_attempt(subject)
-                if subject in self.frozen_pending and subject not in self.completed_resumes:
-                    saved = _load_attempt(self.attempts[subject]) if self.resume_attempt else None
-                    if saved and all(arm.get('result') and (arm.get('publication') or arm['status'] == 'no_candidate')
-                                     for arm in saved['arms'].values()):
-                        for following in self.frozen_pending.pop(subject):
-                            self.enqueue(subject, following)
-                    else:
-                        self.transition(subject, stage, 'running', started=time.time(),
-                                        admission_started=time.time(), admission_status='running')
-                        await self._admit_frozen(subject)
-                        self.transition(subject, stage, 'running', admission_finished=time.time(), admission_status='completed')
         except (OSError, ValueError) as exc:
             self.attempt_errors[subject] = str(exc)
             raise
         if subject in self.completed_resumes:
+            self.frozen_pending.pop(subject, None)
             for name, cell in self.output.state["subjects"][subject].items():
                 if cell["status"] in ("blocked", "queued"):
                     self.transition(subject, name, "skipped", reason="named attempt already completed; no new work dispatched")
             self.ready = deque((name, item) for name, item in self.ready if name != subject)
             return
+        if not self.collect_only and stage != GPE_VERIFY and subject in self.frozen_pending:
+            saved = _load_attempt(self.attempts[subject]) if self.resume_attempt else None
+            if saved and all(arm.get('result') and (arm.get('publication') or arm['status'] == 'no_candidate')
+                             for arm in saved['arms'].values()):
+                for following in self.frozen_pending.pop(subject):
+                    self.enqueue(subject, following)
+            else:
+                self.transition(subject, stage, 'running', started=time.time(),
+                                admission_started=time.time(), admission_status='running')
+                await self._flush_logs()
+                try:
+                    await self._admit_frozen(subject)
+                except (OSError, ValueError) as exc:
+                    for following in self.frozen_pending.pop(subject, ()):
+                        if self.output.state['subjects'][subject][following]['status'] in ('blocked', 'queued'):
+                            self.transition(subject, following,
+                                            'cancelled' if self.stop_signal is not None else 'skipped',
+                                            reason=str(exc))
+                    raise
+                self.transition(subject, stage, 'running', admission_finished=time.time(), admission_status='completed')
         preparation_wait = 0.0
         if stage == GPE_VERIFY:
             if not self.clocks[subject].requested["verification_enabled"]:
@@ -1490,6 +1598,9 @@ class Campaign:
         started = cell.get('admission_started', operation_started)
         started_mono = dispatched_at if 'admission_started' in cell else time.monotonic()
         self.transition(subject, stage, "running", started=started, operation_started=operation_started, **details)
+        if self.workflow == 'gpe' and not self.collect_only:
+            self._save_attempt(subject)
+        await self._flush_logs()
         if stage in self.arms and subject in self.preparations:
             environment['BINRADAR_EXPERIMENT_WARM_CLOCK'] = str(self.attempts[subject].parent / 'warm-clock.json')
         timed_out = False
@@ -1793,7 +1904,8 @@ class Campaign:
                     try:
                         task.result()
                     except (OSError, ValueError) as exc:
-                        self.transition(subject, stage, "failed", finished=time.time(), error=str(exc))
+                        self.transition(subject, stage, 'cancelled' if self.stop_signal is not None else 'failed',
+                                        finished=time.time(), error=str(exc))
                         if self.workflow == "gpe" and stage in self.arms:
                             self._maybe_enqueue_gpe_verify(subject)
             ru_end = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -1828,6 +1940,7 @@ class Campaign:
             if self.collect_only:
                 self._settle_subjects()
             self.output.finish(interrupted=self.stop_signal is not None, resource_summary=child_ru)
+            await self._flush_logs()
             display(str(self.output.root), self.stages)
             return 128 + self.stop_signal if self.stop_signal is not None else int(self.output.failed)
         finally:
@@ -1838,8 +1951,11 @@ class Campaign:
                 self.collection_executor.shutdown(wait=True)
             for lock in chain(self.attempt_locks.values(), self.collection_locks.values()):
                 lock.close()
-            for view in (self.output, *self.cohorts.values()):
-                view.events.close()
+            try:
+                await self._flush_logs()
+            finally:
+                for view in (self.output, *self.cohorts.values()):
+                    view.events.close()
             for signum in (signal.SIGINT, signal.SIGTERM):
                 loop.remove_signal_handler(signum)
 
@@ -1873,12 +1989,13 @@ def main() -> int:
     verification.add_argument('--gpe-verify', action='store_true',
                               help='explicitly enable independent FINAL, including fixed-only diagnostics')
     run.add_argument("--gpe-final-cap", type=positive_seconds, default=None,
-                     help="FINAL reservation cap; reserve 15%% of subject allowance, inside the subject clock")
+                     help="FINAL reservation cap inside the subject clock (frozen: one third; live: 15%%)")
     run.add_argument("--collect-only", action="store_true", help="collect original SYSTEM inputs with exactly init then br-gen-con")
     run.add_argument("--collect-timeout", type=positive, default=None, help="producer timeout in collection-only mode (default 7200 seconds)")
     run.add_argument("--frozen-from", help="subject-relative existing source init workdir; never launches a producer")
     run.add_argument("--freeze-at", help="inclusive minimizer-result seconds, exact to milliseconds; omit for all inputs")
-    run.add_argument("--verify-frozen-tail", action="store_true", help="verify excluded temporal suffix separately after selected-scope FINAL")
+    run.add_argument("--verify-frozen-tail", action=argparse.BooleanOptionalAction, default=None,
+                     help="verify excluded temporal suffix separately after selected-scope FINAL; fresh verification inherits unless explicitly disabled")
     run.add_argument("--shared-original", action="store_true", help="one producer/planner owner, private arm consumers")
     run.add_argument("--prepare-only", action="store_true", help="publish shared preparation without running arms")
     run.add_argument("--source-attempt", help="named attempt ID or subject-relative attempt.json for verification-only")
@@ -1886,7 +2003,8 @@ def main() -> int:
     run.add_argument("--resume-attempt", help="named attempt to resume; an explicit larger --subject-timeout durably extends its spent clock")
     run.add_argument("--held-out-input", action="append", type=Path, default=[], help="subject-relative held-out FINAL input; repeatable")
     run.add_argument("--max-destinations", default="16", help="ordered admitted action limit, or all for parity")
-    run.add_argument("--session-feedback", action="store_true", help="explicit optional tool-free review for LLM only; may incur a provider call")
+    run.add_argument("--session-feedback", action=argparse.BooleanOptionalAction, default=None,
+                     help="tool-free review for GPE LLM/paired runs (default on; may incur one provider call)")
     run.add_argument("--fixed-only", action="store_true", help="provider-free no-LLM fixed-guard diagnostic, not FINAL")
     run.add_argument("--case-timeout", type=positive_seconds, default=None)
     run.add_argument("--memory-mb", type=positive, default=None)

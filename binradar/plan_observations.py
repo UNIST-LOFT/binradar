@@ -260,10 +260,7 @@ def _frozen_snapshot(args, plan: dict, output: Path) -> dict:
                                    'sampled_ids': [case['case_id'] for case in selected],
                                    'usable_ids': []})
     args._frozen_view = view
-    selected_ids = {case['case_id'] for case in selected}
     return {'cases': corpus.cases, 'groups': groups, 'selected': selected,
-            'rows': {f"corpus:{row['id']}": row for row in view.rows
-                     if f"corpus:{row['id']}" in selected_ids},
             'invocation': invocation, 'suffix': suffix, 'digest': digest,
             'identity': view.identity}
 
@@ -1015,12 +1012,11 @@ def _collect(args, output: Path, plan: dict, budget: _Budget) -> None:
             raise AnalysisError("input byte budget exceeded")
         destination = inputs / f"{index:04d}.input"
         if getattr(args, "frozen_view", None):
-            view = args._frozen_view
-            row = args._frozen_snapshot['rows'][case['case_id']]
-            view.validate_row(row)
+            # The committed oracle binds the expected digest. Authenticate the
+            # bytes we actually execute, including a never-read legacy payload;
+            # source stat versions alone do not certify those bytes.
             shutil.copyfile(source, destination)
             copied = _sha256(destination)
-            view.validate_row(row)
         else:
             copied = _copy_frozen(source, destination)
         if case.get("sha256", copied) != copied:
