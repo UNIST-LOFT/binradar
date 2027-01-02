@@ -237,15 +237,25 @@ evidence. An empty raw stack does not imply an empty observation plan.
 | `analysis_status=ok` | Use the actual slot list. This is not a repair verdict. |
 | `no_additional_separating_slot` | The analysis did not select an extra slot. Existing registers may suffice, or the measured states may be indistinguishable. |
 | `analysis_completeness=partial` | Some discovery work or origins remain unresolved. Retained slots still require complete evidence for their own origins. |
-| `k0_fallback=true` | Explicitly admitted empty diagnostic plan for SYSTEM-only execution. A separate admitted copy preserves the original diagnosis and inventories; a failed, unfinished or timed-out analysis cannot supply fallback evidence. |
+| `k0_fallback=true` | Explicitly admitted empty diagnostic plan for SYSTEM-only execution, requiring an authenticated original target and a supported generated diagnosis. A separate admitted copy preserves every original diagnosis, timeout and inventory; it does not supply missing observation evidence. |
 | `slots` | Consecutive IDs from 0; inspect root, offsets, width, signedness and separation before relying on a slot. |
 
 Generated fallback admission checks the representative probe and excluded
-cases' required attempts, not just the summary status. For example,
-`native_reference_unavailable` or `missing_target_crash` cannot hide a timeout,
-process failure or unfinished attempt. A completed retry or a retained exact
-finding remains usable despite an earlier timeout; timeout telemetry alone does
-not qualify. The original diagnostic is retained even when fallback is refused.
+cases' required attempts, not just the summary status. A finished collection
+may retain terminal input-worker timeouts, including a representative-probe
+timeout or all sampled inputs timing out, under a supported diagnosis such as
+`native_reference_unavailable`, `missing_target_crash` or a capacity limit.
+Only explicit input-timeout causes qualify as diagnostic gaps; process/storage/
+integrity failures, unfinished or malformed records, whole-planner expiry,
+foreign bindings and nonempty diagnostic slots still refuse fallback. Partial
+timeout telemetry is not a completed capacity finding and is never relabelled.
+A completed retry or a retained exact finding remains usable despite an earlier
+timeout; timeouts alone never become successful observations or usable cases.
+The admitted copy adds `k0_fallback=true` without changing the source diagnostic,
+its records or coverage. It authorizes only SYSTEM execution: fresh FUNCTION
+inputs, independent warming and candidate evidence are still required, and
+`verified=false` and independent FINAL acceptance remain unchanged.
+The original diagnostic is retained even when fallback is refused.
 A staged `--prepared-run` reuses the inventory-bound admitted plan saved with
 the runtime, not the original diagnostic analysis file.
 

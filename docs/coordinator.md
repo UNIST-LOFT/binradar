@@ -30,9 +30,12 @@ needs a fresh generation, not an epoch. `--observation-plan FILE` uses an explic
 plan instead of running discovery. `--allow-k0-fallback` permits a separately
 admitted empty plan only for an eligible completed generated diagnostic with an
 authenticated original target. It retains the diagnostic, reason and exact source
-inventories and restricts owned execution to SYSTEM. Ordinary successful K=0 is
+inventories and restricts owned execution to SYSTEM. A terminal sampled-input
+timeout does not veto an otherwise eligible diagnostic fallback; it remains a
+case-local diagnostic, never successful evidence. Ordinary successful K=0 is
 not fallback. Direct analysis and unmarked imported diagnostics remain strict;
-failed, unfinished or expired analysis never becomes evidence. An individual
+whole-planner execution failure, unfinished analysis or planner expiry cannot
+authorize fallback. An individual
 action's build/evidence failure is recorded without discarding other usable actions.
 
 Automatic exploration is deterministic and defaults to the first 16 admitted
@@ -199,6 +202,16 @@ warm completions and FUNCTION results can grow within-arm epochs while the
 resident continues generating. Only explicit `--system-only` or admitted K=0
 fallback suppresses FUNCTION. Partial parent production and warm gaps remain
 partial evidence; finite membership is not a successful producer terminal.
+A fixed-qualified prefix pauses proposals only: it does not stop the FUNCTION
+resident. Final warm completions and the bounded resident drain are sealed before
+a paused scope can close search. If those additions invalidate a fixed candidate,
+ordinary no-LLM/LLM search can resume on the updated scope while search time and
+admissions remain. Once collection is drained, no further inputs are admitted,
+including on resume; the final freeze admits reconciliation only. Hard search and
+subject deadlines still bound this work, and an ordinary unrepaired-action
+handoff still closes the current action before trying the next admitted destination.
+Frozen automatic search uses the same ordered destination limits, lazy builds and
+shared subject budgets as live search; it is not restricted to one destination.
 
 Arms have independent clocks, caches, residents, journals and action decisions.
 Do not use `coordinate-paired` for this mode: equal offered inputs do not imply
