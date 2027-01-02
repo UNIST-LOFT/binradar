@@ -166,13 +166,55 @@ on demand rather than constructing or retaining case dictionaries in overview
 rows or their saved-metadata copies. Overview FINAL/tail records retain counts,
 coverage, verdicts and gaps; case inspection and full exports load detailed rows.
 
-In **Patches**, each subject has a column for each displayed GPE arm. Read the
-patch statement, origin and site → destination (zero means `exit(128)`) alongside
-its synthesis status and **separate** independent FINAL verdict. A checkpoint is
-not a selected patch. Select a subject to expand the saved metadata or inspect
-synthesis and FINAL cases separately. Result filters keep the whole subject when
-one arm matches. The domain selector limits the displayed observations, not the
-scope of the saved verdict.
+In **Patches**, each GPE arm has a row under its subject. Read the patch
+statement, origin and site → destination (zero means `exit(128)`) alongside its
+synthesis status and **separate** independent FINAL verdict. Result filters keep
+the whole subject when one arm matches. The domain selector limits observation
+rates, not epoch membership or the scope of a saved verdict.
+
+**Epochs** counts sealed scopes for the action that supplied the result, not
+search operations or destination trials. The smaller count shows how many had a
+completed checkpoint. A live count is provisional for the current action. A
+reconciled paired second arm searches just the closing scope. Missing or
+inconsistent history is `N/A`, not zero. Keep the coordinator journal and its
+run-local search archive with the results for historical inspection.
+
+**First pick** shows the earliest epoch and elapsed time at which the coordinator
+recorded the **published synthesis patch** as its current choice. An earlier
+proposal or evaluation is not a selection. If the patch was replaced and later
+regained the lead, the first selection still counts, even when another patch
+finished that epoch. This is the first saved checkpoint, not the instant of an
+unrecorded change inside a search operation. **Sealed** and, for frozen runs,
+**Live ≥** refer to that epoch's two clocks below. A paired second arm has only
+one epoch and no separate pick timestamp; its matched seal is not its pick time.
+`—` means no selected synthesis patch; `N/A` means the record is insufficient.
+The synthesis export includes the first epoch number, ID and elapsed times in
+milliseconds. Independent FINAL results do not change this history.
+
+Select a subject to see each epoch's SYSTEM and FUNCTION populations, last
+recorded patch and next recorded host recheck. **Checkpoint** is provisional;
+**Selected** identifies the published synthesis candidate. A replacement or a
+missing recheck does not mean rejection. **Fixed rejected** means a fixed guard
+lost qualification; **Rejected** denotes a predicate trap. A **Counterexample**
+for another origin is an observation, not necessarily a veto. The reason and an
+example case ID appear when saved. These are search diagnostics, not FINAL.
+Expand the metadata or inspect synthesis and FINAL cases separately.
+
+Epoch times are elapsed durations (`+H:MM:SS.mmm`), not wall-clock timestamps:
+
+- **Sealed after** is when the coordinator fixed the epoch's membership, not
+  when the search finished. It includes time spent before the chosen destination
+  started. A matched paired second arm uses the same closing seal.
+- **Live lower bound** (frozen only) is the latest original result time among
+  the SYSTEM inputs actually in that epoch, measured from the original minimizer
+  start. For example, a last input at `+0:02:10.500` means that this scope could
+  not have been available earlier on that source timeline. It is **not** the
+  freeze cutoff or a prediction of live search completion. Warming, FUNCTION
+  generation and scheduling may delay a live seal. An epoch adding only FUNCTION
+  cases can have the same bound as its predecessor.
+
+Missing or inconsistent timing is `N/A`. The two clocks have different origins;
+do not add them together.
 
 The three percentages describe the **selected synthesis** only. Each shows its
 numerator and denominator. **Target removed** counts target inputs that ended

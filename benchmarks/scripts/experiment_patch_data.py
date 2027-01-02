@@ -9,6 +9,7 @@ from functools import cache, lru_cache
 from pathlib import Path
 
 from experiment_monitor import _log_paths
+from experiment_patch_cache import EpochQuery, _stamp
 
 MODES = ('no-llm', 'llm')
 SELECT = 'binradar-select-patch'
@@ -331,7 +332,6 @@ def _state_json(path: Path, stamp: tuple) -> dict:
 
 
 def _gpe_stage(campaign: Path, subject: str, stage: str, files: _Files, detail: str) -> dict:
-    from experiment_patch_cache import _stamp
     projector = _projection()
     state_path = campaign / 'state.json'
     state = _state_json(state_path, _stamp(state_path))
@@ -414,9 +414,12 @@ def _gpe_stage(campaign: Path, subject: str, stage: str, files: _Files, detail: 
             'matched': bool(rows) and all(row.get('matched') for row in rows)}
 
 
-def read_stage(campaign: Path, subject: str, stage: str, detail_mode: str, *,
+def read_stage(campaign: Path, subject: str | EpochQuery, stage: str, detail_mode: str, *,
                relocation: tuple[Path, Path] | None = None) -> tuple[dict, tuple[Path, ...]]:
     """Read a pinned stage or explicitly attributed prior SELECT, tracking cache inputs."""
+    if isinstance(subject, EpochQuery):
+        from experiment_epochs import read_epochs
+        return read_epochs(campaign, subject, bool(detail_mode))
     files = _Files(relocation)
     try:
         if stage == 'saved-gpe':
@@ -451,7 +454,6 @@ def read_stage(campaign: Path, subject: str, stage: str, detail_mode: str, *,
                 row['selector_run'] = campaign.name
             result = {'arms': {'single': row}}
         elif stage == 'br-gen-con':
-            from experiment_patch_cache import _stamp
             projector = _projection()
             state_path = campaign / 'state.json'
             cell = _state_json(state_path, _stamp(state_path)).get('subjects', {}).get(subject, {}).get(stage, {})

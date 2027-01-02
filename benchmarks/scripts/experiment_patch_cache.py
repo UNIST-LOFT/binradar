@@ -9,9 +9,17 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
+from typing import NamedTuple
 
-Key = tuple[Path, str, str, str]
-Worker = Callable[[Path, str, str, str], tuple[dict, tuple[Path, ...]]]
+
+class EpochQuery(NamedTuple):
+    generation: str
+    selected: str | None
+    frozen: bool
+
+
+Key = tuple[Path, str | EpochQuery, str, str]
+Worker = Callable[[Path, str | EpochQuery, str, str], tuple[dict, tuple[Path, ...]]]
 
 
 def _stamp(path: Path) -> tuple:

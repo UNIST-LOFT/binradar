@@ -82,12 +82,6 @@
     return rows;
   }
 
-  function gpeOverview(table) {
-    return [['Subject', ...Array.from(table.tHead.rows[0].cells).slice(1).map(text), 'Run', 'Workdir'],
-      ...Array.from(table.tBodies[0].rows, row => [text(row.querySelector('th a')),
-        ...Array.from(row.cells).slice(1).map(text), row.dataset.run, row.dataset.workdir])];
-  }
-
   function mergeRows(left, right) {
     if (!left.length) return right;
     const columns = [...new Set([...left[0], ...right[0]])];
@@ -97,8 +91,6 @@
 
   async function snapshot({subject, mode, domain, run, workdir}) {
     const table = results.querySelector(mode ? 'table[data-gpe="cases"], table:not([data-gpe])' : 'table:not([data-gpe])');
-    const gpe = results.querySelector('table[data-gpe="overview"]');
-    const gpeCard = results.querySelector('article[data-gpe]');
     // HTMX deliberately removes all script tags, including application/json.
     // A link survives swaps and addresses the already displayed, pinned rows.
     const saved = !mode && results.querySelector('[data-full-tsv]');
@@ -127,13 +119,8 @@
     } else if (mode) {
       if (!table) return [];
       rows = Array.from(table.rows).filter(row => !row.querySelector('.empty')).map(row => Array.from(row.cells, text));
-    } else if (!subject && !gpe && !table) {
+    } else if (!subject && !table) {
       return [];
-    } else if (gpeCard) {
-      rows = [['Field', 'GPE saved metadata'], ...Array.from(gpeCard.querySelectorAll('[data-field]'),
-        el => [el.dataset.field, text(el)])];
-    } else if (!subject && gpe) {
-      rows = mergeRows(table ? overview(table) : [], gpeOverview(gpe));
     } else {
       rows = subject ? comparison(table) : overview(table);
     }

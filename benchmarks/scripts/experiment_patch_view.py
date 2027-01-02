@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from html import escape, unescape
+from math import isfinite
 from typing import NamedTuple
 
-from experiment_monitor import _Row, _gpe_fields, _saved_value
+from experiment_monitor import _Row, _elapsed, _gpe_fields, _saved_value
 from experiment_patch_cache import PatchCache
 from experiment_patch_data import MODES, PAIRED, REUSED_SINGLE, SELECT, SINGLE
 from experiment_web import _header, _options, _url, _View
@@ -76,7 +77,7 @@ def _single(row: _Row) -> bool:
     return any(cell.selection == 'single' for cell in row.cells)
 
 
-def _result(view: _View, row: _Row, cache: PatchCache, detail: str | None = None) -> _Result:
+def _result(view: _View, row: _Row, cache: PatchCache, detail: str | None = None, *, history=False) -> _Result:
     source = view.sources[row.subject]
     if row.gpe is not None:
         if detail and (row.gpe.get('preparation_status') or row.gpe.get('input_mode') == 'collection'):
@@ -103,9 +104,31 @@ def _result(view: _View, row: _Row, cache: PatchCache, detail: str | None = None
                         raise ValueError('Unknown saved GPE arm.')
                     named = {detail: {**arm, 'source_stage': summary.get('source_stage'),
                                       'scheduler_status': summary.get('scheduler_status', 'saved')}}
-        return _Result(row.subject, {name: {**arm, 'stage': arm.get('scheduler_status', 'saved'),
-                           'evidence_rows': arm.get('evidence_rows', [arm])} for name, arm in named.items()},
-                       bool(row.gpe.get('matched')), loading)
+        from experiment_epochs import lookup
+        arms = {}
+        for name, item in named.items():
+            arm = {**item, 'stage': item.get('scheduler_status', 'saved'),
+                   'evidence_rows': item.get('evidence_rows', [item])}
+            if not detail:
+                synthesis = _gpe_evidence(arm).get('synthesis', {})
+                epochs = lookup(cache, synthesis, name, running=arm['stage'] == 'running', history=history)
+                loading |= epochs is None
+                arm['epochs'] = epochs
+            arms[name] = arm
+        matched = bool(row.gpe.get('matched'))
+        if not detail and matched and not loading and all(mode in arms for mode in MODES):
+            # The paired second arm shares the closing seal, never the
+            # first arm's incumbent or selection time.
+            first, second = (arms[mode]['epochs'] for mode in MODES)
+            closing = first.get('closing')
+            if closing and second.get('epochs'):
+                shared = second['epochs'][0]
+                if closing['id'] == shared['id']:
+                    second['offset'] = first['offset']
+                    shared.update({key: closing[key] for key in ('started', 'system', 'function')})
+        for arm in arms.values():
+            arm['first_pick'] = _first_pick(arm.get('epochs'))
+        return _Result(row.subject, arms, matched, loading)
     cells = {s: c for s, c in zip(view.stages, row.cells) if c.status != 'absent'}
     if _single(row):
         stage = SINGLE if SINGLE in cells and cells[SINGLE].status not in ('blocked', 'skipped') else SELECT
@@ -304,9 +327,14 @@ def _gpe_export(view: _View, results, params):
             for name, arm in result.arms.items():
                 if arm.get('mode') in ('gpe', 'collection'):
                     for item in arm.get('evidence_rows', [arm]):
-                        yield item, {'subject': result.subject, 'arm': item.get('arm', name),
-                                     'Run': source.run, 'Workdir': unescape(source.workdir),
-                                     'Domain': params.get('domain', 'all')}
+                        context = {'subject': result.subject, 'arm': item.get('arm', name),
+                                   'Run': source.run, 'Workdir': unescape(source.workdir),
+                                   'Domain': params.get('domain', 'all')}
+                        epochs = arm.get('epochs') or {}
+                        if item.get('evidence_stage') == 'synthesis' and 'count' in epochs:
+                            context.update(epoch_count=epochs['count'], completed_epochs=epochs['completed'],
+                                           **arm['first_pick'])
+                        yield item, context
     return _export_link(view, records())
 
 
@@ -324,51 +352,102 @@ def _gpe_counts(synthesis: dict, domain: str) -> dict:
 
 
 def _gpe_rates(counts: dict) -> str:
-    parts = ['<div class="gpe-rates"><small>Synthesis</small>']
-    for label, numerator, denominator, hint in _GPE_RATES.values():
-        total = counts[denominator]
-        if total:
-            value = _rate(counts[numerator], total)[1]
+    parts = []
+    for key, (_, numerator, denominator, _) in _GPE_RATES.items():
+        if not counts:
+            value = '—'
+        elif counts[denominator]:
+            value = _rate(counts[numerator], counts[denominator])[1]
+        elif denominator == 'branch_comparable':
+            value = 'N/A <small>' + ('No comparison' if counts['controls'] else 'No controls') + '</small>'
         else:
-            if denominator == 'branch_comparable':
-                reason = 'No comparison' if counts['controls'] else 'No controls'
-            else:
-                reason = 'Unobserved' if counts['targets'] else 'No targets'
-            value = f'N/A <small>{reason}</small>'
-        parts.append(f'<div title="{hint}"><span>{label}</span><b>{value}</b></div>')
-    parts.append('</div>')
+            value = 'N/A <small>' + ('Unobserved' if counts['targets'] else 'No targets') + '</small>'
+        parts.append(f'<td data-rate="{key}">{value}</td>')
     return ''.join(parts)
 
 
-def _gpe_panel(arm: dict, domain: str) -> str:
-    if arm.get('loading'):
-        return 'Reading saved results…'
-    if arm.get('input_mode') == 'collection' or arm.get('preparation_status'):
-        status = arm.get('preparation_status') or arm.get('collection_status')
-        label = 'GPE preparation' if arm.get('preparation_status') else 'Source collection stage'
-        error = arm.get('collection_error')
-        return (f'{label} status only · <b>{_text(status)}</b>'
-                + (f'<div class="failed">{_text(error)}</div>' if error else ''))
+def _gpe_reason(item: dict) -> str:
+    error = item.get('collection_error') or item.get('run_error')
+    reason = error or (item.get('termination') if not item.get('candidate_statement') else None)
+    if not reason:
+        return ''
+    return f'<small class="{"failed" if error else ""}">{_text(_saved_value(reason))}</small>'
 
-    evidence = _gpe_evidence(arm)
-    synthesis = evidence.get('synthesis', {})
-    final = evidence.get('final', {})
-    parts = ['<div class="gpe-panel"><div class="gpe-status">']
-    if synthesis:
-        status = _status(synthesis)
-        coverage = synthesis.get('coverage')
-        suffix = f' · {_text(coverage)} coverage' if coverage else ''
-        parts.append(f'<span>Synthesis · <b>{_text(status)}</b>{suffix}</span>')
+
+def _gpe_final(final: dict, domain: str) -> str:
     verdict = final.get('verification_status')
     if final.get('collection_error'):
         verdict = 'unavailable'
     elif not verdict or verdict == 'not_run':
         verdict = final.get('synthesis_status') or 'not_run'
     tone = {'not_rejected': 'ok', 'rejected': 'failed', 'unavailable': 'waiting', 'running': 'running'}.get(verdict, '')
-    historical = 'Historical ' if final.get('verification_contract') == 'historical-domain-or' else ''
-    parts.append(f'<span class="{tone}">{historical}FINAL · <b>{_text(verdict)}</b></span></div>')
+    parts = [f'<b class="{tone}">{_text(verdict)}</b>']
+    if final.get('verification_contract') == 'historical-domain-or':
+        parts.append('<small>Historical</small>')
+    if final.get('final_observed') and not final.get('collection_error'):
+        concrete = final.get('concrete_counts') or {}
+        mutation = final.get('mutation_counts') or {}
+        if domain != 'function' and isinstance(concrete, dict):
+            for label, key, total in (('repairs', 'repairs', 'targets'), ('normal preserved', 'normal_preserved', 'normals')):
+                if type(concrete.get(key)) is int and type(concrete.get(total)) is int and concrete[total] > 0:
+                    parts.append(f'<small>{label} {concrete[key]}/{concrete[total]}</small>')
+        if domain != 'system' and isinstance(mutation, dict) and type(mutation.get('crash_normal')) is int:
+            parts.append(f'<small>mutation crash → normal {mutation["crash_normal"]}</small>')
+    return ''.join(parts) + _gpe_reason(final)
 
-    # A pending or missing FINAL must not hide its pinned synthesis candidate.
+
+def _first_pick(epochs):
+    pick = (epochs or {}).get('first_pick')
+    if not pick:
+        return {}
+    offset = epochs.get('offset')
+    fields = {'first_pick_epoch': pick['number'], 'first_pick_epoch_id': pick['id'],
+              'first_pick_elapsed_ms': _clock_ms(offset, pick.get('first_at')),
+              'first_pick_seal_ms': _clock_ms(offset, pick.get('started'))}
+    if 'source_times' in epochs:
+        fields['first_pick_live_lower_bound_ms'] = epochs['source_times'].get(pick['id'])
+    return fields
+
+
+def _pick_cell(arm, synthesis):
+    if synthesis.get('candidate_role') != 'selected':
+        return '—'
+    pick = arm['first_pick']
+    if not pick:
+        return '…' if arm['epochs'] is None else 'N/A'
+    stamp = _elapsed_ms(pick['first_pick_elapsed_ms'])
+    parts = [f'<b title="{_text(pick["first_pick_epoch_id"])}">#{pick["first_pick_epoch"]} · {stamp}</b>']
+    if 'first_pick_live_lower_bound_ms' in pick:
+        bound = pick['first_pick_live_lower_bound_ms']
+        label = f'Live ≥ {_elapsed_ms(bound)}' if bound is not None else 'Live N/A'
+        parts.append(f'<small class="pick-bound">{label}</small>')
+    parts.append(f'<small>Sealed {_elapsed_ms(pick["first_pick_seal_ms"])}</small>')
+    return ''.join(parts)
+
+
+def _gpe_cells(arm: dict, domain: str) -> str:
+    if arm.get('loading'):
+        return '<td colspan="8">Reading saved results…</td>'
+    if arm.get('input_mode') == 'collection' or arm.get('preparation_status'):
+        status = arm.get('preparation_status') or arm.get('collection_status')
+        label = 'GPE preparation' if arm.get('preparation_status') else 'Source collection stage'
+        return f'<td colspan="8">{label} status only · <b>{_text(status)}</b>{_gpe_reason(arm)}</td>'
+
+    evidence = _gpe_evidence(arm)
+    synthesis = evidence.get('synthesis', {})
+    final = evidence.get('final', {})
+    epochs = arm['epochs']
+    count = '…' if epochs is None else 'N/A'
+    if epochs and 'count' in epochs:
+        note = 'live · ' if epochs.get('live') else ''
+        count = f'<b>{epochs["count"]}</b><small>{note}{epochs["completed"]} completed</small>'
+    status = _text(_status(synthesis)) if synthesis else '—'
+    coverage = synthesis.get('coverage')
+    parts = [f'<td data-field="Epochs">{count}</td>',
+             f'<td data-field="First pick">{_pick_cell(arm, synthesis)}</td>',
+             f'<td data-field="Synthesis"><b>{status}</b>',
+             f'<small>{_text(coverage)} coverage</small>' if coverage else '', _gpe_reason(synthesis),
+             '</td><td class="gpe-patch">']
     patch = synthesis or final
     checkpoint = patch.get('candidate_role') == 'checkpoint'
     statement = patch.get('checkpoint_statement' if checkpoint else 'candidate_statement')
@@ -380,10 +459,11 @@ def _gpe_panel(arm: dict, domain: str) -> str:
             if 'gpe_destination' in patch:
                 destination = patch['gpe_destination']
                 info[-1] += ' → ' + (hex(destination) if destination else 'exit(128)')
-        parts.append(f'<code class="gpe-code">{_text(statement)}</code><small>{" · ".join(info)}</small>')
+        parts.append(f'<code>{_text(statement)}</code><small>{" · ".join(info)}</small>')
+    else:
+        parts.append('—')
     counts = _gpe_counts(synthesis, domain)
     if counts:
-        parts.append(_gpe_rates(counts))
         missing = counts['targets'] - counts['target_observed']
         other = counts['target_removed'] - counts['target_normal']
         gaps = counts['controls'] - counts['branch_comparable']
@@ -391,48 +471,38 @@ def _gpe_panel(arm: dict, domain: str) -> str:
                                                 (gaps, 'controls not comparable')) if n]
         if notes:
             parts.append(f'<small class="waiting">{" · ".join(notes)}</small>')
-    if final.get('final_observed') and not final.get('collection_error'):
-        concrete = final.get('concrete_counts') or {}
-        mutation = final.get('mutation_counts') or {}
-        facts = []
-        if domain != 'function' and isinstance(concrete, dict):
-            for label, key, total in (('repairs', 'repairs', 'targets'), ('normal preserved', 'normal_preserved', 'normals')):
-                if type(concrete.get(key)) is int and type(concrete.get(total)) is int and concrete[total] > 0:
-                    facts.append(f'{label} {concrete[key]}/{concrete[total]}')
-        if domain != 'system' and isinstance(mutation, dict) and type(mutation.get('crash_normal')) is int:
-            facts.append(f'mutation crash → normal {mutation["crash_normal"]}')
-        if facts:
-            parts.append(f'<small>FINAL · {" · ".join(facts)}</small>')
-    for item in evidence.values():
-        error = item.get('collection_error') or item.get('run_error')
-        reason = error or (item.get('termination') if not item.get('candidate_statement') else None)
-        if reason:
-            parts.append(f'<div class="{"failed" if error else "gpe-reason"}">{_text(_saved_value(reason))}</div>')
-    return ''.join(parts) + '</div>'
+    parts.extend(('</td>', _gpe_rates(counts), f'<td data-field="FINAL">{_gpe_final(final, domain)}</td>'))
+    return ''.join(parts)
 
 
-def _gpe_overview(view: _View, rows: list[_Result], params: dict) -> str:
-    domain = params.get('domain', 'all')
-    names = [name for name in MODES if any(name in result.arms for result in rows)] or ['gpe']
-    parts = ['<table class="gpe-grid" data-gpe="overview"><thead><tr>',
-             f'<th>Subject · {len(rows)}</th>', *(f'<th>{name.upper()}</th>' for name in names),
-             '</tr></thead><tbody>']
+def _gpe_table(view: _View, rows: list[_Result], params: dict) -> str:
+    overview = 'subject' not in params
+    kind = 'overview' if overview else 'summary'
+    parts = [f'<table class="gpe-grid" data-gpe="{kind}"><thead><tr>']
+    if overview:
+        parts.append(f'<th>Subject · {len(rows)}</th>')
+    parts.append('<th>Arm</th><th title="Sealed scopes, including incomplete searches">Epochs</th>'
+                 '<th title="First recorded selection of the published patch: epoch and elapsed time. '
+                 'Live ≥ is the original input lower bound; Sealed is when membership was fixed.">First pick</th>'
+                 '<th>Synthesis</th><th class="gpe-patch">Patch</th>')
+    parts.extend(f'<th title="{hint}">{label}</th>' for label, _, _, hint in _GPE_RATES.values())
+    parts.append('<th>Independent FINAL</th></tr></thead>')
     for result in rows:
-        url = _link(params, subject=result.subject)
-        parts.append(f'<tr {view.sources[result.subject].attributes()}><th scope="row"><a href="{url}">'
-                     f'{_text(result.subject)}</a>{view.badge(result.subject)}')
-        if result.matched:
-            parts.append('<small>Matched pair</small>')
-        parts.append('</th>')
-        if 'gpe' in result.arms:
-            parts.append(f'<td colspan="{len(names)}">{_gpe_panel(result.arms["gpe"], domain)}</td>')
-        else:
-            for name in names:
-                arm = result.arms.get(name)
-                panel = _gpe_panel(arm, domain) if arm else '—'
-                parts.append(f'<td data-arm="{name}">{panel}</td>')
-        parts.append('</tr>')
-    return ''.join(parts) + '</tbody></table>' + _gpe_export(view, rows, params)
+        parts.append(f'<tbody {view.sources[result.subject].attributes()}>')
+        for index, (name, arm) in enumerate(result.arms.items()):
+            parts.append('<tr>')
+            if overview and not index:
+                url = _link(params, subject=result.subject)
+                parts.append(f'<th scope="rowgroup" rowspan="{len(result.arms)}"><a href="{url}">'
+                             f'{_text(result.subject)}</a>{view.badge(result.subject)}')
+                if result.matched:
+                    parts.append('<small>Matched pair</small>')
+                parts.append('</th>')
+            parts.append(f'<td data-arm="{_text(name)}">{_text(name.upper())}</td>')
+            parts.append(_gpe_cells(arm, params.get('domain', 'all')))
+            parts.append('</tr>')
+        parts.append('</tbody>')
+    return ''.join(parts) + '</table>'
 
 
 def _overview(view: _View, results: list[_Result], params: dict, prefix: str) -> str:
@@ -458,7 +528,7 @@ def _overview(view: _View, results: list[_Result], params: dict, prefix: str) ->
 
         rows.sort(key=metric)
     gpe = [r for r in rows if _gpe(r)]
-    saved = _gpe_overview(view, gpe, params) if gpe else ''
+    saved = _gpe_table(view, gpe, params) + _gpe_export(view, gpe, params) if gpe else ''
     rows = [r for r in rows if not _gpe(r)]
     if not rows:
         return saved
@@ -502,28 +572,106 @@ def _overview(view: _View, results: list[_Result], params: dict, prefix: str) ->
     return saved + ''.join(parts) + '</tbody></table>'
 
 
+def _short_id(value: str) -> str:
+    return f'<small title="{_text(value)}">{_text(value.removeprefix("epoch:")[:12])}</small>'
+
+
+def _elapsed_ms(ms):
+    if ms is None:
+        return 'N/A'
+    seconds, fraction = divmod(ms, 1000)
+    return f'+{_elapsed(seconds)}.{fraction:03d}'
+
+
+def _clock_ms(offset, elapsed):
+    if any(type(t) not in (int, float) or t < 0 or not isfinite(t) for t in (offset, elapsed)):
+        return None
+    return round((offset + elapsed) * 1000)
+
+
+def _epoch_table(data, synthesis):
+    if data is None:
+        return '<p>Reading epoch history…</p>'
+    if 'count' not in data:
+        return f'<p>{_text(data.get("error", "Epoch history unavailable"))}.</p>'
+    if not data['count']:
+        return '<p>No sealed epochs.</p>'
+    source_times = data.get('source_times')
+    parts = ['<table data-gpe="epochs"><thead><tr><th>Epoch</th>']
+    if source_times is not None:
+        parts.append('<th title="Latest original SYSTEM result since minimizer start">Live lower bound</th>')
+    parts.append('<th title="Elapsed since coordinator start, including earlier actions">Sealed after</th>'
+                 '<th>System</th><th>Function</th><th>Search</th><th class="gpe-patch">Patch at epoch end</th>'
+                 '<th>Next recheck</th><th>Reason / example case</th></tr></thead><tbody>')
+    for number, epoch in enumerate(data['epochs'], 1):
+        identity = epoch['id']
+        status = 'Completed' if epoch['completed'] else 'Incomplete'
+        selected = identity == synthesis.get('epoch_id') and synthesis.get('candidate_role') == 'selected'
+        pick = synthesis['candidate_id'] if selected else epoch.get('pick')
+        statement = synthesis.get('candidate_statement') if selected else epoch.get('statement')
+        origin = synthesis.get('candidate_origin') if selected else epoch.get('origin')
+        parts.append(f'<tr><th scope="row">#{number}{_short_id(identity)}</th>')
+        if source_times is not None:
+            parts.append(f'<td class="epoch-source">{_elapsed_ms(source_times.get(identity))}</td>')
+        sealed = _clock_ms(data.get('offset'), epoch.get('started'))
+        parts.append(f'<td class="epoch-seal">{_elapsed_ms(sealed)}</td>'
+                     f'<td>{_text(epoch.get("system"))}</td><td>{_text(epoch.get("function"))}</td>'
+                     f'<td>{status}')
+        if epoch.get('reason'):
+            parts.append(f'<small>{_text(epoch["reason"])}</small>')
+        parts.append('</td><td class="gpe-patch">')
+        if pick:
+            label = 'Selected' if selected else 'Checkpoint'
+            parts.append(f'<code>{_text(statement or pick)}</code><small>{label}'
+                         + (f' · {_text(origin)}' if origin else '') + '</small>')
+            if statement:
+                parts.append(_short_id(pick))
+        else:
+            parts.append('No recorded pick')
+        check = epoch.get('recheck')
+        if check:
+            tone = {'Rejected': 'failed', 'Fixed rejected': 'failed', 'Counterexample': 'waiting'}.get(check['status'], '')
+            parts.append(f'</td><td><b class="{tone}">#{check["number"]} · {check["status"]}</b></td>'
+                         f'<td>{_text(check.get("reason", "—"))}')
+            if check.get('case') is not None:
+                parts.append(f'<small>{_text(check["case"])}</small>')
+        else:
+            note = 'Not recorded' if pick and number < data['count'] else '—'
+            parts.append(f'</td><td>{note}</td><td>—')
+        parts.append('</td></tr>')
+    parts.append('</tbody></table>')
+    if data.get('archive_error'):
+        parts.append(f'<p class="waiting">{_text(data["archive_error"])}</p>')
+    return ''.join(parts)
+
+
+def _gpe_detail(mode, arm, params):
+    title = 'GPE' if mode == 'gpe' else f'GPE {mode.upper()}'
+    parts = [f'<article data-gpe="detail" data-arm="{_text(mode)}"><h3>{title}</h3>']
+    evidence = _gpe_evidence(arm)
+    if 'synthesis' in evidence and not arm.get('loading'):
+        parts.append(_epoch_table(arm['epochs'], evidence['synthesis']))
+    links, metadata = [], []
+    for stage, item in evidence.items():
+        label = 'Independent FINAL' if stage == 'final' else stage.title()
+        if item.get('gpe_case_details_available') and not item.get('collection_error'):
+            url = _link(params, cases=mode, evidence=stage, page='', outcome='')
+            links.append(f'<a href="{url}">Inspect cases · {label} →</a>')
+        fields = ''.join(f'<tr><th scope="row">{escape(key)}</th><td data-field="{escape(key)}">'
+                         f'{_text(_saved_value(value))}</td></tr>'
+                         for key, value in _gpe_fields(item).items() if value is not None)
+        metadata.append(f'<details><summary>{label} metadata</summary>'
+                        f'<table data-gpe="metadata"><tbody>{fields}</tbody></table></details>')
+    if not links and arm.get('mode') == 'gpe' and not arm.get('preparation_status') and not arm.get('loading'):
+        links.append('<small>Saved case rows unavailable.</small>')
+    stage = arm.get('source_stage')
+    if stage:
+        log = _url('/log', run=params['run'], subject=params['subject'], stage=stage, stream='stderr')
+        links.append(f'<a href="{log}">Arm log/progress</a>')
+    return ''.join(parts) + f'<nav>{"".join(links)}</nav>{"".join(metadata)}</article>'
+
+
 def _card(mode: str, arm: dict, params: dict) -> str:
-    if arm.get('mode') in ('gpe', 'collection'):
-        title = 'GPE' if mode == 'gpe' else f'GPE {mode.upper()}'
-        parts = [f'<article data-gpe="detail" data-arm="{_text(mode)}"><h3>{title}</h3>',
-                 _gpe_panel(arm, params.get('domain', 'all'))]
-        links = []
-        for stage, item in _gpe_evidence(arm).items():
-            label = 'Independent FINAL' if stage == 'final' else stage.title()
-            if item.get('gpe_case_details_available') and not item.get('collection_error'):
-                url = _link(params, cases=mode, evidence=stage, page='', outcome='')
-                links.append(f'<a href="{url}">Inspect cases · {label} →</a>')
-            fields = ''.join(f'<div><dt>{escape(key)}</dt><dd data-field="{escape(key)}">'
-                             f'{_text(_saved_value(value))}</dd></div>'
-                             for key, value in _gpe_fields(item).items() if value is not None)
-            parts.append(f'<details><summary>{label} metadata</summary><dl>{fields}</dl></details>')
-        if not links and arm.get('mode') == 'gpe' and not arm.get('preparation_status') and not arm.get('loading'):
-            parts.append('<small>Saved case rows unavailable.</small>')
-        stage = arm.get('source_stage')
-        if stage:
-            log = _url('/log', run=params['run'], subject=params['subject'], stage=stage, stream='stderr')
-            links.append(f'<a href="{log}">Arm log/progress</a>')
-        return ''.join(parts) + f'<nav>{"".join(links)}</nav></article>'
     pieces = [f'<article><h3>{mode.upper()} <span data-field="Result">{_text(_status(arm))}</span></h3>']
     if mode == 'single':
         pieces.append(_mutation(arm))
@@ -567,8 +715,17 @@ def _card(mode: str, arm: dict, params: dict) -> str:
 
 
 def _comparison(result: _Result, params: dict, prefix: str, paired: bool, view: _View) -> str:
-    parts = ['<div class="cards">', *(_card(m, a, params) for m, a in result.arms.items()), '</div>']
     if _gpe(result):
+        parts = [_gpe_table(view, [result], params)]
+        if any((arm.get('epochs') or {}).get('count') for arm in result.arms.values()):
+            parts.append('<p>Epochs count sealed scopes for this action. Checkpoints are provisional. '
+                         'Rechecks follow the same candidate across scopes; a change alone is not a rejection. '
+                         'Counterexamples are search observations, not independent FINAL verdicts.</p>')
+        if any('source_times' in (arm.get('epochs') or {}) for arm in result.arms.values()):
+            parts.append('<p>Live lower bound: when the last SYSTEM input in this epoch was recorded, '
+                         'measured from original minimizer start. Live warming and search may take longer. '
+                         'Sealed after uses the separate frozen consumer clock.</p>')
+        parts.extend(_gpe_detail(mode, arm, params) for mode, arm in result.arms.items())
         if all(arm.get('input_mode') == 'collection' or arm.get('preparation_status') for arm in result.arms.values()):
             return ''.join(parts) + _gpe_export(view, [result], params)
         if not result.matched:
@@ -587,6 +744,7 @@ def _comparison(result: _Result, params: dict, prefix: str, paired: bool, view: 
                     parts.append(f'<tr><th>{domain.title()} · {label}</th>{cells}<td>{delta}</td></tr>')
             parts.append('</tbody></table>')
         return ''.join(parts) + _gpe_export(view, [result], params)
+    parts = ['<div class="cards">', *(_card(m, a, params) for m, a in result.arms.items()), '</div>']
     if 'single' in result.arms:
         return ''.join(parts) + ('<p>Single · Native selector, not synthesis. Crash includes non-target crashes. '
                                  'Transitions exclude unavailable observations. On normal → normal cases, Branch 0 only '
@@ -768,7 +926,7 @@ def patch_page(view: _View, cache: PatchCache, params: dict[str, str], *, fragme
             if any(item.get('evidence_stage') == 'final' and item.get('gpe_case_details_available')
                    for item in summary.get('evidence_rows', [summary])):
                 links['evidence'] = params['evidence'] = 'final'
-        result = _result(view, row, cache, detail)
+        result = _result(view, row, cache, detail, history=not detail)
         loading = result.loading
         active = not frame.terminal and any(a['stage'] in ('running', 'blocked', 'queued') for a in result.arms.values())
         paired = PAIRED in source.monitor.stages

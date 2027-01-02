@@ -6,6 +6,7 @@ import json
 import os
 from copy import deepcopy
 import re
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -325,14 +326,16 @@ def test_explicit_saved_gpe_http_keeps_quality_separate_from_campaign_success(tm
         assert 'not_run' in progress and 'not FINAL' in progress
         assert '<progress ' not in progress and 'Create archive' not in progress
         overview, _ = get('/patches', root.name)
-        assert 'data-gpe="overview"' in overview and f'Synthesis · <b>{status}</b>' in overview
+        assert 'data-gpe="overview"' in overview and f'data-field="Synthesis"><b>{status}</b>' in overview
         assert '>Single' not in overview and '>NO-LLM<' not in overview and 'Matched pair' not in overview
         if record.get('candidate'):
             assert 'saved &lt;candidate&gt; &amp; text' in overview and '<candidate>' not in overview
             assert ('Checkpoint only' in overview) == (status == 'partial')
-            assert ('class="gpe-rates"' in overview) == (status != 'partial')
+            if status != 'partial':
+                assert 'data-field="First pick">N/A</td>' in overview
+            assert ('data-rate="branch_match">100.0%' in overview) == (status != 'partial')
         detail, _ = get('/patches', root.name, subject=root.name)
-        assert f'Synthesis · <b>{status}</b>' in detail and 'data-field="Verified">false' in detail
+        assert f'data-field="Synthesis"><b>{status}</b>' in detail and 'data-field="Verified">false' in detail
         assert 'data-field="Verification">not_run' in detail and 'data-field="Coverage">' in detail
         if status in ('evaluated', 'published', 'partial'):
             assert 'saved &lt;candidate&gt; &amp; text' in detail and '<candidate>' not in detail
@@ -713,10 +716,11 @@ def test_gpe_http_opposite_final_verdicts_keep_named_arms_and_full_source(tmp_pa
         assert overview.count('>pkg/case</a>') == 1 and 'Hide Single' not in overview
         assert 'Known outcomes' not in overview and 'This is not a pass rate' not in overview
         left, right = overview.split('<td data-arm="llm">')
-        assert 'FINAL · <b>not_rejected</b>' in left and 'FINAL · <b>rejected</b>' in right
-        for column in (left, right):
-            assert 'saved &lt;candidate&gt; &amp; text' in column
-            assert 'Branch match</span><b>100.0% <small>1/1' in column
+        assert 'data-field="FINAL"><b class="ok">not_rejected</b>' in left
+        assert 'data-field="FINAL"><b class="failed">rejected</b>' in right
+        for arm in (left, right):
+            assert 'Historical' in arm and 'saved &lt;candidate&gt; &amp; text' in arm
+            assert 'data-rate="branch_match">100.0% <small>1/1' in arm
         assert 'Inspect cases · Synthesis' in page and 'Inspect cases · Independent FINAL' in page
         assert 'pkg/case' in get('/patches', root.name, filter='final_rejected')[0]
         assert 'No matching results' in get('/patches', root.name, filter='final_unavailable')[0]
@@ -766,6 +770,187 @@ def test_gpe_http_stale_final_is_arm_local_and_watch_retains_verdicts(tmp_path, 
     assert monitor.wait_snapshot().pending == 0
 
 
+def save_epoch_history(root, *, generation='generation-1'):
+    import zlib
+    root.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(root / 'coordinator.sqlite3')
+    with db:
+        db.executescript('''
+            CREATE TABLE state(key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE epochs(id TEXT PRIMARY KEY, parent TEXT, started REAL, completed REAL, detail TEXT, archive TEXT);
+            CREATE TABLE work(kind TEXT, payload TEXT, result TEXT, finished REAL);
+        ''')
+        state = dict(generation_id=generation, layout='runs/current', lifecycle='completed',
+                     current_epoch='epoch-1', final_epoch='epoch-1', last_completed_epoch='epoch-1')
+        db.executemany('INSERT INTO state VALUES (?,?)', [(k, json.dumps(v)) for k, v in state.items()])
+        for i, (epoch, parent, pick) in enumerate([('older', None, 'first'), ('middle', 'older', 'second'),
+                                                   ('epoch-1', 'middle', 'candidate-1')]):
+            db.execute('INSERT INTO epochs VALUES (?,?,?,?,?,?)', (epoch, parent, i * 3 + .125,
+                None if i == 1 else i * 3 + 1, json.dumps({'system': min(i + 1, 2), 'function': i}),
+                json.dumps({'incumbent': 'superseded'})))
+            for incumbent, end in (('prior-slice', .5), (pick, .875)):
+                db.execute('INSERT INTO work VALUES (?,?,?,?)', ('search', json.dumps({'epoch_id': epoch}),
+                    json.dumps({'archive': {'epoch_id': epoch, 'incumbent': incumbent}}), i * 3 + end))
+    db.close()
+    search = root / 'runs/current/search'
+    search.mkdir(parents=True)
+    archive = sqlite3.connect(search / 'archive.sqlite3')
+    with archive:
+        archive.executescript('''
+            CREATE TABLE metadata(key TEXT, value TEXT);
+            CREATE TABLE candidates(id TEXT, value TEXT);
+            CREATE TABLE reports(position INTEGER PRIMARY KEY, id TEXT, candidate_id TEXT, epoch_id TEXT,
+                                 mode TEXT, value BLOB);
+            CREATE TABLE host_admissions(candidate_id TEXT, evaluation_id TEXT, origin TEXT);
+            CREATE TABLE assessment_payloads(id TEXT, value BLOB);
+        ''')
+        archive.executemany('INSERT INTO metadata VALUES (?,?)', [('generation_id', generation), ('context', 'context-1')])
+        for candidate in ('first', 'second'):
+            archive.execute('INSERT INTO candidates VALUES (?,?)', (candidate, json.dumps(
+                {'id': candidate, 'statement': f'patch <{candidate}>'})))
+        raw = json.dumps({'rows': [{'id': 'system:<42>', 'scope': 'normal', 'fired': True}]}).encode()
+        digest = hashlib.sha256(raw).hexdigest()
+        archive.execute('INSERT INTO assessment_payloads VALUES (?,?)', (digest, zlib.compress(raw)))
+        for epoch, candidate, origin, reason in [('older', 'first', 'fixed', None),
+                ('middle', 'first', 'fixed', 'normal_repair_fired'), ('middle', 'second', 'llm', None),
+                ('epoch-1', 'second', 'llm', 'predicate-trap')]:
+            identity = f'{epoch}:{candidate}'
+            trap = reason == 'predicate-trap'
+            report = {'evaluation_id': identity, 'candidate': {'id': candidate}, 'epoch_id': epoch,
+                      'mode': 'host', 'rejected': trap, 'qualification': {'reason': reason, 'rejections': int(bool(reason))},
+                      'trap_witness': {'case_id': 'function:9'} if trap else None, 'payload': digest}
+            archive.execute('INSERT INTO reports VALUES (NULL,?,?,?,?,?)',
+                            (identity, candidate, epoch, 'host', zlib.compress(json.dumps(report).encode())))
+            archive.execute('INSERT INTO host_admissions VALUES (?,?,?)', (candidate, identity, origin))
+    archive.close()
+
+
+def test_gpe_epoch_counts_history_and_witnesses_follow_saved_action(tmp_path, dashboard):
+    root = tmp_path / 'saved'
+    trial = 'runs/outer/destination-search/3'
+    saved = saved_gpe_subject()
+    saved['destination_search'] = {'result_index': 3, 'trials': [
+        {'index': 3, 'generation_id': 'generation-1', 'output': '/old-host/' + trial, 'allocated_elapsed': 3599.937},
+        {'index': 4, 'generation_id': 'generation-2', 'output': '/old-host/runs/outer/destination-search/4'}]}
+    save_epoch_history(root / trial)
+    save_gpe_json(root / 'result.json', saved)
+    with dashboard(root) as get:
+        overview, _ = get('/patches', root.name)
+        assert 'data-field="Epochs"><b>3</b><small>2 completed' in overview
+        assert 'system:&lt;42&gt;' not in overview and 'patch &lt;first&gt;' not in overview
+        row, = get.export(overview)
+        assert (row['epoch_count'], row['completed_epochs']) == (3, 2)
+        assert '#3 · +1:00:06.812' in overview and 'Sealed +1:00:06.062' in overview
+        assert (row['first_pick_epoch'], row['first_pick_elapsed_ms'], row['first_pick_seal_ms']) == (3, 3606812, 3606062)
+        page, _ = get('/patches', root.name, subject=root.name)
+        history = page.split('data-gpe="epochs"')[1].split('</table>')[0]
+        first, second, third = history.split('<tbody>')[1].split('</tbody>')[0].split('</tr>')[:3]
+        assert 'Live lower bound' not in history
+        assert '+1:00:00.062' in first and '+1:00:03.062' in second and '+1:00:06.062' in third
+        assert 'patch &lt;first&gt;' in first and '#2 · Fixed rejected' in first
+        assert 'normal_repair_fired' in first and 'system:&lt;42&gt;' in first
+        assert 'Incomplete' in second and 'patch &lt;second&gt;' in second
+        assert '#3 · Rejected' in second and 'predicate-trap' in second and 'function:9' in second
+        assert 'Selected' in third and 'saved &lt;candidate&gt;' in third
+        assert 'superseded' not in history and 'prior-slice' not in history
+        assert not list(root.rglob('*-wal')) and not list(root.rglob('*-shm'))
+
+
+@pytest.mark.parametrize('status', ['evaluated', 'partial'])
+def test_gpe_first_pick_survives_replacement_but_not_withdrawal(tmp_path, dashboard, status):
+    root = tmp_path / 'saved'
+    save_epoch_history(root)
+    save_gpe_json(root / 'result.json', saved_gpe_subject(status))
+    db = sqlite3.connect(root / 'coordinator.sqlite3')
+    with db:
+        # An earlier evaluation and a stale worker snapshot are not selections.
+        db.execute('UPDATE work SET result=? WHERE rowid=1', (json.dumps({'archive': {
+            'epoch_id': 'older', 'incumbent': 'other', 'last_evaluation': {'candidate': 'candidate-1'}}}),))
+        db.execute('UPDATE work SET result=? WHERE rowid=2', (json.dumps({'archive': {
+            'epoch_id': 'stale', 'incumbent': 'candidate-1'}}),))
+        # The incomplete middle epoch briefly selects the final candidate,
+        # then ends with a different pick. The last epoch selects it again.
+        db.execute('UPDATE work SET result=? WHERE rowid=3', (json.dumps({'archive': {
+            'epoch_id': 'middle', 'incumbent': 'candidate-1'}}),))
+    db.close()
+    with dashboard(root) as get:
+        for params in ({}, {'subject': root.name}):
+            page, _ = get('/patches', root.name, **params)
+            row, = get.export(page)
+            if status == 'evaluated':
+                assert '#2 · +0:00:03.500' in page and 'Sealed +0:00:03.125' in page
+                assert row['first_pick_epoch_id'] == 'middle' and row['first_pick_elapsed_ms'] == 3500
+            else:
+                assert 'data-field="First pick">—</td>' in page
+                assert 'first_pick_epoch' not in row and row['candidate_role'] == 'checkpoint'
+
+
+def test_gpe_live_epoch_counts_follow_named_arm_wal(tmp_path, dashboard):
+    root, attempt, receipt = gpe_campaign_fixture(tmp_path, statuses={'no-llm': 'evaluated'})
+    receipt['arms']['no-llm'] = {'status': 'pending'}
+    save_gpe_json(attempt / 'attempt.json', receipt)
+    state = json.loads((root / 'state.json').read_bytes())
+    state['subjects']['pkg/case']['gpe-no-llm']['status'] = 'running'
+    save_gpe_json(root / 'state.json', state)
+    arm = attempt / 'no-llm'
+    save_epoch_history(arm)
+    db = sqlite3.connect(arm / 'coordinator.sqlite3')
+    try:
+        db.execute('PRAGMA journal_mode=WAL')
+        with db:
+            db.execute("UPDATE state SET value=? WHERE key='lifecycle'", (json.dumps('active'),))
+            db.execute("DELETE FROM state WHERE key='final_epoch'")
+        with dashboard(root) as get:
+            page, _ = get('/patches', root.name)
+            assert '<b>3</b><small>live · 2 completed' in page
+            assert 'saved &lt;candidate&gt;' not in page
+            with db:
+                db.execute("INSERT INTO epochs VALUES ('new','epoch-1',99.25,NULL,'{}',NULL)")
+                db.execute("UPDATE state SET value=? WHERE key='current_epoch'", (json.dumps('new'),))
+            updated, _ = get('/patches', root.name, _htmx=True)
+            assert '<b>4</b><small>live · 2 completed' in updated
+            detail, _ = get('/patches', root.name, subject='pkg/case')
+            assert '+0:01:39.250' in detail and 'Live lower bound' not in detail
+    finally:
+        db.close()
+
+
+def test_gpe_epoch_history_is_arm_local_and_not_a_final_verdict(tmp_path, dashboard):
+    root, attempt, _ = gpe_campaign_fixture(tmp_path, verify=True)
+    save_epoch_history(attempt / 'no-llm')
+    save_epoch_history(attempt / 'llm', generation='other')
+    archive = attempt / 'no-llm/runs/current/search/archive.sqlite3'
+    db = sqlite3.connect(archive)
+    with db:
+        db.execute("UPDATE host_admissions SET origin='no-llm' WHERE candidate_id='first'")
+        db.execute("DELETE FROM reports WHERE candidate_id='second' AND epoch_id='epoch-1'")
+    db.close()
+    with dashboard(root) as get:
+        page, _ = get('/patches', root.name, subject='pkg/case')
+        left, right = page.split('<article data-gpe="detail" data-arm="llm">')
+        assert '#2 · Counterexample' in left and 'Fixed rejected' not in left
+        assert 'Not recorded' in left and '#3 · Rejected' not in left
+        assert 'Epoch journal unavailable' in right and 'patch &lt;second&gt;' not in right
+        rows = get.export(page)
+        assert [(r['arm'], r['verification_status']) for r in rows if r['evidence_stage'] == 'final'] == [
+            ('no-llm', 'not_rejected'), ('llm', 'rejected')]
+        assert all('epoch_count' not in row for row in rows if row['arm'] == 'llm' or row['evidence_stage'] == 'final')
+
+
+def test_gpe_paired_second_arm_shares_only_closing_seal_time(tmp_path, dashboard):
+    root, attempt, _ = gpe_campaign_fixture(tmp_path, paired=True)
+    save_epoch_history(attempt / 'no-llm')
+    with dashboard(root) as get:
+        page, _ = get('/patches', root.name, subject='pkg/case')
+        first, second = page.split('<article data-gpe="detail" data-arm="llm">')
+        assert '+0:00:06.125' in first and '+0:00:06.125' in second
+        assert '+0:00:00.125' not in second and 'patch &lt;first&gt;' not in second
+        overview, _ = get('/patches', root.name)
+        left, right = overview.split('<td data-arm="llm">')
+        assert '#3 · +0:00:06.875' in left and '#1 · N/A' in right
+        assert 'Sealed +0:00:06.125' in right and '+0:00:06.875' not in right
+
+
 def test_gpe_paired_zero_comparable_has_no_branch_delta(tmp_path, dashboard):
     root, _, _ = gpe_campaign_fixture(tmp_path, paired=True, zero_comparable=True)
     with dashboard(root) as get:
@@ -773,6 +958,7 @@ def test_gpe_paired_zero_comparable_has_no_branch_delta(tmp_path, dashboard):
         rows = embedded_gpe_rows(page, get)
         assert all(row['matched'] is True and row['pairing_basis']['scope_digest'] == 'scope-1' for row in rows)
         assert 'System · Branch match</th><td>N/A</td><td>N/A</td><td>—</td>' in page
+        assert {row['arm']: row.get('epoch_count') for row in rows} == {'llm': 1, 'no-llm': None}
         assert 'No comparison' in page and 'No controls' not in page
         assert 'branch_comparable' not in rows[0]  # Never populate legacy ERM metrics.
 
@@ -884,17 +1070,17 @@ def test_gpe_patch_rates_use_observed_targets_and_comparable_controls(tmp_path, 
     with dashboard(root) as get:
         overview, _ = get('/patches', root.name)
         assert '0x1000 → exit(128)' in overview
-        assert 'Target removed</span><b>75.0% <small>3/4' in overview
-        assert 'Target → normal</span><b>50.0% <small>2/4' in overview
-        assert 'Branch match</span><b>50.0% <small>1/2' in overview
+        assert 'data-rate="target_fixed">75.0% <small>3/4' in overview
+        assert 'data-rate="target_normal">50.0% <small>2/4' in overview
+        assert 'data-rate="branch_match">50.0% <small>1/2' in overview
         assert '1 target → other crash' in overview and '1 target unknown' in overview
         assert '2 controls not comparable' in overview
         system, _ = get('/patches', root.name, domain='system', _htmx=True, filter='branch_regressions')
-        assert 'Target removed</span><b>66.7% <small>2/3' in system
-        assert 'Target → normal</span><b>33.3% <small>1/3' in system
+        assert 'data-rate="target_fixed">66.7% <small>2/3' in system
+        assert 'data-rate="target_normal">33.3% <small>1/3' in system
         function, _ = get('/patches', root.name, domain='function')
-        assert 'Target removed</span><b>100.0% <small>1/1' in function
-        assert 'Branch match</span><b>N/A <small>No controls' in function
+        assert 'data-rate="target_fixed">100.0% <small>1/1' in function
+        assert 'data-rate="branch_match">N/A <small>No controls' in function
         assert 'No matching results' in get('/patches', root.name, domain='function', filter='branch_regressions')[0]
         for kind, expected in [('equal', ['system:0']), ('different', ['changed']),
                                ('normal', ['system:0', 'changed', 'no-vector', 'removed', 'fn'])]:
@@ -1103,7 +1289,7 @@ def test_gpe_all_skipped_detail_is_not_a_legacy_comparison(tmp_path, dashboard):
         'gpe-no-llm': {'status': 'skipped'}, 'gpe-verify': {'status': 'skipped'}}}, workflow='gpe')
     with dashboard(root) as get:
         page, _ = get('/patches', root.name, subject='pkg/case')
-        assert 'Synthesis · <b>skipped</b>' in page and 'No matched comparison' in page
+        assert 'data-field="Synthesis"><b>skipped</b>' in page and 'No matched comparison' in page
         assert 'Independent runs may cover' not in page
         assert all(not row.get('verified') for row in get.export(page))
 
@@ -1397,6 +1583,65 @@ def frozen_reporting_fixture(base, *, statuses=None):
     manifest.update(input_mode='frozen', budget_scope='frozen-consumer')
     save_gpe_json(root / 'manifest.json', manifest)
     return root, attempt, source, summary
+
+
+@pytest.mark.parametrize('times,expected', [
+    ((0, 480), ['+0:00:00.000', '+0:00:00.480', '+0:00:00.480']),
+    ((700, 215), ['+0:00:00.700'] * 3),
+    ((10, None), ['+0:00:00.010', 'N/A', 'N/A']),
+    ((100, True), ['+0:00:00.100', 'N/A', 'N/A']),
+    ((900, 901), ['+0:00:00.900', 'N/A', 'N/A']),
+])
+def test_frozen_epoch_times_use_exact_system_members(tmp_path, dashboard, times, expected):
+    root, attempt, source, summary = frozen_reporting_fixture(tmp_path, statuses={'no-llm': 'evaluated'})
+    arm = attempt / 'no-llm'
+    save_epoch_history(arm)
+    # This early checkpoint was replaced before the end of the epoch.
+    journal = sqlite3.connect(arm / 'coordinator.sqlite3')
+    with journal:
+        journal.execute("UPDATE epochs SET archive=? WHERE id='older'", (json.dumps(
+            {'epoch_id': 'older', 'incumbent': 'candidate-1'}),))
+    journal.close()
+    pool = arm / 'runs/current/pool'
+    pool.mkdir()
+    db = sqlite3.connect(pool / 'pool.sqlite3')
+    binding = {k: summary[k] for k in ('view_id', 'input_digest', 'time_basis', 'cutoff_ms')}
+    identity = {'generation_id': 'generation-1', 'context': 'context-1', 'frozen_inputs': binding}
+    with db:
+        db.executescript('''
+            CREATE TABLE pool_info(id INTEGER PRIMARY KEY, identity_json TEXT, invalid_reason TEXT);
+            CREATE TABLE epoch_members(epoch_id TEXT, case_id TEXT);
+            CREATE TABLE cases(case_id TEXT PRIMARY KEY, domain TEXT, original_json TEXT);
+        ''')
+        db.execute('INSERT INTO pool_info VALUES (1,?,NULL)', (json.dumps(identity),))
+        # system:1 is offered, not warmed. The other two finish out of ID order.
+        for case, ms in [('system:2', times[0]), ('system:0', times[1]), ('system:1', 899), ('function:9', 900)]:
+            db.execute('INSERT INTO cases VALUES (?,?,?)', (case, case.partition(':')[0].upper(),
+                json.dumps({'producer_row': {'original': {'time': ms}}})))
+        for epoch, cases in [('older', ['system:2']), ('middle', ['system:0', 'system:2']),
+                             ('epoch-1', ['system:0', 'system:2', 'function:9'])]:
+            db.executemany('INSERT INTO epoch_members VALUES (?,?)', [(epoch, case) for case in cases])
+    try:
+        with dashboard(root) as get:
+            overview, _ = get('/patches', root.name)
+            assert '#1 · +0:00:01.000' in overview and 'Sealed +0:00:00.125' in overview
+            assert 'Live ≥ ' + expected[0] in overview
+            row, = get.export(overview)
+            assert row['first_pick_live_lower_bound_ms'] == times[0]
+            page, _ = get('/patches', root.name, subject='pkg/case')
+            assert re.findall(r'class="epoch-source">([^<]+)', page) == expected
+            assert re.findall(r'class="epoch-seal">([^<]+)', page) == ['+0:00:00.125', '+0:00:03.125', '+0:00:06.125']
+            assert not source.exists()
+            with db:
+                binding['view_id'] = 'different'
+                db.execute('UPDATE pool_info SET identity_json=?', (json.dumps(identity),))
+            changed, _ = get('/patches', root.name, subject='pkg/case', _htmx=True)
+            assert re.findall(r'class="epoch-source">([^<]+)', changed) == ['N/A'] * 3
+            assert 'system:&lt;42&gt;' in changed and '+0:00:06.125' in changed
+            updated, _ = get('/patches', root.name)
+            assert 'Live N/A' in updated and '#1 · +0:00:01.000' in updated
+    finally:
+        db.close()
 
 
 @pytest.mark.parametrize('combined', [False, True])
