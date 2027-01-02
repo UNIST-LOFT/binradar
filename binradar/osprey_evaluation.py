@@ -1271,7 +1271,7 @@ def _run_timed(
         text=True,
         timeout=timeout,
         check=False,
-        env={**os.environ, "LC_ALL": "C"},
+        env={**os.environ, "LC_ALL": "C.UTF-8"},
     )
     wall = time.perf_counter() - start
     try:

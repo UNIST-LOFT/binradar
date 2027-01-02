@@ -185,7 +185,7 @@ def test_stage_uses_sanitized_private_environment(installed, tmp_path, format_te
     marker = tmp_path / 'unexpected-hook'
     hook.write_text(f'touch "{marker}"\n')
     environment.update(BASH_ENV=str(hook), ENV=str(hook), SHELLOPTS='xtrace',
-                       BASHOPTS='extdebug', HOME='/nonprivate', TMPDIR='/nonprivate',
+                       BASHOPTS='extdebug', HOME='/nonprivate', TMPDIR='/nonprivate', LC_ALL='C',
                        **{'BASH_FUNC_measure_stack_size%%': '() { return 13; }'})
     if configured is not None:
         environment['OMP_NUM_THREADS'] = configured
@@ -193,7 +193,7 @@ def test_stage_uses_sanitized_private_environment(installed, tmp_path, format_te
     checks = r'''
 test "$HOME" = "$TMPDIR"
 test -d "$HOME"
-test "$LC_ALL" = C
+test "$LC_ALL" = C.UTF-8
 test -z "${BASH_ENV:-}${ENV:-}"
 '''
     helpers = prefix / 'libexec/taosc/helpers'

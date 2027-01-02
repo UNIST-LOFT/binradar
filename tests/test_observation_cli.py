@@ -406,7 +406,8 @@ def test_environment_inherits_ordinary_host_variables_and_strips_controls(tmp_pa
 
     base = {
         "PATH": "/usr/bin", "GUIX_PROFILE": "/gnu", "XDG_CACHE_HOME": "/cache",
-        "LANG": "C.UTF-8", "VIRTUAL_ENV": "/venv", "CUSTOM_ORDINARY": "kept",
+        "LANG": "C", "LC_ALL": "C", "LC_CTYPE": "C",
+        "VIRTUAL_ENV": "/venv", "CUSTOM_ORDINARY": "kept",
         "LD_PRELOAD": "hook.so", "LD_LIBRARY_PATH": "/bad", "ASAN_OPTIONS": "1",
         "QASAN_OPTIONS": "1", "QEMU_EXECVE": "1", "BINRADAR_FORKSERVER_ENABLE": "1",
         "TAOSC_PRED": "x", "BRCACHE_KEY": "x", "BROBS_ALLOC": "1", "E9_PATCH": "x",
@@ -423,7 +424,7 @@ def test_environment_inherits_ordinary_host_variables_and_strips_controls(tmp_pa
     assert environment["CUSTOM_ORDINARY"] == "kept"
     assert environment["GUIX_PROFILE"] == "/gnu"
     assert environment["XDG_CACHE_HOME"] == "/cache"
-    assert environment["LANG"] == "C.UTF-8"
+    assert environment["LANG"] == "C"
     assert environment["VIRTUAL_ENV"] == "/venv"
     for key in ("LD_PRELOAD", "LD_LIBRARY_PATH", "ASAN_OPTIONS", "QASAN_OPTIONS",
                 "QEMU_EXECVE", "TAOSC_PRED", "BRCACHE_KEY", "BROBS_ALLOC", "E9_PATCH",
@@ -434,7 +435,7 @@ def test_environment_inherits_ordinary_host_variables_and_strips_controls(tmp_pa
                 "SOME_SECRET", "API_KEY", "PI_PROVIDER", "github_pat_token"):
         assert key not in environment
     assert environment["PATH"] == "/usr/bin"
-    assert environment["LC_ALL"] == "C"
+    assert environment["LC_ALL"] == "C.UTF-8"
     assert environment["HOME"] == str(tmp_path)
     assert environment["TMPDIR"] == str(tmp_path)
     assert environment["MALLOC_PERTURB_"] == "85"

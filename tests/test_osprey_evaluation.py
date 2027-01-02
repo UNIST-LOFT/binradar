@@ -220,6 +220,24 @@ def test_dwarf_truth_uses_entry_rsp_canonical_offsets(tmp_path):
     assert [field["offset"] for field in complex_type["type"]["fields"]] == [0, 8]
 
 
+def test_timed_guest_uses_utf8_locale_and_numeric_metrics(tmp_path, monkeypatch):
+    import shlex
+    import sys
+
+    if shutil.which('time') is None:
+        pytest.skip('GNU time is required')
+    monkeypatch.setenv('LC_ALL', 'C')
+    code = ('import locale,os; locale.setlocale(locale.LC_ALL, ""); '
+            'assert os.environ["LC_ALL"] == "C.UTF-8"; '
+            'assert bytes([195,169]).decode(locale.nl_langinfo(locale.CODESET)) == "\\u00e9"; '
+            'print("utf8-guest")')
+    result, wall, cpu, rss = evaluation._run_timed(
+        shlex.join([sys.executable, '-I', '-S', '-c', code]), tmp_path, 3, tmp_path / 'metrics')
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == 'utf8-guest\n'
+    assert wall >= 0 and cpu >= 0 and rss > 0
+
+
 def test_failed_run_command_cannot_accept_fresh_model(tmp_path, monkeypatch):
     for name in ("debug", "stripped", "input"):
         (tmp_path / name).write_bytes(b"x")

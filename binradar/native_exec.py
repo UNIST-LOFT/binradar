@@ -28,11 +28,13 @@ def safe_input_suffix(path: str | Path | None) -> str:
 
 
 def native_environment() -> dict[str, str]:
-    """Do not inherit credentials, HOME, preload hooks, or SDK discovery state."""
-    allowed = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES",
+    """Allowlist host settings, but fix the guest locale independently of the caller."""
+    allowed = ("PATH", "LANG", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES",
                "LC_NUMERIC", "LC_TIME", "E9TOOL", "E9COMPILE", "E9PATCH",
                "C_INCLUDE_PATH", "LIBRARY_PATH")
-    return {name: os.environ[name] for name in allowed if name in os.environ}
+    environment = {name: os.environ[name] for name in allowed if name in os.environ}
+    environment['LC_ALL'] = 'C.UTF-8'
+    return environment
 
 
 def run_native(command: list[str], scratch: Path, *, timeout: int = 300,
@@ -57,7 +59,7 @@ def run_native(command: list[str], scratch: Path, *, timeout: int = 300,
     command = [str(Path(executable).absolute()), *command[1:]]
     scratch = Path(scratch).resolve(strict=True)
     with TemporaryDirectory(prefix=".native-", dir=scratch) as temporary:
-        environment.update(HOME=temporary, TMPDIR=temporary, LC_ALL="C")
+        environment.update(HOME=temporary, TMPDIR=temporary)
         with TemporaryFile() as output, TemporaryFile() as errors:
             process = subprocess.Popen(command, cwd=scratch, env=environment,
                                        stdin=subprocess.DEVNULL, stdout=output,

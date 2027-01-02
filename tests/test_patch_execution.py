@@ -42,6 +42,7 @@ def test_original_never_requires_cached_dataset_or_fixed_metadata(subject, monke
     settings.update(BRPATCHED_E9_RELOCATED_CALL_JUMPS='not-addresses',
                     BRCACHED_E9_EXCLUDE_RANGES='stale', OPENAI_API_KEY='not-forwarded')
     monkeypatch.setenv('OPENAI_API_KEY', 'not-forwarded')
+    monkeypatch.setenv('LC_ALL', 'C')
     prefix = source.parent / 'guix'
     library_dir = prefix / 'lib/afl'
     library_dir.mkdir(parents=True)
@@ -52,6 +53,7 @@ def test_original_never_requires_cached_dataset_or_fixed_metadata(subject, monke
         assert artifact == 'fixture.orig' and environment['PATCH_ID'] == '0'
         assert runner.e9_metadata_for_binary(str(work / artifact)) == ('', [])
         assert 'OPENAI_API_KEY' not in environment
+        assert environment['LC_ALL'] == 'C.UTF-8'
         assert environment['AFL_PATH'] == str(library_dir)
         assert 'AFL_QEMU_INST_RANGES' not in environment
         assert sorted(path.name for path in work.iterdir()) == [

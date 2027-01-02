@@ -277,7 +277,7 @@ def _helper_environment(environment: dict, temporary: Path) -> dict:
     for key in tuple(child):
         if key in {"BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"} or key.startswith("BASH_FUNC_"):
             child.pop(key)
-    child.update(HOME=str(temporary), TMPDIR=str(temporary), LC_ALL="C")
+    child.update(HOME=str(temporary), TMPDIR=str(temporary), LC_ALL="C.UTF-8")
     return child
 
 

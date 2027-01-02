@@ -321,7 +321,7 @@ def observe(workdir: Path, environment: dict, input_path: Path, *, artifact: str
             descriptor = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             os.close(descriptor)
             native = native_environment()
-            native.update(HOME=str(work), TMPDIR=str(work), LC_ALL='C',
+            native.update(HOME=str(work), TMPDIR=str(work),
                           AFL_PATH=str(paths.qasan_library_dir()),
                           AFL_USE_QASAN='1', PATCH_ID=str(patch_id),
                           TAOSC_OUTPUT=str(output_path))

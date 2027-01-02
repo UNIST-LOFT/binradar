@@ -425,6 +425,7 @@ def test_frozen_replay_uses_original_physical_probe_entrypoint(environment_input
 
 def test_frozen_policy_keeps_generation_and_replay_limits_distinct(environment_inputs, monkeypatch):
     from binradar.gpe_policy import resolve_execution_policy
+    monkeypatch.setenv('LC_ALL', 'C')
     policy = resolve_execution_policy(None, options={'child_timeout': 7,
         'replay_child_timeout': 11, 'replay_no_observation_limit': 9, 'qemu_rand_seed': '37'}, environ={})
     monkeypatch.setattr(replay.paths, 'find_models_command', lambda *a, **k: ['unused-fixture-tool'])
@@ -435,6 +436,7 @@ def test_frozen_policy_keeps_generation_and_replay_limits_distinct(environment_i
     assert environment['BINRADAR_REPLAY_CHILD_TIMEOUT'] == '11'
     assert environment['BINRADAR_REPLAY_NO_OBSERVATION_LIMIT'] == '9'
     assert environment['QEMU_RAND_SEED'] == '37'
+    assert environment['LC_ALL'] == 'C.UTF-8'
 
 
 def test_model_preparation_is_bounded_by_absolute_remaining_time(environment_inputs, monkeypatch):

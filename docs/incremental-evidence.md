@@ -14,6 +14,13 @@ from the repository root with `uv run --project utils/taosc-llm python -m
 taosc_llm.incremental`. Keep generation and producer input trees immutable;
 choose a separate pool and a private candidate-cache directory.
 
+Guest execution fixes `LC_ALL=C.UTF-8`, regardless of an inherited ASCII locale.
+Current GPE evidence uses `gpe-evidence-v2` contexts to separate these executions
+from earlier ASCII-policy outcomes. Existing generation artifacts remain usable,
+but start fresh evidence pools and search journals rather than resuming a
+pre-cutover context. Historical records keep their original outcomes and identity;
+they are not migrated or reclassified by the locale change.
+
 ## What is fixed?
 
 | Unit | Bound identity | What may grow |

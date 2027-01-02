@@ -385,7 +385,7 @@ def _environment(scratch: Path, perturb: int,
     environment = {key: value for key, value in source.items()
                    if _environment_key_allowed(key)}
     environment.update({
-        "PATH": source.get("PATH", os.defpath), "LC_ALL": "C",
+        "PATH": source.get("PATH", os.defpath), "LC_ALL": "C.UTF-8",
         "HOME": str(scratch), "TMPDIR": str(scratch),
         # Decimal, never zero-padded: glibc parses MALLOC_PERTURB_ with
         # strtol(..., 0), so "085" is invalid octal and silently disables

@@ -86,7 +86,7 @@ class TargetedSimpleFuzzer(BinRadarFuzzer):
         env.pop("BINRADAR_REPLAY_STRICT_AUDIT", None)
         from .observation_plan import cleared_observation_environment
         env.update(cleared_observation_environment())
-        env["LC_ALL"] = "C"
+        env["LC_ALL"] = "C.UTF-8"
         command = self.get_qemu_targeted_simple_command(self.get_original_binary_path(), self.poc_input)
         logger.info(f"Running command: {' '.join(command)}")
         with open(os.path.join(self.outdir, "fuzzer.log"), "w") as log_file:

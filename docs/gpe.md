@@ -111,7 +111,10 @@ requires a new build. `--execution-policy FILE` accepts a validated run-owned
 execution-policy receipt. Only case timeout, memory, mount layout, capture bound
 and lifetime source enter the saved `execution_policy` and native identity;
 planner/warm clocks and origins do not. Omitting it preserves historical
-policy-free generation semantics. Load once and compile selections against that frozen plan:
+policy-free generation identity. Guest launchers nevertheless use the fixed
+UTF-8 locale; the [evidence context version](incremental-evidence.md#what-is-fixed)
+separates new outcomes from earlier ASCII execution without invalidating the
+generation artifact. Load once and compile selections against that frozen plan:
 
 ```python
 from pathlib import Path

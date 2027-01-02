@@ -26,7 +26,8 @@ from . import qasan_execution
 from .branch_runs import BranchRuns
 from ._gpe_system_worker import NamespaceUnavailable, NamespaceWorkers, runtime_policy, spawn as system_spawn
 
-SEMANTICS = 'gpe-evidence-v1/gpe1/brgc1/ordered-vector1'
+# v2 separates the fixed UTF-8 guest locale from earlier ASCII execution contexts.
+SEMANTICS = 'gpe-evidence-v2/gpe1/brgc1/ordered-vector1'
 NATIVE_POLICY = 'native-linux-x86-64-single-thread-v1'
 NEUTRAL = b'GPE\x01\x00'
 _EVENT = re.compile(rb'\[patch\] \[id ([0-9]+)\] \[br ([012])\] \[v ([0-9]+)\]\n')
@@ -709,7 +710,7 @@ class Evaluator:
                             self._execute_qasan(case, candidate, work, staged, capture=False))
                 command = [str(self.artifact), *(arg.replace('@@', input_name) for arg in self._invocation)]
                 env = native_environment()
-                env.update(HOME=str(work), TMPDIR=str(work), LC_ALL='C',
+                env.update(HOME=str(work), TMPDIR=str(work),
                            PATCH_ID=str(candidate.id), TAOSC_PRED=candidate.descriptor.hex(),
                            BRCACHE_MAX_BYTES=str(self.execution_policy["effective"]["capture_max_bytes"]))
                 from . import binradar_verifier as verifier

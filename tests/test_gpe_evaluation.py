@@ -645,6 +645,51 @@ def native_generation(request, tmp_path_factory):
     return generation(artifact)
 
 
+def test_native_system_overrides_ascii_locale_without_rebuilding_generation(tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.setenv('LC_ALL', 'C')
+    monkeypatch.setenv('LANG', 'C')
+    artifact = tmp_path / 'locale-guest'
+    binding = codec.Binding(Plan(), 0x1000, 0, codec.plan_digest(Plan()), '0' * 64, '0' * 64)
+    capture = codec.encode_capture(binding, [], complete=True)
+    artifact.write_text(f'#!{sys.executable}\n'
+        'import locale,os,sys\n'
+        'locale.setlocale(locale.LC_ALL, "")\n'
+        'assert os.environ["LC_ALL"] == "C.UTF-8"\n'
+        'with open(sys.argv[1], "rb") as source:\n'
+        '    assert source.read().decode(locale.nl_langinfo(locale.CODESET)) == "\\u00e9"\n'
+        f'os.write(int(os.environ["PATCH_CACHED_FD"]), {capture!r})\n'
+        'sys.exit(17)\n')
+    artifact.chmod(0o755)
+    engine = Evaluator(generation(artifact), cache_bytes=0)
+    try:
+        case = system_case(engine, tmp_path, data=b'\xc3\xa9')
+        result = engine.evaluate(case, engine.selection(statement('false'), id=0))
+        assert result.verdict == 'pass' and result.outcome == Outcome('normal', 17)
+        assert result.recording.branch_log.zero_hits
+    finally:
+        engine.close()
+
+
+def test_ascii_evidence_context_is_not_reused_as_utf8(evaluator, tmp_path, monkeypatch):
+    from binradar import gpe_evaluation as module
+
+    with monkeypatch.context() as historical:
+        historical.setattr(module, 'SEMANTICS', 'gpe-evidence-v1/gpe1/brgc1/ordered-vector1')
+        previous = Evaluator(evaluator.generation)
+    try:
+        old_case = system_case(previous, tmp_path)
+        actual = previous.selection(statement('false'), id=0)
+        saved = recording(previous, old_case, actual)
+        current_case = system_case(evaluator, tmp_path)
+        assert current_case.context != old_case.context
+        with pytest.raises(ValueError, match='recording belongs to another generation/case/oracle'):
+            evaluator.compare(current_case, actual, saved)
+    finally:
+        previous.close()
+
+
 def test_real_native_divergence_execution_and_offline_reuse(native_generation, tmp_path):
     evaluator = Evaluator(native_generation, directory=tmp_path / 'private')
     case = system_case(evaluator, tmp_path, oracle=Oracle('normal', 128))

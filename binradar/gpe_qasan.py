@@ -114,7 +114,7 @@ class GpeQasan(PrivateQemuRunner):
         binary = self.original_binary() if selection is None else str(self.artifact)
         command = self.get_qemu_stacktrace_command_for_binary(binary, str(staged))
         env = native_environment()
-        env.update(HOME=str(work), TMPDIR=str(work), LC_ALL='C', AFL_USE_QASAN='1',
+        env.update(HOME=str(work), TMPDIR=str(work), AFL_USE_QASAN='1',
                    AFL_PATH=str(paths.qasan_library_dir()), PATCH_ID='0',
                    QEMU_RAND_SEED=effective['qemu_rand_seed'])
         if getattr(self, "generation_mapping", False):

@@ -435,7 +435,7 @@ def _environment(generation: Generation, source: Path, concrete_run: Path,
         'BINRADAR_REPLAY_SERVER': '1', 'BINRADAR_GENERATE_BINRADAR': '1',
         'BINRADAR_FORKSERVER_BASELINE_TIMEOUT': str(min(900, native_timeout) if native_timeout else 900),
         'SYMBOLIC_INJECT_INPUT_MODE': 'FROM_FILE', 'SYMBOLIC_TESTCASE_NAME': str(testcase),
-        'HOME': str(scratch), 'TMPDIR': str(scratch), 'LC_ALL': 'C',
+        'HOME': str(scratch), 'TMPDIR': str(scratch),
     }
     if os.environ.get('BINRADAR_REPLAY_STRICT_AUDIT') == '1':
         base['BINRADAR_REPLAY_STRICT_AUDIT'] = '1'

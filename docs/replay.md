@@ -32,6 +32,28 @@ retain site tracking, memory checks and outcome reporting, but they do not
 supply new structural evidence for the baseline model. Only completed attempts
 commit evidence. Discarded attempts can leave gaps in the numbering.
 
+## Sparse ELF images and heap startup
+
+E9-instrumented binaries can place executable segments far above their writable
+`.data`/`.bss`. The analysis tracer reserves the image address span while loading,
+then releases only gaps outside every page-rounded `PT_LOAD` mapping. Those gaps
+are available for ordinary `brk()` heap growth. Existing segments, including
+no-permission segments, remain mapped; heap growth into an occupied page still
+fails rather than overwriting it. Explicit guest-base and reserved-address-space
+options retain their mapping policy.
+
+A tracer built before this fix can leave the gaps reserved as `PROT_NONE`, causing
+heap growth to fail even with free physical memory. An allocator's fallback to
+`mmap()` does not necessarily clear its earlier `ENOMEM`; a later library path
+can consequently fail before the snapshot entry. Changing locale alone does not
+repair this mapping defect.
+
+Rebuild `tracer/build/x86_64-linux-user/qemu-x86_64` and use the rebuilt executable
+for new residents. An already running resident retains its old mappings. Native
+binary identities distinguish the new executions; do not relabel saved captures
+or merge them into an older execution. This change does not alter the replay,
+BRCH or solver protocols, and successful startup is not repair verification.
+
 ## Collect neutral cases without verifying a candidate
 
 Use a separate prepared ERM workdir. Its `patch-format`, site, destination,

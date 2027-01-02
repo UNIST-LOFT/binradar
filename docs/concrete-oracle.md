@@ -482,6 +482,13 @@ cap or QASAN allocator overlay. Wall deadlines likewise include cleanup latency;
 a shared concrete-phase cutoff can wait for an in-flight execution to reach its
 own cap. Keep per-execution limits distinct from phase and producer budgets.
 
+Fixed guest launchers for GPE replay/evaluation, Single observations, observation
+planning, targeted fuzzing, timed OSPREY commands and Taosc helpers use
+`LC_ALL=C.UTF-8`, overriding an inherited `LC_ALL=C`. The deployment must provide
+that locale; ASCII-only `C`
+is not an equivalent fallback. Host-only model/disassembly parsing and QASAN
+capability queries retain deterministic `LC_ALL=C`.
+
 The launcher avoids a shell, keeps memory policy out of guest environment
 layout, registers process groups, and arranges direct-child parent-death
 termination. Cleanup cannot promise control of descendants that escape the
