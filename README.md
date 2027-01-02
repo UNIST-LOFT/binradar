@@ -229,9 +229,11 @@ normal-control vectors only. These observations are not FINAL verification.
 Campaign **Progress** reads scheduler state without loading GPE results. For staged
 campaigns, `experiment-watch` and `experiment-status` also skip candidate reports.
 
-For **GPE campaigns**, Patches groups the generated statements and synthesis
-rates by subject and arm, beside separate independent FINAL verdicts. See
-[reading GPE patch results](docs/campaign-comparison.md) for the comparison rules.
+**GPE campaigns** stop after synthesis. The full `--subject-timeout` is the
+subject's synthesis budget; no time is set aside for independent verification.
+Patches shows each arm's patch, synthesis rates and search history. See
+[reading GPE patch results](docs/campaign-comparison.md) for the comparison rules
+and [separate evaluation](docs/coordinator.md#evaluate-a-saved-attempt) for checking a saved patch.
 To inspect **already saved GPE metadata**, pass the directory containing `result.json`
 (or standalone publication `candidate.json`) as the existing `RUN` argument to
 `experiment-status`, `experiment-watch` or `experiment-web`. These explicit saved

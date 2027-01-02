@@ -311,6 +311,24 @@ def test_frozen_inputs_are_independent_of_configured_parity_and_membership(
         assert row['candidate_role'] == 'none' and not row['matched'] and not row['verified']
 
 
+@pytest.mark.parametrize('historical', [False, True])
+def test_frozen_synthesis_budget_is_not_a_legacy_final_window(tmp_path, comparison, manifest, historical):
+    roots = [frozen_campaign(tmp_path / side, manifest) for side in ('baseline', 'candidate')]
+    for index, root in enumerate(roots):
+        path = Path(root) / 'manifest.json'
+        data = json.loads(path.read_bytes())
+        if historical and index == 0:
+            data['verification_reservation'] = {'enabled': True, 'fraction': 1 / 3, 'cap_seconds': 1800}
+        else:
+            data.pop('verify_frozen_tail')
+            data['synthesis_only'] = True
+        path.write_text(json.dumps(data))
+    result = comparison.compare(*roots)
+    assert result['configured_parity'] == ('different' if historical else 'equal')
+    assert result['same_frozen_inputs'] == 'equal'
+    assert result['verification'] == 'not_assessed'
+
+
 @pytest.mark.parametrize('no_llm', [False, True])
 def test_equal_frozen_inputs_do_not_match_different_arm_requests_or_policy(tmp_path, comparison, manifest, no_llm):
     baseline = frozen_campaign(tmp_path / 'baseline', manifest)

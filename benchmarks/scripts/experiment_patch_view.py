@@ -333,7 +333,7 @@ def _gpe_export(view: _View, results, params):
                         epochs = arm.get('epochs') or {}
                         if item.get('evidence_stage') == 'synthesis' and 'count' in epochs:
                             context.update(epoch_count=epochs['count'], completed_epochs=epochs['completed'],
-                                           **arm['first_pick'])
+                                           **arm['first_pick'], **_search_fields(arm))
                         yield item, context
     return _export_link(view, records())
 
@@ -425,13 +425,64 @@ def _pick_cell(arm, synthesis):
     return ''.join(parts)
 
 
-def _gpe_cells(arm: dict, domain: str) -> str:
+def _search_fields(arm):
+    epochs = arm.get('epochs') or {}
+    if 'count' not in epochs:
+        return {}
+    fields = {key: epochs.get(key) for key in
+              ('search_stop_status', 'search_stop_reason', 'last_search_operation_reason', 'reconciliation_reason')}
+    synthesis = _gpe_evidence(arm).get('synthesis', {})
+    if synthesis.get('candidate_role') == 'selected':
+        fields.update(additional_host_reports_after_first_pick=epochs.get('additional_host_reports_after_first_pick'),
+                      last_incumbent_replacement_elapsed_ms=_clock_ms(
+                          epochs.get('offset'), epochs.get('last_incumbent_replacement')),
+                      last_improvement_time_basis='last-recorded-within-scope-incumbent-replacement')
+    return fields
+
+
+def _search_cells(arm, synthesis):
+    selected = synthesis.get('candidate_role') == 'selected'
+    if arm.get('epochs') is None:
+        loading = '…' if selected else '—'
+        return (f'<td data-field="Additional host reports after first pick">{loading}</td>'
+                f'<td data-field="Last incumbent replacement (proxy)">{loading}</td>'
+                f'<td data-field="Search stop reason"><b>…</b></td>')
+    fields = _search_fields(arm)
+    reports = _text(fields.get('additional_host_reports_after_first_pick')) if selected else '—'
+    replacement = _elapsed_ms(fields.get('last_incumbent_replacement_elapsed_ms')) if selected else '—'
+    status = fields.get('search_stop_status')
+    label = {'live': 'Live', 'paused': 'Paused', 'stopped': 'Stopped',
+             'reconciling': 'Reconciling', 'reconciled': 'Reconciled', 'gap': 'Recording gap'}.get(status, 'N/A')
+    reason = fields.get('search_stop_reason')
+    if status == 'stopped' and not reason:
+        reason = 'Reason not recorded'
+    if not reason and status in ('reconciled', 'gap'):
+        reason = fields.get('reconciliation_reason')
+    note = f'<small>{_text(reason)}</small>' if reason else ''
+    return (f'<td data-field="Additional host reports after first pick">{reports}</td>'
+            f'<td data-field="Last incumbent replacement (proxy)">{replacement}</td>'
+            f'<td data-field="Search stop reason"><b>{label}</b>{note}</td>')
+
+
+def _has_final(view, results, *, all_monitors=False):
+    monitors = view.monitors.values() if all_monitors else (
+        {view.sources[result.subject].monitor for result in results} or view.monitors.values())
+    return (any('final' in _gpe_evidence(arm) for result in results if _gpe(result)
+                and not view.sources[result.subject].monitor.manifest.get('synthesis_only')
+                for arm in result.arms.values())
+            or any(not monitor.manifest.get('synthesis_only') and (
+                'gpe-verify' in monitor.stages or monitor.saved_file in ('summary.json', 'gpe-final.json'))
+                for monitor in monitors))
+
+
+def _gpe_cells(arm: dict, domain: str, *, final_visible: bool) -> str:
+    columns = 10 + final_visible
     if arm.get('loading'):
-        return '<td colspan="8">Reading saved results…</td>'
+        return f'<td colspan="{columns}">Reading saved results…</td>'
     if arm.get('input_mode') == 'collection' or arm.get('preparation_status'):
         status = arm.get('preparation_status') or arm.get('collection_status')
         label = 'GPE preparation' if arm.get('preparation_status') else 'Source collection stage'
-        return f'<td colspan="8">{label} status only · <b>{_text(status)}</b>{_gpe_reason(arm)}</td>'
+        return f'<td colspan="{columns}">{label} status only · <b>{_text(status)}</b>{_gpe_reason(arm)}</td>'
 
     evidence = _gpe_evidence(arm)
     synthesis = evidence.get('synthesis', {})
@@ -471,13 +522,16 @@ def _gpe_cells(arm: dict, domain: str) -> str:
                                                 (gaps, 'controls not comparable')) if n]
         if notes:
             parts.append(f'<small class="waiting">{" · ".join(notes)}</small>')
-    parts.extend(('</td>', _gpe_rates(counts), f'<td data-field="FINAL">{_gpe_final(final, domain)}</td>'))
+    parts.extend(('</td>', _gpe_rates(counts), _search_cells(arm, synthesis)))
+    if final_visible:
+        parts.append(f'<td data-field="FINAL">{_gpe_final(final, domain)}</td>')
     return ''.join(parts)
 
 
 def _gpe_table(view: _View, rows: list[_Result], params: dict) -> str:
     overview = 'subject' not in params
     kind = 'overview' if overview else 'summary'
+    final_visible = _has_final(view, rows)
     parts = [f'<table class="gpe-grid" data-gpe="{kind}"><thead><tr>']
     if overview:
         parts.append(f'<th>Subject · {len(rows)}</th>')
@@ -486,7 +540,17 @@ def _gpe_table(view: _View, rows: list[_Result], params: dict) -> str:
                  'Live ≥ is the original input lower bound; Sealed is when membership was fixed.">First pick</th>'
                  '<th>Synthesis</th><th class="gpe-patch">Patch</th>')
     parts.extend(f'<th title="{hint}">{label}</th>' for label, _, _, hint in _GPE_RATES.values())
-    parts.append('<th>Independent FINAL</th></tr></thead>')
+    parts.append('<th title="Completed host reports after the first recorded pick of the finally selected candidate; '
+                 'cumulative across search and reconciliation, excluding reservations.">'
+                 'Reports after pick</th>'
+                 '<th title="Last recorded replacement of an existing incumbent within the same sealed scope; '
+                 'a proxy, not a measured quality gain. Coordinator elapsed time including earlier actions; '
+                 'frozen runs use consumer time. N/A when not inferable.">Last switch</th>'
+                 '<th title="Recorded search stop, separate from final reconciliation. '
+                 'Live, paused and recording gaps are not search termination.">Search stop reason</th>')
+    if final_visible:
+        parts.append('<th>Independent FINAL</th>')
+    parts.append('</tr></thead>')
     for result in rows:
         parts.append(f'<tbody {view.sources[result.subject].attributes()}>')
         for index, (name, arm) in enumerate(result.arms.items()):
@@ -499,7 +563,7 @@ def _gpe_table(view: _View, rows: list[_Result], params: dict) -> str:
                     parts.append('<small>Matched pair</small>')
                 parts.append('</th>')
             parts.append(f'<td data-arm="{_text(name)}">{_text(name.upper())}</td>')
-            parts.append(_gpe_cells(arm, params.get('domain', 'all')))
+            parts.append(_gpe_cells(arm, params.get('domain', 'all'), final_visible=final_visible))
             parts.append('</tr>')
         parts.append('</tbody>')
     return ''.join(parts) + '</table>'
@@ -655,7 +719,8 @@ def _gpe_detail(mode, arm, params):
     for stage, item in evidence.items():
         label = 'Independent FINAL' if stage == 'final' else stage.title()
         if item.get('gpe_case_details_available') and not item.get('collection_error'):
-            url = _link(params, cases=mode, evidence=stage, page='', outcome='')
+            url = _link(params, cases=mode, evidence=stage if len(evidence) > 1 or stage == 'final' else '',
+                        page='', outcome='')
             links.append(f'<a href="{url}">Inspect cases · {label} →</a>')
         fields = ''.join(f'<tr><th scope="row">{escape(key)}</th><td data-field="{escape(key)}">'
                          f'{_text(_saved_value(value))}</td></tr>'
@@ -720,7 +785,8 @@ def _comparison(result: _Result, params: dict, prefix: str, paired: bool, view: 
         if any((arm.get('epochs') or {}).get('count') for arm in result.arms.values()):
             parts.append('<p>Epochs count sealed scopes for this action. Checkpoints are provisional. '
                          'Rechecks follow the same candidate across scopes; a change alone is not a rejection. '
-                         'Counterexamples are search observations, not independent FINAL verdicts.</p>')
+                         'Counterexamples are provisional search observations. '
+                         'Last incumbent replacement is a within-scope proxy, not a measured quality gain.</p>')
         if any('source_times' in (arm.get('epochs') or {}) for arm in result.arms.values()):
             parts.append('<p>Live lower bound: when the last SYSTEM input in this epoch was recorded, '
                          'measured from original minimizer start. Live warming and search may take longer. '
@@ -859,29 +925,34 @@ def _cases(result: _Result, params: dict, page: int, view: _View) -> str:
     return ''.join(parts) + '</tbody></table>'
 
 
-def _controls(view: _View, params: dict, gpe_only: bool) -> str:
+def _controls(view: _View, params: dict, gpe_only: bool, *, final_visible: bool) -> str:
     options = {'domain': _DOMAINS}
     subject = params.get('subject')
     if not subject:
         if view.cohorts:
             options['cohort'] = {'': 'All cohorts', **{c: c.title() for c in view.cohorts}}
+        filters = _FILTERS if final_visible else {k: v for k, v in _FILTERS.items() if not k.startswith('final_')}
         if gpe_only:
             saved_only = all(m.saved_file for m in view.monitors.values())
             exclude = {'predicate_traps'}
             if saved_only:
                 exclude.update(('active', 'matched'))
-            options['filter'] = {key: label for key, label in _FILTERS.items() if key not in exclude}
+            options['filter'] = {key: label for key, label in filters.items() if key not in exclude}
             if not saved_only:
                 options['sort'] = {key: label for key, label in _SORTS.items()
                                    if key == 'subject' or (not key.startswith('single:') and key.split(':')[-1] in _GPE_RATES)}
         else:
-            options.update(selection=_SELECTIONS, filter=_FILTERS, sort=_SORTS)
+            options.update(selection=_SELECTIONS, filter=filters, sort=_SORTS)
         if 'sort' in options:
             options['direction'] = {'desc': 'High first', 'asc': 'Low first'}
     if 'cases' in params:
         options['outcome'] = _SINGLE_CASE_FILTERS if params['cases'] == 'single' else _GPE_CASE_FILTERS if gpe_only else _CASE_FILTERS
         if gpe_only:
-            options['evidence'] = {'synthesis': 'Synthesis evidence', 'final': 'Independent FINAL evidence'}
+            if final_visible:
+                options['evidence'] = {'synthesis': 'Synthesis evidence', 'final': 'Independent FINAL evidence'}
+            else:
+                options['outcome'] = {key: label for key, label in _GPE_CASE_FILTERS.items()
+                                      if key not in ('held-out', 'frozen-tail')}
     controls = ''.join(f'<select name="{key}" aria-label="{key.title()}">{_options(choices, params.get(key, ""))}</select>'
                        for key, choices in options.items())
     if not subject:
@@ -942,6 +1013,14 @@ def patch_page(view: _View, cache: PatchCache, params: dict[str, str], *, fragme
         active = not frame.terminal
         title = f'Patch results · {len(results) - loading}/{len(results)} rows loaded'
         body = _overview(view, results, links, prefix)
+    final_visible = _has_final(view, [result] if subject else results, all_monitors=not subject)
+    # Explicit saved directories can be opened with a historical evidence
+    # link even when that stage is missing. The case page reports the gap.
+    saved = source.monitor.saved_file if subject else any(m.saved_file for m in view.monitors.values())
+    if gpe_only and not saved and not final_visible and (params.get('evidence') == 'final'
+            or params.get('filter', '').startswith('final_')
+            or params.get('outcome') in ('held-out', 'frozen-tail')):
+        raise ValueError('Independent verification evidence is not part of this synthesis view.')
     poll = ''
     if loading or active:
         refresh = _link(links)
@@ -953,7 +1032,7 @@ def patch_page(view: _View, cache: PatchCache, params: dict[str, str], *, fragme
         {origin} data-mode="{detail}"{' disabled' if loading else ''}>{copy}</button></div>{body}'''
     if fragment:
         return output
-    return _header(view, patches=True) + f'''<main class="patches">{_controls(view, params, gpe_only)}
+    return _header(view, patches=True) + f'''<main class="patches">{_controls(view, params, gpe_only, final_visible=final_visible)}
       <div id="patch-results">{output}</div>
       <output id="copy-status" aria-live="polite"></output>
       <dialog id="copy-manual"><p>Automatic copy unavailable. Press Ctrl+C or ⌘C, then paste into Sheets.</p>

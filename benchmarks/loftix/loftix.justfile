@@ -230,7 +230,7 @@ gpe-prepare workdir="workdir" output=(workdir + "-gpe/preparation") *args:
     #!/usr/bin/env bash
     exec just --justfile {{quote(justfile())}} gpe-run prepare "$@"
 
-# Independent FINAL for an explicitly named campaign attempt receipt, into a fresh output.
+# Standalone FINAL: WORKDIR ATTEMPT.json FRESH_OUTPUT [--timeout 1800] (separate from synthesis).
 [positional-arguments]
 gpe-verify workdir receipt output *args:
     #!/usr/bin/env bash

@@ -183,8 +183,8 @@ same immutable source, including later destinations. Saved collection consumer
 settings (or source config for historical runs) restore observation controls;
 the consumer shell does not supply missing `BINRADAR_OBS_*` settings. Campaign
 and standalone consumers use the same recorded execution policy (source defaults
-for historical runs), with only explicit overrides on a fresh attempt. A timed
-verify-only retry retains its inherited cut on subsequent verification or resume.
+for historical runs), with only explicit overrides on a fresh attempt. A later
+independent evaluation retains the saved cut.
 Each arm independently plans observations and builds its own action generations.
 It does **not** run concrete
 setup, launch a concrete producer, wait for a watermark, or acquire ownership of
@@ -528,9 +528,10 @@ CLI capabilities, including `--e9-original-entrypoint`. Incompatible peers fail
 explicitly rather than dropping required arguments or accepting missing outcomes.
 [Temporary campaigns](workflow.md#frozen-system-inputs) build the checkout
 pair in Guix by default. An explicit `BINRADAR_QASAN_QEMU` selects a prebuilt
-pair instead. Init, producer, warming, candidate execution and FINAL share the
-same immutable package. This does not update the channel. Changed engine/runtime
-identities require fresh init and producer evidence.
+pair instead. Init, producer, warming and candidate execution share the same
+immutable package. Use that same pair for a separate FINAL run. This does not
+update the channel. Changed engine/runtime identities require fresh init and
+producer evidence.
 
 To run an opt-in incremental GPE campaign alongside the existing staged default,
 pass `--workflow gpe` (with optional `--paired`, `--subject-timeout`,
@@ -538,12 +539,19 @@ pass `--workflow gpe` (with optional `--paired`, `--subject-timeout`,
 recipes `experiment-gpe` / `experiment-gpe-paired` (and their `-tmp`/`-tmp-bug`
 variants).
 
-CPU init, preparation, no-LLM and FINAL use `--jobs`; only independent LLM stages
-use `--llm-jobs`. Actual provider calls retain `--llm-slots` gating, including
-paired mode. Fixed-only diagnostics reserve no FINAL budget unless
-`--gpe-verify` is explicit. Named `--no-llm` verification selects only the saved
-no-LLM arm; missing arms remain gaps. A later preparation timeout or partial
-closure does not suppress FINAL for already admitted completed candidates.
+Campaigns take `WORKDIR [GPEDIR]` and **stop at synthesis**. The full
+`--subject-timeout` (default 7,200 seconds) is available to the subject, with
+no independent evaluation stage or reserved verification window. It is a cap,
+not a minimum runtime. Init, admission, preparation, queueing after admission,
+search, final candidate rechecks and cleanup all use the same deadline. Each
+coordinator receives the full requested limit and the remaining time; watchdog
+signal grace stays inside the limit. Arms and destinations do not reset the
+clock. Search can finish early. The output is a candidate, not proof of repair.
+
+CPU init, preparation, no-LLM and paired synthesis use `--jobs`; only independent
+LLM stages use `--llm-jobs`. Actual provider calls retain `--llm-slots` gating,
+including paired mode. A later preparation timeout or partial closure does not
+withdraw an already committed candidate.
 
 For a fresh campaign without model calls, add `--no-llm`:
 
@@ -553,8 +561,8 @@ TAOSC_LLM_MOUNT_NAMESPACE=1 just experiment-gpe-tmp workdir-gpe-no-llm \
   --jobs 64 --no-llm
 ```
 
-This keeps `taosc-init`, full no-LLM search (fixed guards plus enumeration), and
-independent `gpe-verify` for published candidates. Only `gpe-llm` is skipped;
+This keeps `taosc-init` and full no-LLM search (fixed guards plus enumeration).
+The `gpe-llm` stage is skipped;
 `--llm-jobs` and `--llm-slots` do not limit admission. Unlike `--fixed-only`, it
 does not restrict search to fixed guards. Unlike `--from-stage gpe-no-llm`, it
 does not skip initialization. The option requires `--workflow gpe` and cannot be
@@ -569,9 +577,8 @@ If the owner fails, inspect the retained prefix and the separate preparation
 failure. Use `--reuse-attempt ID` to consume the preparation in a **fresh**
 independent or paired attempt, even if the previous mode was different. Reuse
 requires `gpe-shared-preparation-v2`; incompatible preparation is rejected before
-a new attempt is created. Read-only `--from-stage gpe-verify --source-attempt ID`
-uses the saved workdir for both v1 and v2. It does not upgrade the source.
-A new synthesis attempt starts a new warm clock. Prepared consumers and campaign verification use the
+a new attempt is created. A new synthesis attempt starts a new warm clock.
+Prepared consumers and standalone verification use the
 saved workdir, original stream, plan and execution policy; they do not require
 the old init directory, rerun setup or resolve policy from the current shell.
 An explicit policy receipt must agree on execution semantics (case timeout,
@@ -593,32 +600,42 @@ A failed build may be retried in fresh output after its writer is known to have
 stopped. Direct `warm` uses the generation's saved case timeout and memory limit
 when those options are omitted.
 
-Provider-free campaigns (`--no-llm`, `--fixed-only`, `--from-stage gpe-no-llm`, preparation
-or verification alone) use `--jobs`, not `--llm-jobs`. Verify-only subjects do
-not reserve LLM capacity. For independent runs requiring both arms the scheduler
-reserves downstream LLM capacity before starting the subject clock.
-`--llm-slots` limits provider operations separately. Waiting for the shared
-original owner before FINAL does not occupy a foreground stage slot; its owner
-remains an admitted subject bounded by `--jobs`. Preparation owners do not take
-an additional foreground slot, so `--jobs 1` can still run a ready consumer. Each FINAL arm
-reserves bounded teardown/save grace inside its allowance; a committed verdict
-survives a late host return, with the overrun recorded separately. Scoped SIGTERM
-handling unwinds owned work, and campaign locks release when the subject settles.
-Reporting and measured comparison remain in
-[campaign comparison](campaign-comparison.md).
+Shared preparation owners remain admitted subjects bounded by `--jobs` until
+reaped. They do not take an additional foreground slot, so `--jobs 1` can still
+run a ready consumer. Campaign locks release when the subject settles.
 
-`--source-attempt ID` is only valid with `--from-stage gpe-verify`: it selects
-saved publications for a fresh independent verification attempt. For fresh
-single-arm synthesis use `--from-stage gpe-no-llm` or `gpe-llm`, optionally with
-`--reuse-attempt ID`; the skipped sibling's publication is not imported.
-`--resume-attempt ID` instead continues the same saved schedule and attempt.
-Cancelled stages leave an interrupted, resumable attempt, not a completed result.
-Previously published arms remain eligible when only the FINAL window remains.
-Use repeatable `--held-out-input FILE` for subject-relative verification controls;
-a named resume retains them and rejects substitutions. Start a fresh verification
-attempt to change the inputs. Campaign FINAL preserves SYSTEM-only scope for an
-admitted K=0 fallback. Use a separate independent verification output for an
-additional mutation check.
+For fresh single-arm synthesis use `--from-stage gpe-no-llm` or `gpe-llm`,
+optionally with `--reuse-attempt ID`; the skipped sibling's publication is not
+imported. `--resume-attempt ID` continues the same attempt, preserving committed
+arms, elapsed work and downtime. Resuming an unfinished older synthesis attempt
+releases its former evaluation reservation within the original subject limit.
+Completed attempts stay closed. Historical verification-only attempts cannot be
+resumed as synthesis. See [campaign comparison](campaign-comparison.md) for the
+budget and evidence distinctions.
+
+### Evaluate a saved attempt
+
+From the subject directory, explicitly name the receipt and a fresh output:
+
+```sh
+just gpe-verify workdir-gpe-no-llm \
+  "workdir-gpe-no-llm-gpe/attempts/$RUN_ID/attempt.json" \
+  "evaluation-$RUN_ID" --timeout 1800
+```
+
+This is a separate command with a fresh timeout (default 1,800 seconds shared
+across eligible arms), not the time remaining from synthesis. It leaves the
+synthesis results and campaign status unchanged. Inspect the new `summary.json`
+and each evaluated arm's `gpe-final.json`. Missing publications stay unavailable.
+A shared preparation uses its saved workdir; a frozen receipt identifies its
+source and cut. The verifier preserves SYSTEM-only scope for an admitted K=0
+fallback. Use repeatable `--held-out-input FILE` or, for a timed frozen view,
+`--verify-frozen-tail` here, not on the synthesis campaign.
+
+Remove the old verification output positional argument and `--no-gpe-verify`
+from campaign commands. The campaign no longer accepts `--gpe-verify`,
+`--gpe-final-cap`, `--from-stage gpe-verify` or `--source-attempt`. To check
+one publication directly, use `binradar-verify-gpe` as shown above.
 
 Collect an existing subject output, paired run, standalone GPE publication, or
 independent verification directory:

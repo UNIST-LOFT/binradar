@@ -825,6 +825,193 @@ def save_epoch_history(root, *, generation='generation-1'):
     archive.close()
 
 
+def save_search_progress(root, entries, **changes):
+    """Small journal-only snapshots; no private GPE package or assessment archive."""
+    root.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(root / 'coordinator.sqlite3')
+    with db:
+        db.executescript('''
+            CREATE TABLE state(key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE epochs(id TEXT PRIMARY KEY, parent TEXT, started REAL, completed REAL, detail TEXT, archive TEXT);
+            CREATE TABLE work(kind TEXT, payload TEXT, result TEXT, finished REAL);
+        ''')
+        scopes = list(dict.fromkeys(entry[1] for entry in entries))
+        state = dict(generation_id='generation-1', layout='runs/current', lifecycle='completed',
+                     current_epoch=scopes[-1], final_epoch=scopes[-1], last_completed_epoch=scopes[-1])
+        state.update(changes)
+        db.executemany('INSERT INTO state VALUES (?,?)', [(key, json.dumps(value)) for key, value in state.items()])
+        for index, scope in enumerate(scopes):
+            first = next(entry for entry in entries if entry[1] == scope)
+            db.execute('INSERT INTO epochs VALUES (?,?,?,?,?,?)',
+                       (scope, scopes[index - 1] if index else None, first[0] - .25, first[0], '{}',
+                        json.dumps({'epoch_id': scope, **first[2]})))
+        for elapsed, scope, archive, kind, reason in entries:
+            result = {'archive': {'epoch_id': scope, **archive}, 'reason': reason}
+            db.execute('INSERT INTO work VALUES (?,?,?,?)',
+                       (kind, json.dumps({'epoch_id': scope}), json.dumps(result), elapsed))
+    db.close()
+
+
+def test_gpe_search_metrics_table_and_export_include_reconciliation_not_reservations(tmp_path, dashboard):
+    root = tmp_path / 'saved'
+    trial = 'runs/outer/destination-search/0'
+    save_search_progress(root / trial, [
+        (1, 'older', {'incumbent': 'candidate-1', 'reports': 4}, 'search', 'coordinator-operation-boundary'),
+        (2, 'older', {'incumbent': 'other', 'reports': 7}, 'search', 'coordinator-operation-boundary'),
+        (3, 'older', {'incumbent': 'candidate-1', 'reports': 8}, 'search', 'exhausted'),
+        (4, 'epoch-1', {'incumbent': 'other', 'reports': 10}, 'search', 'coordinator-operation-boundary'),
+        (5, 'epoch-1', {'incumbent': 'candidate-1', 'reports': 12}, 'search', 'exhausted'),
+        (6, 'epoch-1', {'incumbent': 'candidate-1', 'reports': 15}, 'reconcile', 'final-pool-reconciled'),
+    ], archive_checkpoint={'epoch_id': 'epoch-1', 'incumbent': 'candidate-1', 'reports': 16, 'evaluations': 999})
+    saved = saved_gpe_subject()
+    saved['destination_search'] = {'result_index': 0, 'trials': [{'index': 0, 'generation_id': 'generation-1',
+        'output': '/nonexistent/private-host/' + trial, 'allocated_elapsed': 100.25}]}
+    save_gpe_json(root / 'result.json', saved)
+    with dashboard(root) as get:
+        overview, _ = get('/patches', root.name)
+        assert 'data-field="Additional host reports after first pick">12</td>' in overview
+        assert 'data-field="Last incumbent replacement (proxy)">+0:01:45.250</td>' in overview
+        assert 'data-field="Search stop reason"><b>Stopped</b><small>exhausted</small>' in overview
+        row, = get.export(overview)
+        assert row['additional_host_reports_after_first_pick'] == 12
+        assert row['last_incumbent_replacement_elapsed_ms'] == 105250
+        assert row['last_improvement_time_basis'] == 'last-recorded-within-scope-incumbent-replacement'
+        assert (row['search_stop_status'], row['search_stop_reason']) == ('stopped', 'exhausted')
+        assert row['reconciliation_reason'] == 'final-pool-reconciled' and row['verified'] is False
+        tsv = get.export(overview, as_json=False)
+        assert 'additional_host_reports_after_first_pick' in tsv and 'last_incumbent_replacement_elapsed_ms' in tsv
+        # Overview requires no assessment archive or source-host checkout.
+        assert not (root / trial / 'runs/current').exists()
+
+
+@pytest.mark.parametrize('entries,expected_reports,expected_replacement', [
+    ([(1, 'old', {'incumbent': 'other', 'reports': 2}),
+      (2, 'epoch-1', {'incumbent': 'candidate-1', 'reports': 5})], 0, None),
+    ([(1, 'epoch-1', {'incumbent': None, 'reports': 2}),
+      (2, 'epoch-1', {'incumbent': 'candidate-1', 'reports': 5})], 0, None),
+    ([(1, 'epoch-1', {'incumbent': 'other', 'reports': 2, 'scope_digest': 'a'}),
+      (2, 'epoch-1', {'incumbent': 'candidate-1', 'reports': 5, 'scope_digest': 'b'})], 0, None),
+    ([(1, 'epoch-1', {'incumbent': 'candidate-1', 'evaluations': 8}),
+      (2, 'epoch-1', {'incumbent': 'candidate-1', 'reports': 5})], None, None),
+    ([(1, 'epoch-1', {'incumbent': 'candidate-1', 'reports': True}),
+      (2, 'epoch-1', {'incumbent': 'candidate-1', 'reports': 5})], None, None),
+    ([(1, 'epoch-1', {'incumbent': 'candidate-1', 'reports': 8}),
+      (2, 'epoch-1', {'incumbent': 'candidate-1', 'reports': 5})], None, None),
+    ([(1, 'epoch-1', {'incumbent': 'candidate-1', 'reports': 5}),
+      (2, 'epoch-1', {'incumbent': 'candidate-1', 'reports': 5, 'evaluations': 99})], 0, None),
+    ([(1, 'epoch-1', {'incumbent': 'candidate-1', 'reports': 5}),
+      (2, 'epoch-1', {'incumbent': None, 'reports': 6}),
+      (3, 'epoch-1', {'incumbent': 'candidate-1', 'reports': 8})], 3, None),
+    ([(1, 'epoch-1', {'incumbent': 'candidate-1', 'reports': 5}),
+      (2, 'epoch-1', {'incumbent': 'other', 'reports': 6}),
+      (3, 'epoch-1', {'incumbent': 'candidate-1', 'reports': 8})], 3, 3),
+])
+def test_gpe_search_progress_never_equates_scope_reset_or_readmission_with_improvement(
+        tmp_path, entries, expected_reports, expected_replacement):
+    from experiment_epochs import read_epochs
+    from experiment_patch_cache import EpochQuery
+    save_search_progress(tmp_path, [(*entry, 'search', 'exhausted') for entry in entries])
+    data, files = read_epochs(tmp_path, EpochQuery('generation-1', 'candidate-1', False), False)
+    assert data['additional_host_reports_after_first_pick'] == expected_reports
+    assert data['last_incumbent_replacement'] == expected_replacement
+    assert all(path.name.startswith('coordinator.sqlite3') for path in files)
+
+
+def test_gpe_search_progress_ignores_unfinished_reservations_and_handles_null_seals(tmp_path):
+    from experiment_epochs import read_epochs
+    from experiment_patch_cache import EpochQuery
+    save_search_progress(tmp_path, [
+        (1, 'epoch-1', {'incumbent': 'candidate-1', 'reports': 5}, 'search', 'exhausted'),
+    ], lifecycle='active', pending_operation={'kind': 'search', 'epoch_id': 'epoch-1'},
+       archive_checkpoint={'epoch_id': 'epoch-1', 'reports': 5, 'evaluations': 500})
+    db = sqlite3.connect(tmp_path / 'coordinator.sqlite3')
+    with db:
+        db.execute('INSERT INTO work VALUES (?,?,?,NULL)', ('search', json.dumps({'epoch_id': 'epoch-1'}),
+            json.dumps({'archive': {'epoch_id': 'epoch-1', 'incumbent': 'other', 'reports': 500}})))
+    data, _ = read_epochs(tmp_path, EpochQuery('', 'candidate-1', False), False)
+    assert data['additional_host_reports_after_first_pick'] == 0
+    assert data['last_incumbent_replacement'] is None and data['search_stop_status'] == 'live'
+    with db:
+        db.execute("INSERT INTO epochs VALUES ('new','epoch-1',2,NULL,'{}','null')")
+        db.execute("UPDATE state SET value=? WHERE key='current_epoch'", (json.dumps('new'),))
+        db.execute("DELETE FROM state WHERE key='final_epoch'")
+    db.close()
+    data, _ = read_epochs(tmp_path, EpochQuery('', None, False), False)
+    assert data['count'] == 2 and data['completed'] == 1
+    assert data['search_stop_status'] == 'gap' and data['search_stop_reason'] is None
+
+
+@pytest.mark.parametrize('live,kind,reason,changes,status,search_reason', [
+    (False, 'search', 'exhausted', {}, 'stopped', 'exhausted'),
+    (False, 'search', 'coordinator-operation-boundary', {}, 'stopped', None),
+    (False, 'search', 'coordinator-operation-boundary', {'reconciliation_reserve': {'search': .99}},
+     'stopped', 'search-deadline-reached'),
+    (False, 'search', 'coordinator-operation-boundary', {'effective_limits': {'search': 1}, 'paired_seconds': .5},
+     'stopped', None),
+    (True, 'search', 'coordinator-operation-boundary', {}, 'paused', 'coordinator-operation-boundary'),
+    (True, 'search', 'exhausted', {'pending_operation': {'kind': 'reconcile'}}, 'reconciling', 'exhausted'),
+    (False, 'reconcile', 'final-pool-reconciled', {}, 'reconciled', None),
+    (False, 'search', None, {'reconcile_result': {'epoch_id': 'epoch-1', 'reason': 'final-pool-reconciled'}},
+     'reconciled', None),
+    (False, 'reconcile', 'reconciliation-incomplete', {}, 'gap', None),
+    (True, 'search', 'fixed-qualified', {}, 'paused', 'fixed-qualified'),
+    (True, 'search', 'exhausted', {'pending_operation': {'kind': 'search'}}, 'live', None),
+    (True, 'search', None, {'archive_checkpoint': {'epoch_id': 'epoch-1', 'state': 'running'}}, 'live', None),
+    (False, 'search', None, {}, 'gap', None),
+    (False, 'search', None, {'search_state': {'epoch_id': 'epoch-1', 'reason': 'abstained'}}, 'stopped', 'abstained'),
+    (False, 'search', None, {'search_state': {'epoch_id': 'old', 'reason': 'exhausted'}}, 'gap', None),
+])
+def test_gpe_search_stop_does_not_conflate_reconciliation_live_pause_or_missing_history(
+        tmp_path, live, kind, reason, changes, status, search_reason):
+    from experiment_epochs import read_epochs
+    from experiment_patch_cache import EpochQuery
+    save_search_progress(tmp_path, [(1, 'epoch-1', {'incumbent': 'candidate-1', 'reports': 1}, kind, reason)],
+                         lifecycle='active' if live else 'completed', **changes)
+    data, _ = read_epochs(tmp_path, EpochQuery('' if live else 'generation-1', None, False), False)
+    assert (data['search_stop_status'], data['search_stop_reason']) == (status, search_reason)
+    assert 'additional_host_reports_after_first_pick' not in data
+
+
+def test_gpe_search_stop_uses_saved_limit_before_reconciliation(tmp_path):
+    from experiment_epochs import read_epochs
+    from experiment_patch_cache import EpochQuery
+    save_search_progress(tmp_path, [
+        (60, 'epoch-1', {'incumbent': 'candidate-1', 'reports': 4}, 'search', 'coordinator-operation-boundary'),
+        (62, 'epoch-1', {'incumbent': 'candidate-1', 'reports': 5}, 'reconcile', 'final-pool-reconciled'),
+    ])
+    db = sqlite3.connect(tmp_path / 'coordinator.sqlite3')
+    with db:
+        db.execute('CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT)')
+        db.execute('INSERT INTO metadata VALUES (?,?)', ('limits', json.dumps({'search': 60, 'end': 90})))
+    db.close()
+    data, _ = read_epochs(tmp_path, EpochQuery('generation-1', 'candidate-1', False), False)
+    assert data['search_stop_status'] == 'stopped'
+    assert data['search_stop_reason'] == 'search-deadline-reached'
+    assert data['last_search_operation_reason'] == 'coordinator-operation-boundary'
+    assert data['reconciliation_reason'] == 'final-pool-reconciled'
+
+
+@pytest.mark.parametrize('marked', [False, True])
+def test_gpe_synthesis_campaign_has_no_verification_column_filters_or_evidence_controls(tmp_path, dashboard, marked):
+    root, _, _ = gpe_campaign_fixture(tmp_path)
+    if marked:
+        manifest = json.loads((root / 'manifest.json').read_text())
+        manifest['synthesis_only'] = True
+        save_gpe_json(root / 'manifest.json', manifest)
+    with dashboard(root) as get:
+        for params in ({}, {'subject': 'pkg/case'}, {'subject': 'pkg/case', 'cases': 'no-llm'}):
+            page, _ = get('/patches', root.name, **params)
+            assert 'Independent FINAL' not in page and 'data-field="FINAL"' not in page
+            assert 'value="final_' not in page and 'name="evidence"' not in page
+            assert 'value="held-out"' not in page and 'value="frozen-tail"' not in page
+            if 'cases' not in params:
+                assert all(row['evidence_stage'] == 'synthesis' and row['verified'] is False
+                           for row in get.export(page))
+        with pytest.raises(HTTPError) as error:
+            get('/patches', root.name, filter='final_not_rejected')
+        assert error.value.code == 400
+
+
 def test_gpe_epoch_counts_history_and_witnesses_follow_saved_action(tmp_path, dashboard):
     root = tmp_path / 'saved'
     trial = 'runs/outer/destination-search/3'
@@ -1628,6 +1815,9 @@ def test_frozen_epoch_times_use_exact_system_members(tmp_path, dashboard, times,
             assert 'Live ≥ ' + expected[0] in overview
             row, = get.export(overview)
             assert row['first_pick_live_lower_bound_ms'] == times[0]
+            assert row['last_incumbent_replacement_elapsed_ms'] == 6875
+            assert row['last_improvement_time_basis'] == 'last-recorded-within-scope-incumbent-replacement'
+            assert row['additional_host_reports_after_first_pick'] is None
             page, _ = get('/patches', root.name, subject='pkg/case')
             assert re.findall(r'class="epoch-source">([^<]+)', page) == expected
             assert re.findall(r'class="epoch-seal">([^<]+)', page) == ['+0:00:00.125', '+0:00:03.125', '+0:00:06.125']

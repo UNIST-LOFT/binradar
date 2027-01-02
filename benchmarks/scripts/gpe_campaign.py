@@ -66,56 +66,43 @@ def _host_binding() -> dict:
 
 
 class SubjectClock:
-    """One charged clock, including downtime, queueing, FINAL and cleanup."""
+    """One synthesis deadline including preparation, queueing, downtime and cleanup."""
 
-    LIVE_FINAL_FRACTION = .15
-    FROZEN_FINAL_FRACTION = 1 / 3
-
-    def __init__(self, requested: float, *, verify: bool = True, final_cap: float = 1800,
-                 frozen: bool = False, saved: dict | None = None, extend_budget: bool = False,
-                 clock=time.monotonic, wall_clock=time.time,
-                 host: dict | None = None):
-        if not math.isfinite(requested) or requested <= 0 or not math.isfinite(final_cap) or final_cap <= 0:
-            raise ValueError("subject timeout and FINAL cap must be positive finite seconds")
+    def __init__(self, requested: float, *, saved: dict | None = None, extend_budget: bool = False,
+                 clock=time.monotonic, wall_clock=time.time, host: dict | None = None):
+        if not math.isfinite(requested) or requested <= 0:
+            raise ValueError("subject timeout must be positive finite seconds")
         self._clock, self._wall_clock = clock, wall_clock
         self.host = _host_binding() if host is None else host
-        fraction = self.FROZEN_FINAL_FRACTION if frozen else self.LIVE_FINAL_FRACTION
-        if saved is not None:
-            # Never shorten an existing synthesis window or refund spent time.
-            fraction = saved['requested']['final_fraction']
-            if fraction not in (self.LIVE_FINAL_FRACTION, self.FROZEN_FINAL_FRACTION):
-                raise ValueError('invalid saved FINAL reservation fraction')
-        reserve = min(requested * fraction, final_cap) if verify else 0.0
-        cleanup = min(60.0, requested / 120)
-        self.requested = {"subject_timeout": requested, "verification_enabled": verify,
-                          "final_fraction": fraction, "final_cap": final_cap}
-        self.bounds = {"coordinator_end": requested - reserve - cleanup,
-                       "verification_end": requested - cleanup, "subject_end": requested,
-                       "final_reserve": reserve, "cleanup_reserve": cleanup}
+        self.requested = {"subject_timeout": requested}
+        self.bounds = {"coordinator_end": requested, "subject_end": requested}
         now, wall = self._now()
         self.anchor = {"host": self.host, "monotonic": now, "wall": wall, "elapsed": 0.0}
         self.amendments = copy.deepcopy(saved.get('amendments', [])) if saved is not None else []
         if saved is not None:
-            previous = saved.get('requested')
-            extended = previous != self.requested
-            if extended and not (extend_budget and isinstance(previous, dict)
-                    and requested > previous['subject_timeout']
-                    and all(previous.get(key) == value for key, value in self.requested.items()
-                            if key != 'subject_timeout')):
+            previous = saved['requested']
+            extended = requested != previous['subject_timeout']
+            if extended and not (extend_budget and requested > previous['subject_timeout']):
                 raise ValueError("named resume cannot change the requested subject schedule without an explicit budget extension")
+            # Old attempts split this same clock. Releasing their unused FINAL
+            # window changes the coordinator limit, not the subject's start time.
+            released = 'verification_end' in saved['bounds'] and saved['bounds']['coordinator_end'] < requested
             old = saved["clock"]
             same_boot = self.host.get("boot") is not None and self.host == old["host"]
             delta = now - old["monotonic"] if same_boot else wall - old["wall"]
             if delta < 0:
                 raise ValueError("clock regression prevents safe subject resume")
             self.anchor["elapsed"] = old["elapsed"] + delta
-            if extended:
+            if not extended:
+                self.bounds['subject_end'] = min(requested, saved['bounds']['subject_end'])
+                self.bounds['coordinator_end'] = (self.bounds['subject_end'] if released else
+                                                  min(self.bounds['subject_end'], saved['bounds']['coordinator_end']))
+            if extended or released:
                 self.amendments.append({'previous_requested': copy.deepcopy(previous),
                     'requested': dict(self.requested), 'previous_bounds': copy.deepcopy(saved['bounds']),
                     'bounds': dict(self.bounds), 'elapsed_seconds': self.anchor['elapsed'],
-                    'wall': wall, 'reason': 'explicit named-resume subject budget extension'})
-            else:
-                self.bounds = {key: min(value, saved["bounds"][key]) for key, value in self.bounds.items()}
+                    'wall': wall, 'reason': ('explicit named-resume subject budget extension' if extended
+                                            else 'released campaign verification reservation')})
         self._last = now
 
     def _now(self):
@@ -134,7 +121,7 @@ class SubjectClock:
                 "elapsed_charges": {"subject_seconds": elapsed, "includes_downtime_and_admitted_queue": True},
                 "clock": {"host": self.host, "monotonic": now, "wall": wall, "elapsed": elapsed},
                 "effective_deadlines": {key: self.anchor["monotonic"] + self.bounds[key] - self.anchor["elapsed"]
-                                        for key in ("coordinator_end", "verification_end", "subject_end")}}
+                                        for key in self.bounds}}
 
     def remaining(self, phase: str = "subject_end") -> float:
         return max(0.0, self.bounds[phase] - self.snapshot()["clock"]["elapsed"])
@@ -156,8 +143,7 @@ def _load_attempt(path: Path) -> dict:
 
 
 def _new_attempt(path: Path, *, attempt_id: str, mode: str, requested_arms: tuple[str, ...],
-                 policy: dict, schedule: dict, source: Path | None = None,
-                 reuse_publications: bool = False) -> dict:
+                 policy: dict, schedule: dict, source: Path | None = None) -> dict:
     if path.exists() or path.is_symlink():
         raise ValueError(f"attempt already exists; use an explicit named resume: {path}")
     data = {"format": ATTEMPT_FORMAT, "attempt_id": attempt_id, "mode": mode,
@@ -170,34 +156,6 @@ def _new_attempt(path: Path, *, attempt_id: str, mode: str, requested_arms: tupl
         data['source_status'] = previous.get('status')
         if policy != previous["execution_policy"]:
             data["source_execution_policy"] = previous["execution_policy"]
-        if reuse_publications:
-            if previous["mode"] != mode:
-                raise ValueError("source attempt mode does not match requested mode")
-            if previous.get('input_mode') == 'frozen' or previous.get('frozen_view'):
-                view_path, _ = _frozen_receipt(previous, source.parent)
-                reference = previous['frozen_view']
-                data['frozen_view'] = {**reference, 'path': os.path.relpath(view_path, path.parent)}
-                data['input_mode'] = 'frozen'
-                data['frozen_inputs'] = copy.deepcopy(previous['frozen_inputs'])
-                data['verify_frozen_tail'] = previous.get('verify_frozen_tail', False)
-            if previous.get('preparation_cleanup'):
-                data['preparation_cleanup'] = copy.deepcopy(previous['preparation_cleanup'])
-            if previous.get("preparation"):
-                ref = previous["preparation"]
-                data["preparation"] = {**ref, "path": os.path.relpath(source.parent / ref["path"], path.parent)}
-            for name in requested_arms:
-                arm = previous["arms"].get(name)
-                if arm is None:
-                    data["arms"][name] = {"status": "missing", "reason": "arm not requested by source attempt"}
-                    continue
-                arm = copy.deepcopy(arm)
-                arm.pop("verification", None)
-                for key in ("result", "publication"):
-                    if key in arm:
-                        arm[key]["path"] = os.path.relpath(source.parent / arm[key]["path"], path.parent)
-                data["arms"][name] = arm
-            if "paired_result" in previous:
-                data["paired_result"] = {**previous["paired_result"], "path": os.path.relpath(source.parent / previous["paired_result"]["path"], path.parent)}
     _atomic(path, data)
     return data
 
@@ -326,8 +284,14 @@ def _setup(work: Path, policy_path: Path | None = None) -> None:
 @_verification_interrupts()
 def _verify(work: Path, receipt_path: Path, out: Path, *, mode: str | None = None,
             native: bool = False, disable_binradar: bool = False,
-            deadline_monotonic: float | None = None, held_out_inputs=(),
+            deadline_monotonic: float | None = None, timeout: float = 1800.0, held_out_inputs=(),
             verify_frozen_tail: bool | None = None) -> dict:
+    if deadline_monotonic is None:
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError('verification timeout must be positive finite seconds')
+        deadline_monotonic = time.monotonic() + timeout
+    if not math.isfinite(deadline_monotonic):
+        raise ValueError('verification deadline must be finite')
     verify_published = None
     work, receipt_path, out = work.resolve(), receipt_path.resolve(strict=True), out.resolve()
     receipt = _load_attempt(receipt_path)
@@ -342,27 +306,15 @@ def _verify(work: Path, receipt_path: Path, out: Path, *, mode: str | None = Non
         work = (manifest.parent / prepared['workdir']).resolve(strict=True)
     view = None
     if receipt.get('input_mode') == 'frozen' or receipt.get('frozen_view'):
-        # The scheduler also calls this path synchronously to record expired
-        # arms. Only a verifier with work remaining may open the inventory.
+        # Only a verifier with work remaining may open the inventory.
         view_path, view = _frozen_receipt(receipt, receipt_path.parent)
         work = (view_path.parent / view['source']).resolve()
     if verify_frozen_tail is None:
         verify_frozen_tail = receipt.get('verify_frozen_tail', False)
-    if verify_frozen_tail and (view is None or view['selection']['cutoff_ms'] is None
-            or not receipt['schedule']['requested']['verification_enabled']):
-        raise ValueError('frozen tail verification requires a timed view and enabled FINAL')
+    if verify_frozen_tail and (view is None or view['selection']['cutoff_ms'] is None):
+        raise ValueError('frozen tail verification requires a timed view')
     if out.exists():
         raise ValueError(f"verification output must be fresh: {out}")
-    if deadline_monotonic is None:
-        saved = receipt.get("schedule")
-        if not saved:
-            raise ValueError("named attempt has no subject schedule")
-        requested = saved["requested"]
-        clock = SubjectClock(requested["subject_timeout"], verify=requested["verification_enabled"],
-                             final_cap=requested["final_cap"], saved=saved)
-        deadline_monotonic = time.monotonic() + clock.remaining("verification_end")
-    if not math.isfinite(deadline_monotonic):
-        raise ValueError("verification deadline must be finite")
     out.mkdir(parents=True)
     verification_id = out.name
     arms = {name: {"status": "pending", "verdict": "unavailable", "verified": False,
@@ -411,11 +363,6 @@ def _verify(work: Path, receipt_path: Path, out: Path, *, mode: str | None = Non
         for name in list(arms):
             arm, source_arm = arms[name], receipt["arms"][name]
             publication = source_arm.get("publication")
-            if not receipt.get("schedule", {}).get("requested", {}).get("verification_enabled", True):
-                arm.update(status="unavailable", reason="verification disabled in named subject schedule")
-                pending.remove(name)
-                save()
-                continue
             if publication is None:
                 arm.update(status="unavailable", reason=source_arm.get("reason", "no reconciled published candidate"))
                 pending.remove(name)
@@ -626,8 +573,10 @@ def main() -> int:
     modes.add_argument("--independent", dest="mode", action="store_const", const="independent")
     verify.add_argument("--native", action="store_true")
     verify.add_argument("--disable-binradar", action="store_true")
-    verify.add_argument("--deadline-monotonic", type=float,
-                        default=os.environ.get("BINRADAR_EXPERIMENT_VERIFICATION_DEADLINE"))
+    budget = verify.add_mutually_exclusive_group()
+    budget.add_argument('--timeout', type=float, default=1800.0,
+                        help='independent verification seconds shared across arms (default 1800)')
+    budget.add_argument('--deadline-monotonic', type=float)
     verify.add_argument("--held-out-input", action="append", type=Path, default=[])
     verify.add_argument('--verify-frozen-tail', action=argparse.BooleanOptionalAction, default=None)
     args = parser.parse_args()
@@ -649,7 +598,7 @@ def main() -> int:
         else:
             print(json.dumps(_verify(args.work, args.receipt, args.out, mode=args.mode,
                 native=args.native, disable_binradar=args.disable_binradar,
-                deadline_monotonic=args.deadline_monotonic, held_out_inputs=args.held_out_input,
+                deadline_monotonic=args.deadline_monotonic, timeout=args.timeout, held_out_inputs=args.held_out_input,
                 verify_frozen_tail=args.verify_frozen_tail), sort_keys=True))
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(str(exc), file=sys.stderr)

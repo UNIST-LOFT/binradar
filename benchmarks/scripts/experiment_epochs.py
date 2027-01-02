@@ -99,40 +99,129 @@ def _database(path, files):
         yield db
 
 
-def _checkpoints(db, selected):
-    epochs = {}
-    for identity, parent, started, completed, detail, pick, scope_id in db.execute('''
-            SELECT id,parent,started,completed,detail,json_extract(archive,'$.incumbent'),
-                   json_extract(archive,'$.epoch_id')
-            FROM epochs ORDER BY rowid'''):
+def _checkpoints(db, selected, data):
+    epochs, snapshots, operations = {}, [], {}
+    for identity, parent, started, completed, detail, scope_id, pick, reports, digest in db.execute('''
+            SELECT id,parent,started,completed,detail,json_extract(archive,'$.epoch_id'),
+                   json_extract(archive,'$.incumbent'),
+                   CASE WHEN json_type(archive,'$.reports')='integer' THEN json_extract(archive,'$.reports') END,
+                   json_extract(archive,'$.scope_digest') FROM epochs ORDER BY rowid'''):
         if not isinstance(identity, str) or not identity or parent != next(reversed(epochs), None):
             raise ValueError('Broken epoch lineage')
         scope = json.loads(detail) or {}
+        archive = {'epoch_id': scope_id, 'incumbent': pick, 'reports': reports, 'scope_digest': digest}
         if scope_id not in (None, identity):
             pick = None
         epochs[identity] = {'id': identity, 'number': len(epochs) + 1, 'completed': completed is not None,
                             'started': None if scope.get('recovered_seal') else started,
                             'system': scope.get('system'), 'function': scope.get('function'), 'pick': pick}
-        if selected and pick == selected and completed is not None:
-            epochs[identity]['first_at'] = completed
-    # epochs.archive is the FIRST completed checkpoint. Later search slices
-    # (including reconciliation) can change the winner. Archive.epochs, in turn,
-    # can retroactively rerank an older winner after a veto. Use journal order.
-    for identity, pick, reason, finished in db.execute('''
-            SELECT json_extract(payload,'$.epoch_id'),json_extract(result,'$.archive.incumbent'),
-                   json_extract(result,'$.reason'),finished FROM work
-            WHERE kind IN ('search','reconcile') AND finished IS NOT NULL
-              AND json_extract(result,'$.archive.epoch_id')=json_extract(payload,'$.epoch_id')
-            ORDER BY rowid'''):
+        if completed is not None:
+            snapshots.append((completed, identity, archive))
+            if selected and pick == selected:
+                epochs[identity]['first_at'] = completed
+    # Epoch archives retain the FIRST completed checkpoint; work retains later
+    # search and reconciliation slices. Do not replay retroactive archive ranks.
+    for kind, identity, reason, finished, scope_id, pick, reports, digest in db.execute('''
+            SELECT kind,json_extract(payload,'$.epoch_id'),json_extract(result,'$.reason'),finished,
+                   json_extract(result,'$.archive.epoch_id'),json_extract(result,'$.archive.incumbent'),
+                   CASE WHEN json_type(result,'$.archive.reports')='integer'
+                        THEN json_extract(result,'$.archive.reports') END,
+                   json_extract(result,'$.archive.scope_digest')
+            FROM work WHERE kind IN ('search','reconcile') AND finished IS NOT NULL ORDER BY rowid'''):
+        if identity not in epochs:
+            continue
+        if scope_id in (None, identity) and identity == data.get('current_epoch'):
+            operations[kind] = reason, finished
+        if scope_id != identity:
+            continue
+        archive = {'epoch_id': scope_id, 'incumbent': pick, 'reports': reports, 'scope_digest': digest}
         epoch = epochs[identity]
         epoch.update(pick=pick, reason=reason)
-        # The published patch can disappear and win again, even within a
-        # single epoch. A proposal or last_evaluation alone is not a pick.
+        snapshots.append((finished, identity, archive))
         if selected and pick == selected:
             epoch['first_at'] = min(finished, epoch.get('first_at', finished))
     if any(entry['pick'] is not None and not isinstance(entry['pick'], str) for entry in epochs.values()):
         raise ValueError('Invalid incumbent identity')
+    _progress(data, epochs, snapshots, operations, selected)
     return list(epochs.values())
+
+
+def _progress(data, epochs, snapshots, operations, selected):
+    """Use small coordinator snapshots only, never assessment blobs or admissions."""
+    first = min((e['first_at'] for e in epochs.values() if 'first_at' in e), default=None)
+    baseline = total = replacement = None
+    previous = {}
+    consistent = True
+    for elapsed, identity, archive in sorted(snapshots, key=lambda item: item[0]):
+        if archive.get('epoch_id') != identity:
+            continue
+        pick, reports = archive.get('incumbent'), archive.get('reports')
+        prior, scope = previous.get(identity, (None, None))
+        current_scope = archive.get('scope_digest')
+        if prior and pick and prior != pick and (not scope or not current_scope or scope == current_scope):
+            replacement = elapsed
+        previous[identity] = pick, current_scope
+        if selected and pick == selected and elapsed == first:
+            baseline = reports if type(reports) is int and reports >= 0 else None
+        if type(reports) is int and reports >= 0:
+            if total is not None and reports < total:
+                consistent = False
+            total = reports
+        else:
+            total = None
+    checkpoint = data.get('archive_checkpoint') or {}
+    # This may include completed reports from an in-flight operation. Charged
+    # reservations live in 'evaluations', never in this cumulative report count.
+    reports = checkpoint.get('reports')
+    if checkpoint.get('epoch_id') == data.get('current_epoch'):
+        if type(reports) is int and reports >= 0:
+            consistent &= total is None or reports >= total
+            total = reports
+        else:
+            total = None
+    if selected:
+        data['additional_host_reports_after_first_pick'] = (
+            total - baseline if consistent and baseline is not None and total is not None and total >= baseline else None)
+        data['last_incumbent_replacement'] = replacement
+    current = data.get('current_epoch')
+    search_reason, finished = operations.get('search', (None, None))
+    data['last_search_operation_reason'] = search_reason
+    state = data.get('search_state') or {}
+    if state.get('epoch_id') == current and state.get('reason'):
+        search_reason = state['reason']
+    pending = data.get('pending_operation') or {}
+    reconciled, _ = operations.get('reconcile', (None, None))
+    recorded = data.get('reconcile_result') or {}
+    if not reconciled and recorded.get('epoch_id') == current:
+        reconciled = recorded.get('reason')
+    active = data.get('lifecycle') != 'completed'
+    if active and pending.get('kind') == 'search' and pending.get('epoch_id', current) == current:
+        status = 'live'
+    elif active and pending.get('kind') == 'reconcile' and pending.get('epoch_id', current) == current:
+        status = 'reconciling'
+    elif search_reason:
+        status = 'paused' if active else 'stopped'
+        # The last slice alone does not tell us why no further work ran.
+        # Report a deadline only when the journal shows it was reached.
+        if not active and search_reason in ('coordinator-operation-boundary', 'search admission deadline reached',
+                                            'model-operation-deadline', 'proposal-preparation-paused',
+                                            'interrupted-on-resume'):
+            deadline = data.get('search_deadline')
+            if deadline is not None and finished is not None and finished >= deadline:
+                search_reason = 'search-deadline-reached'
+            else:
+                search_reason = None
+    elif reconciled:
+        status = 'reconciled' if reconciled == 'final-pool-reconciled' else 'gap'
+    elif active and checkpoint.get('state') == 'running' and checkpoint.get('epoch_id') == current:
+        status = 'live'
+    else:
+        status = 'gap'
+    data.update(search_stop_status=status, search_stop_reason=None if status == 'live' else search_reason,
+                reconciliation_reason=reconciled)
+    # Internal state is not an export of the coordinator journal.
+    for key in ('archive_checkpoint', 'search_state', 'pending_operation', 'reconcile_result'):
+        data.pop(key, None)
 
 
 def _witness(db, report, reason):
@@ -256,13 +345,13 @@ def read_epochs(root, query: EpochQuery, detail):
                     root, offset = _action(root, search, trial['index'], generation)
                     db = stack.enter_context(_database(root / 'coordinator.sqlite3', files))
             data = _summary(db, generation, live=live)
-            if detail or query.selected:
-                epochs = _checkpoints(db, query.selected)
-                if epochs:
-                    data['closing'] = epochs[-1]
-                    data['first_pick'] = next((e for e in epochs if 'first_at' in e), None)
-                if detail:
-                    data['epochs'] = epochs
+            epochs = _checkpoints(db, query.selected, data)
+            if epochs:
+                data['closing'] = epochs[-1]
+                data['first_pick'] = min((e for e in epochs if 'first_at' in e),
+                                         key=lambda epoch: epoch['first_at'], default=None)
+            if detail:
+                data['epochs'] = epochs
         data['offset'] = offset
         if detail or query.frozen and data.get('first_pick'):
             _history(root, data, files, frozen=query.frozen)
@@ -272,8 +361,31 @@ def read_epochs(root, query: EpochQuery, detail):
 
 
 def _summary(db, generation, *, live):
-    state = {key: json.loads(value) for key, value in db.execute('''SELECT key,value FROM state
-        WHERE key IN ('generation_id','layout','lifecycle','current_epoch','final_epoch','last_completed_epoch')''')}
+    state = {key: json.loads(value) for key, value in db.execute('''SELECT key,
+        CASE key WHEN 'archive_checkpoint' THEN json_object(
+            'id',json_extract(value,'$.id'),'epoch_id',json_extract(value,'$.epoch_id'),'reports',
+            CASE WHEN json_type(value,'$.reports')='integer' THEN json_extract(value,'$.reports') END,
+            'state',json_extract(value,'$.state'))
+        WHEN 'reconcile_result' THEN json_object(
+            'epoch_id',json_extract(value,'$.epoch_id'),'reason',json_extract(value,'$.reason'))
+        ELSE value END FROM state
+        WHERE key IN ('generation_id','layout','lifecycle','current_epoch','final_epoch','last_completed_epoch',
+                      'archive_checkpoint','search_state','pending_operation','reconcile_result',
+                      'reconciliation_reserve','effective_limits','paired_seconds','hard_end')''')}
+    # Mirror Journal._boundary('search'): the measured reserve can shorten the
+    # requested search window, and paired execution pauses the first-arm clock.
+    limits = state.pop('effective_limits', None) or {}
+    if not limits and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'").fetchone():
+        saved = db.execute("SELECT value FROM metadata WHERE key='limits'").fetchone()
+        if saved:
+            limits = json.loads(saved[0])
+    reserve = state.pop('reconciliation_reserve', None) or {}
+    pause = state.pop('paired_seconds', 0)
+    end = state.pop('hard_end', None)
+    deadlines = [value + pause for value in (limits.get('search'), reserve.get('search')) if value is not None]
+    if end is not None:
+        deadlines.append(end)
+    state['search_deadline'] = min(deadlines, default=None)
     if (generation and state.get('generation_id') != generation or not live and state.get('lifecycle') != 'completed'):
         raise ValueError('Different coordinator result')
     count, completed = db.execute('SELECT count(*),count(completed) FROM epochs').fetchone()
@@ -283,8 +395,8 @@ def _summary(db, generation, *, live):
             or (done and done[0]) != state.get('last_completed_epoch')
             or state.get('final_epoch') and state['final_epoch'] != state.get('current_epoch')):
         raise ValueError('Inconsistent epoch boundary')
-    operation = db.execute("SELECT json_extract(value,'$.id') FROM state WHERE key='archive_checkpoint'").fetchone()
-    return {**state, 'live': live, 'count': count, 'completed': completed, 'operation': operation and operation[0]}
+    operation = (state.get('archive_checkpoint') or {}).get('id')
+    return {**state, 'live': live, 'count': count, 'completed': completed, 'operation': operation}
 
 
 def _history(root, data, files, *, frozen):

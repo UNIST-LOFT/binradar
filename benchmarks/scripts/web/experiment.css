@@ -195,10 +195,11 @@ footer { padding: 10px 2px 13px; justify-content: space-between; font-size: 12px
 .gpe-grid, [data-gpe=epochs] { font-size: 12px; font-variant-numeric: tabular-nums; }
 .gpe-grid td, [data-gpe=epochs] td { border-left: 1px solid var(--line); padding: 9px 10px; }
 .gpe-grid tbody:nth-child(odd), [data-gpe=epochs] tr:nth-child(even) { background: #ffffff03; }
-.gpe-grid tbody th { min-width: clamp(128px, 15vw, 230px); font-weight: 600; }
+.gpe-grid th, .gpe-grid td { padding-inline: 7px; }
+.gpe-grid tbody th { min-width: clamp(128px, 12vw, 180px); font-weight: 600; }
 .gpe-grid [data-arm] { color: var(--accent); font-weight: 600; }
 .gpe-grid [data-arm=llm], article[data-arm=llm] h3 { color: var(--blue); }
-.gpe-grid [data-rate] { min-width: 95px; font-size: 13px; }
+.gpe-grid [data-rate] { min-width: 84px; font-size: 13px; }
 .gpe-grid [data-field] { max-width: 17em; }
 .gpe-grid small, article[data-gpe] small, [data-gpe=comparison] small {
   display: block; line-height: 1.5; white-space: normal; overflow-wrap: anywhere; margin-top: 2px;
@@ -206,7 +207,10 @@ footer { padding: 10px 2px 13px; justify-content: space-between; font-size: 12px
 .gpe-patch { width: 32%; min-width: 230px; text-align: left; white-space: normal; overflow-wrap: anywhere; }
 .gpe-patch code { font: 13px/1.5 var(--mono); white-space: pre-wrap; }
 .gpe-grid [data-field=Epochs] small, .gpe-grid [data-field="First pick"] small { white-space: nowrap; }
-.gpe-grid td[data-field="First pick"] b { white-space: nowrap; }
+.gpe-grid td[data-field="First pick"] b,
+.gpe-grid td[data-field="Last incumbent replacement (proxy)"] { white-space: nowrap; }
+.gpe-grid [data-field="Additional host reports after first pick"] { min-width: 100px; }
+.gpe-grid [data-field="Search stop reason"] { min-width: 150px; }
 .gpe-grid .pick-bound { color: var(--blue); }
 .gpe-grid [data-field=Synthesis] { min-width: 120px; }
 .gpe-grid [data-field=FINAL] { min-width: 124px; }

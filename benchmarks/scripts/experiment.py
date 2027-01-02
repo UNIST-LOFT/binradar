@@ -24,7 +24,7 @@ from zoneinfo import ZoneInfo
 
 from experiment_monitor import display, log
 from gpe_campaign import (SubjectClock, _atomic, _frozen_receipt, _load_attempt, _new_attempt,
-                          _record_result, _reference, _referenced, _verify as _verify_attempt)
+                          _record_result, _reference, _referenced)
 
 GPE_PREPARE = "gpe-prepare"
 
@@ -37,12 +37,9 @@ STAGES = (*UPSTREAM, SINGLE, PLAN, *ARMS)
 
 GPE_ARMS = ("gpe-no-llm", "gpe-llm")
 GPE_PAIRED = "gpe-paired"
-GPE_VERIFY = "gpe-verify"
-GPE_STAGES = ("taosc-init", *GPE_ARMS, GPE_VERIFY)
-GPE_PAIRED_STAGES = ("taosc-init", GPE_PAIRED, GPE_VERIFY)
 ALL_FROM_STAGES = (
     *STAGES, "post-patch-synthesis", "post-patch-paired",
-    *GPE_ARMS, GPE_PAIRED, GPE_PREPARE, "gpe-synthesis", GPE_VERIFY,
+    *GPE_ARMS, GPE_PAIRED, GPE_PREPARE, "gpe-synthesis",
 )
 HEADER = "Seq\tHost\tStarttime\tJobRuntime\tSend\tReceive\tExitval\tSignal\tCommand\n"
 
@@ -262,7 +259,7 @@ class _RunLog:
         completed = failed = cancelled = 0
         spans: list[float] = []
         stage_runtimes: dict[str, list[float]] = {}
-        verifications: dict[str, int] = {"not_rejected": 0, "rejected": 0, "unavailable": 0, "not_run": 0}
+        verifications = dict.fromkeys(('not_rejected', 'rejected', 'unavailable', 'not_run'), 0) if SINGLE in self.counts else None
         for cells in subjects.values():
             statuses = {c.get("status") for c in cells.values()}
             if "failed" in statuses:
@@ -278,12 +275,10 @@ class _RunLog:
             for sname, cell in cells.items():
                 if isinstance(cell.get("started"), (int, float)) and isinstance(cell.get("finished"), (int, float)):
                     stage_runtimes.setdefault(sname, []).append(max(0.0, cell["finished"] - cell["started"]))
-            vcell = cells.get(GPE_VERIFY) or cells.get(SINGLE)
-            verdict = vcell.get("verification") if isinstance(vcell, dict) and vcell.get("status") == "ok" else None
-            if verdict in ("not_rejected", "rejected", "unavailable"):
-                verifications[verdict] += 1
-            else:
-                verifications["not_run"] += 1
+            if verifications is not None:
+                single = cells[SINGLE]
+                verdict = single.get('verification') if single['status'] == 'ok' else None
+                verifications[verdict if verdict in verifications else 'not_run'] += 1
 
         def quantiles(values: list[float]) -> dict | None:
             if not values:
@@ -313,7 +308,7 @@ class _RunLog:
             },
             "subject_elapsed_seconds": quantiles(spans),
             "stage_wall_seconds": {k: quantiles(v) for k, v in sorted(stage_runtimes.items())},
-            "verification": verifications,
+            **({'verification': verifications} if verifications is not None else {}),
         }
 
     def admit(self, stage: str) -> tuple[int, Path, Path]:
@@ -345,10 +340,8 @@ class Campaign:
         if self.freeze_at is not None:
             from binradar.frozen_corpus import parse_cutoff
             self.cutoff_ms = parse_cutoff(self.freeze_at)
-        self.requested_verify_frozen_tail = getattr(args, "verify_frozen_tail", None)
-        self.verify_frozen_tail = bool(self.requested_verify_frozen_tail)
         if (self.collect_only or self.frozen_from is not None or self.freeze_at is not None
-                or self.verify_frozen_tail or requested_collect_timeout is not None) and self.workflow != "gpe":
+                or requested_collect_timeout is not None) and self.workflow != "gpe":
             raise ValueError("collection and frozen input controls require --workflow gpe")
         if requested_collect_timeout is not None and not self.collect_only:
             raise ValueError("--collect-timeout requires --collect-only")
@@ -360,38 +353,28 @@ class Campaign:
             raise ValueError("collection and frozen input modes cannot be paired")
         if self.collect_only and (args.from_stage not in ("taosc-init", "br-gen-con")
                 or any(getattr(args, name, None) for name in (
-                    "shared_original", "prepare_only", "source_attempt", "reuse_attempt", "resume_attempt",
-                    "no_llm", "fixed_only", "session_feedback", "gpe_verify", "gpe_final_cap", "held_out_input"))):
+                    "shared_original", "prepare_only", "reuse_attempt", "resume_attempt",
+                    "no_llm", "fixed_only", "session_feedback"))):
             raise ValueError("--collect-only runs only taosc-init then br-gen-con, without GPE controls")
-        if self.frozen_from is not None and (args.from_stage in ("br-gen-con", GPE_PREPARE, GPE_VERIFY)
+        if self.frozen_from is not None and (args.from_stage in ("br-gen-con", GPE_PREPARE)
                 or any(getattr(args, name, None) for name in (
-                    "shared_original", "prepare_only", "reuse_attempt", "source_attempt"))):
-            raise ValueError("--frozen-from conflicts with live/shared preparation or verification-only source selection")
-        if self.verify_frozen_tail and (getattr(args, "no_gpe_verify", False)
-                or self.frozen_from is None and not (getattr(args, "resume_attempt", None)
-                                                   or getattr(args, "source_attempt", None))):
-            raise ValueError("--verify-frozen-tail requires a timed frozen view and enabled FINAL")
-        if self.verify_frozen_tail and self.frozen_from is not None and self.cutoff_ms is None and not getattr(args, 'resume_attempt', None):
-            raise ValueError("--verify-frozen-tail requires --freeze-at")
+                    "shared_original", "prepare_only", "reuse_attempt"))):
+            raise ValueError("--frozen-from conflicts with live/shared preparation")
         self.work = relative(args.workdir)
-        self.patch = relative(args.patchdir if args.patchdir is not None else f"{self.work}-patch")
-        self.plan = relative(args.plan if args.plan is not None else f"{self.patch}/out/observations")
-        if self.workflow == "staged":
-            if Path(self.patch) == Path(self.work) or Path(self.work) in Path(self.patch).parents:
-                raise ValueError("patchdir must be outside workdir")
-        else:
-            self.gpe_dir = relative(args.patchdir if args.patchdir is not None else f"{self.work}-gpe")
-            self.verify_dir = relative(args.plan if args.plan is not None else f"{self.gpe_dir}/verify")
-            self.verification_base = relative(args.plan) if args.plan is not None else None
-            if Path(self.gpe_dir) == Path(self.work) or Path(self.work) in Path(self.gpe_dir).parents:
-                raise ValueError("gpe output directory must be outside workdir")
+        if self.workflow == 'gpe' and args.plan is not None:
+            raise ValueError('GPE synthesis accepts WORKDIR [GPEDIR] only; run evaluation separately')
+        suffix = 'gpe' if self.workflow == 'gpe' else 'patch'
+        self.patch = relative(args.patchdir if args.patchdir is not None else f'{self.work}-{suffix}')
+        if Path(self.patch).is_relative_to(self.work):
+            raise ValueError('patchdir must be outside workdir')
+        self.plan = (relative(args.plan if args.plan is not None else f'{self.patch}/out/observations')
+                     if self.workflow == 'staged' else None)
         inventories = _inventories(args.combined, args.exp_list)
         self.subjects = inventories[""]
         self.jobs, self.llm_jobs = args.jobs, args.llm_jobs
         self.llm_slots = args.llm_slots
         self.grace_seconds = args.graceful_timeout
         self.paired = args.paired
-        self.no_gpe_verify = bool(getattr(args, "no_gpe_verify", False))
         self.requested_subject_timeout = getattr(args, "subject_timeout", None)
         if not self.collect_only and self.requested_subject_timeout is None and os.environ.get('BINRADAR_EXPERIMENT_SUBJECT_TIMEOUT'):
             try:
@@ -404,27 +387,22 @@ class Campaign:
         self.cpu_cap: float | None = getattr(args, "cpu_cap", None)
         self.memory_cap_bytes: int | None = getattr(args, "memory_cap_bytes", None)
         self.disk_cap_bytes: int | None = getattr(args, "disk_cap_bytes", None)
-        self.requested_final_cap = getattr(args, "gpe_final_cap", None)
-        self.final_cap = self.requested_final_cap or 1800.0
         self.shared_original = bool(getattr(args, "shared_original", False))
         self.prepare_only = bool(getattr(args, "prepare_only", False))
-        self.source_attempt = getattr(args, "source_attempt", None)
         self.reuse_attempt = getattr(args, "reuse_attempt", None)
         self.resume_attempt = getattr(args, "resume_attempt", None)
-        self.held_out_inputs = tuple(getattr(args, "held_out_input", ()))
         self.max_destinations = getattr(args, "max_destinations", "16")
         self.fixed_only = bool(getattr(args, "fixed_only", False))
         self.no_llm = bool(getattr(args, "no_llm", False))
         feedback = getattr(args, 'session_feedback', None)
         self.session_feedback = (feedback if feedback is not None else
             self.workflow == 'gpe' and not (self.no_llm or self.fixed_only or self.collect_only or self.prepare_only)
-            and args.from_stage not in ('gpe-no-llm', GPE_VERIFY))
+            and args.from_stage != 'gpe-no-llm')
         if self.no_llm and self.session_feedback:
             raise ValueError("--no-llm is incompatible with --session-feedback")
         if self.no_llm and self.workflow != "gpe":
             raise ValueError("--no-llm requires --workflow gpe")
-        paired_verification_only = args.from_stage == GPE_VERIFY and self.source_attempt is not None
-        if self.no_llm and (self.paired and not paired_verification_only
+        if self.no_llm and (self.paired
                             or args.from_stage in ("gpe-llm", GPE_PAIRED)):
             raise ValueError("--no-llm is incompatible with LLM or paired mode")
         if self.fixed_only and (self.paired or args.from_stage == "gpe-llm"):
@@ -435,17 +413,11 @@ class Campaign:
             "child_timeout", "replay_child_timeout", "replay_no_observation_limit", "qemu_rand_seed", "e9patch")}
         if self.prepare_only or args.from_stage == GPE_PREPARE:
             self.shared_original = True
-        if self.prepare_only or self.fixed_only and not getattr(args, 'gpe_verify', False) and args.from_stage != GPE_VERIFY:
-            self.no_gpe_verify = True
-        if sum(value is not None for value in (self.source_attempt, self.reuse_attempt, self.resume_attempt)) > 1:
-            raise ValueError("select only one of --source-attempt, --reuse-attempt or --resume-attempt")
-        if self.source_attempt is not None and (self.workflow != "gpe" or args.from_stage != GPE_VERIFY):
-            raise ValueError("--source-attempt requires --from-stage gpe-verify; use --reuse-attempt for fresh synthesis")
+        if self.reuse_attempt and self.resume_attempt:
+            raise ValueError("select only one of --reuse-attempt or --resume-attempt")
         if self.workflow == "gpe":
-            if args.from_stage == GPE_VERIFY and not (self.source_attempt or self.resume_attempt):
-                raise ValueError("gpe-verify requires --source-attempt or --resume-attempt; directories are never searched")
             self.arms = () if self.collect_only else (GPE_PAIRED,) if self.paired else GPE_ARMS
-            self.stages = UPSTREAM[:2] if self.collect_only else ("taosc-init", GPE_PREPARE, *self.arms, GPE_VERIFY)
+            self.stages = UPSTREAM[:2] if self.collect_only else ("taosc-init", GPE_PREPARE, *self.arms)
             valid_from = self.stages if self.collect_only else (*self.stages, "gpe-synthesis")
         else:
             self.arms = ("post-patch-paired",) if self.paired else ARMS
@@ -457,26 +429,21 @@ class Campaign:
                 f"{self.from_stage} is incompatible with {self.workflow} "
                 f"{'paired' if self.paired else 'independent'} mode"
             )
-        if self.verify_frozen_tail and self.no_gpe_verify:
-            raise ValueError("--verify-frozen-tail requires enabled FINAL")
         # Resolve names per subject, never relative to a campaign log or cohort.
         # Only inexpensive existence/shape checks belong on the dispatch thread.
         for subject in self.subjects:
             work = Path(subject) / self.work
             if self.frozen_from is not None:
                 source_work = (Path(subject) / self.frozen_from).resolve()
-                for output in (work.resolve(), (Path(subject) / self.gpe_dir).resolve(),
-                               (Path(subject) / self.verification_base).resolve() if self.verification_base else None):
-                    if output is not None and (output == source_work or output.is_relative_to(source_work)
-                                               or source_work.is_relative_to(output)):
+                for output in (work.resolve(), (Path(subject) / self.patch).resolve()):
+                    if output.is_relative_to(source_work) or source_work.is_relative_to(output):
                         raise ValueError("frozen consumer output overlaps source evidence; use a fresh workdir")
         self.llm_slot_dir = (args.llm_slot_dir or Path(f"/tmp/binradar-llm-slots-{os.getuid()}")).resolve()
         roots = _reserve_runs(inventories, self.stages)
         manifest: dict = dict(
             schema_version=1, workflow=self.workflow, created=time.time(),
             from_stage=self.from_stage, workdir=self.work,
-            patchdir=self.gpe_dir if self.workflow == "gpe" else self.patch,
-            plan=self.verification_base if self.workflow == "gpe" else self.plan,
+            patchdir=self.patch, plan=self.plan,
             jobs=self.jobs, llm_jobs=self.llm_jobs, llm_slots=self.llm_slots,
             mode="paired" if self.paired else "independent", stages=self.stages,
             llm_slot_dir=str(self.llm_slot_dir),
@@ -485,8 +452,7 @@ class Campaign:
         )
         manifest.update(collect_only=self.collect_only, input_mode="collection" if self.collect_only else
                         "frozen" if self.frozen_from is not None else "live",
-                        frozen_from=self.frozen_from, cutoff_ms=self.cutoff_ms,
-                        verify_frozen_tail=self.verify_frozen_tail)
+                        frozen_from=self.frozen_from, cutoff_ms=self.cutoff_ms)
         if self.collect_only:
             manifest["collect_timeout"] = self.collect_timeout
         if self.subject_timeout is not None:
@@ -499,12 +465,8 @@ class Campaign:
                                 'admitted_subject_limit': self.jobs,
                                 'shared_preparation_owner_limit': self.jobs,
                                 'shared_preparation_owners': 'one-per-admitted-subject-not-an-additional-foreground-slot'},
-                            prepare_only=self.prepare_only, source_attempt=self.source_attempt,
+                            prepare_only=self.prepare_only, synthesis_only=True,
                             reuse_attempt=self.reuse_attempt, resume_attempt=self.resume_attempt,
-                            verification_reservation={
-                                "fraction": (SubjectClock.FROZEN_FINAL_FRACTION if self.frozen_from is not None
-                                             else SubjectClock.LIVE_FINAL_FRACTION),
-                                "cap_seconds": self.final_cap, "enabled": not self.no_gpe_verify},
                             requested_execution_policy={key: value for key, value in self.policy_options.items()
                                                         if value is not None},
                             max_destinations=self.max_destinations, fixed_only=self.fixed_only,
@@ -558,7 +520,6 @@ class Campaign:
         self.preparations: dict[str, Path] = {}
         self.preparation_tasks: dict[str, asyncio.Task] = {}
         self.dispatch: dict[str, dict] = {}
-        self.verification_outputs: dict[str, Path] = {}
         self.admitted_subjects: set[str] = set()
         self.completed_resumes: set[str] = set()
         self.attempt_errors: dict[str, str] = {}
@@ -571,14 +532,14 @@ class Campaign:
         path = Path(name)
         if path.is_absolute() or ".." in path.parts:
             raise ValueError("attempt must be an ID or subject-relative receipt path")
-        return (Path(subject) / (path if path.suffix == ".json" else Path(self.gpe_dir) / "attempts" / path / "attempt.json")).resolve(strict=True)
+        return (Path(subject) / (path if path.suffix == ".json" else Path(self.patch) / "attempts" / path / "attempt.json")).resolve(strict=True)
 
     def _ensure_attempt(self, subject: str) -> None:
         if subject in self.attempt_errors:
             raise ValueError(self.attempt_errors[subject])
         if subject in self.attempts or self.workflow != "gpe":
             return
-        source_name = self.source_attempt or self.reuse_attempt or self.resume_attempt
+        source_name = self.reuse_attempt or self.resume_attempt
         source = self._named_attempt(subject, source_name) if source_name else None
         previous = _load_attempt(source) if source else None
         if previous and previous.get('input_mode') == 'frozen':
@@ -589,52 +550,29 @@ class Campaign:
                 saved_source = (view_path.parent / frozen['source']).resolve()
                 saved_cutoff = previous['frozen_inputs']['cutoff_ms']
                 prior = previous.get('dispatch', {})
-                # Older verify-only attempts saved null CLI defaults instead of
-                # the inherited cut. Only that absent declaration is recoverable.
-                inherited = (prior.get('from_stage') == GPE_VERIFY and prior.get('frozen_from') is None
-                             and prior.get('cutoff_ms') is None)
-                if (self.resume_attempt and not inherited and not isinstance(prior.get('frozen_from'), str)
-                        or prior.get('frozen_from') is not None
-                        and (Path(subject) / prior['frozen_from']).resolve() != saved_source
-                        or not inherited and 'cutoff_ms' in prior and prior['cutoff_ms'] != saved_cutoff):
+                if (not isinstance(prior.get('frozen_from'), str)
+                        or (Path(subject) / prior['frozen_from']).resolve() != saved_source
+                        or prior.get('cutoff_ms') != saved_cutoff):
                     raise ValueError('saved frozen dispatch differs from its committed view')
-                tail = previous.get('verify_frozen_tail', False)
-                if self.source_attempt and self.requested_verify_frozen_tail is not None:
-                    tail = self.requested_verify_frozen_tail
-                if self.source_attempt or inherited:
-                    self.dispatch[subject].update(frozen_from=os.path.relpath(saved_source, Path(subject).resolve()),
-                                                 cutoff_ms=saved_cutoff, verify_frozen_tail=tail)
-                elif prior.get('verify_frozen_tail', False) != tail:
-                    raise ValueError('saved frozen dispatch differs from its committed tail policy')
-            elif self.resume_attempt and self.from_stage != GPE_VERIFY:
+            else:
                 pending = previous.get('dispatch', {})
                 if not isinstance(pending.get('frozen_from'), str):
                     raise ValueError('pending frozen attempt has no saved source request')
                 saved_source = (Path(subject) / pending['frozen_from']).resolve()
                 saved_cutoff = pending.get('cutoff_ms')
-            else:
-                raise ValueError('verification requires a committed frozen view')
             if self.frozen_from is not None and (Path(subject) / self.frozen_from).resolve() != saved_source:
                 raise ValueError('named resume cannot change frozen source')
             if self.freeze_at is not None and self.cutoff_ms != saved_cutoff:
                 raise ValueError('named resume cannot change frozen cutoff')
-            if self.verify_frozen_tail and saved_cutoff is None:
-                raise ValueError('--verify-frozen-tail requires a timed frozen view')
-            if (self.resume_attempt and self.requested_verify_frozen_tail is not None
-                    and self.requested_verify_frozen_tail != previous.get('verify_frozen_tail', False)):
-                raise ValueError('named resume cannot change frozen tail policy; use a fresh verification attempt')
-        elif previous and (self.frozen_from is not None or self.freeze_at is not None or self.verify_frozen_tail):
+        elif previous and (self.frozen_from is not None or self.freeze_at is not None):
             raise ValueError('named attempt does not contain frozen input evidence')
         requested_arms = (("no-llm",) if self.from_stage == "gpe-no-llm" or self.fixed_only or self.no_llm else ("llm",)
                           if self.from_stage == "gpe-llm" else ("no-llm", "llm"))
-        if self.source_attempt and previous and not (self.no_llm or self.fixed_only):
-            requested_arms = tuple(previous["arms"])
         if self.resume_attempt:
             receipt_path = source
             requested = previous["schedule"]["requested"]
             clock = SubjectClock(self.requested_subject_timeout or requested["subject_timeout"],
-                                 verify=False if self.no_gpe_verify else requested["verification_enabled"],
-                                 final_cap=self.requested_final_cap or requested["final_cap"], saved=previous["schedule"],
+                                 saved=previous['schedule'],
                                  extend_budget=self.requested_subject_timeout is not None)
             if previous["mode"] != ("paired" if self.paired else "independent"):
                 raise ValueError("named resume cannot change attempt mode")
@@ -642,17 +580,15 @@ class Campaign:
                 raise ValueError("named resume uses its saved execution policy")
             data = previous
         else:
-            clock = SubjectClock(self.subject_timeout, verify=not self.no_gpe_verify, final_cap=self.final_cap,
-                                 frozen=self.dispatch[subject].get('frozen_from') is not None)
+            clock = SubjectClock(self.subject_timeout)
             from binradar.gpe_policy import resolve_execution_policy
-            receipt_path = (Path(subject) / self.gpe_dir / "attempts" / self.output.run_id / "attempt.json").resolve()
-            source_work = ((view_path.parent / frozen['source']).resolve() if previous and previous.get('input_mode') == 'frozen'
-                           else Path(subject) / (self.frozen_from or self.work))
+            receipt_path = (Path(subject) / self.patch / "attempts" / self.output.run_id / "attempt.json").resolve()
+            source_work = Path(subject) / (self.frozen_from or self.work)
             if receipt_path.parent.is_relative_to(source_work.resolve()) or source is not None and receipt_path.parent.is_relative_to(source.parent):
                 raise ValueError("fresh attempt output overlaps immutable source evidence")
             policy_source = (source_work if (source_work / "config.env").is_file() else
                              Path(subject) if (Path(subject) / "config.env").is_file() else source_work)
-            if self.source_attempt or self.reuse_attempt:
+            if self.reuse_attempt:
                 policy = {**previous["execution_policy"], **{key: dict(previous["execution_policy"][key])
                           for key in ("requested", "effective", "origins")}}
                 if any(value is not None for value in self.policy_options.values()):
@@ -683,8 +619,7 @@ class Campaign:
                     raise ValueError('shared preparation execution semantics differ; create a fresh preparation instead of --reuse-attempt')
             data = _new_attempt(receipt_path, attempt_id=self.output.run_id,
                                 mode="paired" if self.paired else "independent", requested_arms=requested_arms,
-                                policy=policy, schedule=clock.snapshot(), source=source,
-                                reuse_publications=bool(self.source_attempt))
+                                policy=policy, schedule=clock.snapshot(), source=source)
         lock = (receipt_path.parent / "campaign.lock").open("a")
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -692,9 +627,11 @@ class Campaign:
             lock.close()
             raise ValueError("named attempt already has an active campaign writer") from None
         self.attempt_locks[subject] = lock
-        if self.resume_attempt and clock.requested != previous['schedule']['requested']:
-            if previous.get('status') == 'completed':
+        if self.resume_attempt and previous.get('status') == 'completed':
+            if clock.requested['subject_timeout'] != previous['schedule']['requested']['subject_timeout']:
                 raise ValueError('completed named attempt cannot extend its subject budget')
+            self.completed_resumes.add(subject)
+        elif self.resume_attempt and clock.amendments != previous['schedule'].get('amendments', []):
             data['schedule'] = clock.snapshot()
             _atomic(receipt_path, data)
         self.attempts[subject], self.clocks[subject] = receipt_path, clock
@@ -702,25 +639,12 @@ class Campaign:
             self.frozen_views[subject] = _referenced(data['frozen_view'], receipt_path.parent)
             self.frozen_summaries[subject] = data['frozen_inputs']
         elif self.frozen_from is not None:
-            data.update(input_mode='frozen', verify_frozen_tail=self.verify_frozen_tail)
-        if not self.resume_attempt and data.get('input_mode') == 'frozen':
-            data['verify_frozen_tail'] = self.dispatch[subject].get('verify_frozen_tail', False)
+            data['input_mode'] = 'frozen'
         if not self.resume_attempt:
             data["dispatch"] = self.dispatch[subject]
             if self.reuse_attempt:
                 self.preparations[subject] = preparation
                 data['preparation'] = {**reference, 'path': os.path.relpath(preparation, receipt_path.parent)}
-            if self.held_out_inputs and clock.requested['verification_enabled']:
-                # Resolve once per attempt. A changed or missing control is a
-                # verification gap, not a reason to suppress synthesis.
-                controls = []
-                for requested in self.held_out_inputs:
-                    path = Path(subject) / requested
-                    try:
-                        controls.append(_reference(path, receipt_path.parent))
-                    except OSError as error:
-                        controls.append({'path': os.path.relpath(path, receipt_path.parent), 'error': str(error)})
-                data['held_out'] = controls
             _atomic(receipt_path, data)
         for view, name in self._views(subject):
             manifest = view.manifest
@@ -734,14 +658,7 @@ class Campaign:
                 summary = self.frozen_summaries[subject]
                 manifest.setdefault('frozen_inputs', {})[name] = summary
                 cutoffs = {entry.get('cutoff_ms') for entry in manifest['frozen_inputs'].values()}
-                tails = {bool(entry.get('verify_frozen_tail', False))
-                         for entry in manifest.get('subject_dispatch', {}).values()}
-                manifest.update(input_mode='frozen', budget_scope='frozen-consumer',
-                                cutoff_ms=next(iter(cutoffs)) if len(cutoffs) == 1 else None,
-                                verify_frozen_tail=next(iter(tails)) if len(tails) == 1 else None)
-            if self.resume_attempt or self.source_attempt:
-                manifest["verification_reservation"] = {"fraction": clock.requested["final_fraction"],
-                    "cap_seconds": clock.requested["final_cap"], "enabled": clock.requested["verification_enabled"]}
+                manifest['cutoff_ms'] = next(iter(cutoffs)) if len(cutoffs) == 1 else None
             view.save_manifest()
         policy_path = receipt_path.parent / "execution-policy.json"
         if policy_path.exists():
@@ -749,24 +666,8 @@ class Campaign:
                 raise ValueError("saved attempt execution policy changed")
         else:
             _atomic(policy_path, data["execution_policy"])
-        if self.resume_attempt and data.get("status") == "completed":
-            self.completed_resumes.add(subject)
         if self.resume_attempt and "preparation" in data:
             self.preparations[subject] = _referenced(data["preparation"], receipt_path.parent)
-        verification_root = ((Path(subject) / self.verification_base).resolve() / receipt_path.parent.name
-                             if self.verification_base else receipt_path.parent / "verification")
-        input_root = (saved_source if data.get('input_mode') == 'frozen' and previous else
-                      (Path(subject) / (self.frozen_from or self.work)).resolve())
-        input_roots = [input_root]
-        if data.get('input_mode') == 'frozen':
-            input_roots.append((view_path.parent / frozen['concrete_run']).resolve()
-                               if previous and previous.get('frozen_view') else
-                               (input_root / 'out/br-gen-con').resolve())
-        if (any(verification_root.is_relative_to(root) or root.is_relative_to(verification_root)
-                for root in input_roots)
-                or source is not None and not self.resume_attempt and verification_root.is_relative_to(source.parent)):
-            raise ValueError("verification output overlaps immutable source evidence")
-        self.verification_outputs[subject] = verification_root / (self.output.run_id + "-" + str(time.time_ns()))
 
     def _save_attempt(self, subject: str, **changes) -> None:
         path = self.attempts.get(subject)
@@ -775,38 +676,23 @@ class Campaign:
             data.update(changes, schedule=self.clocks[subject].snapshot())
             _atomic(path, data)
 
-    def _attach_verification(self, subject: str, summary_path: Path, record: dict | None = None) -> None:
-        record = json.loads(summary_path.read_bytes()) if record is None else record
-        receipt_path = self.attempts[subject]
-        receipt = _load_attempt(receipt_path)
-        receipt["verification_summary"] = _reference(summary_path, receipt_path.parent)
-        for name, arm in receipt["arms"].items():
-            final = record.get("arms", {}).get(name, {})
-            arm["verification"] = {key: final.get(key) for key in ("status", "verdict", "verified", "coverage", "reason") if key in final}
-            if isinstance(final.get("verification"), dict):
-                ref = final["verification"]
-                arm["verification"].update(ref, path=os.path.relpath(summary_path.parent / ref["path"], receipt_path.parent))
-        _atomic(receipt_path, receipt)
-
     def _pin_attempt_snapshot(self, subject: str) -> None:
         receipt_path = self.attempts[subject]
         original = _load_attempt(receipt_path)
-        verification_output = self.verification_outputs.get(subject)
-        if verification_output is not None:
-            summary_path = verification_output / "summary.json"
-            if summary_path.is_file() and "verification_summary" not in original:
-                self._attach_verification(subject, summary_path)
-                original = _load_attempt(receipt_path)
         for view, name in self._views(subject):
             snapshot = copy.deepcopy(original)
             path = view.root.resolve() / "receipts" / (name.replace("/", "_") + ".json")
-            for key in ("source", "preparation", "frozen_view", "paired_result", "verification_summary"):
+            # A legacy resume must not import an earlier campaign's evaluation
+            # into this new synthesis snapshot. Its original receipt stays intact.
+            for key in ('verification', 'verification_summary', 'held_out', 'verify_frozen_tail'):
+                snapshot.pop(key, None)
+            snapshot['dispatch'] = self.dispatch[subject]
+            for key in ("source", "preparation", "frozen_view", "paired_result"):
                 if isinstance(snapshot.get(key), dict) and "path" in snapshot[key]:
                     snapshot[key]["path"] = os.path.relpath(receipt_path.parent / snapshot[key]["path"], path.parent)
-            for control in snapshot.get('held_out', ()):
-                control['path'] = os.path.relpath(receipt_path.parent / control['path'], path.parent)
             for arm in snapshot["arms"].values():
-                for key in ("result", "publication", "verification"):
+                arm.pop('verification', None)
+                for key in ("result", "publication"):
                     if isinstance(arm.get(key), dict) and "path" in arm[key]:
                         arm[key]["path"] = os.path.relpath(receipt_path.parent / arm[key]["path"], path.parent)
             _atomic(path, snapshot)
@@ -814,10 +700,6 @@ class Campaign:
             for stage, cell in view.state["subjects"][name].items():
                 details = {"attempt_receipt": reference["path"], "attempt_receipt_sha256": reference["sha256"],
                            "attempt_id": original["attempt_id"]}
-                if stage == GPE_VERIFY and "verification_summary" in original:
-                    summary = original["verification_summary"]
-                    details.update(verification_summary=os.path.relpath(receipt_path.parent / summary["path"], view.root.resolve()),
-                                   verification_summary_sha256=summary["sha256"])
                 view.transition(name, stage, cell["status"], time.time(), details, save=False)
             view.save()
 
@@ -850,8 +732,6 @@ class Campaign:
             if receipt is not None:
                 pinned.update(attempt_receipt=os.path.relpath(receipt, view.root.resolve()),
                               attempt_id=receipt.parent.name)
-                if stage == GPE_VERIFY and status in ('running', 'ok') and subject in self.verification_outputs:
-                    pinned["verification_summary"] = os.path.relpath(self.verification_outputs[subject] / "summary.json", view.root.resolve())
             view.transition(name, stage, status, when, pinned, save=not self._batch_transitions)
 
     async def _flush_logs(self) -> None:
@@ -907,21 +787,18 @@ class Campaign:
         dispatch = {"shared_original": self.shared_original, "prepare_only": self.prepare_only,
                     "max_destinations": self.max_destinations, "fixed_only": self.fixed_only,
                     "session_feedback": self.session_feedback, "from_stage": self.from_stage,
-                    "no_llm": self.no_llm, "frozen_from": self.frozen_from,
-                    "cutoff_ms": self.cutoff_ms, "verify_frozen_tail": self.verify_frozen_tail,
-                    "held_out_inputs": [str(path) for path in self.held_out_inputs]}
+                    "no_llm": self.no_llm, "frozen_from": self.frozen_from, "cutoff_ms": self.cutoff_ms}
         if self.resume_attempt:
             saved = _load_attempt(self._named_attempt(subject, self.resume_attempt))
             if self.no_llm and "llm" in saved["arms"]:
                 raise ValueError("--no-llm cannot resume an attempt with an LLM arm; start a fresh attempt")
             prior = saved.get("dispatch", {})
-            if (self.held_out_inputs and "held_out_inputs" in prior
-                    and prior["held_out_inputs"] != dispatch["held_out_inputs"]):
-                raise ValueError("named resume cannot change held-out inputs; use a fresh verification attempt")
-            dispatch.update(prior)
+            if prior.get('from_stage') == 'gpe-verify':
+                raise ValueError('cannot resume a verification-only attempt as synthesis; evaluate the saved publication separately')
+            dispatch.update({key: prior[key] for key in dispatch if key in prior})
         self.dispatch[subject] = dispatch
         frozen_mode = dispatch.get('frozen_from') is not None or saved is not None and saved.get('input_mode') == 'frozen'
-        if frozen_mode and self.from_stage != GPE_VERIFY and dispatch['from_stage'] != GPE_VERIFY:
+        if frozen_mode:
             self.transition(subject, 'taosc-init', 'skipped', reason='immutable frozen source')
             self.transition(subject, GPE_PREPARE, 'skipped', reason='immutable frozen source; no live preparation')
             requested = (tuple(stage for stage in GPE_ARMS if stage.removeprefix('gpe-') in saved['arms']) if saved else
@@ -945,12 +822,6 @@ class Campaign:
                 and dispatch["shared_original"] and "preparation" not in saved):
             self.enqueue(subject, GPE_PREPARE)
             return
-        if self.from_stage == GPE_VERIFY or dispatch['from_stage'] == GPE_VERIFY:
-            self.transition(subject, GPE_PREPARE, "skipped", reason=reason)
-            for arm in self.arms:
-                self.transition(subject, arm, "skipped", reason=reason)
-            self.enqueue(subject, GPE_VERIFY)
-            return
         if (self.shared_original or self.from_stage == GPE_PREPARE) and not (self.reuse_attempt or self.resume_attempt):
             self.enqueue(subject, GPE_PREPARE)
             return
@@ -968,8 +839,6 @@ class Campaign:
                 _atomic(receipt_path, receipt)
             for arm in self.arms:
                 self.transition(subject, arm, "skipped", reason="preparation-only attempt")
-            self._save_attempt(subject, verification={"status": "skipped", "reason": "preparation-only attempt"})
-            self.transition(subject, GPE_VERIFY, "skipped", reason="preparation-only attempt")
             return
         requested = self.arms if self.from_stage in ("taosc-init", GPE_PREPARE, "gpe-synthesis") else (self.from_stage,)
         if self.resume_attempt:
@@ -984,34 +853,6 @@ class Campaign:
                 self.enqueue(subject, arm)
             else:
                 self.transition(subject, arm, "skipped", reason=reason)
-
-    def _maybe_enqueue_gpe_verify(self, subject: str) -> None:
-        if self.stop_signal is not None:
-            return
-        cells = self.output.state["subjects"][subject]
-        if cells[GPE_VERIFY]["status"] != "blocked":
-            return
-        arm_statuses = [cells[arm]["status"] for arm in self.arms]
-        if any(st in ("blocked", "queued", "running") for st in arm_statuses):
-            return
-        if subject not in self.clocks:
-            self.transition(subject, GPE_VERIFY, "skipped", reason="subject execution policy or named attempt unavailable")
-            return
-        if not self.clocks[subject].requested["verification_enabled"]:
-            self._save_attempt(subject, verification={"status": "skipped", "reason": "verification disabled"})
-            self.transition(subject, GPE_VERIFY, "skipped", reason="verification disabled")
-            return
-        has_candidate = any(cells[arm].get("gpe_has_candidate") is True for arm in self.arms)
-        if not has_candidate:
-            self._save_attempt(subject, verification={"status": "skipped", "reason": "no published GPE candidate to verify"})
-            self.transition(subject, GPE_VERIFY, "skipped", reason="no published GPE candidate to verify")
-            return
-        owner = self.preparation_tasks.get(subject)
-        if owner is not None and not owner.done():
-            self.transition(subject, GPE_VERIFY, 'blocked', waiting_for='shared original final boundary',
-                            preparation_wait_monotonic=time.monotonic())
-            return
-        self.enqueue(subject, GPE_VERIFY)
 
     def _post_selection(self, subject: str, selection: str) -> None:
         # Single verification and ERM preparation are siblings, not prerequisites
@@ -1082,7 +923,7 @@ class Campaign:
         if stage in UPSTREAM[:-1]:
             if self.collect_only and stage == 'br-gen-con':
                 limit = self.collect_timeout
-                remaining = self._subject_remaining(subject, stage)
+                remaining = self._subject_remaining(subject)
                 if remaining is not None:
                     limit = min(limit, math.floor(max(0.0, remaining - self._signal_grace(remaining))))
                     if limit < 1:
@@ -1097,11 +938,11 @@ class Campaign:
             dispatch = self.dispatch[subject]
             options = ["--execution-policy", str(root / "execution-policy.json"),
                        "--max-destinations", str(dispatch['max_destinations']), "--allow-k0-fallback"]
+            if self.resume_attempt and self.clocks[subject].amendments:
+                options.append('--extend-budget')
             if stage == GPE_PREPARE:
                 return command + ["gpe-prepare", self.work, str(root / "preparation"), *options]
             mode = stage.removeprefix("gpe-")
-            if self.resume_attempt and self.clocks[subject].amendments:
-                options.append('--extend-budget')
             if dispatch['fixed_only']:
                 options.append("--fixed-only")
             if mode in ("llm", "paired"):
@@ -1111,21 +952,11 @@ class Campaign:
             if subject in self.frozen_views:
                 options += ['--frozen-view', str(self.frozen_views[subject])]
             return command + ["gpe-run", mode, self.work, str(root / mode), *options]
-        if stage == GPE_VERIFY:
-            mode = "--paired" if self.paired else "--independent"
-            options = []
-            options.append('--verify-frozen-tail' if self.dispatch[subject].get('verify_frozen_tail')
-                           else '--no-verify-frozen-tail')
-            for path in self.dispatch[subject]['held_out_inputs']:
-                options += ["--held-out-input", str((Path(subject) / path).resolve())]
-            return command + ["gpe-verify", self.work, str(self.attempts[subject]),
-                              str(self.verification_outputs[subject]), mode, *options]
         return command + ["post-patch", stage.removeprefix("post-patch-"), self.patch, self.plan]
 
-    def _subject_remaining(self, subject: str, stage: str | None = None) -> float | None:
+    def _subject_remaining(self, subject: str) -> float | None:
         if subject in self.clocks:
-            phase = "verification_end" if stage == GPE_VERIFY else "coordinator_end"
-            return self.clocks[subject].remaining(phase)
+            return self.clocks[subject].remaining("coordinator_end")
         if self.subject_timeout is None:
             return None
         deadline = self.subject_deadlines.get(subject)
@@ -1167,7 +998,7 @@ class Campaign:
         # Readiness only permits consuming committed prefixes. Settle the stage
         # and its joblog exactly once, after the owner has drained its writer.
         try:
-            code, timed_out = await self._bounded_wait(process, self._subject_remaining(subject, GPE_PREPARE))
+            code, timed_out = await self._bounded_wait(process, self._subject_remaining(subject))
         finally:
             self.processes.discard(process)
         cleanup = {"exit": code, "budget_stop": timed_out, "reaped": True}
@@ -1196,7 +1027,7 @@ class Campaign:
 
     async def _collection_stage(self, subject, stage, command, environment, stdout, stderr):
         from binradar.process_supervisor import RunnerInterrupted, RunnerTimeout, Supervisor
-        remaining = self._subject_remaining(subject, stage)
+        remaining = self._subject_remaining(subject)
         grace = self.grace_seconds if remaining is None else max(.001, self._signal_grace(remaining) / 2)
         supervisor = Supervisor(grace, held_fds=(self.collection_locks[subject].fileno(),))
         self.collection_supervisors[subject] = supervisor
@@ -1448,12 +1279,10 @@ class Campaign:
 
     def _complete_frozen_admission(self, subject: str, admitted: dict, **details) -> None:
         root = self.attempts[subject].parent
-        dispatch = self.dispatch[subject]
         self.frozen_views[subject] = _referenced(admitted['reference'], root)
         self.frozen_summaries[subject] = admitted['summary']
         self._save_attempt(subject, input_mode='frozen', frozen_view=admitted['reference'],
-                           frozen_inputs=admitted['summary'],
-                           verify_frozen_tail=dispatch.get('verify_frozen_tail', False), **details)
+                           frozen_inputs=admitted['summary'], **details)
         for view, name in self._views(subject):
             view.manifest.update(input_mode='frozen', budget_scope='frozen-consumer')
             view.manifest.setdefault('frozen_inputs', {})[name] = admitted['summary']
@@ -1483,7 +1312,7 @@ class Campaign:
                     self.transition(subject, name, "skipped", reason="named attempt already completed; no new work dispatched")
             self.ready = deque((name, item) for name, item in self.ready if name != subject)
             return
-        if not self.collect_only and stage != GPE_VERIFY and subject in self.frozen_pending:
+        if subject in self.frozen_pending:
             saved = _load_attempt(self.attempts[subject]) if self.resume_attempt else None
             if saved and all(arm.get('result') and (arm.get('publication') or arm['status'] == 'no_candidate')
                              for arm in saved['arms'].values()):
@@ -1503,20 +1332,6 @@ class Campaign:
                                             reason=str(exc))
                     raise
                 self.transition(subject, stage, 'running', admission_finished=time.time(), admission_status='completed')
-        preparation_wait = 0.0
-        if stage == GPE_VERIFY:
-            if not self.clocks[subject].requested["verification_enabled"]:
-                self._save_attempt(subject, verification={"status": "skipped", "reason": "verification disabled"})
-                self.transition(subject, stage, "skipped", reason="verification disabled")
-                return
-            owner = self.preparation_tasks.get(subject)
-            if owner is not None and not owner.done():
-                self.transition(subject, stage, 'blocked', waiting_for='shared original final boundary',
-                                preparation_wait_monotonic=time.monotonic())
-                return
-            if self.stop_signal is not None:
-                self.transition(subject, stage, "cancelled", reason="campaign interrupted before FINAL")
-                return
         command = self.command(subject, stage)
         logs = [_JobLog(view, name, stage, [*command[:2], f'{name}/Justfile', *command[3:]])
                 for view, name in self._views(subject)]
@@ -1529,7 +1344,7 @@ class Campaign:
             environment['BINRADAR_TAOSC_INIT_RETRY_PARTIAL'] = '1'
         for key in ("BINRADAR_EXPERIMENT_PROGRESS", "BINRADAR_EXPERIMENT_LLM_SLOTS",
                     "BINRADAR_EXPERIMENT_LLM_SLOT_DIR", "BINRADAR_EXPERIMENT_SUBJECT_TIMEOUT",
-                    "BINRADAR_EXPERIMENT_REMAINING_TIMEOUT", "BINRADAR_EXPERIMENT_VERIFICATION_DEADLINE",
+                    "BINRADAR_EXPERIMENT_REMAINING_TIMEOUT",
                     "BINRADAR_EXPERIMENT_COORDINATOR_DEADLINE", "BINRADAR_EXPERIMENT_WARM_CLOCK"):
             environment.pop(key, None)
         environment.pop('BINRADAR_COLLECTION_OWNS_SOURCE', None)
@@ -1545,11 +1360,9 @@ class Campaign:
                                ('qemu_rand_seed', 'QEMU_RAND_SEED')):
                 environment[key] = str(policy[field])
         cell = self.output.state["subjects"][subject][stage]
-        details: dict[str, object] = {"queue_seconds": max(0, dispatched_at - cell.get("queued_monotonic", dispatched_at) - preparation_wait),
-                                      "queue_charged_to_subject": not first_dispatch,
-                                      "preparation_wait_seconds": preparation_wait}
-        # A resume may already be inside the FINAL reservation. Reading a
-        # committed result is not a new synthesis admission.
+        details: dict[str, object] = {"queue_seconds": max(0, dispatched_at - cell.get("queued_monotonic", dispatched_at)),
+                                      "queue_charged_to_subject": not first_dispatch}
+        # Reading a committed result is not a new synthesis admission.
         saved_result = None
         if self.resume_attempt and stage in self.arms:
             saved = _load_attempt(self.attempts[subject])
@@ -1562,18 +1375,11 @@ class Campaign:
                 arm = saved['arms'][stage.removeprefix('gpe-')]
                 if arm.get('result') and (arm.get('publication') or arm.get('status') == 'no_candidate'):
                     saved_result = _referenced(arm['result'], self.attempts[subject].parent)
-        remaining = self._subject_remaining(subject, stage)
+        remaining = self._subject_remaining(subject)
         if remaining is not None and saved_result is None:
             if remaining <= 0:
-                if stage == GPE_VERIFY:
-                    summary_path = self.verification_outputs[subject] / "summary.json"
-                    summary = _verify_attempt(Path(subject) / self.work, self.attempts[subject],
-                                              summary_path.parent, deadline_monotonic=time.monotonic())
-                    self._attach_verification(subject, summary_path, summary)
                 self.transition(subject, stage, "failed", finished=time.time(),
                                 error="subject end-to-end phase budget exhausted", budget_stop=True)
-                if self.workflow == "gpe" and stage in self.arms:
-                    self._maybe_enqueue_gpe_verify(subject)
                 return
             requested = self.clocks[subject].bounds["coordinator_end"] if subject in self.clocks else self.subject_timeout
             environment["BINRADAR_EXPERIMENT_SUBJECT_TIMEOUT"] = str(requested)
@@ -1581,11 +1387,8 @@ class Campaign:
             if self.workflow == 'gpe' and not self.collect_only and stage != 'taosc-init':
                 # Guix, setup and CLI startup all consume this window. Give the
                 # consumer the watchdog's TERM boundary, not a fresh duration.
-                final = stage == GPE_VERIFY
-                key = 'VERIFICATION' if final else 'COORDINATOR'
-                phase = 'verification_end' if final else 'coordinator_end'
-                end = self.clocks[subject].snapshot()['effective_deadlines'][phase]
-                environment[f'BINRADAR_EXPERIMENT_{key}_DEADLINE'] = str(end - self._signal_grace(remaining))
+                end = self.clocks[subject].snapshot()['effective_deadlines']['coordinator_end']
+                environment['BINRADAR_EXPERIMENT_COORDINATOR_DEADLINE'] = str(end - self._signal_grace(remaining))
         if local.progress is not None:
             progress = str(local.progress.resolve())
             environment["BINRADAR_EXPERIMENT_PROGRESS"] = progress
@@ -1638,7 +1441,7 @@ class Campaign:
                     self._enqueue_gpe_arms(subject)
                 return
             try:
-                code, timed_out = await self._bounded_wait(process, self._subject_remaining(subject, stage))
+                code, timed_out = await self._bounded_wait(process, self._subject_remaining(subject))
             finally:
                 self.processes.discard(process)
         details = self._log_outcome(logs, started, started_mono, code)
@@ -1672,8 +1475,6 @@ class Campaign:
         if timed_out:
             self.transition(subject, stage, "failed", **details, budget_stop=True,
                             error=f"subject phase deadline reached ({self.clocks[subject].requested['subject_timeout'] if subject in self.clocks else self.subject_timeout}s subject allowance)")
-            if self.workflow == "gpe" and stage in self.arms:
-                self._maybe_enqueue_gpe_verify(subject)
             return
         if code:
             if self.stop_signal is not None:
@@ -1681,8 +1482,6 @@ class Campaign:
             else:
                 self.transition(subject, stage, "failed", **details,
                                 error=f"exit {exitval}, signal {sig}; stderr: {stderr_path.absolute()}")
-            if self.workflow == "gpe" and stage in self.arms:
-                self._maybe_enqueue_gpe_verify(subject)
             return
         try:
             if stage == UPSTREAM[-1]:
@@ -1722,18 +1521,6 @@ class Campaign:
                 if saved_result is None:
                     names = tuple(receipt["arms"]) if stage == GPE_PAIRED else (stage.removeprefix("gpe-"),)
                     details["gpe_has_candidate"] = any(receipt["arms"][name].get("publication") for name in names)
-            elif stage == GPE_VERIFY:
-                record = json.loads(stdout_path.read_bytes())
-                if (not isinstance(record, dict)
-                        or record.get("verdict") not in ("not_rejected", "rejected", "unavailable")):
-                    raise ValueError("missing completed GPE verification result")
-                details["verification"] = record["verdict"]
-                details["verified"] = bool(record.get("verified"))
-                details["coverage"] = record.get("coverage")
-                summary_path = self.verification_outputs[subject] / "summary.json"
-                if not summary_path.is_file():
-                    raise ValueError("verification did not save an immutable summary")
-                self._attach_verification(subject, summary_path, record)
             if self.workflow == 'gpe' and stage == 'taosc-init':
                 self._save_attempt(subject, init_completed=True)
             self.transition(subject, stage, "ok", **details)
@@ -1749,8 +1536,6 @@ class Campaign:
                     else:
                         self.transition(subject, GPE_PREPARE, "skipped", reason="per-arm preparation")
                         self._enqueue_gpe_arms(subject)
-                elif stage in self.arms:
-                    self._maybe_enqueue_gpe_verify(subject)
             elif stage == UPSTREAM[-1]:
                 self._post_selection(subject, details["selection"])
             elif stage == PLAN:
@@ -1760,8 +1545,6 @@ class Campaign:
                 self.enqueue(subject, UPSTREAM[UPSTREAM.index(stage) + 1])
         except (OSError, ValueError) as exc:
             self.transition(subject, stage, "failed", **details, error=str(exc))
-            if self.workflow == "gpe" and stage in self.arms:
-                self._maybe_enqueue_gpe_verify(subject)
 
     def _settle_subjects(self) -> None:
         if self.collect_only:
@@ -1810,10 +1593,6 @@ class Campaign:
                         if arm["status"] == "pending":
                             arm.update(status="unavailable", reason="subject preparation failed")
                     _atomic(receipt_path, receipt)
-            if cells[GPE_VERIFY]["status"] == "blocked":
-                self._maybe_enqueue_gpe_verify(subject)
-                if cells[GPE_VERIFY]["status"] == "queued":
-                    continue
             owner = self.preparation_tasks.get(subject)
             if owner is not None:
                 if not owner.done():
@@ -1906,8 +1685,6 @@ class Campaign:
                     except (OSError, ValueError) as exc:
                         self.transition(subject, stage, 'cancelled' if self.stop_signal is not None else 'failed',
                                         finished=time.time(), error=str(exc))
-                        if self.workflow == "gpe" and stage in self.arms:
-                            self._maybe_enqueue_gpe_verify(subject)
             ru_end = resource.getrusage(resource.RUSAGE_CHILDREN)
             child_ru = {
                 "scope": "campaign-all-reaped-descendants",
@@ -1967,11 +1744,11 @@ def main() -> int:
     run.add_argument("workdir", nargs="?", default="workdir",
                      help="init workdir relative to each subject (default workdir)")
     run.add_argument("patchdir", nargs="?", default=None,
-                     help="selection output directory (default WORKDIR-patch)")
+                     help="output directory (default WORKDIR-gpe for synthesis, WORKDIR-patch for staged)")
     run.add_argument("plan", nargs="?", default=None,
-                     help="fresh preparation output, or existing prepared run for synthesis (default PATCHDIR/out/observations)")
+                     help="staged only: preparation output or existing prepared run (default PATCHDIR/out/observations)")
     run.add_argument("--workflow", choices=("staged", "gpe"), default="staged",
-                     help="staged (current default) or incremental gpe workflow")
+                     help="staged (default) or incremental gpe synthesis without independent evaluation")
     run.add_argument("--combined", action="store_true",
                      help="from benchmarks/, share slots across loftix/exp.list and arvo/exp.list")
     run.add_argument("--exp-list", type=Path,
@@ -1982,26 +1759,15 @@ def main() -> int:
                      help="start stage for the selected workflow (default taosc-init)")
     run.add_argument("--paired", action="store_true", help="share one resident across no-LLM then gated LLM synthesis")
     run.add_argument("--no-llm", action="store_true",
-                     help="for --workflow gpe, run only no-LLM synthesis without skipping init or independent verification")
-    verification = run.add_mutually_exclusive_group()
-    verification.add_argument("--no-gpe-verify", action="store_true",
-                              help="for --workflow gpe, skip independent gpe-verify stage")
-    verification.add_argument('--gpe-verify', action='store_true',
-                              help='explicitly enable independent FINAL, including fixed-only diagnostics')
-    run.add_argument("--gpe-final-cap", type=positive_seconds, default=None,
-                     help="FINAL reservation cap inside the subject clock (frozen: one third; live: 15%%)")
+                     help="for --workflow gpe, run only no-LLM synthesis without skipping init")
     run.add_argument("--collect-only", action="store_true", help="collect original SYSTEM inputs with exactly init then br-gen-con")
     run.add_argument("--collect-timeout", type=positive, default=None, help="producer timeout in collection-only mode (default 7200 seconds)")
     run.add_argument("--frozen-from", help="subject-relative existing source init workdir; never launches a producer")
     run.add_argument("--freeze-at", help="inclusive minimizer-result seconds, exact to milliseconds; omit for all inputs")
-    run.add_argument("--verify-frozen-tail", action=argparse.BooleanOptionalAction, default=None,
-                     help="verify excluded temporal suffix separately after selected-scope FINAL; fresh verification inherits unless explicitly disabled")
     run.add_argument("--shared-original", action="store_true", help="one producer/planner owner, private arm consumers")
     run.add_argument("--prepare-only", action="store_true", help="publish shared preparation without running arms")
-    run.add_argument("--source-attempt", help="named attempt ID or subject-relative attempt.json for verification-only")
     run.add_argument("--reuse-attempt", help="named attempt whose authenticated shared preparation is reused in a fresh attempt")
     run.add_argument("--resume-attempt", help="named attempt to resume; an explicit larger --subject-timeout durably extends its spent clock")
-    run.add_argument("--held-out-input", action="append", type=Path, default=[], help="subject-relative held-out FINAL input; repeatable")
     run.add_argument("--max-destinations", default="16", help="ordered admitted action limit, or all for parity")
     run.add_argument("--session-feedback", action=argparse.BooleanOptionalAction, default=None,
                      help="tool-free review for GPE LLM/paired runs (default on; may incur one provider call)")
@@ -2020,7 +1786,7 @@ def main() -> int:
     run.add_argument("--capture-max-bytes", type=positive, default=None)
     run.add_argument("--lifetime-source", choices=("plt", "qasan"), default=None)
     run.add_argument("--subject-timeout", type=positive_seconds, default=None,
-                     help="subject wall-clock seconds (default 7200 for GPE search; collection only if explicit)")
+                     help="subject wall-clock seconds (full synthesis budget, default 7200 for GPE; collection only if explicit)")
     run.add_argument("--cpu-cap", type=positive_seconds,
                      default=os.environ.get("BINRADAR_EXPERIMENT_CPU_CAP") or None,
                      help="declared campaign CPU allowance for equal-budget comparison")
@@ -2035,7 +1801,7 @@ def main() -> int:
     run.add_argument("--jobs", type=positive, default=os.environ.get("BINRADAR_EXPERIMENT_JOBS") or "50",
                      help="ordinary foreground stage slots and GPE admitted-subject limit; one shared owner per admitted subject, not an extra foreground slot (default 50)")
     run.add_argument("--llm-jobs", type=positive, default=os.environ.get("BINRADAR_EXPERIMENT_LLM_JOBS") or "10",
-                     help="independent LLM stage slots only; init, preparation, no-LLM and FINAL use --jobs (default 10)")
+                     help="independent LLM stage slots only; init, preparation, no-LLM and paired synthesis use --jobs (default 10)")
     run.add_argument("--llm-slots", type=positive, default=os.environ.get("BINRADAR_EXPERIMENT_LLM_SLOTS") or "3",
                      help="concurrent provider operations per shared slot directory, independent or paired (default 3)")
     run.add_argument("--graceful-timeout", type=positive_seconds,

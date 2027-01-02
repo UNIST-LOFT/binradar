@@ -33,7 +33,8 @@ the aggregate, but all field results remain visible.
 | `resource_caps.disk_bytes` | Positive integer campaign disk cap |
 | `jobs`, `llm_jobs`, `llm_slots` | Positive integer scheduler/provider admission limits |
 | `collect_timeout` | Positive integer producer allowance for collection-only campaigns |
-| `requested_arms` | Actual saved per-subject GPE arm inventory, including resumed and verify-only requests |
+| `requested_arms` | Actual saved per-subject GPE arm inventory, including resumed and historical verify-only requests |
+| `synthesis_only` | GPE campaigns that devote the entire subject allowance to synthesis differ from older campaigns with an evaluation window, even with the same subject timeout |
 
 Declared `cohort` or `cohorts` identify the subject namespace. Without those
 fields, only campaigns under the same resolved parent directory share a namespace.
@@ -62,7 +63,8 @@ FINAL result. Failed or partial source production remains visible.
 Frozen consumers report `budget_scope=frozen-consumer`. The requested cut selects
 data; it is not elapsed consumer time or a credit against its subject budget.
 Source collection cost remains separate from admission, planning, warming,
-FUNCTION generation, search, provider wait and verification. Unrecorded timing
+FUNCTION generation, search and provider wait. Independent evaluation runs on
+its own clock outside the synthesis campaign. Unrecorded timing
 is unknown, not zero. Independent two-arm launches can charge queue contention;
 use separate single-arm campaigns for independent wall-clock windows.
 
@@ -93,7 +95,7 @@ verification and gaps using saved summaries only. Refresh does not authenticate
 or scan a corpus, view inventory or excluded suffix. Full exports retain receipt
 references; clipboard TSV omits raw detail blobs and host paths.
 
-An optional `--verify-frozen-tail` is separate temporal-holdout evidence, not an
+The standalone verifier's optional `--verify-frozen-tail` is separate temporal-holdout evidence, not an
 independent statistical sample. Its counts, labels, outcomes, gaps and elapsed
 time remain under `frozen_tail`, never merged into selected-input denominators.
 A requested unavailable or failing tail cannot become overall FINAL success.
@@ -140,8 +142,10 @@ the representative PoC. Historical publications without this locator can use a
 saved coordinator layout or an explicit `--concrete-run`; genuine PoC-only checks
 remain partial and cannot start fresh mutations without a concrete producer.
 
-Campaign verification selects the requested paired or independent result layout;
-coexisting results from another mode are not substitutes. A failed paired arm
+New GPE campaigns stop at synthesis. [Separate evaluation](coordinator.md#evaluate-a-saved-attempt)
+uses an explicitly named paired or independent result; coexisting results from
+another mode are not substitutes. Historical campaigns retain their recorded
+verification stages. A failed paired arm
 does not disqualify a separately committed, reconciled sibling, but that pair
 cannot produce a matched delta. An interrupted or withdrawn publication is not a
 selected result. A disabled FINAL or one skipped for lack of candidates does not
@@ -168,9 +172,10 @@ coverage, verdicts and gaps; case inspection and full exports load detailed rows
 
 In **Patches**, each GPE arm has a row under its subject. Read the patch
 statement, origin and site → destination (zero means `exit(128)`) alongside its
-synthesis status and **separate** independent FINAL verdict. Result filters keep
-the whole subject when one arm matches. The domain selector limits observation
-rates, not epoch membership or the scope of a saved verdict.
+synthesis status. Independent FINAL verdicts remain separate in historical
+campaigns and explicit verification views. Result filters keep the whole subject
+when one arm matches. The domain selector limits observation rates, not epoch
+membership or the scope of a saved verdict.
 
 **Epochs** counts sealed scopes for the action that supplied the result, not
 search operations or destination trials. The smaller count shows how many had a
@@ -191,6 +196,18 @@ one epoch and no separate pick timestamp; its matched seal is not its pick time.
 The synthesis export includes the first epoch number, ID and elapsed times in
 milliseconds. Independent FINAL results do not change this history.
 
+A patch can stay selected while search continues. **Reports after pick** counts
+completed host reports after the first recorded pick, including closing rechecks,
+not evaluation reservations, individual input executions or distinct patches.
+**Last switch** is a proxy for the last improvement: it timestamps a recorded
+switch between two candidates in the same epoch. A new epoch's first choice is
+not an improvement over a different population. A veto can also cause a switch,
+so it is not proof that the score rose. **Search stop reason** distinguishes a
+search pause or stop from closing reconciliation. An operation boundary alone
+is not a stop reason. A completed search shows `search-deadline-reached` when
+its last slice reached the saved deadline. The export retains the raw operation
+reason. Missing evidence is not zero additional work or a successful stop.
+
 Select a subject to see each epoch's SYSTEM and FUNCTION populations, last
 recorded patch and next recorded host recheck. **Checkpoint** is provisional;
 **Selected** identifies the published synthesis candidate. A replacement or a
@@ -198,7 +215,8 @@ missing recheck does not mean rejection. **Fixed rejected** means a fixed guard
 lost qualification; **Rejected** denotes a predicate trap. A **Counterexample**
 for another origin is an observation, not necessarily a veto. The reason and an
 example case ID appear when saved. These are search diagnostics, not FINAL.
-Expand the metadata or inspect synthesis and FINAL cases separately.
+Expand the metadata or inspect synthesis cases. Where independent results are
+available, inspect FINAL cases separately.
 
 Epoch times are elapsed durations (`+H:MM:SS.mmm`), not wall-clock timestamps:
 

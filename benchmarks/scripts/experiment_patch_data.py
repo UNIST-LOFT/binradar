@@ -368,7 +368,9 @@ def _gpe_stage(campaign: Path, subject: str, stage: str, files: _Files, detail: 
                  'saved_sha256': row.get('saved_sha256', checksum)} for row in rows]
 
     if stage != GPE_VERIFY:
-        rows = project(cell, 'attempt_receipt')
+        # A resumed historical attempt may carry a separate evaluation. Only
+        # campaigns that owned a verification stage should project it here.
+        rows = project(cell, 'attempt_receipt', verification=GPE_VERIFY in jobs)
         if stage in (GPE_NO_LLM, GPE_LLM):
             name = 'no-llm' if stage == GPE_NO_LLM else 'llm'
             rows = [{**row, 'arm': name} for row in rows if row.get('arm') in (None, name)]

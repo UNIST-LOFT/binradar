@@ -229,14 +229,17 @@ just experiment-gpe-tmp workdir-model --frozen-from workdir-inputs --freeze-at 1
   --from-stage gpe-llm --subject-timeout 3600 --jobs 50 --llm-jobs 10 --llm-slots 3
 ```
 
-A cut selects data; it neither spends nor credits the consumer budget. Reports
-separate source cost, frozen-consumer time, offered scope, actual arm scope and
-independent FINAL. Two arms in one subject still share its hard end, so downstream
-queue wait can consume time. Only LLM stages take `--llm-jobs` slots; actual model
-calls use `--llm-slots`. Missing timing measurements remain unknown.
+A cut selects data; it neither spends nor credits the consumer budget. The full
+`--subject-timeout` covers synthesis, including admission, planning, warming,
+search, reconciliation and cleanup. There is no independent evaluation stage.
+Two arms in one subject still share its hard end, so downstream queue wait can
+consume time. Only LLM stages take `--llm-jobs` slots; actual model calls use
+`--llm-slots`. Reports separate source cost, consumer time, offered scope and
+actual arm scope. Missing timing measurements remain unknown.
 
-`--verify-frozen-tail` explicitly requests a separate temporal holdout **after**
-candidate selection and in-scope verification. It requires a timed cut and FINAL.
+For [separate evaluation](coordinator.md#evaluate-a-saved-attempt), the verifier's
+`--verify-frozen-tail` requests a temporal holdout **after** candidate selection
+and in-scope verification. It requires a timed cut.
 It preserves original target/normal/other-crash labels, never trains on the suffix,
 and keeps its counts and verdict separate. A failed or unavailable requested tail
 cannot become overall success. This is a temporal split, not an independent corpus.

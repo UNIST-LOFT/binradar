@@ -192,7 +192,7 @@ experiment-taosc-llm-paired *args:
     #!/usr/bin/env bash
     exec uv run --no-project python {{quote(source_directory() / "experiment.py")}} run {{experiment_scope}} --paired "$@"
 
-# GPE: WORKDIR [GPEDIR [VERIFYDIR]] [--collect-only --collect-timeout 7200 | --frozen-from SOURCE [--freeze-at S] [--verify-frozen-tail]] [--no-llm] [--jobs 50] ...
+# GPE synthesis: WORKDIR [GPEDIR] [--collect-only --collect-timeout 7200 | --frozen-from SOURCE [--freeze-at S]] [--subject-timeout 7200] [--no-llm] [--jobs 50] ...
 [positional-arguments]
 experiment-gpe *args:
     #!/usr/bin/env bash

@@ -265,11 +265,15 @@ def compare(baseline: str, candidate: str) -> dict:
           isinstance(value, str) and value.isdecimal() and int(value) > 0,
           normalize=lambda value: 'all' if value == 'all' else int(value))
     field('budget_scope', lambda value: value in ('subject-end-to-end', 'frozen-consumer'))
+    if any('synthesis_only' in m for m in manifests):
+        # Equal subject caps used to buy different synthesis windows.
+        check('synthesis_only', [m.get('synthesis_only', False if 'verification_reservation' in m
+                                       or 'gpe-verify' in (m.get('stages') or ()) else None)
+                                 for m in manifests], lambda value: type(value) is bool)
     if any(manifest.get('input_mode') in ('frozen', 'collection') or manifest.get('collect_only')
            for manifest in manifests):
         field('input_mode', lambda value: value in ('live', 'frozen', 'collection'))
-        if all(manifest.get('input_mode') in ('frozen', 'collection') or manifest.get('collect_only')
-               or 'verify_frozen_tail' in manifest for manifest in manifests):
+        if any('verify_frozen_tail' in manifest for manifest in manifests):
             field('verify_frozen_tail', lambda value: type(value) is bool)
     if any(manifest.get('collect_only') for manifest in manifests):
         field('collect_timeout', lambda value: _positive(value, integer=True))

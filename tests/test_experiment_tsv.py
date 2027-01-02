@@ -20,13 +20,12 @@ const vm = require('vm');
 const kind = process.argv[2];
 const text = value => ({textContent: value});
 const empty = {querySelector: () => null, querySelectorAll: () => []};
-const labels = ['Subject', 'GPE Saved status', 'GPE Candidate role', 'GPE Candidate',
-  'GPE Scope digest', 'GPE Coverage', 'GPE Verified', 'GPE Verification', 'GPE BinRadar'];
-const savedRow = {...empty, dataset: {run: 'saved-run', workdir: '/saved'},
-  cells: ['=saved', 'evaluated', 'selected', 'candidate-1', 'scope-1', 'partial',
-    'false', 'not_run', 'not_run'].map(text),
-  querySelector: selector => selector === 'th a' ? text('=saved') : null};
-const gpe = {tHead: {rows: [{cells: labels.map(text)}]}, tBodies: [{rows: [savedRow]}]};
+const savedRow = {subject: '=saved', Run: 'saved-run', Workdir: '/saved',
+  synthesis_status: 'evaluated', candidate_role: 'selected', candidate_id: 'candidate-1',
+  candidate_statement: '=saved statement', coverage: 'partial', verified: false,
+  verification_status: 'not_run', binradar_verification: 'not_run',
+  additional_host_reports_after_first_pick: 0, last_incumbent_replacement_elapsed_ms: null,
+  search_stop_reason: 'exhausted'};
 const metrics = ['Target removed', 'Target → normal', 'Branch match', 'Known outcomes'];
 function arm(mode, status) {
   let next = null;
@@ -40,17 +39,12 @@ const legacyRow = {...empty, dataset: {run: 'legacy-run', workdir: '/legacy'},
 const legacy = {...empty, tHead: {rows: [
   {cells: [text('Subject'), {...text('NO-LLM'), colSpan: 5}, {...text('LLM'), colSpan: 5}]},
   {cells: ['Result', ...metrics, 'Result', ...metrics].map(text)}]}, tBodies: [{rows: [legacyRow]}]};
-const detailFields = {'Saved status': 'evaluated', 'Candidate': 'candidate-1', 'Statement': '=saved statement',
-  'Coverage': 'partial', 'Verified': 'false', 'Verification': 'not_run', 'BinRadar': 'not_run'};
-const card = {querySelectorAll: () => Object.entries(detailFields).map(([field, value]) =>
-  ({...text(value), dataset: {field}}))};
 let listener;
 let copied;
 const results = {
   querySelector(selector) {
     if (selector === 'table:not([data-gpe])') return kind === 'mixed' ? legacy : null;
-    if (selector === 'table[data-gpe="overview"]') return kind === 'detail' ? null : gpe;
-    if (selector === 'article[data-gpe]') return kind === 'detail' ? card : null;
+    if (selector === '[data-full-tsv]') return {getAttribute: () => '/patches.tsv?snapshot=pinned'};
     return null;
   },
   addEventListener: (event, handler) => { listener = handler; }
@@ -59,6 +53,7 @@ const status = text('');
 const document = {getElementById: id => id === 'patch-results' ? results : status};
 vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), {
   document, navigator: {clipboard: {writeText: async value => { copied = value; }}},
+  fetch: async () => ({ok: true, json: async () => [savedRow]}),
   clearTimeout() {}, setTimeout() {}, DOMException: class extends Error {}
 });
 const button = {dataset: {subject: kind === 'detail' ? '=saved' : '', mode: '', domain: 'all',
@@ -74,27 +69,24 @@ const button = {dataset: {subject: kind === 'detail' ? '=saved' : '', mode: '', 
     lines = [line.split('\t') for line in output['copied'].splitlines()]
     assert len({len(line) for line in lines}) == 1
     assert 'Copied ' in output['status']
-    if kind == 'detail':
-        rows = {row[0]: dict(zip(lines[0], row)) for row in lines[1:]}
-        assert rows['Verified']['GPE saved metadata'] == 'false'
-        assert rows['Verification']['GPE saved metadata'] == 'not_run'
-        assert rows['Statement']['GPE saved metadata'] == "'=saved statement"
-        assert 'Δ' not in lines[0] and 'GPE count' not in lines[0]
+    rows = {row[0]: dict(zip(lines[0], row)) for row in lines[1:]}
+    saved = rows["'=saved"]
+    assert saved['synthesis_status'] == 'evaluated' and saved['coverage'] == 'partial'
+    assert saved['candidate_statement'] == "'=saved statement"
+    assert saved['verified'] == 'false'
+    assert saved['verification_status'] == saved['binradar_verification'] == 'not_run'
+    assert saved['Run'] == 'saved-run' and saved['Workdir'] == ''
+    assert saved['additional_host_reports_after_first_pick'] == '0'
+    assert saved['last_incumbent_replacement_elapsed_ms'] == ''
+    assert saved['search_stop_reason'] == 'exhausted'
+    if kind == 'mixed':
+        assert saved['NO-LLM Result'] == saved['LLM Result'] == ''
+        assert rows['legacy']['NO-LLM Result'] == 'queued'
+        assert rows['legacy']['LLM Result'] == 'blocked'
+        assert rows['legacy']['synthesis_status'] == rows['legacy']['search_stop_reason'] == ''
     else:
-        rows = {row[0]: dict(zip(lines[0], row)) for row in lines[1:]}
-        saved = rows["'=saved"]
-        assert saved['GPE Saved status'] == 'evaluated'
-        assert saved['GPE Coverage'] == 'partial'
-        assert saved['GPE Verified'] == 'false'
-        assert saved['GPE Verification'] == saved['GPE BinRadar'] == 'not_run'
-        assert saved['Run'] == 'saved-run' and saved['Workdir'] == ''
-        if kind == 'mixed':
-            assert saved['NO-LLM Result'] == saved['LLM Result'] == ''
-            assert rows['legacy']['NO-LLM Result'] == 'queued'
-            assert rows['legacy']['LLM Result'] == 'blocked'
-            assert rows['legacy']['GPE Saved status'] == ''
-        else:
-            assert 'NO-LLM Result' not in lines[0] and 'Single result' not in lines[0]
+        assert 'Δ' not in lines[0] and 'GPE count' not in lines[0]
+        assert 'NO-LLM Result' not in lines[0] and 'Single result' not in lines[0]
 
 
 @pytest.mark.parametrize('cases', [False, True])
