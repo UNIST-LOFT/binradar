@@ -109,6 +109,29 @@ collection workdir is recorded as an archive gap, including skipped or failed
 collection stages. When present, the adjacent frozen-source pin marker is retained
 alongside the source; historical views do not require one.
 
+## Cleaning up saved campaigns
+
+Use the [dashboard management controls](../README.md#batch-cohort-benchmarksloftix)
+only on original campaign logs. The comparison command remains read-only. Preserve
+anything you need before deletion; downloading an archive is not automatic.
+
+A cleanup selects complete, failed or interrupted campaigns by ID, including
+history under `logs/old/`. Stage directories and TSVs must be linked from the
+selected run. Independent batch logs with a coincident timestamp are not selected.
+`latest` links pointing at removed logs move to remaining runs in that directory
+or disappear when none remain. If the dashboard's starting run is gone, reopen
+`/` to choose from the remaining history.
+
+The data option removes **whole directories**, including contents added after
+the experiment. It keeps trees that overlap another retained campaign's declared
+outputs or frozen sources. Collection-only runs have no patch output. A frozen
+consumer does not own its source, and deleting a named resume does not delete
+the original attempt. Independent verifier outputs, manually reused trees and
+external jobs are not a complete part of the campaign inventory. Stop writers
+and check every listed directory before confirming. If files change, review
+the new selection. A filesystem error can leave a partially removed run; check
+what remains before trying again.
+
 ## Acceptance remains separate
 
 Even equal declarations and measured resource summaries leave `matched_evidence`

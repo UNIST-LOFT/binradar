@@ -90,8 +90,8 @@ def dashboard(monkeypatch):
     web = import_module('experiment_web')
 
     @contextmanager
-    def serve(initial):
-        with web._Server(str(initial), (), ('127.0.0.1', 0)) as server:
+    def serve(initial, *, bind='127.0.0.1', destructive=False):
+        with web._Server(str(initial), (), (bind, 0), destructive=destructive) as server:
             thread = Thread(target=server.serve_forever, args=(0.01,))
             thread.start()
 
@@ -108,37 +108,44 @@ def dashboard(monkeypatch):
                         return result
                     server.patches.wait_for_change(0.05)
 
-            def export(page, *, as_json=True):
-                from html import unescape
-                path = unescape(re.search(r'href="([^"]+)" data-full-tsv', page)[1])
-                if as_json:
-                    path += '&format=json'
-                with urlopen(f'http://127.0.0.1:{server.server_port}{path}', timeout=3) as response:
-                    data = response.read().decode()
-                return json.loads(data) if as_json else data
+            class Client:
+                __call__ = staticmethod(get)
 
-            get.export = export
+                @staticmethod
+                def export(page, *, as_json=True):
+                    from html import unescape
+                    link = re.search(r'href="([^"]+)" data-full-tsv', page)
+                    assert link, page
+                    path = unescape(link[1])
+                    if as_json:
+                        path += '&format=json'
+                    with urlopen(f'http://127.0.0.1:{server.server_port}{path}', timeout=3) as response:
+                        data = response.read().decode()
+                    return json.loads(data) if as_json else data
 
-            def preserve(runs, **params):
-                form = urlencode({'run': runs, **params}, doseq=True).encode()
-                request = Request(f'http://127.0.0.1:{server.server_port}/preserve', data=form,
-                                  headers={'HX-Request': 'true'})
-                with urlopen(request, timeout=3) as response:
-                    html = response.read().decode()
-                if server.job is None:
-                    return html
-                server.job.thread.join(3)
-                status, _ = get('/preserve', ())
-                if 'class="failed"' in status:
-                    return status
-                link = re.search(r'href="(/archives/[^"/]+)"', status)
-                assert link, status
-                with urlopen(f'http://127.0.0.1:{server.server_port}{link[1]}', timeout=3) as response:
-                    return response.read()
+                @staticmethod
+                def post(path, runs, *, _htmx=True, **params):
+                    form = urlencode({'run': runs, **params}, doseq=True).encode()
+                    request = Request(f'http://127.0.0.1:{server.server_port}{path}', data=form,
+                                      headers={'HX-Request': 'true'} if _htmx else {})
+                    with urlopen(request, timeout=3) as response:
+                        return response.read().decode()
 
-            get.preserve = preserve
+                def preserve(self, runs, **params):
+                    html = self.post('/preserve', runs, **params)
+                    if server.job is None:
+                        return html
+                    server.job.thread.join(3)
+                    status, _ = get('/preserve', ())
+                    if 'class="failed"' in status:
+                        return status
+                    link = re.search(r'href="(/archives/[^"/]+)"', status)
+                    assert link, status
+                    with urlopen(f'http://127.0.0.1:{server.server_port}{link[1]}', timeout=3) as response:
+                        return response.read()
+
             try:
-                yield get
+                yield Client()
             finally:
                 server.shutdown()
                 thread.join()
@@ -219,6 +226,161 @@ def unpack(payload, destination, compression):
     return root, json.loads((root / 'archive.json').read_text())
 
 
+def deletion_token(page):
+    match = re.search(r'name="token" value="([^"]+)"', page)
+    assert match, page
+    return match[1]
+
+
+@pytest.mark.parametrize('bind', ['127.0.0.1', '0.0.0.0'])
+def test_dashboard_actions_require_explicit_permission(tmp_path, dashboard, bind):
+    root = campaign(tmp_path, 'trial', 1, {'p': {'taosc-init': {'status': 'ok'}}})
+    work = tmp_path / 'p/work-trial'
+    work.mkdir(parents=True)
+    (work / 'original').write_text('experiment')
+    with dashboard(root, bind=bind) as readonly, dashboard(root, bind=bind, destructive=True) as manage:
+        assert 'Create archive' not in readonly('/', root.name)[0]
+        assert 'Delete selected' not in readonly('/runs', root.name)[0]
+        assert 'Create archive' in manage('/', root.name)[0]
+        assert 'Delete selected' in manage('/runs', root.name)[0]
+        saved = manage.preserve(root.name, compression='gz')
+        extracted, _ = unpack(saved, tmp_path / 'unpacked', 'gz')
+        assert (extracted / 'data/p/work-trial/original').read_text() == 'experiment'
+        archive, = (tmp_path / 'logs/archives').glob('*.tar.gz')
+        for path in ('/delete', '/preserve', '/archives/' + archive.name):
+            with pytest.raises(HTTPError) as denied:
+                readonly(path, root.name)
+            assert denied.value.code == 404
+        page, _ = manage('/delete', root.name)
+        token = deletion_token(page)
+        for path in ('/delete', '/preserve'):
+            with pytest.raises(HTTPError) as denied:
+                readonly.post(path, root.name, confirm='DELETE', token=token, data='yes')
+            assert denied.value.code == 404
+            with pytest.raises(HTTPError) as denied:
+                manage.post(path, root.name, _htmx=False, confirm='DELETE', token=token, data='yes')
+            assert denied.value.code == 403
+        assert 'Type DELETE' in manage.post('/delete', root.name, token=token, data='yes')
+        assert 'Review' in manage.post('/delete', root.name, confirm='DELETE', data='yes')
+        assert root.exists() and work.exists()
+        result = manage.post('/delete', root.name, token=token, confirm='DELETE', data='yes')
+        assert 'Deleted 1 campaign' in result and not root.exists() and not work.exists()
+        assert archive.read_bytes() == saved
+        assert 'No campaigns' in manage('/', ())[0]
+        assert 'No campaigns' in readonly('/', ())[0]
+    with dashboard(extracted / 'data/logs/experiment-taosc-llm/trial', destructive=True) as get:
+        assert 'Create archive' not in get('/', 'trial')[0]
+        with pytest.raises(HTTPError) as denied:
+            get('/delete', 'trial')
+        assert denied.value.code == 404
+
+
+def test_bulk_delete_pinned_stage_logs_and_exact_cohort_trees(tmp_path, dashboard):
+    base = tmp_path / 'benchmarks'
+    ok = {'taosc-init': {'status': 'ok'}}
+    joint = campaign(base, 'joint', 2, {'arvo/p': ok, 'loftix/p': ok}, cohorts=['arvo', 'loftix'])
+    local = campaign(base / 'arvo', 'joint', 2, {'p': ok}, cohort='arvo')
+    other = campaign(base / 'loftix', 'joint', 2, {'p': ok}, cohort='loftix')
+    old = base / 'loftix/logs/old/experiment-taosc-llm/joint'
+    old.parent.mkdir(parents=True)
+    other.rename(old)
+    retry = campaign(base / 'arvo', 'retry', 3, {'p': ok}, patchdir='chosen', plan='separate/plan')
+    retained = campaign(base, 'earlier', 1, {'arvo/p': ok}, cohorts=['arvo'])
+    (joint.parent / 'latest').symlink_to('joint')
+    stage = base / 'arvo/logs/taosc-init/joint'
+    stage.mkdir(parents=True)
+    (stage / 'p').write_text('subject log')
+    stage.with_suffix('.tsv').write_text('command')
+    (stage.parent / 'earlier').mkdir()
+    (stage.parent / 'earlier.tsv').write_text('other command')
+    for suffix in ('', '.tsv'):
+        (local / ('taosc-init' + suffix)).symlink_to('../../taosc-init/joint' + suffix)
+        (stage.parent / ('latest' + suffix)).symlink_to('joint' + suffix)
+    unrelated = base / 'arvo/logs/taosc-init/retry'
+    unrelated.mkdir()
+    paths = [base / scope / 'p' / name for scope in ('loftix', 'arvo') for name in ('work-joint', 'work-joint-patch')]
+    paths += [base / 'arvo/p' / name for name in ('work-retry', 'chosen', 'separate/plan')]
+    for path in paths:
+        path.mkdir(parents=True)
+    original = base / 'arvo/p/input'
+    original.mkdir()
+    (paths[0] / 'guest-link').symlink_to(original)
+    with dashboard(local, destructive=True) as get:
+        with pytest.raises(HTTPError) as denied:
+            get('/delete', 'joint')
+        assert denied.value.code == 400
+    with dashboard(joint, destructive=True) as get:
+        runs = ['joint', 'arvo/retry']
+        page, _ = get('/delete', runs, cohort='arvo', q='hidden')
+        assert all(str(path.relative_to(base)) in page for path in [*paths, old, stage])
+        token = deletion_token(page)
+        assert 'Review' in get.post('/delete', 'joint', confirm='DELETE', token=token, data='yes')
+        assert joint.exists() and retry.exists()
+        assert 'Deleted 4 campaign' in get.post('/delete', runs, token=token, confirm='DELETE', data='yes')
+        assert 'earlier' in get('/', ())[0]
+    assert not any(path.exists() for path in [joint, local, old, retry, stage, stage.with_suffix('.tsv'), *paths])
+    assert (joint.parent / 'latest').resolve() == retained
+    assert (stage.parent / 'latest.tsv').read_text() == 'other command'
+    assert (stage.parent / 'latest').resolve() == stage.parent / 'earlier'
+    assert original.exists() and unrelated.exists()
+
+
+def test_deletion_rechecks_shared_and_pinned_data_before_removal(tmp_path, dashboard):
+    ok = {'taosc-init': {'status': 'ok'}}
+    root = campaign(tmp_path, 'source', 1, {'a': ok, 'b': ok, 'c': ok}, plan='external')
+    work = tmp_path / 'a/work-source'
+    patch = tmp_path / 'a/work-source-patch'
+    pinned = tmp_path / 'b/work-source'
+    independent = tmp_path / 'c/external'
+    for path in (work, patch, pinned, independent):
+        path.mkdir(parents=True)
+    pinned.with_suffix('.frozen-pins.json').write_text('{}')
+    with dashboard(root, destructive=True) as get:
+        token = deletion_token(get('/delete', 'source')[0])
+        retry = campaign(tmp_path, 'retry', 2, {'a': ok}, plan='work-source-patch/plan', frozen_from='work-source')
+        old = tmp_path / 'logs/old/experiment-taosc-llm/retry'
+        old.parent.mkdir(parents=True)
+        retry.rename(old)
+        assert 'Review' in get.post('/delete', 'source', token=token, confirm='DELETE', data='yes')
+        assert root.exists() and independent.exists()
+        page, _ = get('/delete', 'source')
+        assert 'Kept · shared or protected (3)' in page
+        assert 'Deleted 1 campaign' in get.post('/delete', 'source', token=deletion_token(page), confirm='DELETE', data='yes')
+        assert not root.exists() and not independent.exists()
+        assert all(path.exists() for path in (work, patch, pinned, old))
+        output = tmp_path / 'a/work-retry-patch'
+        output.mkdir()
+        page, _ = get('/delete', 'old/retry')
+        assert 'a/work-retry-patch' in page
+        get.post('/delete', 'old/retry', token=deletion_token(page), confirm='DELETE')
+        assert not old.exists() and output.exists() and patch.exists()
+
+
+def test_delete_rejects_redirected_paths_and_busy_or_replaced_outputs(tmp_path, dashboard):
+    import fcntl
+    root = campaign(tmp_path, 'target', 1, {'p': {'taosc-init': {'status': 'ok'}}})
+    work = tmp_path / 'p/work-target'
+    work.mkdir(parents=True)
+    with dashboard(root, destructive=True) as get:
+        token = deletion_token(get('/delete', 'target')[0])
+        with (work.parent / 'work-target.source.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            assert 'Active writer' in get.post('/delete', 'target', token=token, confirm='DELETE', data='yes')
+        with import_module('experiment_archive').campaign_access(tmp_path):
+            assert 'busy' in get.post('/delete', 'target', token=token, confirm='DELETE', data='yes')
+        original = tmp_path / 'original'
+        work.rename(original)
+        work.mkdir()
+        assert 'Review' in get.post('/delete', 'target', token=token, confirm='DELETE', data='yes')
+        work.rmdir()
+        work.symlink_to(original)
+        assert 'Not a local output' in get.post('/delete', 'target', token=token, confirm='DELETE', data='yes')
+        work.unlink()
+        (root / 'taosc-init').symlink_to(original)
+        assert 'Unexpected stage log link' in get.post('/delete', 'target', token=token, confirm='DELETE', data='yes')
+        assert root.exists() and original.exists()
+
+
 def test_preserve_joint_and_local_retry_portably(tmp_path, dashboard):
     base = tmp_path / 'benchmarks'
     ok = {'taosc-init': {'status': 'ok'}}
@@ -251,7 +413,7 @@ def test_preserve_joint_and_local_retry_portably(tmp_path, dashboard):
     (base / 'arvo/p/a/chosen/reference').symlink_to(base / 'arvo/p/a/work-retry/evidence')
     (base / 'arvo/p/a/chosen/external').symlink_to(base / 'arvo/p/a/unrelated/evidence')
     runs = ['arvo/retry', 'joint']
-    with dashboard(joint) as get:
+    with dashboard(joint, destructive=True) as get:
         both = get.preserve(runs, q='not-a-subject', status='failed')
         only = get.preserve(runs, cohort='arvo', compression='gz')
     base.rename(tmp_path / 'source-offline')
@@ -265,9 +427,12 @@ def test_preserve_joint_and_local_retry_portably(tmp_path, dashboard):
     assert not (subject / 'unrelated').exists()
     assert index['omitted'] == ['arvo/p/a/chosen/external']
     assert (root / 'data' / index['runs']['arvo/retry'] / 'events.jsonl').read_text() == '{"saved":true}\n'
-    with dashboard(root) as get:
+    with dashboard(root, destructive=True) as get:
         page, _ = get('/', ())
         assert 'Merged' in page and 'max="2"' in page and 'Preserve' not in page
+        with pytest.raises(HTTPError) as denied:
+            get.post('/delete', runs, confirm='DELETE')
+        assert denied.value.code == 404
         assert get('/log', (), subject='arvo/p/a', stage='taosc-init', stream='stderr')[0] == 'retry failed'
         assert get('/log', 'joint', subject='arvo/p/a', stage='taosc-init', stream='stdout')[0] == 'first'
         assert get('/log', (), subject='loftix/p/a', stage='taosc-init', stream='stdout')[0] == 'loftix only'
@@ -291,7 +456,7 @@ def test_preserve_downstream_retry_keeps_displaced_logs_and_shared_tree_once(tmp
     work = tmp_path / 'a/work-base'
     work.mkdir(parents=True)
     (work / 'original').write_bytes(b'old data')
-    with dashboard(retry) as get:
+    with dashboard(retry, destructive=True) as get:
         payload = get.preserve(['old/base', 'retry'])
     root, index = unpack(payload, tmp_path / 'copy', 'xz')
     assert (root / 'data/a/work-base/original').read_bytes() == b'old data'
@@ -307,8 +472,11 @@ def test_unsettled_or_invalid_source_never_publishes(tmp_path, dashboard, invali
                     patchdir='../elsewhere' if invalid == 'escaping' else 'patch')
     if invalid != 'escaping':
         (root / 'state.json').write_text(json.dumps({'status': invalid}))
-    with dashboard(root) as get:
+    with dashboard(root, destructive=True) as get:
         result = get.preserve(root.name)
+        with pytest.raises(HTTPError) as denied:
+            get('/delete', root.name)
+        assert denied.value.code == 400 and root.exists()
         assert ('Invalid relative' if invalid == 'escaping' else 'not settled') in result
     assert not list((tmp_path / 'logs/archives').glob('*'))
 
@@ -320,7 +488,7 @@ def test_explicit_saved_gpe_http_keeps_quality_separate_from_campaign_success(tm
     filename = 'candidate.json' if status == 'published' else 'result.json'
     record = saved_gpe_publication() if status == 'published' else saved_gpe_subject(status)
     (root / filename).write_text(json.dumps(record))
-    with dashboard(root) as get:
+    with dashboard(root, destructive=True) as get:
         progress, _ = get('/', root.name)
         assert 'Saved GPE synthesis' in progress and f'/patches?run={root.name}&amp;subject={root.name}' in progress
         assert 'not_run' in progress and 'not FINAL' in progress
@@ -1152,7 +1320,7 @@ def test_gpe_paired_zero_comparable_has_no_branch_delta(tmp_path, dashboard):
 
 def test_gpe_archive_relative_receipts_remain_pinned_after_source_changes(tmp_path, dashboard):
     root, attempt_root, _ = gpe_campaign_fixture(tmp_path, verify=True)
-    with dashboard(root) as get:
+    with dashboard(root, destructive=True) as get:
         before = embedded_gpe_rows(get('/patches', root.name, subject='pkg/case')[0], get)
         payload = get.preserve([root.name], compression='gz')
     archived, _ = unpack(payload, tmp_path / 'relocated', 'gz')
@@ -1171,7 +1339,7 @@ def test_gpe_preserve_contains_local_saved_aliases_with_pinned_bytes(tmp_path, d
     target = source.with_name(source.name + '.saved')
     source.rename(target)
     source.symlink_to(target.name, target_is_directory=target.is_dir())
-    with dashboard(root) as get:
+    with dashboard(root, destructive=True) as get:
         before = get.export(get('/patches', root.name, subject='pkg/case')[0])
         payload = get.preserve([root.name], compression='gz')
     archived, index = unpack(payload, tmp_path / 'relocated', 'gz')
@@ -1198,7 +1366,7 @@ def test_gpe_preserve_moved_campaign_ignores_skipped_planned_final(tmp_path, das
     old = tmp_path / 'logs/old/experiment-taosc-llm/parity'
     old.parent.mkdir(parents=True)
     root.rename(old)
-    with dashboard(old) as get:
+    with dashboard(old, destructive=True) as get:
         payload = get.preserve(['old/parity'], compression='gz')
     archived, index = unpack(payload, tmp_path / 'relocated', 'gz')
     assert not index['missing']
@@ -1951,7 +2119,7 @@ def test_frozen_archive_preserves_receipt_inventory_and_source_bytes_after_reloc
     pinned = [attempt / 'attempt.json', attempt / 'frozen-view.json',
               attempt / 'frozen-view.rows.json', original, source / 'init-context', marker]
     before = {path.relative_to(tmp_path): path.read_bytes() for path in pinned}
-    with dashboard(root) as get:
+    with dashboard(root, destructive=True) as get:
         payload = get.preserve(root.name, compression='gz')
     preserved, index = unpack(payload, tmp_path / 'extracted-frozen', 'gz')
     assert all((preserved / 'data' / relative).read_bytes() == raw for relative, raw in before.items())

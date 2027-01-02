@@ -155,7 +155,24 @@ footer { padding: 10px 2px 13px; justify-content: space-between; font-size: 12px
   color: var(--accent); background: #20373a; border: 1px solid #36585c; border-radius: 6px;
   padding: 6px 12px; font-size: 13px; font-weight: 600;
 }
-#copy-tsv:disabled { color: var(--muted); cursor: wait; background: var(--panel); }
+#runs .merge { flex-wrap: wrap; }
+#runs .merge:has(.danger) span { width: 100%; }
+#runs .danger, .cleanup .danger {
+  color: var(--red); background: #42292f; border: 1px solid #79464e; border-radius: 6px;
+  padding: 6px 12px; font-size: 13px; font-weight: 600;
+}
+.cleanup { display: block; margin: 32px auto; width: min(900px, 100%); overflow-wrap: anywhere; }
+.cleanup #runs { position: static; width: 100%; }
+.cleanup h2 { margin: 20px 0 6px; font-size: 15px; }
+.cleanup ul {
+  margin: 0; padding: 10px 16px; list-style: none; max-height: 24vh; overflow: auto;
+  font: 13px/1.6 var(--mono); background: var(--panel); border: 1px solid var(--line); border-radius: 7px;
+}
+.cleanup label:first-of-type:has(input[type=checkbox]) { flex-basis: 100%; }
+.cleanup input[name=confirm] { background: var(--panel); border: 1px solid var(--line); padding: 6px; width: 10ch; }
+.cleanup a { color: var(--accent); text-decoration: underline; }
+.cleanup form:has(+ #deletion .completed) { display: none; }
+#copy-tsv:disabled, .cleanup button:disabled { color: var(--muted); cursor: wait; background: var(--panel); }
 #copy-tsv:enabled:hover, #copy-manual button:hover { border-color: var(--accent); }
 #copy-status:not(:empty) {
   position: fixed; bottom: 24px; align-self: center; z-index: 6; padding: 8px 14px;

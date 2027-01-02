@@ -143,7 +143,7 @@ HTTP requests. Waiting runners retain their resident processes. Use
 `--llm-jobs 3 --llm-slots 3` for the previous concurrency. Paired runners count
 against `--jobs`, not `--llm-jobs`, and share `--llm-slots` for the LLM arm.
 
-From the launch directory, run `just experiment-web [RUN] [--bind ADDRESS] [--port PORT]` and
+From the launch directory, run `just experiment-web [RUN] [--bind ADDRESS] [--port PORT] [--destructive]` and
 open `http://127.0.0.1:8080/` (default). The dashboard pins `latest`
 on startup unless you specify a run ID or campaign directory. **History** shows
 run IDs and workdir names. From `benchmarks/`, each combined run appears once
@@ -157,7 +157,20 @@ Selection order does not matter. **Progress**, **Patches**, logs and **Copy TSV*
 use that row’s source run and workdir. Bookmark the merged URL to reopen the
 same selection, or click a run name in History to return to one campaign.
 
-**Preserve an experiment.** On the default loopback dashboard, open the run or
+**Manage experiments.** The dashboard is read-only by default, even on localhost.
+Start `just experiment-web --destructive` to enable archive creation, download and
+permanent deletion. For a second dashboard on a trusted network, for example:
+
+```sh
+just experiment-web --bind 0.0.0.0 --port 8081 --destructive
+```
+
+**Anyone who can reach this port can download and permanently delete experiments
+without authentication.** Use a trusted network or SSH forwarding. Only the server
+started with this option allows changes. Extracted archives, standalone saved
+results and custom directories outside the campaign log layout remain read-only.
+
+**Preserve an experiment.** On that dashboard, open the run or
 merge it with its partial restarts. Use the cohort filter for just Loftix or
 ARVO. Choose **Preserve → Create archive**. `.tar.xz` usually saves space;
 `.tar.gz` compresses faster. The server writes one archive at a time to
@@ -173,9 +186,23 @@ the file directly between servers with `scp` or `rsync`.
   including displaced attempts. Shared directories are stored once. A cohort-only
   export uses its matching local campaign logs; it never substitutes the other cohort.
 - Workdirs and logs can contain sensitive data. Share only with trusted recipients.
-  Preserve and download are disabled on non-loopback binds; use SSH forwarding.
 
-On the other server, extract the trusted archive in a fresh directory. From
+**Delete experiments.** Stop other writers and finish any archives first. In
+**History**, check the runs to remove (the current selection is already checked),
+then **Delete selected…**. Review the paths, uncheck the data option for logs only,
+type `DELETE` and choose **Delete permanently**. There is no undo. Saved archive
+files stay in `logs/archives/`.
+
+- Deletion covers whole settled runs, not filtered rows. Select a combined run
+  from `benchmarks/` to remove its matching local logs too. The preview lists
+  stage logs and TSVs, workdirs, patchdirs and separate plans. Removing logs can
+  remove prior selection evidence used by a retry.
+- The dashboard keeps data shared with retained campaigns and pinned frozen
+  sources. Check the preview for manually reused paths: the dashboard cannot
+  discover every external user of a directory. Logs-only deletion leaves data
+  on disk without its History entry. See [cleanup scope](docs/campaign-comparison.md#cleaning-up-saved-campaigns).
+
+**Reopen an archive.** On the other server, extract the trusted archive in a fresh directory. From
 `benchmarks/` in a compatible checkout, point the dashboard at the directory
 containing `archive.json`, **not** a nested campaign or `latest`:
 

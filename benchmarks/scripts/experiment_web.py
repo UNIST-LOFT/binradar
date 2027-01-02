@@ -1,4 +1,4 @@
-"""View saved campaigns and preserve portable snapshots on a local dashboard."""
+"""View saved campaigns, optionally enabling archival and permanent cleanup."""
 from __future__ import annotations
 
 import json
@@ -15,7 +15,8 @@ from pathlib import Path
 from typing import NamedTuple, cast
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from experiment_archive import ArchiveJob, launch_root, open_archive
+from experiment_archive import ArchiveJob, campaign_access, launch_root, open_archive, sibling
+from experiment_cleanup import Deletion, plan_deletion
 from experiment_monitor import (
     _LABELS,
     Monitor,
@@ -433,6 +434,16 @@ def _workdir(root: Path, manifest: dict) -> str:
     return escape(workdir) if isinstance(workdir, str) and workdir else 'Workdir unavailable'
 
 
+def _document(title: str, *, patches: bool = False) -> str:
+    return f'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title} · BinRadar Experiments</title>
+<meta name="htmx-config" content='{{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}}'>
+<link rel="stylesheet" href="/experiment.css"><script defer src="/{_HTMX}"></script>
+{'<script defer src="/copy-tsv.js"></script>' if patches else ''}</head>
+<body hx-history="false">'''
+
+
 def _header(view: _View, *, patches: bool) -> str:
     source = next(iter(view.sources.values()))
     monitor = source.monitor
@@ -451,13 +462,7 @@ def _header(view: _View, *, patches: bool) -> str:
         mode = 'GPE Paired' if 'gpe-paired' in view.stages else 'GPE Independent'
     elif 'post-patch-paired' in view.stages:
         mode = 'Mixed modes' if 'post-patch-llm' in view.stages else 'Paired'
-    return f'''<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{workdir} · {run} · BinRadar Experiments</title>
-<meta name="htmx-config" content='{{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}}'>
-<link rel="stylesheet" href="/experiment.css"><script defer src="/{_HTMX}"></script>
-{'<script defer src="/copy-tsv.js"></script>' if patches else ''}</head>
-<body hx-history="false"><header><h1><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+    return _document(f'{workdir} · {run}', patches=patches) + f'''<header><h1><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
   <circle cx="16" cy="16" r="14"/><circle cx="16" cy="16" r="8"/><path d="M16 16 26 6"/>
   <circle cx="10" cy="21" r="2" fill="currentColor"/></svg>BinRadar <span>Experiments</span></h1>
   <nav class="views" aria-label="View">
@@ -498,13 +503,39 @@ def _archive_status(job: ArchiveJob | None) -> str:
             f'<a href="/archives/{path.name}" download>Download {job.compression} archive</a>')
 
 
+def _deletion_page(root: Path, runs: tuple[str, ...], plan: Deletion, token: str) -> str:
+    def paths(title: str, files: list[Path]) -> str:
+        if not files:
+            return ''
+        items = ''.join(f'<li>{escape(str(path.relative_to(root)))}</li>' for path in files)
+        return f'<h2>{title} ({len(files)})</h2><ul>{items}</ul>'
+
+    selection = ''.join(f'<input type="hidden" name="run" value="{escape(run)}">' for run in runs)
+    data = (f'<label><input type="checkbox" name="data" value="yes" checked> '
+            f'Also delete the {len(plan.data)} data directories listed above</label>' if plan.data else '')
+    return _document('Review deletion') + f'''<main class="cleanup">
+    <h1>Review permanent deletion</h1>
+    <p>Whole campaigns, including matching cohort logs. Filters do not apply. Paths relative to
+    <code>{escape(str(root))}</code>. Saved archives are not deleted.</p>
+    {paths('Campaign logs', plan.campaigns)}{paths('Stage logs', plan.stages)}
+    {paths('Data directories', plan.data)}{paths('Kept · shared or protected', plan.kept)}
+    <p class="waiting">Stop other writers first. Deleted logs can no longer supply prior selection evidence.
+    This cannot be undone.</p>
+    <form method="post" action="/delete" hx-post="/delete" hx-target="#deletion" hx-disabled-elt="find button">
+      {selection}<input type="hidden" name="token" value="{token}">{data}
+      <label>Type <b>DELETE</b> to confirm <input name="confirm" autocomplete="off" required pattern="DELETE"></label>
+      <button class="danger" type="submit">Delete permanently</button>
+      <a href="{_url('/', run=runs)}">Cancel</a>
+    </form><div id="deletion" role="status"></div></main></body></html>'''
+
+
 class _Server(ThreadingHTTPServer):
-    def __init__(self, run: str, stages: tuple[str, ...], address: tuple[str, int]):
+    def __init__(self, run: str, stages: tuple[str, ...], address: tuple[str, int], *, destructive: bool = False):
         self.archive_lock = threading.Lock()
         self.exports = _Exports()
         self.job: ArchiveJob | None = None
         self.downloads: dict[str, Path] = {}
-        self.archive_root = None
+        self.action_root = None
         relocation = None
         if (Path(run) / 'archive.json').is_file():
             runs, relocation = open_archive(Path(run))
@@ -523,10 +554,14 @@ class _Server(ThreadingHTTPServer):
                                                    cache=self.patches))
         initial = self.monitor(self.initial)
         base = self.initial.parent
-        if (relocation is None and initial.saved_file is None
-                and base.name == 'experiment-taosc-llm' and base.parent.name in ('logs', 'old')):
-            if IPv4Address(address[0]).is_loopback and (base.parent.name == 'logs' or base.parent.parent.name == 'logs'):
-                self.archive_root = launch_root(self.initial)
+        self.saved_file = initial.saved_file
+        if (destructive and relocation is None and not self.saved_file and base.name == 'experiment-taosc-llm'
+                and (base.parent.name == 'logs' or base.parent.name == 'old' and base.parent.parent.name == 'logs')):
+            root = launch_root(self.initial)
+            # A direct path inside an extracted bundle must stay read-only too.
+            if not any(p.name == 'data' and (p.parent / 'archive.json').is_file() for p in (root, root.parent)):
+                self.action_root = root
+                self.delete_key = secrets.token_bytes()
         history = self.bases.get('')
         if relocation is None and history and history.name == 'experiment-taosc-llm' and history.parent.name == 'logs':
             launch = history.parent.parent
@@ -540,8 +575,8 @@ class _Server(ThreadingHTTPServer):
         super().__init__(address, _Handler)
 
     def preserve(self, runs: tuple[str, ...], cohort: str, compression: str) -> ArchiveJob:
-        if self.archive_root is None or not runs:
-            raise ValueError('Open the local dashboard and select a campaign.')
+        if self.action_root is None or not runs:
+            raise ValueError('Select a campaign on a dashboard started with --destructive.')
         monitors = {key: self.monitor(self.campaign(key)) for key in runs}
         if cohort and (cohort not in ('loftix', 'arvo') or cohort not in _View(monitors).cohorts):
             raise ValueError('Invalid cohort.')
@@ -555,13 +590,13 @@ class _Server(ThreadingHTTPServer):
             for name in monitor.manifest.get('cohorts', ()):
                 if name not in ('loftix', 'arvo') or (cohort and name != cohort):
                     continue
-                match = self._sibling(monitor, name)
+                match = sibling(monitor.campaign, monitor.manifest, name)
                 if match:
-                    local, sibling = match
+                    local, path = match
                     if cohort:
-                        selected[local] = sibling
+                        selected[local] = self.monitor(path)
                     else:
-                        siblings.add(sibling.campaign)
+                        siblings.add(path)
                 elif cohort:
                     raise ValueError(f'No matching {cohort} campaign logs for {key}.')
         if not selected:
@@ -569,25 +604,35 @@ class _Server(ThreadingHTTPServer):
         with self.archive_lock:
             if self.job and self.job.thread.is_alive():
                 raise ValueError('An archive is already in progress. Reopen Preserve to see its status.')
-            job = ArchiveJob(self.archive_root, _View(selected), cohort, compression, runs, siblings)
+            job = ArchiveJob(self.action_root, _View(selected), cohort, compression, runs, siblings)
             if self.job and self.job.path:
                 self.downloads[self.job.path.name] = self.job.path
             self.job = job
             job.thread.start()
             return job
 
-    def _sibling(self, joint: Monitor, cohort: str) -> tuple[str, Monitor] | None:
-        base = launch_root(joint.campaign) / cohort / 'logs'
-        expected = [s.removeprefix(cohort + '/') for s in joint.manifest['subjects'] if s.startswith(cohort + '/')]
-        for prefix in ('', 'old/'):
-            path = base / prefix / joint.campaign.parent.name / joint.campaign.name
-            if path.is_symlink() or not (path / 'manifest.json').is_file():
-                continue
-            local = self.monitor(path)
-            if (local.manifest.get('subjects') == expected and
-                    all(local.manifest.get(k) == joint.manifest.get(k) for k in ('created', 'workdir', 'patchdir', 'plan'))):
-                return f'{cohort}/{prefix}{path.name}', local
-        return None
+    def deletion(self, runs: tuple[str, ...], form: dict[str, list[str]] | None = None) -> str:
+        root = self.action_root
+        if root is None:
+            raise ValueError('Deletion is disabled.')
+        if form is not None and form.get('confirm') != ['DELETE']:
+            raise ValueError('Type DELETE to confirm.')
+        with campaign_access(root, delete=form is not None):
+            plan = plan_deletion(root, set(self.bases.values()), {self.campaign(run) for run in runs})
+            token = plan.token(self.delete_key)
+            if form is None:
+                return _deletion_page(root, runs, plan, token)
+            if form.get('token') != [token]:
+                raise ValueError('Selection or files changed. Review the deletion again.')
+            data = form.get('data') == ['yes']
+            try:
+                plan.remove(include_data=data)
+            except OSError as exc:
+                raise ValueError(f'Deletion stopped; some paths may already be removed: {exc}') from exc
+            self.monitor.cache_clear()
+        return (f'<p class="completed">Deleted {len(plan.campaigns)} campaign log directories, '
+                f'{len(plan.stages)} stage paths and {len(plan.data) if data else 0} data directories.</p>'
+                '<a href="/">Return to dashboard</a>')
 
     def server_close(self) -> None:
         if self.job:
@@ -603,13 +648,13 @@ class _Server(ThreadingHTTPServer):
         if base is None or leaf in ('', '.', '..', 'latest') or '\0' in leaf:
             raise ValueError('Invalid campaign ID.')
         root = base / leaf
-        saved_initial = root == self.initial and self.monitor(self.initial).saved_file is not None
+        saved_initial = root == self.initial and self.saved_file is not None
         if root.is_symlink() or not ((root / 'manifest.json').is_file() or saved_initial):
             raise FileNotFoundError('Campaign not found.')
         return root
 
     def runs(self, current: tuple[str, ...], *, patches: bool) -> str:
-        if self.monitor(self.initial).saved_file:
+        if self.saved_file:
             return ('<p>Explicit saved GPE directory · pinned metadata only. '
                     'Open a campaign separately for campaign history.</p>')
         path = '/patches' if patches else '/'
@@ -642,9 +687,13 @@ class _Server(ThreadingHTTPServer):
         entries.sort(key=lambda item: item[0][0], reverse=True)
         choices = ''.join(item for identity, cohort, selected, item in entries
                           if selected or (identity, cohort) not in combined)
+        if not choices:
+            return '<p>No campaigns in this history.</p>'
+        delete = ('<button class="danger" type="submit" formaction="/delete">Delete selected…</button>'
+                  if self.action_root is not None else '')
         return (f'<form action="{path}" method="get"><div class="merge">'
                 '<span>Check runs to merge.<br>Newest campaign wins per subject.</span>'
-                f'<button type="submit">Merge selected</button></div>{choices}</form>')
+                f'<button type="submit">Merge selected</button>{delete}</div>{choices}</form>')
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -667,21 +716,24 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         server = cast(_Server, self.server)
-        if self.path != '/preserve' or server.archive_root is None:
+        if self.path not in ('/preserve', '/delete') or server.action_root is None:
             self._send(b'Not found.', 'text/plain', status=404)
             return
         # A cross-origin form cannot set this HTMX header. No CORS is enabled.
         if self.headers.get('HX-Request') != 'true':
-            self._send(b'Use the dashboard to preserve a campaign.', 'text/plain', status=403)
+            self._send(b'Use the dashboard for campaign actions.', 'text/plain', status=403)
             return
         try:
             size = int(self.headers.get('Content-Length', '0'))
             if not 0 < size <= 65536:
-                raise ValueError('Invalid preservation request size.')
+                raise ValueError('Invalid campaign request size.')
             params = parse_qs(self.rfile.read(size).decode(), max_num_fields=256)
             runs = tuple(dict.fromkeys(params.get('run', ())))
-            job = server.preserve(runs, params.get('cohort', [''])[-1], params.get('compression', ['xz'])[-1])
-            html = _archive_status(job)
+            if self.path == '/delete':
+                html = server.deletion(runs, params)
+            else:
+                job = server.preserve(runs, params.get('cohort', [''])[-1], params.get('compression', ['xz'])[-1])
+                html = _archive_status(job)
         except (ValueError, OSError, _MonitorError) as exc:
             html = f'<span class="failed">{escape(str(exc))}</span>'
         self._send(html.encode(), 'text/html')
@@ -699,10 +751,10 @@ class _Handler(BaseHTTPRequestHandler):
                 body = server.exports.render(token, as_json=as_json)
                 self._send(body, 'application/json' if as_json else 'text/tab-separated-values')
                 return
-            if request.path == '/preserve' and server.archive_root is not None:
+            if request.path == '/preserve' and server.action_root is not None:
                 self._send(_archive_status(server.job).encode(), 'text/html')
                 return
-            if request.path.startswith('/archives/'):
+            if request.path.startswith('/archives/') and server.action_root is not None:
                 name = request.path.removeprefix('/archives/')
                 path = server.job.path if server.job else None
                 if not path or path.name != name:
@@ -722,12 +774,26 @@ class _Handler(BaseHTTPRequestHandler):
                 mime, data = server.assets[request.path]
                 self._send(data, mime)
                 return
+            if request.path == '/delete' and server.action_root is not None:
+                query = parse_qs(request.query, max_num_fields=253)
+                runs = tuple(dict.fromkeys(query.get('run', ())))
+                self._send(server.deletion(runs).encode(), 'text/html')
+                return
             if request.path not in ('/', '/runs', '/dashboard', '/log', '/patches'):
                 raise FileNotFoundError('Not found.')
             query = parse_qs(request.query, max_num_fields=256)
             runs = tuple(dict.fromkeys(query.pop('run', ())))
             params = {key: values[-1] for key, values in query.items()}
             if not runs:
+                if request.path == '/runs' and not server.initial.exists():
+                    self._send(server.runs((), patches=params.get('view') == 'patches').encode(), 'text/html')
+                    return
+                if request.path in ('/', '/patches') and not server.initial.exists():
+                    history = server.runs((), patches=request.path == '/patches')
+                    page = (_document('History') + '<main class="cleanup"><h1>Campaign history</h1>'
+                            f'<p>The initial campaign was removed.</p><nav id="runs">{history}</nav></main></body></html>')
+                    self._send(page.encode(), 'text/html')
+                    return
                 runs = server.initial_runs
                 if request.path in ('/', '/patches'):
                     url = request.path + '?' + urlencode({'run': runs, **params}, doseq=True)
@@ -738,7 +804,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(server.runs(runs, patches=params.get('view') == 'patches').encode(), 'text/html')
                 return
             view = _View({key: server.monitor(root) for key, root in roots.items()},
-                         preserve=server.archive_root is not None, exports=server.exports)
+                         preserve=server.action_root is not None, exports=server.exports)
             if request.path == '/log':
                 self._send(_log(view, params).encode(), 'text/plain')
                 return
@@ -764,12 +830,14 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(str(exc).encode(), 'text/plain', status=503)
 
 
-def serve(run: str, stages: tuple[str, ...], bind: IPv4Address, port: int) -> int:
+def serve(run: str, stages: tuple[str, ...], bind: IPv4Address, port: int, *, destructive: bool = False) -> int:
     try:
-        with _Server(run, stages, (str(bind), port)) as server:
-            if not bind.is_loopback:
+        with _Server(run, stages, (str(bind), port), destructive=destructive) as server:
+            if not bind.is_loopback or server.action_root is not None:
+                actions = ('read, archive, download and permanently delete campaign logs and data'
+                           if server.action_root is not None else 'read campaigns and logs')
                 print(f'Warning: listening on {server.server_address[0]}:{server.server_port}; '
-                      'anyone who can connect can read campaigns and logs without authentication.', file=sys.stderr)
+                      f'anyone who can connect can {actions} without authentication.', file=sys.stderr)
             host = '127.0.0.1' if bind.is_unspecified else str(bind)
             print(f'Campaign: {server.initial}\nDashboard: http://{host}:{server.server_port}/', flush=True)
             server.serve_forever()

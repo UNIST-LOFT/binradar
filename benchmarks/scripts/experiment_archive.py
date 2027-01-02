@@ -1,6 +1,8 @@
 """Preserve pinned campaign logs and subject trees without modifying the originals."""
 from __future__ import annotations
 
+from contextlib import contextmanager, ExitStack
+import fcntl
 import io
 import json
 import os
@@ -17,6 +19,21 @@ if TYPE_CHECKING:
     from experiment_web import _View
 
 
+@contextmanager
+def campaign_access(root: Path, *, delete: bool = False):
+    """Serialize deletion with archive reads and new campaign registration across dashboards."""
+    scope = root.parent if root.name in ('loftix', 'arvo') else root
+    fd = os.open(scope, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if delete else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError('Campaign storage is busy. Wait for the current operation to finish.') from None
+        yield
+    finally:
+        os.close(fd)
+
+
 def launch_root(campaign: Path) -> Path:
     logs = campaign.parent.parent
     if logs.name == 'old':
@@ -27,10 +44,38 @@ def launch_root(campaign: Path) -> Path:
 
 
 def _relative(value: str) -> Path:
+    if not isinstance(value, str) or not value.strip() or '\0' in value:
+        raise ValueError(f'Invalid relative path: {value!r}')
     path = Path(value)
     if not path.parts or path.is_absolute() or '..' in path.parts:
-        raise ValueError(f'Invalid relative archive path: {value!r}')
+        raise ValueError(f'Invalid relative path: {value!r}')
     return path
+
+
+def subject_directories(manifest: dict, state: dict) -> tuple[Path, ...]:
+    work = _relative(manifest.get('workdir') or state.get('workdir'))
+    if manifest.get('collect_only'):
+        return (work,)
+    gpe = manifest.get('workflow') == 'gpe'
+    patch = _relative(manifest.get('patchdir') or f"{work}-{'gpe' if gpe else 'patch'}")
+    if gpe:
+        return work, patch
+    return work, patch, _relative(manifest.get('plan') or f'{patch}/out/observations')
+
+
+def sibling(campaign: Path, manifest: dict, cohort: str) -> tuple[str, Path] | None:
+    """Match a combined campaign's local logs even if independently moved to old/."""
+    base = launch_root(campaign) / cohort / 'logs'
+    expected = [s.removeprefix(cohort + '/') for s in manifest['subjects'] if s.startswith(cohort + '/')]
+    for prefix in ('', 'old/'):
+        path = base / prefix / campaign.parent.name / campaign.name
+        if path.is_symlink() or not (path / 'manifest.json').is_file():
+            continue
+        local = _read_json(path / 'manifest.json')
+        if (local.get('subjects') == expected and
+                all(local.get(k) == manifest.get(k) for k in ('created', 'workdir', 'patchdir', 'plan'))):
+            return f'{cohort}/{prefix}{path.name}', path
+    return None
 
 
 def open_archive(root: Path) -> tuple[dict[str, Path], tuple[Path, Path]]:
@@ -99,12 +144,9 @@ def _inventory(root: Path, view: _View, cohort: str) -> tuple[dict, set[Path]]:
             raise ValueError(f'{key} is not settled. Preserve completed, failed or interrupted campaigns only.')
         runs[key] = str(campaign.relative_to(root))
         base = launch_root(campaign)
-        work = manifest.get('workdir') or state.get('workdir')
-        if not work:
-            raise ValueError(f'{key}: missing workdir in manifest and state.')
-        patch = manifest.get('patchdir') or f'{work}-patch'
-        plan = manifest.get('plan') or f'{patch}/out/observations'
-        directories = tuple(map(_relative, (work,) if manifest.get('collect_only') else (work, patch, plan)))
+        directories = subject_directories(manifest, state)
+        work = directories[0]
+        plan = directories[2] if len(directories) == 3 else None
         for subject in manifest['subjects']:
             subject_root = base / _relative(subject)
             # Reused/named attempts may live outside the current GPE directory.
@@ -142,10 +184,10 @@ def _inventory(root: Path, view: _View, cohort: str) -> tuple[dict, set[Path]]:
                     raise ValueError(f'Expected a local directory: {path}')
                 if path.is_dir():
                     paths.add(path)
-                elif (manifest.get('collect_only') or directory != _relative(plan)
+                elif (directory != plan
                       or state.get('subjects', {}).get(subject, {}).get('post-patch-plan', {}).get('status') == 'ok'):
                     missing.add(str(path.relative_to(root)))
-                if directory == _relative(work):
+                if directory == work:
                     marker = path.with_name(path.name + '.frozen-pins.json')
                     if marker.is_file():
                         if not marker.resolve().is_relative_to(root):
@@ -186,7 +228,9 @@ class ArchiveJob:
         self.thread = threading.Thread(target=self._run, name='experiment-archive')
 
     def _run(self) -> None:
+        stack = ExitStack()
         try:
+            stack.enter_context(campaign_access(self.root))
             index, trees = _inventory(self.root, self.view, self.cohort)
             self._metadata = set(index['metadata_files'])
             index['requested_runs'] = self.requested
@@ -220,6 +264,7 @@ class ArchiveJob:
         except (OSError, RuntimeError, ValueError, TypeError, tarfile.TarError, _MonitorError) as exc:
             self.error = str(exc)
         finally:
+            stack.close()
             self._logs.clear()
             self._metadata.clear()
 

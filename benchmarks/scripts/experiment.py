@@ -1813,7 +1813,9 @@ def main() -> int:
     for name in ("status", "watch"):
         command = commands.add_parser(name, help="read existing campaign state")
         command.add_argument("run", nargs="?", default="latest")
-    web = commands.add_parser("web", help="view campaigns and preserve local archives (default 127.0.0.1:8080)")
+    web = commands.add_parser("web", allow_abbrev=False, help="view campaigns (read-only by default, 127.0.0.1:8080)")
+    web.add_argument("--destructive", action="store_true",
+                     help="allow anyone who can connect to archive, download and permanently delete campaign logs and data")
     web.add_argument("run", nargs="?", default="latest", help="campaign ID, campaign or extracted archive directory (default latest)")
     web.add_argument("--bind", type=IPv4Address, default="127.0.0.1", metavar="ADDRESS",
                      help="IPv4 address (default 127.0.0.1; 0.0.0.0 exposes logs on all interfaces without authentication)")
@@ -1825,7 +1827,11 @@ def main() -> int:
     args = parser.parse_args()
     try:
         if args.command == "run":
-            return asyncio.run(Campaign(args).run())
+            from experiment_archive import campaign_access
+            # Publish all manifests before cleanup can check for shared workdirs.
+            with campaign_access(Path.cwd()):
+                campaign = Campaign(args)
+            return asyncio.run(campaign.run())
         if args.command == "compare":
             from experiment_compare import compare
             from experiment_monitor import _MonitorError
@@ -1841,7 +1847,7 @@ def main() -> int:
             from experiment_web import serve
             if not 0 <= args.port <= 65535:
                 parser.error("--port must be between 0 and 65535")
-            return serve(args.run, STAGES, args.bind, args.port)
+            return serve(args.run, STAGES, args.bind, args.port, destructive=args.destructive)
         return log(args.subject, args.stage, args.run, STAGES)
     except (OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
