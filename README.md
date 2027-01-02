@@ -193,7 +193,9 @@ The dashboard reopens the same merge and maps recorded paths to the extracted
 not a runnable environment, proof of repair or a way to resume jobs.
 
 In **Progress**, sort by whole subject or by any stage (running first, longest or shortest). **Hide stage times** hides
-the cell durations without changing the sort. Click a stage to inspect stdout/stderr. The viewer
+the cell durations without changing the sort. Click a stage (including **GPE-NL** or
+**GPE-LLM**) for stdout/stderr. Click a subject name to open its **Patches**
+details for the selected run or merge. The viewer
 uses Python's standard library and bundled HTMX, with no CDN or frontend build. Ctrl-C stops the dashboard, not the campaign. For remote
 access, prefer SSH port forwarding. On a trusted network, `just experiment-web
 --bind 0.0.0.0` listens on all IPv4 interfaces. Anyone who can connect can read
@@ -224,7 +226,12 @@ denominator. It is not a pass rate. **Target removed** (including transitions
 to other crashes) and **Target → normal** exclude unobserved/unknown outcomes
 from the denominator (`target_baselines - target_unobserved`). Branch match measures comparable
 normal-control vectors only. These observations are not FINAL verification.
-Progress, `experiment-watch` and `experiment-status` do not load candidate reports for campaigns.
+Campaign **Progress** reads scheduler state without loading GPE results. For staged
+campaigns, `experiment-watch` and `experiment-status` also skip candidate reports.
+
+For **GPE campaigns**, Patches groups the generated statements and synthesis
+rates by subject and arm, beside separate independent FINAL verdicts. See
+[reading GPE patch results](docs/campaign-comparison.md) for the comparison rules.
 To inspect **already saved GPE metadata**, pass the directory containing `result.json`
 (or standalone publication `candidate.json`) as the existing `RUN` argument to
 `experiment-status`, `experiment-watch` or `experiment-web`. These explicit saved

@@ -599,7 +599,7 @@ class Monitor:
         return frame._replace(rows=[row._replace(gpe=resolved[row.subject]) if row.subject in resolved else row
                                     for row in frame.rows])
 
-    def snapshot(self, subjects: list[str] | None = None) -> _Snapshot:
+    def snapshot(self, subjects: list[str] | None = None, *, include_evidence: bool = True) -> _Snapshot:
         if self.saved_file:
             saved = self.cache.lookup((self.campaign, self.saved_file, 'saved-gpe', ''))
             if saved is None:
@@ -613,6 +613,8 @@ class Monitor:
         current_manifest = self._manifest()
         manifest = current_manifest if subjects is None else {**current_manifest, 'subjects': subjects}
         frame = _snapshot(self.campaign, manifest, state, self.stages, self.fallbacks)
+        if not include_evidence:
+            return frame
         if current_manifest.get('collect_only'):
             rows = []
             for row in frame.rows:

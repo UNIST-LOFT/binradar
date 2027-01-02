@@ -183,16 +183,16 @@ class _View:
         source = self.sources[subject]
         return f'<small class="source">{escape(source.run)} · {source.workdir}</small>'
 
-    def snapshot(self) -> _Snapshot:
+    def snapshot(self, *, include_evidence: bool = True) -> _Snapshot:
         if not self.merged:
-            return self.groups[0][0].snapshot()
+            return self.groups[0][0].snapshot(include_evidence=include_evidence)
         rows = []
         completed = failed = cancelled = 0
         terminal = True
         unknown = False
         absent = _Cell('absent', None, None, None, None)
         for monitor, names in self.groups:
-            frame = monitor.snapshot(list(names))
+            frame = monitor.snapshot(list(names), include_evidence=include_evidence)
             terminal &= frame.terminal
             unknown |= frame.status.startswith('UNKNOWN')
             completed += frame.completed
@@ -307,14 +307,13 @@ def _matrix(view: _View, frame: _Snapshot, params: dict[str, str]) -> str:
     show_times = not params.get('hide_times')
     headers = ''.join(f'<th title="{escape(s)}" aria-sort="{direction if s == stage_sort and direction else "none"}">'
                       f'{escape(_LABELS.get(s, s))}</th>' for s in frame.stages)
-    saved = any(row.gpe is not None for row in frame.rows)
-    if saved:
-        headers += '<th>Saved GPE evidence · named arms</th>'
     parts = [(f'<table><thead><tr><th>Subject <span>{len(rows)} / {len(frame.rows)}</span></th>'
               f'<th>Elapsed</th>{headers}</tr></thead><tbody>')]
     for row in rows:
         duration = _elapsed(row.elapsed) if row.elapsed is not None else '—'
-        parts.append(f'<tr><th scope="row">{escape(row.subject)}{view.badge(row.subject)}</th><td>{duration}</td>')
+        patches = _url('/patches', run=view.ids, subject=row.subject)
+        parts.append(f'<tr><th scope="row"><a href="{patches}" title="View patch results">{escape(row.subject)}</a>'
+                     f'{view.badge(row.subject)}</th><td>{duration}</td>')
         for stage, cell in zip(frame.stages, row.cells):
             if cell.status == 'absent':
                 parts.append('<td title="Stage not in this campaign">—</td>')
@@ -325,7 +324,7 @@ def _matrix(view: _View, frame: _Snapshot, params: dict[str, str]) -> str:
             label = cell.phase or (cell.verification or cell.status).upper()
             if cell.selection in ('erm', 'single'):
                 label = cell.selection.upper() + (' (skipped)' if cell.status == 'skipped' else '')
-            title = f'{stage} · {cell.status}'
+            title = f'View {stream} log below · {stage} · {cell.status}'
             timing = ''
             if cell.elapsed is not None:
                 elapsed = _elapsed(cell.elapsed)
@@ -341,45 +340,16 @@ def _matrix(view: _View, frame: _Snapshot, params: dict[str, str]) -> str:
                 tone += ' waiting'
             parts.append(f'<td><button class="cell {tone}" hx-get="{url}" title="{escape(title)}"'
                          f' aria-pressed="{str(selected).lower()}">{escape(label)}{timing}</button></td>')
-        if saved:
-            if row.gpe is None:
-                parts.append('<td>—</td>')
-            else:
-                from experiment_monitor import _gpe_fields, _saved_value
-                url = _url('/patches', run=view.ids, subject=row.subject)
-                evidence = []
-                named = row.gpe.get('named_arms')
-                if named:
-                    for name, arm in named.items():
-                        evidence.extend((name, item) for item in arm.get('evidence_rows', [arm]))
-                elif not row.gpe.get('preparation_status'):
-                    evidence.append(('gpe', row.gpe))
-                details = []
-                for name, item in evidence:
-                    label = f'{name} / {item.get("evidence_stage", "saved")} / {item.get("synthesis_status", "unavailable")}'
-                    fields = ''.join(f'<div>{escape(key)}: <b>{escape(_saved_value(value))}</b></div>'
-                                     for key, value in _gpe_fields(item).items() if value is not None)
-                    details.append(f'<details><summary>{escape(label)}</summary>{fields}</details>')
-                status = (row.gpe.get('collection_status') or row.gpe.get('preparation_status')
-                          or row.gpe.get('synthesis_status', 'unavailable'))
-                heading = ('Source collection · stage status only · no synthesis or FINAL'
-                           if row.gpe.get('input_mode') == 'collection' else
-                           'GPE preparation' if row.gpe.get('preparation_status') else
-                           'Saved GPE synthesis and independent FINAL · named evidence')
-                error = row.gpe.get('collection_error')
-                notice = f'<div>{escape(str(error))}</div>' if error else ''
-                parts.append(f'<td><a href="{url}">{heading}</a><div>{escape(str(status))}</div>'
-                             f'{"".join(details)}{notice}</td>')
         parts.append('</tr>')
     if not rows:
-        parts.append(f'<tr><td class="empty" colspan="{len(frame.stages) + 2 + saved}">No matching subjects.</td></tr>')
+        parts.append(f'<tr><td class="empty" colspan="{len(frame.stages) + 2}">No matching subjects.</td></tr>')
     parts.append('</tbody></table>')
     return ''.join(parts)
 
 
 def _selection(view: _View, frame: _Snapshot, params: dict[str, str]) -> str:
-    if not any(key in params for key in ("subject", "stage", "stream")):
-        return '<aside id="selection" hx-swap-oob="true" hidden></aside>'
+    if 'stage' not in params and 'stream' not in params:
+        return '<aside id="selection" hx-swap-oob="innerHTML"></aside>'
     text = _log(view, params)
     subject, stage = params["subject"], params["stage"]
     row = next(row for row in frame.rows if row.subject == subject)
@@ -392,8 +362,8 @@ def _selection(view: _View, frame: _Snapshot, params: dict[str, str]) -> str:
     tabs = ''.join(f'<button hx-get="{_url("/dashboard", subject=subject, stage=stage, stream=s)}"'
                    f' aria-pressed="{str(s == params["stream"]).lower()}">{s}</button>' for s in _STREAMS)
     raw = _url('/log', run=view.ids, subject=subject, stage=stage, stream=params['stream'])
-    return f'''<aside id="selection" hx-swap-oob="true" aria-label="Stage log">{fields}
-      <div class="log-head"><strong>{escape(subject)}</strong>{view.badge(subject)}<code>{escape(stage)}</code>
+    return f'''<aside id="selection" hx-swap-oob="innerHTML">{fields}
+      <div class="log-head" aria-label="Stage log"><strong>{escape(subject)}</strong>{view.badge(subject)}<code>{escape(stage)}</code>
         <span class="{cell.status}">{escape(cell.label())}</span>
         <div class="tabs">{tabs}<a href="{raw}" target="_blank" rel="noreferrer">Text ↗</a>
         <button hx-get="/dashboard" aria-label="Close log">×</button></div></div>
@@ -407,7 +377,7 @@ def _options(choices: dict[str, str], selected: str) -> str:
 
 
 def _page(view: _View, params: dict[str, str], *, fragment: bool) -> str:
-    frame = view.snapshot()
+    frame = view.snapshot(include_evidence=False)
     summary = _summary(frame, params)
     selection = _selection(view, frame, params)
     matrix = _matrix(view, frame, params)
@@ -427,9 +397,11 @@ def _page(view: _View, params: dict[str, str], *, fragment: bool) -> str:
     pills = ''.join(f'<label><input type="radio" name="status" value="{key}"'
                     f'{" checked" if key == params.get("status", "all") else ""}><span>{label}</span></label>'
                     for key, label in _FILTERS.items())
-    footer = ('Saved metadata only · synthesis unverified · not_run · not FINAL; independent FINAL is separate'
-              if not frame.stages and all(row.gpe is not None for row in frame.rows)
-              else 'Click a stage to inspect its logs · * K=0 fallback <span>Refresh every 2s while active</span>')
+    if not frame.stages and all(row.gpe is not None for row in frame.rows):
+        footer = 'Saved metadata only · synthesis unverified · not_run · not FINAL; independent FINAL is separate'
+    else:
+        fallback = ' · * K=0 fallback' if 'post-patch-plan' in frame.stages else ''
+        footer = f'Click a subject for patches · Click a stage for logs{fallback} <span>Refresh every 2s while active</span>'
     return _header(view, patches=False) + f'''<main hx-target="#dashboard" hx-include="#filters" hx-sync="#dashboard:replace">
   {summary}
   <form id="filters" hx-get="/dashboard" hx-include="#selection" hx-swap="innerHTML scroll:#dashboard:top"

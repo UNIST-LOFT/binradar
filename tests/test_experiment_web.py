@@ -159,7 +159,10 @@ def test_newest_whole_row_wins_before_filters_and_log_lookup(tmp_path, dashboard
         for runs in ([first.name, retry.name], [retry.name, first.name, retry.name]):
             page, _ = get('/', runs)
             assert '<progress value="2" max="3"' in page
-            assert page.count('scope="row">shared') == 1
+            assert page.count('>shared</a>') == 1
+            link = re.search(r'href="(/patches\?[^\"]+)"[^>]*>shared</a>', page)[1]
+            params = parse_qs(urlsplit(link.replace('&amp;', '&')).query)
+            assert set(params['run']) == {first.name, retry.name} and params['subject'] == ['shared']
             assert 'base-only' in page and 'retry-only' in page
             failed, link = get('/dashboard', runs, status='failed', subject='shared',
                                stage='taosc-init', stream='stderr')
@@ -318,14 +321,18 @@ def test_explicit_saved_gpe_http_keeps_quality_separate_from_campaign_success(tm
     (root / filename).write_text(json.dumps(record))
     with dashboard(root) as get:
         progress, _ = get('/', root.name)
-        assert 'Saved GPE synthesis' in progress and status in progress
+        assert 'Saved GPE synthesis' in progress and f'/patches?run={root.name}&amp;subject={root.name}' in progress
         assert 'not_run' in progress and 'not FINAL' in progress
         assert '<progress ' not in progress and 'Create archive' not in progress
         overview, _ = get('/patches', root.name)
-        assert 'data-gpe="overview"' in overview and f'>{status}</td>' in overview
+        assert 'data-gpe="overview"' in overview and f'Synthesis · <b>{status}</b>' in overview
         assert '>Single' not in overview and '>NO-LLM<' not in overview and 'Matched pair' not in overview
+        if record.get('candidate'):
+            assert 'saved &lt;candidate&gt; &amp; text' in overview and '<candidate>' not in overview
+            assert ('Checkpoint only' in overview) == (status == 'partial')
+            assert ('class="gpe-rates"' in overview) == (status != 'partial')
         detail, _ = get('/patches', root.name, subject=root.name)
-        assert f'GPE · {status}' in detail and 'data-field="Verified">false' in detail
+        assert f'Synthesis · <b>{status}</b>' in detail and 'data-field="Verified">false' in detail
         assert 'data-field="Verification">not_run' in detail and 'data-field="Coverage">' in detail
         if status in ('evaluated', 'published', 'partial'):
             assert 'saved &lt;candidate&gt; &amp; text' in detail and '<candidate>' not in detail
@@ -442,7 +449,8 @@ def test_campaign_scheduler_authority_ignores_incidental_saved_gpe_result(tmp_pa
     assert merged.completed == 0 and merged.failed == 1 and merged.pending == 1
     assert not merged.terminal
     matrix = web._matrix(view, merged, {})
-    assert 'RUNNING' in matrix and 'FAILED' in matrix and 'no_candidate' in matrix
+    assert 'RUNNING' in matrix and 'FAILED' in matrix and 'no_candidate' not in matrix
+    assert '>saved</a>' in matrix
     summary = web._summary(merged, {})
     assert '<progress value="0" max="2"' in summary
 
@@ -583,7 +591,7 @@ def test_gpe_prepare_http_is_status_not_candidate_evidence(tmp_path, dashboard, 
         'gpe-prepare': {'status': status}}}, workflow='gpe')
     with dashboard(root) as get:
         progress, _ = get('/', root.name)
-        assert 'GPE preparation' in progress and 'Missing or unpinned run_directory' not in progress
+        assert 'PREPARE' in progress and status.upper() in progress and '>pkg/case</a>' in progress
         page, _ = get('/patches', root.name, subject='pkg/case')
         assert 'GPE preparation status only' in page
         row, = get.export(page)
@@ -673,8 +681,9 @@ def test_gpe_http_required_final_domain_gap_is_not_a_sibling_success(tmp_path, d
         assert finals['llm']['verification_contract'] == 'required-domains-v1'
         assert not finals['llm'].get('collection_error')
         assert finals['no-llm']['verification_contract'] == 'historical-domain-or'
+        assert 'required-domains-v1' in page and 'historical-domain-or' in page
         progress, _ = get('/', root.name)
-        assert 'llm / final / unavailable' in progress and 'required-domains-v1' in progress
+        assert 'required-domains-v1' not in progress and 'historical-domain-or' not in progress
 
 
 def test_gpe_http_opposite_final_verdicts_keep_named_arms_and_full_source(tmp_path, dashboard):
@@ -701,13 +710,24 @@ def test_gpe_http_opposite_final_verdicts_keep_named_arms_and_full_source(tmp_pa
         assert 'held-out:0' in held_out and 'concrete:0' not in held_out
         overview, _ = get('/patches', root.name)
         assert {row['arm'] for row in embedded_gpe_rows(overview, get)} == {'no-llm', 'llm'}
+        assert overview.count('>pkg/case</a>') == 1 and 'Hide Single' not in overview
+        assert 'Known outcomes' not in overview and 'This is not a pass rate' not in overview
+        left, right = overview.split('<td data-arm="llm">')
+        assert 'FINAL · <b>not_rejected</b>' in left and 'FINAL · <b>rejected</b>' in right
+        for column in (left, right):
+            assert 'saved &lt;candidate&gt; &amp; text' in column
+            assert 'Branch match</span><b>100.0% <small>1/1' in column
+        assert 'Inspect cases · Synthesis' in page and 'Inspect cases · Independent FINAL' in page
+        assert 'pkg/case' in get('/patches', root.name, filter='final_rejected')[0]
+        assert 'No matching results' in get('/patches', root.name, filter='final_unavailable')[0]
         progress, _ = get('/', root.name)
         assert '<progress value="1" max="1"' in progress
-        assert 'no-llm / final / not_rejected' in progress
-        assert 'llm / final / rejected' in progress
-        assert 'Verification: <b>not_rejected</b>' in progress
-        assert 'Verification: <b>rejected</b>' in progress
-        assert 'Saved GPE synthesis · unverified · not_run · not FINAL;' not in progress
+        fragment, _ = get('/dashboard', root.name, q='pkg')
+        for matrix in (progress, fragment):
+            assert '/patches?run=parity&amp;subject=pkg%2Fcase' in matrix
+            assert 'GPE-NL' in matrix and 'GPE-LLM' in matrix and 'VERIFY' in matrix
+            assert 'GPE evidence' not in matrix and ' / final / ' not in matrix
+            assert 'saved &lt;candidate&gt;' not in matrix
 
 
 @pytest.mark.parametrize('statuses', [
@@ -752,7 +772,8 @@ def test_gpe_paired_zero_comparable_has_no_branch_delta(tmp_path, dashboard):
         page, _ = get('/patches', root.name, subject='pkg/case')
         rows = embedded_gpe_rows(page, get)
         assert all(row['matched'] is True and row['pairing_basis']['scope_digest'] == 'scope-1' for row in rows)
-        assert '<td>0/0</td><td>0/0</td><td>—</td>' in page
+        assert 'System · Branch match</th><td>N/A</td><td>N/A</td><td>—</td>' in page
+        assert 'No comparison' in page and 'No controls' not in page
         assert 'branch_comparable' not in rows[0]  # Never populate legacy ERM metrics.
 
 
@@ -837,6 +858,48 @@ def test_gpe_projection_has_no_private_checkout_import_and_invalidates_missing_r
     source.write_bytes(saved)
     second = monitor.wait_snapshot().rows[0].gpe['named_arms']
     assert second['llm']['candidate_role'] == second['no-llm']['candidate_role'] == 'selected'
+
+
+def test_gpe_patch_rates_use_observed_targets_and_comparable_controls(tmp_path, dashboard):
+    root = tmp_path / 'saved-rates'
+    publication = saved_gpe_publication()
+    publication.update(site={'address': 4096}, destination=0, coverage='partial')
+    template = publication['report']['rows'][0]
+    rows = [template,
+            dict(template, id='changed', regression=True, fired=True),
+            dict(template, id='no-vector', regression=None, hits=None),
+            dict(template, id='new-crash', regression=None, outcome='target'),
+            dict(template, id='removed', scope='target', outcome='normal', fired=True, regression=None),
+            dict(template, id='different-crash', scope='target', outcome='other-crash', regression=None),
+            dict(template, id='remaining', scope='target', outcome='target', regression=None),
+            dict(template, id='gap', scope='target', outcome=None, hits=None, regression=None),
+            dict(template, id='fn', scope='target', domain='function', regression=None, fired=True)]
+    publication['report']['rows'] = rows
+    publication['summary']['total'] = len(rows)
+    domains = publication['summary']['domains']
+    domains['system'].update(total=8, known_outcomes=7, unknown_outcomes=1, target_crashes=2,
+                             other_crashes=1, comparable=2, regressions=1, normal_fires=1, repairs=1, gaps=2)
+    domains['function'].update(total=1, known_outcomes=1, repairs=1)
+    save_gpe_json(root / 'candidate.json', publication)
+    with dashboard(root) as get:
+        overview, _ = get('/patches', root.name)
+        assert '0x1000 → exit(128)' in overview
+        assert 'Target removed</span><b>75.0% <small>3/4' in overview
+        assert 'Target → normal</span><b>50.0% <small>2/4' in overview
+        assert 'Branch match</span><b>50.0% <small>1/2' in overview
+        assert '1 target → other crash' in overview and '1 target unknown' in overview
+        assert '2 controls not comparable' in overview
+        system, _ = get('/patches', root.name, domain='system', _htmx=True, filter='branch_regressions')
+        assert 'Target removed</span><b>66.7% <small>2/3' in system
+        assert 'Target → normal</span><b>33.3% <small>1/3' in system
+        function, _ = get('/patches', root.name, domain='function')
+        assert 'Target removed</span><b>100.0% <small>1/1' in function
+        assert 'Branch match</span><b>N/A <small>No controls' in function
+        assert 'No matching results' in get('/patches', root.name, domain='function', filter='branch_regressions')[0]
+        for kind, expected in [('equal', ['system:0']), ('different', ['changed']),
+                               ('normal', ['system:0', 'changed', 'no-vector', 'removed', 'fn'])]:
+            cases, _ = get('/patches', root.name, subject=root.name, cases='gpe', outcome=kind)
+            assert [row['id'] for row in get.export(cases)] == expected
 
 
 def test_gpe_actual_case_pages_are_bounded_and_keep_historical_unavailable_fields(tmp_path, dashboard):
@@ -1040,7 +1103,7 @@ def test_gpe_all_skipped_detail_is_not_a_legacy_comparison(tmp_path, dashboard):
         'gpe-no-llm': {'status': 'skipped'}, 'gpe-verify': {'status': 'skipped'}}}, workflow='gpe')
     with dashboard(root) as get:
         page, _ = get('/patches', root.name, subject='pkg/case')
-        assert 'GPE · skipped' in page and 'No matched comparison' in page
+        assert 'Synthesis · <b>skipped</b>' in page and 'No matched comparison' in page
         assert 'Independent runs may cover' not in page
         assert all(not row.get('verified') for row in get.export(page))
 
@@ -1365,8 +1428,9 @@ def test_frozen_local_combined_monitor_web_and_exports_never_open_corpus(tmp_pat
     with dashboard(root) as get:
         subject = 'arvo/pkg/case' if combined else 'pkg/case'
         progress, _ = get('/', root.name)
-        assert 'Requested cut ms' in progress and 'frozen-consumer' in progress
+        assert f'>{subject}</a>' in progress and 'Requested cut ms' not in progress
         page, _ = get('/patches', root.name, subject=subject)
+        assert 'Requested cut ms' in page and 'frozen-consumer' in page
         assert 'Offered SYSTEM' in page and 'FUNCTION scope' in page and 'No matched comparison' in page
         rows = get.export(page)
         assert {row['arm'] for row in rows} == {'no-llm', 'llm'}
@@ -1398,8 +1462,9 @@ def test_collection_only_ui_and_export_are_stage_status_not_candidate_parser(tmp
     assert 'stage status only; no synthesis or FINAL' in module._text(frame)
     with dashboard(root) as get:
         progress, _ = get('/', root.name)
-        assert 'Source collection' in progress and 'retained_counts' in progress
+        assert 'GEN' in progress and '>pkg/case</a>' in progress and 'retained_counts' not in progress
         page, _ = get('/patches', root.name, subject='pkg/case')
+        assert 'retained_counts' in page
         assert 'Source collection stage status only' in page and 'Inspect cases' not in page
         assert 'Synthesis support' not in page
         row, = get.export(page)

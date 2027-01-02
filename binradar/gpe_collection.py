@@ -121,6 +121,11 @@ def _publication(record):
     domains = {domain: dict.fromkeys(('total', 'known_outcomes', 'unknown_outcomes', 'target_crashes',
                'other_crashes', 'comparable', 'regressions', 'normal_fires', 'repairs', 'traps', 'gaps'), 0)
                for domain in ('system', 'function')}
+    # Keep scope transitions separate from the publication's all-scope counters.
+    # Count here, before the overview discards the individual case payloads.
+    observations = {domain: dict.fromkeys(('targets', 'target_observed', 'target_removed', 'target_normal',
+                                           'controls', 'branch_comparable', 'branch_match'), 0)
+                    for domain in domains}
     seen = set()
     for item in rows:
         item = _object(item, 'GPE report row')
@@ -146,6 +151,19 @@ def _publication(record):
         # Required nullable fields must not turn omitted evidence into a known outcome.
         if not {'outcome', 'hits', 'regression'} <= item.keys():
             raise ValueError('GPE report row is missing outcome/hits/regression metadata')
+        observed = observations[domain]
+        if item['scope'] == 'target':
+            observed['targets'] += 1
+            observed['target_observed'] += item['outcome'] is not None
+            observed['target_removed'] += item['outcome'] in ('normal', 'other-crash')
+            observed['target_normal'] += item['outcome'] == 'normal'
+        elif item['scope'] == 'normal':
+            observed['controls'] += 1
+            # GPE compares against the neutral hit count and checks for fires/traps.
+            # No saved comparison means unknown, not an unchanged branch vector.
+            if item['regression'] is not None and item['hits'] is not None:
+                observed['branch_comparable'] += 1
+                observed['branch_match'] += not item['regression'] and not item['fired']
         counts = domains[domain]
         counts['total'] += 1
         counts['known_outcomes'] += item['outcome'] is not None
@@ -198,7 +216,7 @@ def _publication(record):
         _unverified(selector, 'GPE selector')
         if selector.get('descriptor') != descriptor:
             raise ValueError('GPE selector descriptor mismatch')
-    return candidate, summary
+    return candidate, summary, observations
 
 
 def _project_verification(record):
@@ -584,7 +602,13 @@ def _project_gpe(record, *, details=True):
         if result['coverage'] == 'complete':
             raise ValueError('GPE subject without a candidate cannot claim complete coverage')
         return result
-    candidate, summary = _publication(publication)
+    candidate, summary, observations = _publication(publication)
+    result['gpe_observations'] = observations
+    site = publication.get('site')
+    if isinstance(site, dict) and type(site.get('address')) is int:
+        result['gpe_site'] = site['address']
+    if type(publication.get('destination')) is int:
+        result['gpe_destination'] = publication['destination']
     if format_ == _SUBJECT:
         if publication['generation_id'] != result['generation_id']:
             raise ValueError('GPE subject/publication generation mismatch')

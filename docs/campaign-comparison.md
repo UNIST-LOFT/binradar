@@ -166,6 +166,24 @@ on demand rather than constructing or retaining case dictionaries in overview
 rows or their saved-metadata copies. Overview FINAL/tail records retain counts,
 coverage, verdicts and gaps; case inspection and full exports load detailed rows.
 
+In **Patches**, each subject has a column for each displayed GPE arm. Read the
+patch statement, origin and site → destination (zero means `exit(128)`) alongside
+its synthesis status and **separate** independent FINAL verdict. A checkpoint is
+not a selected patch. Select a subject to expand the saved metadata or inspect
+synthesis and FINAL cases separately. Result filters keep the whole subject when
+one arm matches. The domain selector limits the displayed observations, not the
+scope of the saved verdict.
+
+The three percentages describe the **selected synthesis** only. Each shows its
+numerator and denominator. **Target removed** counts target inputs that ended
+normally or with a different crash. **Target → normal** counts only normal
+terminations. Both omit unknown target outcomes. **Branch match** counts comparable
+normal controls with the neutral hit count and no repair or trap, using the saved
+GPE regression comparison. It is not a comparison of every program branch. `N/A`
+means there is no usable denominator. FINAL repair and normal-preservation counts
+are separate; they never substitute for these rates. Paired percentage-point
+differences require matched evidence and equal, nonzero denominators.
+
 The Patches view fetches full GPE export rows on demand and authenticates the
 saved metadata checksum before loading deferred cases. Once downloaded, that
 export snapshot stays fixed; changed or missing metadata before the first

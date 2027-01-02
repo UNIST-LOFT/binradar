@@ -127,6 +127,8 @@
     } else if (mode) {
       if (!table) return [];
       rows = Array.from(table.rows).filter(row => !row.querySelector('.empty')).map(row => Array.from(row.cells, text));
+    } else if (!subject && !gpe && !table) {
+      return [];
     } else if (gpeCard) {
       rows = [['Field', 'GPE saved metadata'], ...Array.from(gpeCard.querySelectorAll('[data-field]'),
         el => [el.dataset.field, text(el)])];

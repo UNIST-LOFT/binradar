@@ -16,7 +16,17 @@ _FILTERS = {'all': 'All results', 'evaluated': 'Evaluated', 'matched': 'Matched 
             'candidate_target_crashes': 'Target present', 'branch_regressions': 'Branch regressions',
             'candidate_other_crashes': 'Other crashes', 'candidate_unknown': 'Unknown outcomes',
             'predicate_traps': 'Predicate traps', 'gpe_candidate': 'GPE candidate',
-            'gpe_partial': 'GPE partial', 'gpe_infrastructure_error': 'GPE infrastructure error'}
+            'gpe_partial': 'GPE partial', 'gpe_infrastructure_error': 'GPE infrastructure error',
+            'final_not_rejected': 'FINAL · Not rejected', 'final_rejected': 'FINAL · Rejected',
+            'final_unavailable': 'FINAL · Unavailable'}
+_GPE_RATES = {
+    'target_fixed': ('Target removed', 'target_removed', 'target_observed',
+                     'Target crashes that became normal or another crash, among observed target cases.'),
+    'target_normal': ('Target → normal', 'target_normal', 'target_observed',
+                      'Target crashes that ended normally, among observed target cases.'),
+    'branch_match': ('Branch match', 'branch_match', 'branch_comparable',
+                     'Comparable normal controls with the same hit count as neutral and no repair or trap.'),
+}
 # Numerators, denominators and raw counters all come from the selected evaluation.
 _RATES = {'target_fixed': ('Target removed', 'target_baselines'),
           'target_normal': ('Target → normal', 'target_baselines'),
@@ -41,6 +51,8 @@ _CASE_FILTERS = {'all': 'All observations', 'target_crash': 'Target crash', 'oth
                  'unknown': 'Unknown', 'different': 'Branch regression', 'trapped': 'Trap',
                  'normal': 'Normal outcome', 'held-out': 'Held-out', 'target': 'Target scope',
                  'unavailable': 'Unavailable evidence'}
+_GPE_CASE_FILTERS = {**_CASE_FILTERS, 'controls': 'Normal controls', 'equal': 'Branch match',
+                     'frozen-tail': 'Frozen tail'}
 _SINGLE_CASE_FILTERS = {'all': 'All observations', 'target': 'Target cases', 'normal': 'Normal controls',
                         'other-crash': 'Other crash cases', 'unavailable': 'Unavailable outcomes',
                         'fired': 'Repair fired', 'not fired': 'Repair not fired', 'zero hits': 'Zero hits',
@@ -223,6 +235,17 @@ def _matches(result: _Result, kind: str, prefix: str) -> bool:
     if kind == 'active':
         return any(a['stage'] == 'running' for a in arms)
     if _gpe(result):
+        if kind.startswith('final_'):
+            return any(item.get('evidence_stage') == 'final' and not item.get('collection_error')
+                       and item.get('verification_status') == kind.removeprefix('final_')
+                       for arm in arms for item in arm['evidence_rows'])
+        counter = {'branch_regressions': 'regressions', 'candidate_target_crashes': 'target_crashes',
+                   'candidate_other_crashes': 'other_crashes', 'candidate_unknown': 'unknown_outcomes'}.get(kind)
+        if counter:
+            return any(counts[counter] for arm in arms for item in arm['evidence_rows']
+                       if not item.get('collection_error') and item.get('candidate_role') == 'selected'
+                       for domain, counts in item['gpe_summary']['domains'].items()
+                       if (not prefix and domain in ('system', 'function')) or prefix == domain + '_')
         return any((kind == 'unavailable' and (bool(arm.get('collection_error'))
                                                or arm.get('coverage') == 'unavailable'))
                    or (not arm.get('collection_error') and (
@@ -287,40 +310,136 @@ def _gpe_export(view: _View, results, params):
     return _export_link(view, records())
 
 
+def _gpe_evidence(arm: dict) -> dict[str, dict]:
+    return {item.get('evidence_stage') or 'synthesis': item for item in arm['evidence_rows']}
+
+
+def _gpe_counts(synthesis: dict, domain: str) -> dict:
+    observations = synthesis.get('gpe_observations')
+    if not observations or synthesis.get('collection_error') or synthesis.get('candidate_role') != 'selected':
+        return {}
+    if domain != 'all':
+        return observations[domain]
+    return {key: value + observations['function'][key] for key, value in observations['system'].items()}
+
+
+def _gpe_rates(counts: dict) -> str:
+    parts = ['<div class="gpe-rates"><small>Synthesis</small>']
+    for label, numerator, denominator, hint in _GPE_RATES.values():
+        total = counts[denominator]
+        if total:
+            value = _rate(counts[numerator], total)[1]
+        else:
+            if denominator == 'branch_comparable':
+                reason = 'No comparison' if counts['controls'] else 'No controls'
+            else:
+                reason = 'Unobserved' if counts['targets'] else 'No targets'
+            value = f'N/A <small>{reason}</small>'
+        parts.append(f'<div title="{hint}"><span>{label}</span><b>{value}</b></div>')
+    parts.append('</div>')
+    return ''.join(parts)
+
+
+def _gpe_panel(arm: dict, domain: str) -> str:
+    if arm.get('loading'):
+        return 'Reading saved results…'
+    if arm.get('input_mode') == 'collection' or arm.get('preparation_status'):
+        status = arm.get('preparation_status') or arm.get('collection_status')
+        label = 'GPE preparation' if arm.get('preparation_status') else 'Source collection stage'
+        error = arm.get('collection_error')
+        return (f'{label} status only · <b>{_text(status)}</b>'
+                + (f'<div class="failed">{_text(error)}</div>' if error else ''))
+
+    evidence = _gpe_evidence(arm)
+    synthesis = evidence.get('synthesis', {})
+    final = evidence.get('final', {})
+    parts = ['<div class="gpe-panel"><div class="gpe-status">']
+    if synthesis:
+        status = _status(synthesis)
+        coverage = synthesis.get('coverage')
+        suffix = f' · {_text(coverage)} coverage' if coverage else ''
+        parts.append(f'<span>Synthesis · <b>{_text(status)}</b>{suffix}</span>')
+    verdict = final.get('verification_status')
+    if final.get('collection_error'):
+        verdict = 'unavailable'
+    elif not verdict or verdict == 'not_run':
+        verdict = final.get('synthesis_status') or 'not_run'
+    tone = {'not_rejected': 'ok', 'rejected': 'failed', 'unavailable': 'waiting', 'running': 'running'}.get(verdict, '')
+    historical = 'Historical ' if final.get('verification_contract') == 'historical-domain-or' else ''
+    parts.append(f'<span class="{tone}">{historical}FINAL · <b>{_text(verdict)}</b></span></div>')
+
+    # A pending or missing FINAL must not hide its pinned synthesis candidate.
+    patch = synthesis or final
+    checkpoint = patch.get('candidate_role') == 'checkpoint'
+    statement = patch.get('checkpoint_statement' if checkpoint else 'candidate_statement')
+    if statement and not patch.get('collection_error'):
+        origin = patch.get('checkpoint_candidate_origin' if checkpoint else 'candidate_origin')
+        info = ['Checkpoint only' if checkpoint else 'Patch', _text(origin)]
+        if 'gpe_site' in patch:
+            info.append(hex(patch['gpe_site']))
+            if 'gpe_destination' in patch:
+                destination = patch['gpe_destination']
+                info[-1] += ' → ' + (hex(destination) if destination else 'exit(128)')
+        parts.append(f'<code class="gpe-code">{_text(statement)}</code><small>{" · ".join(info)}</small>')
+    counts = _gpe_counts(synthesis, domain)
+    if counts:
+        parts.append(_gpe_rates(counts))
+        missing = counts['targets'] - counts['target_observed']
+        other = counts['target_removed'] - counts['target_normal']
+        gaps = counts['controls'] - counts['branch_comparable']
+        notes = [f'{n} {label}' for n, label in ((other, 'target → other crash'), (missing, 'target unknown'),
+                                                (gaps, 'controls not comparable')) if n]
+        if notes:
+            parts.append(f'<small class="waiting">{" · ".join(notes)}</small>')
+    if final.get('final_observed') and not final.get('collection_error'):
+        concrete = final.get('concrete_counts') or {}
+        mutation = final.get('mutation_counts') or {}
+        facts = []
+        if domain != 'function' and isinstance(concrete, dict):
+            for label, key, total in (('repairs', 'repairs', 'targets'), ('normal preserved', 'normal_preserved', 'normals')):
+                if type(concrete.get(key)) is int and type(concrete.get(total)) is int and concrete[total] > 0:
+                    facts.append(f'{label} {concrete[key]}/{concrete[total]}')
+        if domain != 'system' and isinstance(mutation, dict) and type(mutation.get('crash_normal')) is int:
+            facts.append(f'mutation crash → normal {mutation["crash_normal"]}')
+        if facts:
+            parts.append(f'<small>FINAL · {" · ".join(facts)}</small>')
+    for item in evidence.values():
+        error = item.get('collection_error') or item.get('run_error')
+        reason = error or (item.get('termination') if not item.get('candidate_statement') else None)
+        if reason:
+            parts.append(f'<div class="{"failed" if error else "gpe-reason"}">{_text(_saved_value(reason))}</div>')
+    return ''.join(parts) + '</div>'
+
+
 def _gpe_overview(view: _View, rows: list[_Result], params: dict) -> str:
-    labels = ('Saved status', 'Input mode', 'Budget scope', 'Requested cut ms', 'Offered SYSTEM',
-              'Excluded by cut', 'Used SYSTEM scope', 'FUNCTION scope', 'Collection status',
-              'Candidate role', 'Candidate', 'Scope digest', 'Coverage',
-              'Verified', 'Verification', 'BinRadar', 'Collection error')
-    collection_only = all(arm.get('input_mode') == 'collection' for result in rows for arm in result.arms.values())
-    title = ('Source collection · stage status only · no synthesis or FINAL' if collection_only else
-             'Saved GPE · synthesis is unverified · independent FINAL is separate')
-    parts = [f'<h3>{title}</h3>',
-             '<table class="results" data-gpe="overview"><thead><tr><th>Subject</th><th>Arm</th><th>Attempt</th><th>Stage</th>',
-             *(f'<th>GPE {label}</th>' for label in labels), '</tr></thead><tbody>']
+    domain = params.get('domain', 'all')
+    names = [name for name in MODES if any(name in result.arms for result in rows)] or ['gpe']
+    parts = ['<table class="gpe-grid" data-gpe="overview"><thead><tr>',
+             f'<th>Subject · {len(rows)}</th>', *(f'<th>{name.upper()}</th>' for name in names),
+             '</tr></thead><tbody>']
     for result in rows:
-        for name, current in result.arms.items():
-            for arm in current.get('evidence_rows', [current]):
-                fields = _gpe_fields(arm)
-                url = _link(params, subject=result.subject)
-                parts.append(f'<tr {view.sources[result.subject].attributes()}><th><a href="{url}">'
-                             f'{_text(result.subject)}</a>{view.badge(result.subject)}</th>'
-                             f'<td>{_text(name)}</td><td>{_text(arm.get("attempt_id"))}</td>'
-                             f'<td>{_text(arm.get("evidence_stage"))}</td>')
-                parts.extend(f'<td>{_text(_saved_value(fields[label])) if fields[label] is not None else "N/A"}</td>'
-                             for label in labels)
-                parts.append('</tr>')
+        url = _link(params, subject=result.subject)
+        parts.append(f'<tr {view.sources[result.subject].attributes()}><th scope="row"><a href="{url}">'
+                     f'{_text(result.subject)}</a>{view.badge(result.subject)}')
+        if result.matched:
+            parts.append('<small>Matched pair</small>')
+        parts.append('</th>')
+        if 'gpe' in result.arms:
+            parts.append(f'<td colspan="{len(names)}">{_gpe_panel(result.arms["gpe"], domain)}</td>')
+        else:
+            for name in names:
+                arm = result.arms.get(name)
+                panel = _gpe_panel(arm, domain) if arm else '—'
+                parts.append(f'<td data-arm="{name}">{panel}</td>')
+        parts.append('</tr>')
     return ''.join(parts) + '</tbody></table>' + _gpe_export(view, rows, params)
 
 
 def _overview(view: _View, results: list[_Result], params: dict, prefix: str) -> str:
     kind = params.get('filter', 'all')
     rows = [r for r in results if _matches(r, kind, prefix)]
-    gpe = sorted((r for r in rows if _gpe(r)), key=lambda r: r.subject.casefold())
-    saved = _gpe_overview(view, gpe, params) if gpe else ''
-    rows = [r for r in rows if not _gpe(r)]
-    if saved and not rows:
-        return saved
+    if not rows:
+        return '<p class="empty">No matching results.</p>'
     rows.sort(key=lambda r: r.subject.casefold())
     order = params.get('sort', 'subject')
     if order != 'subject':
@@ -328,10 +447,21 @@ def _overview(view: _View, results: list[_Result], params: dict, prefix: str) ->
         direction = 1 if params.get('direction') == 'asc' else -1
 
         def metric(result):
-            value = _measure(result.arms.get(mode, {}), prefix, key)[0]
+            arm = result.arms.get(mode, {})
+            if arm and _gpe(result) and key in _GPE_RATES:
+                _, numerator, denominator, _ = _GPE_RATES[key]
+                counts = _gpe_counts(_gpe_evidence(arm).get('synthesis', {}), params.get('domain', 'all'))
+                value = 100 * counts[numerator] / counts[denominator] if counts.get(denominator) else None
+            else:
+                value = _measure(arm, prefix, key)[0]
             return value is None, direction * (value or 0)
 
         rows.sort(key=metric)
+    gpe = [r for r in rows if _gpe(r)]
+    saved = _gpe_overview(view, gpe, params) if gpe else ''
+    rows = [r for r in rows if not _gpe(r)]
+    if not rows:
+        return saved
     if params.get('selection') == 'single':
         headings = f'<th>Subject · {len(rows)}</th><th colspan="10">Single · Concrete observations and mutation checks</th>'
     else:
@@ -369,42 +499,31 @@ def _overview(view: _View, results: list[_Result], params: dict, prefix: str) ->
             parts.append('<tr class="predicates">')
             parts.extend(f'<td colspan="5">{expr}</td>' for expr in expressions)
             parts.append('</tr>')
-    if not rows:
-        parts.append('<tr><td colspan="11" class="empty">No matching results.</td></tr>')
     return saved + ''.join(parts) + '</tbody></table>'
 
 
 def _card(mode: str, arm: dict, params: dict) -> str:
     if arm.get('mode') in ('gpe', 'collection'):
-        fields = ''.join(f'<div><dt>{escape(key)}</dt><dd data-field="{escape(key)}">'
-                         f'{_text(_saved_value(value))}</dd></div>'
-                         for key, value in _gpe_fields(arm).items() if value is not None)
-        if arm.get('input_mode') == 'collection':
-            note = 'Source collection stage status only; no synthesis candidate or FINAL verification.'
-        elif arm.get('preparation_status'):
-            note = 'GPE preparation status only; no candidate, run directory or execution evidence is inferred.'
-        elif arm.get('format') == 'gpe-verification-v1':
-            note = 'Independent GPE verification (gpe-verification-v1 · FINAL).'
-        elif arm.get('evidence_stage') == 'final':
-            note = 'Independent FINAL pending or unavailable. Pinned synthesis evidence remains separate and unverified.'
-        else:
-            note = ('Unverified · not_run · not FINAL. Saved metadata consistency is not '
-                    'independent verification or scheduler success.')
-        cases = (f'<a href="{_link(params, cases=mode)}">Inspect cases →</a>'
-                 if arm.get('gpe_case_rows') is not None or arm.get('gpe_case_details_available') or any(
-                     item.get('gpe_case_rows') is not None or item.get('gpe_case_details_available') for item in arm.get('evidence_rows', ()) )
-                 else '<p>Saved case rows unavailable.</p>')
-        stage = arm.get('source_stage')
-        logs = (f'<a href="{_url("/log", run=params.get("run", ()), subject=params.get("subject", ""), stage=stage, stream="stderr")}">'
-                'Arm log/progress</a>' if stage else '')
-        history = ''.join('<details><summary>Synthesis evidence · unverified · not FINAL</summary><dl>'
-                          + ''.join(f'<div><dt>{escape(key)}</dt><dd>{_text(_saved_value(value))}</dd></div>'
-                                    for key, value in _gpe_fields(item).items() if value is not None)
-                          + '</dl></details>' for item in arm.get('evidence_rows', ())
-                          if item.get('evidence_stage') == 'synthesis' and arm.get('evidence_stage') == 'final')
         title = 'GPE' if mode == 'gpe' else f'GPE {mode.upper()}'
-        return (f'<article data-gpe="detail" data-arm="{_text(mode)}"><h3>{title} · {_text(_status(arm))}</h3>'
-                f'<p>{note}</p><dl>{fields}</dl>{history}{cases} {logs}</article>')
+        parts = [f'<article data-gpe="detail" data-arm="{_text(mode)}"><h3>{title}</h3>',
+                 _gpe_panel(arm, params.get('domain', 'all'))]
+        links = []
+        for stage, item in _gpe_evidence(arm).items():
+            label = 'Independent FINAL' if stage == 'final' else stage.title()
+            if item.get('gpe_case_details_available') and not item.get('collection_error'):
+                url = _link(params, cases=mode, evidence=stage, page='', outcome='')
+                links.append(f'<a href="{url}">Inspect cases · {label} →</a>')
+            fields = ''.join(f'<div><dt>{escape(key)}</dt><dd data-field="{escape(key)}">'
+                             f'{_text(_saved_value(value))}</dd></div>'
+                             for key, value in _gpe_fields(item).items() if value is not None)
+            parts.append(f'<details><summary>{label} metadata</summary><dl>{fields}</dl></details>')
+        if not links and arm.get('mode') == 'gpe' and not arm.get('preparation_status') and not arm.get('loading'):
+            parts.append('<small>Saved case rows unavailable.</small>')
+        stage = arm.get('source_stage')
+        if stage:
+            log = _url('/log', run=params['run'], subject=params['subject'], stage=stage, stream='stderr')
+            links.append(f'<a href="{log}">Arm log/progress</a>')
+        return ''.join(parts) + f'<nav>{"".join(links)}</nav></article>'
     pieces = [f'<article><h3>{mode.upper()} <span data-field="Result">{_text(_status(arm))}</span></h3>']
     if mode == 'single':
         pieces.append(_mutation(arm))
@@ -450,28 +569,24 @@ def _card(mode: str, arm: dict, params: dict) -> str:
 def _comparison(result: _Result, params: dict, prefix: str, paired: bool, view: _View) -> str:
     parts = ['<div class="cards">', *(_card(m, a, params) for m, a in result.arms.items()), '</div>']
     if _gpe(result):
-        if all(arm.get('input_mode') == 'collection' for arm in result.arms.values()):
+        if all(arm.get('input_mode') == 'collection' or arm.get('preparation_status') for arm in result.arms.values()):
             return ''.join(parts) + _gpe_export(view, [result], params)
-        parts.append('<p>Matched evidence only; zero or unequal comparable support has no delta.</p>'
-                     if result.matched else '<p>No matched comparison. Independent or incomplete evidence; no paired delta.</p>')
-        parts.append('<h4>Synthesis support · not independent FINAL</h4>'
-                     '<table data-gpe="comparison"><thead><tr><th>Domain / metric</th><th>NO-LLM</th><th>LLM</th><th>Δ</th></tr></thead><tbody>')
-        for domain in ('system', 'function'):
-            for metric, denominator in (('known_outcomes', 'total'), ('regressions', 'comparable')):
-                values = []
-                for mode in MODES:
-                    arm = result.arms.get(mode, {})
-                    summary = arm.get('gpe_summary') or next((item.get('gpe_summary')
-                        for item in arm.get('evidence_rows', ()) if item.get('evidence_stage') == 'synthesis'
-                        and item.get('gpe_summary')), {})
-                    counts = summary.get('domains', {}).get(domain, {})
-                    values.append((counts.get(metric), counts.get(denominator)))
-                cells = [f'{n}/{d}' if n is not None and d is not None else 'N/A' for n, d in values]
-                (a, da), (b, db) = values
-                delta = (f'{100 * (b - a) / da:+.1f} pp' if result.matched and da and da == db
-                         and a is not None and b is not None else '—')
-                parts.append(f'<tr><th>{domain} {metric} / {denominator}</th><td>{cells[0]}</td><td>{cells[1]}</td><td>{delta}</td></tr>')
-        return ''.join(parts) + '</tbody></table>' + _gpe_export(view, [result], params)
+        if not result.matched:
+            parts.append('<p>No matched comparison. Independent or incomplete evidence; no paired delta.</p>')
+        if all(mode in result.arms for mode in MODES):
+            parts.append('<table data-gpe="comparison"><thead><tr><th>Synthesis · by domain</th>'
+                         '<th>NO-LLM</th><th>LLM</th><th>Δ LLM − NO-LLM</th></tr></thead><tbody>')
+            for domain in ('system', 'function'):
+                if prefix and prefix != domain + '_':
+                    continue
+                counts = [_gpe_counts(_gpe_evidence(result.arms[m]).get('synthesis', {}), domain) for m in MODES]
+                for label, key, denominator, _ in _GPE_RATES.values():
+                    (a, da), (b, db) = [(c.get(key), c.get(denominator)) for c in counts]
+                    cells = ''.join(f'<td>{_rate(n, d)[1] if d else "N/A"}</td>' for n, d in ((a, da), (b, db)))
+                    delta = f'{100 * (b - a) / da:+.1f} pp' if result.matched and da and da == db else '—'
+                    parts.append(f'<tr><th>{domain.title()} · {label}</th>{cells}<td>{delta}</td></tr>')
+            parts.append('</tbody></table>')
+        return ''.join(parts) + _gpe_export(view, [result], params)
     if 'single' in result.arms:
         return ''.join(parts) + ('<p>Single · Native selector, not synthesis. Crash includes non-target crashes. '
                                  'Transitions exclude unavailable observations. On normal → normal cases, Branch 0 only '
@@ -495,9 +610,8 @@ def _comparison(result: _Result, params: dict, prefix: str, paired: bool, view: 
 
 
 def _gpe_cases(arm, params, page, view):
-    available = {item.get('evidence_stage', 'synthesis'): item for item in arm.get('evidence_rows', [arm])}
-    evidence = params.get('evidence') or next((key for key in ('final', 'synthesis')
-                                              if available.get(key, {}).get('gpe_case_rows') is not None), 'synthesis')
+    available = _gpe_evidence(arm)
+    evidence = params.get('evidence', 'synthesis')
     rows = available.get(evidence, {}).get('gpe_case_rows')
     if rows is None:
         return '<p>Saved case rows unavailable for this historical evidence stage.</p>'
@@ -505,12 +619,16 @@ def _gpe_cases(arm, params, page, view):
     def matches(row):
         if domain != 'all' and str(row.get('domain', 'system')).lower() != domain:
             return False
-        return (kind == 'all' or kind == row.get('scope') or kind == row.get('evidence_population')
+        if kind in ('equal', 'different'):
+            return (evidence == 'synthesis' and row.get('scope') == 'normal' and row.get('hits') is not None
+                    and row.get('regression') is not None and (row['regression'] or row['fired']) == (kind == 'different'))
+        return (kind == 'all' or kind == row.get('evidence_population')
+                or kind == 'controls' and row.get('scope') == 'normal'
+                or kind == 'target' and row.get('scope') == 'target'
                 or kind == 'normal' and row.get('outcome') == 'normal'
                 or kind == 'target_crash' and row.get('outcome') == 'target'
                 or kind == 'other_crash' and row.get('outcome') == 'other-crash'
                 or kind in ('unknown', 'unavailable') and row.get('outcome') is None
-                or kind == 'different' and row.get('regression') is True
                 or kind == 'trapped' and row.get('trapped') is True)
     start = page * _PAGE_SIZE
     filtered = [row for row in rows if matches(row)]
@@ -525,10 +643,10 @@ def _gpe_cases(arm, params, page, view):
         parts.append(f'<a href="{_link(params, page=str(page - 1))}">← Previous</a>')
     if start + _PAGE_SIZE < total:
         parts.append(f'<a href="{_link(params, page=str(page + 1))}">Next →</a>')
-    columns = ('id', 'domain', 'scope', 'original', 'neutral', 'outcome', 'hits', 'fired',
-               'trapped', 'regression', 'reason', 'evidence_population')
+    columns = ('id', 'domain', 'scope', 'outcome', 'hits', 'fired', 'trapped', 'regression',
+               'reason', 'evidence_population', 'original', 'neutral')
     parts.append('</div><p>Original and neutral fields are unavailable unless saved. '
-                 'Regression uses GPE comparability, not inferred legacy branch equality.</p>'
+                 'On comparable synthesis controls, regression=false means a neutral branch match.</p>'
                  '<table data-gpe="cases"><thead><tr>' + ''.join(f'<th>{key}</th>' for key in columns) + '</tr></thead><tbody>')
     for row in selected:
         parts.append('<tr>' + ''.join(f'<td>{_text(_saved_value(row[key])) if row.get(key) is not None else "N/A"}</td>'
@@ -583,22 +701,29 @@ def _cases(result: _Result, params: dict, page: int, view: _View) -> str:
     return ''.join(parts) + '</tbody></table>'
 
 
-def _controls(view: _View, params: dict) -> str:
-    saved_only = all(m.saved_file for m in view.monitors.values())
-    options = {} if saved_only else {'domain': _DOMAINS}
+def _controls(view: _View, params: dict, gpe_only: bool) -> str:
+    options = {'domain': _DOMAINS}
     subject = params.get('subject')
-    if not subject and saved_only:
-        keys = ('all', 'evaluated', 'unavailable', 'none', 'gpe_candidate', 'gpe_partial', 'gpe_infrastructure_error')
-        options['filter'] = {key: _FILTERS[key] for key in keys}
-    elif not subject:
+    if not subject:
         if view.cohorts:
             options['cohort'] = {'': 'All cohorts', **{c: c.title() for c in view.cohorts}}
-        options.update(selection=_SELECTIONS, filter=_FILTERS, sort=_SORTS,
-                       direction={'desc': 'High first', 'asc': 'Low first'})
+        if gpe_only:
+            saved_only = all(m.saved_file for m in view.monitors.values())
+            exclude = {'predicate_traps'}
+            if saved_only:
+                exclude.update(('active', 'matched'))
+            options['filter'] = {key: label for key, label in _FILTERS.items() if key not in exclude}
+            if not saved_only:
+                options['sort'] = {key: label for key, label in _SORTS.items()
+                                   if key == 'subject' or (not key.startswith('single:') and key.split(':')[-1] in _GPE_RATES)}
+        else:
+            options.update(selection=_SELECTIONS, filter=_FILTERS, sort=_SORTS)
+        if 'sort' in options:
+            options['direction'] = {'desc': 'High first', 'asc': 'Low first'}
     if 'cases' in params:
-        options['outcome'] = _SINGLE_CASE_FILTERS if params['cases'] == 'single' else _CASE_FILTERS
-        options['domain'] = _DOMAINS
-        options['evidence'] = {'synthesis': 'Synthesis evidence', 'final': 'Independent FINAL evidence'}
+        options['outcome'] = _SINGLE_CASE_FILTERS if params['cases'] == 'single' else _GPE_CASE_FILTERS if gpe_only else _CASE_FILTERS
+        if gpe_only:
+            options['evidence'] = {'synthesis': 'Synthesis evidence', 'final': 'Independent FINAL evidence'}
     controls = ''.join(f'<select name="{key}" aria-label="{key.title()}">{_options(choices, params.get(key, ""))}</select>'
                        for key, choices in options.items())
     if not subject:
@@ -619,9 +744,10 @@ def patch_page(view: _View, cache: PatchCache, params: dict[str, str], *, fragme
     subject = params.get('subject')
     detail = params.get('cases', '')
     domain = params.get('domain', 'all')
-    selection = params.setdefault('selection', 'hide')
+    gpe_only = all(row.gpe is not None for row in frame.rows if not subject or row.subject == subject)
+    selection = params.get('selection', 'all') if gpe_only else params.setdefault('selection', 'hide')
     page = int(params.get('page', '0'))
-    outcomes = _SINGLE_CASE_FILTERS if detail == 'single' else _CASE_FILTERS
+    outcomes = _SINGLE_CASE_FILTERS if detail == 'single' else _GPE_CASE_FILTERS if gpe_only else _CASE_FILTERS
     if (params.get('evidence', 'synthesis') not in ('synthesis', 'final')
             or domain not in _DOMAINS or params.get('filter', 'all') not in _FILTERS or page < 0
             or selection not in _SELECTIONS
@@ -637,6 +763,11 @@ def patch_page(view: _View, cache: PatchCache, params: dict[str, str], *, fragme
             raise ValueError('Subject is not in this campaign.')
         source = view.sources[subject]
         origin = source.attributes()
+        if detail and row.gpe is not None and 'evidence' not in params:
+            summary = (row.gpe.get('named_arms') or {'gpe': row.gpe}).get(detail, {})
+            if any(item.get('evidence_stage') == 'final' and item.get('gpe_case_details_available')
+                   for item in summary.get('evidence_rows', [summary])):
+                links['evidence'] = params['evidence'] = 'final'
         result = _result(view, row, cache, detail)
         loading = result.loading
         active = not frame.terminal and any(a['stage'] in ('running', 'blocked', 'queued') for a in result.arms.values())
@@ -664,20 +795,9 @@ def patch_page(view: _View, cache: PatchCache, params: dict[str, str], *, fragme
         {origin} data-mode="{detail}"{' disabled' if loading else ''}>{copy}</button></div>{body}'''
     if fragment:
         return output
-    if all(m.saved_file for m in view.monitors.values()):
-        return _header(view, patches=True) + f'''<main class="patches">{_controls(view, params)}
-          <div id="patch-results">{output}</div><output id="copy-status" aria-live="polite"></output>
-          <dialog id="copy-manual"><p>Copy the selected saved metadata as text.</p>
-            <textarea aria-label="TSV results" readonly></textarea>
-            <form method="dialog"><button>Close</button></form></dialog>
-          <footer>Saved GPE metadata only · unverified · not_run · not FINAL</footer></main></body></html>'''
-    return _header(view, patches=True) + f'''<main class="patches">{_controls(view, params)}
+    return _header(view, patches=True) + f'''<main class="patches">{_controls(view, params, gpe_only)}
       <div id="patch-results">{output}</div>
       <output id="copy-status" aria-live="polite"></output>
       <dialog id="copy-manual"><p>Automatic copy unavailable. Press Ctrl+C or ⌘C, then paste into Sheets.</p>
         <textarea aria-label="TSV results" readonly></textarea><form method="dialog"><button>Close</button></form>
-      </dialog>
-      <footer><div><b>Known outcomes</b> = (normal + target crashes + other crashes) / all cases, including unknowns.
-        This is not a pass rate.<br>Target removed (includes other crashes) and Target → normal exclude unobserved/unknown outcomes from the denominator. Branch match requires comparable normal-control vectors.<br>
-        Single: Branch 0 only = no repair fired on a nonempty normal → normal trace, not a match against the original.</div>
-        <span>Observed cases · not FINAL verification</span></footer></main></body></html>'''
+      </dialog></main></body></html>'''
